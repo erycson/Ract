@@ -197,6 +197,7 @@ a {
 /* Hero Preview */
 .hero-visual {
   position: relative;
+  padding-right: 164px;
   padding-bottom: 1.5rem;
 }
 
@@ -206,14 +207,14 @@ a {
   border-radius: var(--radius);
   overflow: hidden;
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-  width: 88%;
+  width: 100%;
 }
 
 .native-preview {
   position: relative;
-  margin-top: -2.4rem;
+  margin-top: -1.5rem;
   margin-left: auto;
-  width: 68%;
+  width: 86%;
   background: linear-gradient(160deg, #161e2b, #0e131b);
   border: 1px solid rgba(56, 189, 248, 0.25);
   border-radius: var(--radius);
@@ -284,6 +285,7 @@ a {
 }
 
 @media (max-width: 900px) {
+  .hero-visual { padding-right: 0; }
   .code-win, .native-preview { width: 100%; margin-top: 0; }
   .floating-pills { position: static; width: 100%; grid-template-columns: repeat(2, 1fr); margin-top: 0.8rem; }
 }

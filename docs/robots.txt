@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://erycson.github.io/ract/sitemap.xml

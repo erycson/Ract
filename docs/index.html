@@ -5,6 +5,37 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Ract — Native React Desktop Runtime Without Chromium</title>
+  <meta name="description" content="Native Windows desktop runtime in Rust that runs React, HTML, CSS, JS/TSX, and WebAssembly without Chromium or WebView — powered by QuickJS, Taffy, Wasmtime, and WinAPI GDI / wgpu DX12.">
+  <meta name="keywords" content="Rust, React, Desktop Runtime, Electron alternative, Tauri alternative, QuickJS, Taffy, Wasmtime, WinAPI, wgpu, zero WebView">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="https://erycson.github.io/ract/">
+  <link rel="alternate" hreflang="en" href="https://erycson.github.io/ract/?lang=en">
+  <link rel="alternate" hreflang="pt-BR" href="https://erycson.github.io/ract/?lang=pt">
+  <link rel="alternate" hreflang="x-default" href="https://erycson.github.io/ract/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Ract — Native React Desktop Runtime Without Chromium">
+  <meta property="og:description" content="Run real React & Web apps natively in Rust (73–195 MB RAM on WinAPI GDI) using QuickJS, Taffy, Wasmtime, and binary .qbc/.rcss caches.">
+  <meta property="og:url" content="https://erycson.github.io/ract/">
+  <meta property="og:image" content="https://erycson.github.io/ract/assets/ract-icon.svg">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="pt_BR">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Ract — Native React Desktop Runtime Without Chromium">
+  <meta name="twitter:description" content="Native Rust desktop runtime for React/Web apps without Chromium or WebView. Heroic 73.2 MB, Element 119.6 MB, Bruno 164.5 MB.">
+  <meta name="twitter:image" content="https://erycson.github.io/ract/assets/ract-icon.svg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Ract",
+    "operatingSystem": "Windows",
+    "applicationCategory": "DeveloperApplication",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://erycson.github.io/ract/",
+    "codeRepository": "https://github.com/erycson/ract",
+    "description": "Native desktop runtime in Rust that executes React, HTML, CSS, JS/TSX, and WebAssembly without Chromium or WebView."
+  }
+  </script>
   <link rel="icon" type="image/svg+xml" href="assets/ract-icon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -101,7 +132,7 @@
     </section>
 
     <section id="architecture" class="bento">
-      <article class="card span-5">
+      <article class="card span-4">
         <h2 data-i18n="card_arch_t">Arquitetura Zero-Overhead</h2>
         <p data-i18n="card_arch_d">Sem processo de navegador: seu bundle React/Web roda em QuickJS conectado ao layout Flexbox (taffy) e renderização nativa.</p>
         <div class="arch-flow">
@@ -139,7 +170,7 @@
         </div>
       </article>
 
-      <article class="card span-3">
+      <article class="card span-4">
         <h2>WASM Ready</h2>
         <p data-i18n="card_wasm_d">Módulos <code>.wasm</code> compilados para x64 nativo via Wasmtime (Cranelift) com suporte a <code>WebAssembly.Memory</code> e imports JS.</p>
       </article>
@@ -295,15 +326,21 @@ cargo test --workspace</code></pre>
     };
     const pt = {};
     document.querySelectorAll("[data-i18n]").forEach(el => { pt[el.dataset.i18n] = el.textContent; });
-    let lang = "pt";
-    document.getElementById("langToggle").addEventListener("click", () => {
-      lang = lang === "pt" ? "en" : "pt";
+    function applyLang(target) {
+      lang = target === "en" ? "en" : "pt";
       document.documentElement.lang = lang === "en" ? "en" : "pt-BR";
       const dict = lang === "en" ? i18n.en : pt;
       document.querySelectorAll("[data-i18n]").forEach(el => {
         const key = el.dataset.i18n;
         if (dict[key]) el.textContent = dict[key];
       });
+    }
+    let lang = "pt";
+    const qLang = new URLSearchParams(location.search).get("lang");
+    const initLang = qLang === "pt" || qLang === "en" ? qLang : ((navigator.language || "").toLowerCase().startsWith("pt") ? "pt" : "en");
+    if (initLang !== "pt") applyLang(initLang);
+    document.getElementById("langToggle").addEventListener("click", () => {
+      applyLang(lang === "pt" ? "en" : "pt");
     });
     fetch("https://api.github.com/repos/erycson/ract")
       .then(r => r.ok ? r.json() : null)

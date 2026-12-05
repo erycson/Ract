@@ -5,6 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Ract Docs — Complete Reference &amp; CLI Guide</title>
+  <meta name="description" content="Official documentation for Ract: ract CLI (init, dev, build, doctor), WinAPI GDI vs wgpu DX12, .qbc/.rcss binary caches, CSS Grid, WebAssembly, and Rust embedding.">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="https://erycson.github.io/ract/docs.html">
+  <link rel="alternate" hreflang="en" href="https://erycson.github.io/ract/docs.html?lang=en">
+  <link rel="alternate" hreflang="pt-BR" href="https://erycson.github.io/ract/docs.html?lang=pt">
+  <link rel="alternate" hreflang="x-default" href="https://erycson.github.io/ract/docs.html">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Ract Docs — Complete Reference & CLI Guide">
+  <meta property="og:description" content="Build native React desktop apps in Rust without Chromium using ract build .">
+  <meta property="og:url" content="https://erycson.github.io/ract/docs.html">
   <link rel="icon" type="image/svg+xml" href="assets/ract-icon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -395,14 +405,20 @@ fn main() {
     };
     const pt = {};
     document.querySelectorAll("[data-i18n]").forEach(el => { pt[el.dataset.i18n] = el.textContent; });
-    let lang = "pt";
-    document.getElementById("langToggle").addEventListener("click", () => {
-      lang = lang === "pt" ? "en" : "pt";
+    function applyLang(target) {
+      lang = target === "en" ? "en" : "pt";
       document.documentElement.lang = lang === "en" ? "en" : "pt-BR";
       const dict = lang === "en" ? en : pt;
       document.querySelectorAll("[data-i18n]").forEach(el => {
         if (dict[el.dataset.i18n]) el.textContent = dict[el.dataset.i18n];
       });
+    }
+    let lang = "pt";
+    const qLang = new URLSearchParams(location.search).get("lang");
+    const initLang = qLang === "pt" || qLang === "en" ? qLang : ((navigator.language || "").toLowerCase().startsWith("pt") ? "pt" : "en");
+    if (initLang !== "pt") applyLang(initLang);
+    document.getElementById("langToggle").addEventListener("click", () => {
+      applyLang(lang === "pt" ? "en" : "pt");
     });
   </script>
 </body>
