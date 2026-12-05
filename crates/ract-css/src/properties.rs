@@ -1,0 +1,543 @@
+//! CSS property application onto `aura_layout::Style`.
+
+use aura_layout::{Align, DisplayMode, FlexDir, Justify, OverflowMode, Style};
+
+use crate::debug_log_missing;
+use crate::values::{
+    parse_color, parse_edges, parse_gradient, parse_px, parse_val, split_top_level_commas,
+};
+
+pub fn apply_property(style: &mut Style, prop: &str, val: &str) {
+    if apply_layout_property(style, prop, val) || apply_visual_property(style, prop, val) {
+        return;
+    }
+    match prop {
+        "font-family"
+        | "font"
+        | "text-decoration-color"
+        | "text-underline-offset"
+        | "overflow-wrap"
+        | "vertical-align"
+        | "-webkit-line-clamp"
+        | "-webkit-box-orient"
+        | "-webkit-font-smoothing"
+        | "text-rendering"
+        | "order"
+        | "overflow-x"
+        | "scrollbar-gutter"
+        | "scrollbar-width"
+        | "scrollbar-color"
+        | "cursor"
+        | "outline"
+        | "outline-offset"
+        | "pointer-events"
+        | "appearance"
+        | "resize"
+        | "accent-color"
+        | "color-scheme"
+        | "list-style"
+        | "object-fit"
+        | "clip"
+        | "-webkit-app-region"
+        | "isolation"
+        | "background-repeat"
+        | "background-clip"
+        | "backdrop-filter"
+        | "filter"
+        | "clip-path"
+        | "transition"
+        | "transition-timing-function"
+        | "animation"
+        | "animation-delay"
+        | "will-change"
+        | "grid-template-columns"
+        | "grid-auto-rows" => {}
+        other => debug_log_missing("UNIMPL_PROP", other),
+    }
+}
+
+fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
+    match prop {
+        "float" => match val {
+            "left" => style.float = Some(aura_layout::FloatSide::Left),
+            "right" => style.float = Some(aura_layout::FloatSide::Right),
+            "none" => style.float = Some(aura_layout::FloatSide::None),
+            _ => {}
+        },
+        "box-sizing" => match val {
+            "border-box" => style.content_box = Some(false),
+            "content-box" | "initial" => style.content_box = Some(true),
+            _ => {}
+        },
+        "position" => style.position_absolute = matches!(val, "absolute" | "fixed"),
+        "top" => style.inset.top = parse_val(val),
+        "right" => style.inset.right = parse_val(val),
+        "bottom" => style.inset.bottom = parse_val(val),
+        "left" => style.inset.left = parse_val(val),
+        "inset" => style.inset = parse_edges(val),
+        "display" => {
+            style.display = match val {
+                "none" => DisplayMode::None,
+                "block" => DisplayMode::Block,
+                "grid" | "inline-grid" => DisplayMode::Grid,
+                _ => DisplayMode::Flex,
+            };
+            style.inline = matches!(val, "inline-flex" | "inline-block" | "inline" | "inline-grid");
+        }
+        "grid-template-columns" => {
+            let tracks = crate::values::parse_grid_tracks(val);
+            if !tracks.is_empty() {
+                style.grid_template_columns = tracks;
+            }
+        }
+        "grid-template-rows" => {
+            let tracks = crate::values::parse_grid_tracks(val);
+            if !tracks.is_empty() {
+                style.grid_template_rows = tracks;
+            }
+        }
+        "grid-column" => {
+            style.grid_column = crate::values::parse_grid_line(val);
+        }
+        "grid-row" => {
+            style.grid_row = crate::values::parse_grid_line(val);
+        }
+        "row-gap" => {
+            if let Some(px) = parse_px(val) {
+                style.row_gap = Some(px);
+            }
+        }
+        "column-gap" => {
+            if let Some(px) = parse_px(val) {
+                style.column_gap = Some(px);
+            }
+        }
+        "flex-direction" => {
+            style.flex_direction = match val {
+                "row" => FlexDir::Row,
+                "row-reverse" => FlexDir::RowReverse,
+                "column-reverse" => FlexDir::ColumnReverse,
+                _ => FlexDir::Column,
+            };
+        }
+        "justify-content" => {
+            style.justify_content = match val {
+                "center" => Justify::Center,
+                "flex-end" | "end" => Justify::End,
+                "space-between" => Justify::SpaceBetween,
+                "space-around" => Justify::SpaceAround,
+                "space-evenly" => Justify::SpaceEvenly,
+                _ => Justify::Start,
+            };
+        }
+        "align-items" => {
+            style.align_items = match val {
+                "center" => Align::Center,
+                "flex-start" | "start" => Align::Start,
+                "flex-end" | "end" => Align::End,
+                _ => Align::Stretch,
+            };
+        }
+        "place-items" => {
+            if val == "center" {
+                style.align_items = Align::Center;
+                style.justify_content = Justify::Center;
+            }
+        }
+        "flex" => {
+            let parts: Vec<&str> = val.split_whitespace().collect();
+            if parts.len() == 1 {
+                if parts[0] == "none" {
+                    style.flex_grow = 0.0;
+                    style.flex_shrink = 0.0;
+                    style.flex_basis = aura_layout::Val::Auto;
+                } else if parts[0] == "auto" {
+                    style.flex_grow = 1.0;
+                    style.flex_shrink = 1.0;
+                    style.flex_basis = aura_layout::Val::Auto;
+                } else if let Ok(n) = parts[0].parse::<f32>() {
+                    style.flex_grow = n;
+                    if n > 0.0 {
+                        style.flex_shrink = 1.0;
+                        style.flex_basis = aura_layout::Val::Px(0.0);
+                    }
+                }
+            } else if parts.len() >= 2 {
+                if let Ok(g) = parts[0].parse::<f32>() {
+                    style.flex_grow = g;
+                }
+                if let Ok(sh) = parts[1].parse::<f32>() {
+                    style.flex_shrink = sh;
+                }
+                if parts.len() >= 3 {
+                    style.flex_basis = parse_val(parts[2]);
+                }
+            }
+        }
+        "flex-grow" => {
+            if let Some(n) = val.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) {
+                style.flex_grow = n;
+            }
+        }
+        "flex-shrink" => {
+            if let Some(n) = val.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) {
+                style.flex_shrink = n;
+            }
+        }
+        "gap" => {
+            if let Some(px) = parse_px(val) {
+                style.gap = px;
+            }
+        }
+        "width" => style.width = parse_val(val),
+        "height" => style.height = parse_val(val),
+        "min-width" => style.min_width = parse_val(val),
+        "min-height" => style.min_height = parse_val(val),
+        "max-width" => style.max_width = parse_val(val),
+        "max-height" => style.max_height = parse_val(val),
+        "padding" => style.padding = parse_edges(val),
+        "padding-top" => style.padding.top = parse_val(val),
+        "padding-right" => style.padding.right = parse_val(val),
+        "padding-bottom" => style.padding.bottom = parse_val(val),
+        "padding-left" => style.padding.left = parse_val(val),
+        "padding-inline" => {
+            let e = parse_edges(val);
+            style.padding.left = e.left;
+            style.padding.right = e.right;
+        }
+        "padding-inline-start" => style.padding.left = parse_val(val),
+        "padding-inline-end" => style.padding.right = parse_val(val),
+        "margin" => style.margin = parse_edges(val),
+        "margin-block" => {
+            let e = parse_edges(val);
+            style.margin.top = e.top;
+            style.margin.bottom = e.bottom;
+        }
+        "margin-top" => style.margin.top = parse_val(val),
+        "margin-right" => style.margin.right = parse_val(val),
+        "margin-bottom" => style.margin.bottom = parse_val(val),
+        "margin-left" => style.margin.left = parse_val(val),
+        "margin-inline" => {
+            let e = parse_edges(val);
+            style.margin.left = e.left;
+            style.margin.right = e.right;
+        }
+        "margin-inline-start" => style.margin.left = parse_val(val),
+        "margin-inline-end" => style.margin.right = parse_val(val),
+        "align-self" => {
+            style.align_self = match val {
+                "flex-start" | "start" => Some(Align::Start),
+                "center" => Some(Align::Center),
+                "flex-end" | "end" => Some(Align::End),
+                "stretch" => Some(Align::Stretch),
+                _ => None,
+            };
+        }
+        "flex-wrap" => style.flex_wrap = matches!(val, "wrap" | "wrap-reverse"),
+        "flex-basis" => style.flex_basis = parse_val(val),
+        "z-index" => {
+            if let Ok(z) = val.parse::<i32>() {
+                style.z_index = z;
+            }
+        }
+        "overflow" | "overflow-y" => {
+            style.overflow = match val {
+                "hidden" => OverflowMode::Hidden,
+                "scroll" | "auto" => OverflowMode::Scroll,
+                _ => OverflowMode::Visible,
+            };
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
+    match prop {
+        "background-color" | "background" | "background-image" => {
+            if val == "none" && prop != "background-color" {
+                style.background_image = None;
+                style.gradients.clear();
+                if prop == "background" {
+                    style.background_color = aura_layout::Color::TRANSPARENT;
+                }
+            } else if let Some(url) = val.strip_prefix("url(").and_then(|value| value.strip_suffix(')')) {
+                style.background_image = Some(url.trim().trim_matches(['"', '\'']).to_owned());
+            } else if val.eq_ignore_ascii_case("currentcolor") {
+                style.background_color = style.color;
+                style.gradients.clear();
+            } else if let Some(c) = parse_color(val) {
+                style.background_color = c;
+                style.gradients.clear();
+            } else if val.contains("gradient(") {
+                let mut grads = Vec::new();
+                for layer in split_top_level_commas(val) {
+                    let l = layer.trim();
+                    if let Some(g) = parse_gradient(l) {
+                        grads.push(g);
+                    } else if let Some(c) = parse_color(l) {
+                        style.background_color = c;
+                    } else {
+                        debug_log_missing("UNPARSED_BG_LAYER", l);
+                    }
+                }
+                if !grads.is_empty() {
+                    style.gradients = grads;
+                }
+            } else if val != "none" && val != "inherit" {
+                debug_log_missing("UNPARSED_BG", val);
+            }
+        }
+        "background-size" => {
+            let mut parts = val.split_whitespace();
+            if let Some(w) = parts.next().and_then(parse_px) {
+                let h = parts.next().and_then(parse_px).unwrap_or(w);
+                style.background_size = Some((w, h));
+            }
+        }
+        "background-position" => {
+            let position = |part: &str| match part {
+                "left" | "top" => Some(aura_layout::Val::Percent(0.0)),
+                "center" => Some(aura_layout::Val::Percent(50.0)),
+                "right" | "bottom" => Some(aura_layout::Val::Percent(100.0)),
+                other => Some(parse_val(other)),
+            };
+            let mut parts = val.split_whitespace();
+            if let Some(x) = parts.next().and_then(position) {
+                let y = parts.next().and_then(position).unwrap_or(aura_layout::Val::Percent(50.0));
+                style.background_position = Some((x, y));
+            }
+        }
+        "background-repeat" if val == "no-repeat" => {}
+        "color" => {
+            if let Some(c) = parse_color(val) {
+                style.color = c;
+            } else if val != "inherit" && !val.eq_ignore_ascii_case("currentcolor") {
+                debug_log_missing("UNPARSED_COLOR", val);
+            }
+        }
+        "border-radius"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-left-radius"
+        | "border-bottom-right-radius"
+        | "border-start-start-radius"
+        | "border-start-end-radius"
+        | "border-end-start-radius"
+        | "border-end-end-radius" => {
+            if val.ends_with('%') {
+                style.border_radius = 999.0;
+            } else if let Some(px) = parse_px(val) {
+                style.border_radius = px;
+            }
+        }
+        "border-width" => {
+            if let Some(px) = parse_px(val) {
+                style.border_width = px;
+            }
+        }
+        "border-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color" => {
+            if let Some(c) = parse_color(val) {
+                style.border_color = c;
+            }
+        }
+        "border" => {
+            if val.split_whitespace().any(|part| matches!(part, "none" | "hidden")) {
+                style.border_width = 0.0;
+                style.border_widths = [0.0; 4];
+            } else {
+                for part in val.split_whitespace() {
+                    if let Some(px) = parse_px(part) {
+                        style.border_width = px;
+                    } else if part.eq_ignore_ascii_case("currentcolor") {
+                        style.border_color = style.color;
+                    } else if let Some(c) = parse_color(part) {
+                        style.border_color = c;
+                    }
+                }
+            }
+        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let idx = border_side_idx(prop);
+            if val == "none" {
+                style.border_widths[idx] = 0.0;
+            } else {
+                for part in val.split_whitespace() {
+                    if let Some(px) = parse_px(part) {
+                        style.border_widths[idx] = px;
+                    } else if let Some(c) = parse_color(part) {
+                        style.border_color = c;
+                    }
+                }
+            }
+        }
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
+            let idx = border_side_idx(prop);
+            if let Some(px) = parse_px(val) {
+                style.border_widths[idx] = px;
+            }
+        }
+        "border-style" => {
+            if val == "none" {
+                style.border_width = 0.0;
+                style.border_widths = [0.0; 4];
+            }
+        }
+        "font-size" => {
+            if let Some(px) = parse_px(val) {
+                style.font_size = px;
+            }
+        }
+        "font-weight" => {
+            style.font_weight = match val {
+                "bold" => 700,
+                "semibold" => 600,
+                "medium" => 500,
+                "normal" => 400,
+                _ => val.parse::<u16>().unwrap_or(400),
+            };
+        }
+        "line-height" => {
+            if let Some(px) = parse_px(val) {
+                if val.ends_with("px") || val.ends_with("rem") || val.ends_with("em") {
+                    if style.font_size > 0.0 {
+                        style.line_height = (px / style.font_size).clamp(0.85, 3.0);
+                    }
+                } else {
+                    style.line_height = px.clamp(0.85, 3.0);
+                }
+            }
+        }
+        "letter-spacing" => {
+            if let Some(px) = parse_px(val) {
+                style.letter_spacing = px;
+            }
+        }
+        "text-align" => {
+            style.text_align = match val {
+                "center" => Align::Center,
+                "right" | "end" => Align::End,
+                _ => Align::Start,
+            };
+        }
+        "white-space" => style.white_space_nowrap = val == "nowrap",
+        "text-overflow" => style.text_overflow_ellipsis = val == "ellipsis",
+        "text-transform" => style.text_uppercase = val == "uppercase",
+        "font-style" => style.font_italic = val == "italic",
+        "text-decoration" => {
+            style.text_underline = val.contains("underline");
+            style.text_line_through = val.contains("line-through");
+        }
+        "content" => {
+            if let Some(quote) = val.chars().next().filter(|q| *q == '\'' || *q == '"') {
+                if let Some(inner) = val.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
+                    style.generated_content = Some(Some(inner.to_owned()));
+                }
+            } else if matches!(val, "none" | "normal") {
+                style.generated_content = Some(None);
+            }
+        }
+        "box-shadow" => apply_box_shadow(style, val),
+        "opacity" => {
+            if let Ok(n) = val.parse::<f32>() {
+                style.opacity = n.clamp(0.0, 1.0);
+            }
+        }
+        "visibility" => {
+            style.visibility_hidden = val == "hidden" || val == "collapse";
+        }
+        "transform" => {
+            if let Some(start) = val.find("rotate(") {
+                if let Some(end) = val[start + 7..].find("deg)") {
+                    if let Ok(deg) = val[start + 7..start + 7 + end].trim().parse::<f32>() {
+                        style.rotate_deg = deg;
+                    }
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn border_side_idx(prop: &str) -> usize {
+    if prop.starts_with("border-top") {
+        0
+    } else if prop.starts_with("border-right") {
+        1
+    } else if prop.starts_with("border-bottom") {
+        2
+    } else {
+        3
+    }
+}
+
+fn apply_box_shadow(style: &mut Style, val: &str) {
+    style.box_shadow = None;
+    style.additional_shadows.clear();
+    if val == "none" {
+        return;
+    }
+    for shadow in split_top_level_commas(val) {
+        let is_inset = shadow.split_whitespace().any(|part| part == "inset");
+        let cleaned = if is_inset {
+            shadow
+                .split_whitespace()
+                .filter(|&p| p != "inset")
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            shadow.trim().to_owned()
+        };
+        let shadow = cleaned.as_str();
+        let (lengths, color) = if let Some(index) = shadow.find("rgb") {
+            let tail = &shadow[index..];
+            let Some(end) = tail.find(')') else { continue };
+            let Some(color) = parse_color(&tail[..=end]) else { continue };
+            (format!("{} {}", &shadow[..index], &tail[end+1..]), color)
+        } else if let Some((lengths, token)) = shadow.rsplit_once(char::is_whitespace) {
+            if token.eq_ignore_ascii_case("currentcolor") {
+                (lengths.to_owned(), style.color)
+            } else if let Some(color) = parse_color(token) {
+                (lengths.to_owned(), color)
+            } else {
+                (shadow.to_owned(), style.color)
+            }
+        } else {
+            (shadow.to_owned(), style.color)
+        };
+        let Some(nums) = lengths.split_whitespace().map(parse_px).collect::<Option<Vec<_>>>()
+        else { continue };
+        if is_inset {
+            if nums.len() == 4
+                && nums[0].abs() < 0.01
+                && nums[1].abs() < 0.01
+                && nums[2].abs() < 0.01
+                && nums[3] > 0.0
+                && style.border_width == 0.0
+            {
+                style.border_width = nums[3];
+                style.border_color = color;
+            }
+            continue;
+        }
+        if (2..=4).contains(&nums.len()) {
+            let layer = aura_layout::BoxShadow {
+                offset_x: nums[0],
+                offset_y: nums[1],
+                blur_radius: nums.get(2).copied().unwrap_or_default(),
+                spread_radius: nums.get(3).copied().unwrap_or_default(),
+                color,
+            };
+            if style.box_shadow.is_none() {
+                style.box_shadow = Some(layer);
+            } else {
+                style.additional_shadows.push(layer);
+            }
+        }
+    }
+}

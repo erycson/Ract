@@ -1,0 +1,9 @@
+[package]
+name = "aura-layout"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+taffy.workspace = true
+slotmap.workspace = true

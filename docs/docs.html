@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Ract Docs — Complete Reference &amp; CLI Guide</title>
+  <link rel="icon" type="image/svg+xml" href="assets/ract-icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="docs.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand" href="index.html">
+        <img src="assets/ract-logo-dark.svg" alt="Ract" height="34">
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="index.html" data-i18n="nav_home">Início</a>
+        <a href="docs.html" style="color: var(--text)" data-i18n="nav_docs">Documentação</a>
+        <a href="index.html#benchmarks" data-i18n="nav_bench">Benchmarks</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="langToggle" class="lang-btn" type="button">EN / PT</button>
+        <a class="gh-pill" href="https://github.com/erycson/ract" target="_blank" rel="noopener noreferrer">★ GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <div class="container docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation Navigation">
+      <div class="search-box">
+        <input id="docSearch" type="search" placeholder="Filtrar tópicos..." aria-label="Search docs">
+        <span class="search-kbd">/</span>
+      </div>
+
+      <div class="sb-group">
+        <h4 class="sb-title" data-i18n="sb_gs">Primeiros Passos</h4>
+        <ul class="sb-links">
+          <li><a href="#overview" data-i18n="l_overview">Visão Geral</a></li>
+          <li><a href="#quickstart" data-i18n="l_quickstart">Quickstart (ract build .)</a></li>
+          <li><a href="#prerequisites" data-i18n="l_prereq">Pré-requisitos &amp; Instalação</a></li>
+          <li><a href="#ract-json">ract.json</a></li>
+        </ul>
+      </div>
+
+      <div class="sb-group">
+        <h4 class="sb-title" data-i18n="sb_cli">CLI (ract)</h4>
+        <ul class="sb-links">
+          <li><a href="#cli-init">ract init</a></li>
+          <li><a href="#cli-dev">ract dev</a></li>
+          <li><a href="#cli-build">ract build</a></li>
+          <li><a href="#cli-doctor">ract doctor</a></li>
+        </ul>
+      </div>
+
+      <div class="sb-group">
+        <h4 class="sb-title" data-i18n="sb_core">Arquitetura &amp; Backends</h4>
+        <ul class="sb-links">
+          <li><a href="#architecture" data-i18n="l_arch">Mapa de Crates</a></li>
+          <li><a href="#backends" data-i18n="l_backends">WinAPI GDI vs wgpu DX12</a></li>
+          <li><a href="#caches" data-i18n="l_caches">Caches Binários (.qbc / .rcss)</a></li>
+          <li><a href="#low-ram" data-i18n="l_lowram">Otimização de RAM</a></li>
+        </ul>
+      </div>
+
+      <div class="sb-group">
+        <h4 class="sb-title" data-i18n="sb_web">Compatibilidade Web &amp; Rust</h4>
+        <ul class="sb-links">
+          <li><a href="#web-compat" data-i18n="l_web">DOM, CSS, SVG &amp; Fontes</a></li>
+          <li><a href="#wasm-workers" data-i18n="l_wasm">Workers, IndexedDB &amp; Wasm</a></li>
+          <li><a href="#rust-api" data-i18n="l_rust">Embedding em Rust (ract_dom)</a></li>
+          <li><a href="#env-vars" data-i18n="l_env">Variáveis de Ambiente</a></li>
+          <li><a href="#limitations" data-i18n="l_lim">Limitações Conhecidas</a></li>
+          <li><a href="#troubleshooting">Troubleshooting</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <main class="docs-content">
+      <section id="overview" class="doc-section">
+        <h1 data-i18n="h_overview">Documentação do Ract</h1>
+        <p data-i18n="p_overview">
+          O Ract é um runtime desktop escrito em Rust para executar aplicações Web (React, TSX/JSX, HTML, CSS, JavaScript e WebAssembly) diretamente como janelas nativas do sistema operacional — <strong>sem Chromium, sem Electron e sem WebView</strong>.
+        </p>
+        <div class="callout tip">
+          <strong data-i18n="c_why_t">Por que usar o Ract?</strong>
+          <span data-i18n="c_why_d">Apps completos como Heroic (73.2 MB), Element Web (119.6 MB), Bruno (164.5 MB) e Actual Budget (194.6 MB) rodam com 35% a 85% menos RAM que Electron/Chromium, mantendo compatibilidade padrão Web.</span>
+        </div>
+      </section>
+
+      <section id="quickstart" class="doc-section">
+        <h2 data-i18n="h_quick">Quickstart: do zero ao executável em 3 comandos</h2>
+        <p data-i18n="p_quick">Instale o CLI <code>ract</code> a partir do workspace e crie, teste e compile seu app com <code>ract build .</code>:</p>
+        <div class="code-wrap">
+          <pre><code># 1. Instalar o CLI globalmente a partir do repositório
+cargo install --path crates/ract-cli
+
+# 2. Criar um projeto inicial
+ract init meu-app
+cd meu-app
+
+# 3. Rodar em modo janela nativa ou gerar o build de produção
+ract dev .
+ract build .</code></pre>
+        </div>
+        <p data-i18n="p_quick2">Se você já tem um bundle pronto gerado pelo Vite ou Webpack (<code>dist-ract/bundle.js</code> e <code>dist-ract/bundle.css</code>), basta rodar <code>ract build .</code> dentro da pasta do app — o CLI detecta automaticamente.</p>
+      </section>
+
+      <section id="prerequisites" class="doc-section">
+        <h2 data-i18n="h_prereq">Pré-requisitos &amp; Instalação</h2>
+        <ul>
+          <li><strong>Rust stable</strong> (<code>stable-x86_64-pc-windows-msvc</code>)</li>
+          <li><strong>Visual Studio Build Tools</strong> (linker MSVC + Windows 10/11 SDK)</li>
+          <li><strong>Stack do linker (16 MB):</strong> ao chamar <code>cargo</code> manualmente no Windows, defina <code>$env:RUSTFLAGS = '-C link-arg=/STACK:16777216'</code>. O CLI <code>ract</code> já aplica essa flag automaticamente.</li>
+        </ul>
+        <div class="code-wrap">
+          <pre><code># Verificar ambiente e caminhos detectados
+ract doctor</code></pre>
+        </div>
+      </section>
+
+      <section id="ract-json" class="doc-section">
+        <h2>ract.json</h2>
+        <p data-i18n="p_rjson">Arquivo opcional na raiz do projeto para personalizar título, ponto de entrada, pasta pública, preload e backend padrão:</p>
+        <div class="code-wrap">
+          <pre><code>{
+  "name": "meu-app",
+  "title": "Meu App Nativo",
+  "entry": "app.tsx",
+  "css": "styles.css",
+  "publicDir": ".",
+  "preload": "preload.js",
+  "backend": "gdi"
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="cli-init" class="doc-section">
+        <h2>ract init [dir]</h2>
+        <p data-i18n="p_init">Cria um projeto inicial mínimo com <code>ract.json</code>, <code>app.tsx</code> (React com hooks) e <code>styles.css</code>.</p>
+        <div class="code-wrap">
+          <pre><code>ract init ./meu-projeto</code></pre>
+        </div>
+      </section>
+
+      <section id="cli-dev" class="doc-section">
+        <h2>ract dev [dir] [--backend gdi|gpu]</h2>
+        <p data-i18n="p_dev">Compila (se necessário) e abre a aplicação em janela nativa configurando <code>RACT_PUBLIC_DIR</code> e <code>RACT_PRELOAD</code> automaticamente.</p>
+        <div class="code-wrap">
+          <pre><code>ract dev .
+ract dev . --backend gpu</code></pre>
+        </div>
+      </section>
+
+      <section id="cli-build" class="doc-section">
+        <h2>ract build [dir] [--backend gdi|gpu] [--out dir]</h2>
+        <p data-i18n="p_build">Gera o binário release otimizado e empacota os assets na pasta <code>dist-ract-build/</code> (ou na pasta passada em <code>--out</code>), incluindo um script lançador.</p>
+        <div class="code-wrap">
+          <pre><code># Build padrão (WinAPI GDI — menor consumo de RAM)
+ract build .
+
+# Build acelerado por GPU (wgpu DirectX 12)
+ract build . --backend gpu --out ./release-gpu</code></pre>
+        </div>
+      </section>
+
+      <section id="cli-doctor" class="doc-section">
+        <h2>ract doctor</h2>
+        <p data-i18n="p_doc">Verifica <code>rustc</code>, <code>cargo</code>, localização do core (<code>RACT_HOME</code>) e diretório de caches binários.</p>
+      </section>
+
+      <section id="architecture" class="doc-section">
+        <h2 data-i18n="h_arch">Mapa de Crates</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Crate</th><th data-i18n="col_role">Responsabilidade</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>aura-pal</code> / <code>aura-pal-win32</code></td><td data-i18n="r_pal">Abstração de janela nativa Win32, DPI, eventos de teclado/mouse e DWM backdrop.</td></tr>
+              <tr><td><code>aura-layout</code></td><td data-i18n="r_layout">Motor Flexbox sobre <code>taffy</code>, cores, bordas, gradientes e tipos serializáveis.</td></tr>
+              <tr><td><code>aura-render</code></td><td data-i18n="r_render">Backends WinAPI GDI e <code>wgpu</code> DX12, decodificação WOFF2/TTF e SVG (<code>resvg</code>).</td></tr>
+              <tr><td><code>aura-core</code></td><td data-i18n="r_core">Árvore de elementos, loop de renderização, hit-testing, scroll, foco e texto.</td></tr>
+              <tr><td><code>ract-css</code></td><td data-i18n="r_css">Parser CSS, variáveis CSS, media queries, pseudo-elementos e cache binário <code>.rcss</code>.</td></tr>
+              <tr><td><code>ract-jsx</code></td><td data-i18n="r_jsx">Transpilação rápida de JSX/TSX/TS em Rust via <code>oxc</code>.</td></tr>
+              <tr><td><code>ract-js</code></td><td data-i18n="r_js">Runtime QuickJS (<code>rquickjs</code>), Web APIs, Workers, Wasmtime e cache <code>.qbc</code>.</td></tr>
+              <tr><td><code>ract-dom</code></td><td data-i18n="r_dom">Shim React DOM, cache de árvore e loop principal da aplicação.</td></tr>
+              <tr><td><code>ract-cli</code></td><td data-i18n="r_cli">CLI unificado (<code>ract init</code>, <code>ract dev</code>, <code>ract build</code>, <code>ract doctor</code>).</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="backends" class="doc-section">
+        <h2 data-i18n="h_back">WinAPI GDI vs. wgpu DX12</h2>
+        <ul>
+          <li><strong>WinAPI GDI (<code>--backend gdi</code>, padrão no CLI):</strong> Zero driver 3D/GPU carregado no processo. Reduz entre <strong>90 MB e 130 MB</strong> de RAM em relação ao <code>wgpu</code>, ideal para apps utilitários e dashboards.</li>
+          <li><strong>GPU <code>wgpu</code> DX12 (<code>--backend gpu</code>):</strong> Compilado exclusivamente com <code>dx12</code> + <code>wgsl</code> (sem Vulkan/GLES no Windows), atlas <code>1024×1024</code>, <code>frame_latency = 1</code> e apenas 4 fontes base carregadas do sistema.</li>
+        </ul>
+      </section>
+
+      <section id="caches" class="doc-section">
+        <h2 data-i18n="h_cache">Caches Binários Automáticos (.qbc e .rcss)</h2>
+        <p data-i18n="p_cache">Ativados por padrão para acelerar o boot e evitar picos de memória e fragmentação do heap durante o parse:</p>
+        <ul>
+          <li><strong><code>.qbc</code> (QuickJS Bytecode):</strong> Scripts <code>&gt;= 64 KB</code> são compilados via <code>JS_Eval(..., JS_EVAL_FLAG_COMPILE_ONLY)</code> e salvos com cabeçalho <code>RQBC</code> + hash FNV-1a em <code>%LOCALAPPDATA%\ract\bytecode-cache</code>. No Bruno (<code>15.47 MB</code> JS), reduz o boot de <code>3066 ms</code> para <strong><code>822 ms</code></strong> e economiza ~50 MB de RAM.</li>
+          <li><strong><code>.rcss</code> (CSS Binário):</strong> Folhas CSS <code>&gt;= 16 KB</code> são serializadas com <code>postcard</code> sob cabeçalho <code>RCSS</code> + hash FNV-1a em <code>%LOCALAPPDATA%\ract\css-cache</code>.</li>
+        </ul>
+      </section>
+
+      <section id="low-ram" class="doc-section">
+        <h2 data-i18n="h_ram">Otimização de RAM</h2>
+        <ul>
+          <li>Use <code>run_react_app_owned</code> em vez de <code>run_react_app</code> para liberar os buffers fonte de CSS e JS logo após o boot (seguido de <code>_heapmin()</code> no Windows).</li>
+          <li>Prefira <code>.woff2</code> primeiro nas regras <code>@font-face</code> — o Ract deduplica automaticamente fallbacks <code>.woff</code>/<code>.ttf</code> da mesma família.</li>
+          <li>Em apps com muitas rotas ou editores pesados (ex.: CodeMirror), habilite code-splitting no bundler para não instanciar dezenas de milhares de funções JS no boot.</li>
+        </ul>
+      </section>
+
+      <section id="web-compat" class="doc-section">
+        <h2 data-i18n="h_web">DOM, CSS, SVG &amp; Fontes</h2>
+        <p data-i18n="p_web">Compatível com React 18/19, Flexbox, propriedades CSS customizadas (<code>--var</code>), seletores descendentes/adjacentes, <code>::before</code>/<code>::after</code>, fontes embutidas <code>@font-face</code> (WOFF2/WOFF/TTF/OTF), imagens PNG/JPEG/WebP e SVGs rasterizados via <code>resvg</code>.</p>
+      </section>
+
+      <section id="wasm-workers" class="doc-section">
+        <h2>Web Workers, IndexedDB &amp; WebAssembly</h2>
+        <ul>
+          <li><strong>WebAssembly:</strong> Execução nativa x64 via <code>wasmtime</code> (Cranelift) com suporte a <code>WebAssembly.Module</code>, <code>Instance</code>, <code>Memory</code> (incluindo <code>grow</code> e buffers compartilhados), <code>Table</code> e exceções JS preservadas através de imports.</li>
+          <li><strong>Web Workers:</strong> Threads isoladas com escopo próprio QuickJS, <code>postMessage</code>, <code>onmessage</code>, <code>importScripts</code> e timers.</li>
+          <li><strong>Armazenamento &amp; Rede:</strong> <code>localStorage</code>, <code>IndexedDB</code> (stores, cursors, keyRanges, persistência binária quando <code>RACT_PROFILE_DIR</code> está definido), <code>fetch</code>, <code>MessageChannel</code> e <code>crypto.getRandomValues</code>/<code>randomUUID</code>.</li>
+        </ul>
+      </section>
+
+      <section id="rust-api" class="doc-section">
+        <h2 data-i18n="h_rust">Embedding em Rust (ract_dom)</h2>
+        <div class="code-wrap">
+          <pre><code>use aura_core::{Backdrop, WindowConfig};
+use ract_dom::run_react_app_owned;
+
+fn main() {
+    let config = WindowConfig {
+        title: "Minha Aplicação".to_string(),
+        width: 1280,
+        height: 800,
+        dark_titlebar: true,
+        backdrop: Backdrop::Mica,
+        ..Default::default()
+    };
+    let css = std::fs::read_to_string("bundle.css").unwrap();
+    let js = std::fs::read_to_string("bundle.js").unwrap();
+    run_react_app_owned(config, css, js).unwrap();
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="env-vars" class="doc-section">
+        <h2 data-i18n="h_env">Variáveis de Ambiente</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Variável</th><th data-i18n="col_def">Padrão</th><th data-i18n="col_desc">Descrição</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>RACT_HOME</code></td><td>Auto-detectado</td><td data-i18n="e_home">Caminho para a raiz do core (<code>D:\projetos\ract\core</code>).</td></tr>
+              <tr><td><code>RACT_PUBLIC_DIR</code></td><td>Pasta do entry</td><td data-i18n="e_pub">Raiz para assets estáticos, fontes <code>@font-face</code> e scripts de <code>Worker</code>.</td></tr>
+              <tr><td><code>RACT_PRELOAD</code></td><td><em>nenhum</em></td><td data-i18n="e_pre">Script JS carregado antes do bundle (ex.: stubs de IPC).</td></tr>
+              <tr><td><code>RACT_BYTECODE_CACHE</code></td><td>Ativo (<code>!= "0"</code>)</td><td data-i18n="e_qbc">Cache automático <code>.qbc</code> para bundles <code>&gt;= 64 KB</code>.</td></tr>
+              <tr><td><code>RACT_CSS_CACHE</code></td><td>Ativo (<code>!= "0"</code>)</td><td data-i18n="e_rcss">Cache automático <code>.rcss</code> para CSS <code>&gt;= 16 KB</code>.</td></tr>
+              <tr><td><code>RACT_CACHE_DIR</code></td><td><code>%LOCALAPPDATA%\ract</code></td><td data-i18n="e_cdir">Diretório personalizado dos caches binários.</td></tr>
+              <tr><td><code>RACT_PROFILE_DIR</code></td><td>Memória</td><td data-i18n="e_pdir">Diretório persistente para <code>localStorage</code> e <code>IndexedDB</code>.</td></tr>
+              <tr><td><code>RACT_DEBUG</code></td><td>Desativado</td><td data-i18n="e_dbg">Imprime logs de cache (<code>HIT</code>/<code>MISS</code>), fontes, HTTP e Workers.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="limitations" class="doc-section">
+        <h2 data-i18n="h_lim">Limitações Conhecidas &amp; OAuth</h2>
+        <ul>
+          <li data-i18n="lim_os"><strong>Plataforma alvo:</strong> O backend de janela e renderização atual é focado em <strong>Windows x64</strong> (<code>aura-pal-win32</code>, WinAPI GDI e <code>wgpu</code> DX12). macOS e Linux ainda não têm backend nativo completo.</li>
+          <li data-i18n="lim_css"><strong>Web / CSS / Mídia:</strong> CSS Grid via <code>taffy</code> (<code>grid-template-columns/rows</code>, <code>repeat()</code>, <code>minmax()</code>, <code>grid-column/row</code>, <code>gap</code>), <code>Audio</code> nativo via WinMM e <code>&lt;iframe&gt;</code> local (<code>srcdoc</code> / HTML local) funcionam nativamente; <code>WebGL</code> e sites externos arbitrários em <code>&lt;iframe&gt;</code> não replicam um browser completo.</li>
+          <li data-i18n="lim_oauth"><strong>OAuth nativo (RFC 8252):</strong> Provedores como Google e GitHub bloqueiam WebViews embutidos. O Ract segue o padrão de apps desktop nativos: use <code>ractOAuth(authUrlWithPlaceholder)</code> ou <code>window.open(url)</code> para abrir o navegador padrão do sistema e receber o callback em <code>http://127.0.0.1:&lt;porta&gt;/callback</code>.</li>
+          <li data-i18n="lim_node"><strong>APIs Electron / Node.js:</strong> Apps Electron que usam <code>ipcRenderer</code> ou módulos Node precisam de um script <code>RACT_PRELOAD</code> para mapear ou simular esses canais.</li>
+          <li data-i18n="lim_worker"><strong>Web Workers:</strong> Cada <code>Worker</code> cria uma instância isolada do QuickJS em thread separada, somando seu próprio heap de memória.</li>
+        </ul>
+      </section>
+
+      <section id="troubleshooting" class="doc-section">
+        <h2>Troubleshooting</h2>
+        <div class="callout warn">
+          <strong>Stack overflow em debug / compilação no Windows</strong>
+          <span>Use sempre <code>$env:RUSTFLAGS='-C link-arg=/STACK:16777216'</code> ou execute via CLI <code>ract</code>, que já injeta a flag.</span>
+        </div>
+        <div class="callout">
+          <strong>Worker ou fonte local não encontrada</strong>
+          <span>Verifique se <code>RACT_PUBLIC_DIR</code> aponta para a pasta de build onde estão <code>assets/</code> e os arquivos <code>.woff2</code> (ex.: <code>dist-ract</code>).</span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    // Copy buttons on all code blocks
+    document.querySelectorAll(".code-wrap").forEach(wrap => {
+      const btn = document.createElement("button");
+      btn.className = "copy-btn";
+      btn.type = "button";
+      btn.textContent = "Copy";
+      btn.addEventListener("click", async () => {
+        const code = wrap.querySelector("code").textContent;
+        try {
+          await navigator.clipboard.writeText(code);
+          btn.textContent = "Copied!";
+          setTimeout(() => btn.textContent = "Copy", 1400);
+        } catch {}
+      });
+      wrap.appendChild(btn);
+    });
+
+    // Sidebar filter + '/' shortcut
+    const search = document.getElementById("docSearch");
+    const links = Array.from(document.querySelectorAll(".sb-links a"));
+    search.addEventListener("input", () => {
+      const q = search.value.trim().toLowerCase();
+      links.forEach(a => {
+        const match = !q || a.textContent.toLowerCase().includes(q);
+        a.parentElement.style.display = match ? "" : "none";
+      });
+    });
+    document.addEventListener("keydown", e => {
+      if (e.key === "/" && document.activeElement !== search) {
+        e.preventDefault();
+        search.focus();
+      }
+    });
+
+    // Active section highlight
+    const sections = Array.from(document.querySelectorAll(".doc-section"));
+    const obs = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          links.forEach(l => l.classList.toggle("active", l.getAttribute("href") === "#" + entry.target.id));
+        }
+      });
+    }, { rootMargin: "-20% 0px -70% 0px" });
+    sections.forEach(s => obs.observe(s));
+
+    // PT / EN toggle
+    const en = {
+      nav_home: "Home", nav_docs: "Docs", nav_bench: "Benchmarks",
+      sb_gs: "Getting Started", l_overview: "Overview", l_quickstart: "Quickstart (ract build .)",
+      l_prereq: "Prerequisites & Install", sb_cli: "CLI (ract)", sb_core: "Architecture & Backends",
+      l_arch: "Crate Map", l_backends: "WinAPI GDI vs wgpu DX12", l_caches: "Binary Caches (.qbc / .rcss)",
+      l_lowram: "Low-RAM Optimization", sb_web: "Web & Rust APIs", l_web: "DOM, CSS, SVG & Fonts",
+      l_wasm: "Workers, IndexedDB & Wasm", l_rust: "Rust Embedding (ract_dom)", l_env: "Environment Variables", l_lim: "Known Limitations",
+      h_lim: "Known Limitations & OAuth",
+      lim_os: "Target platform: Current windowing and rendering backends target Windows x64 (aura-pal-win32, WinAPI GDI, and wgpu DX12). macOS and Linux backends are not yet complete.",
+      lim_css: "Web / CSS / Media: CSS Grid via taffy (grid-template-columns/rows, repeat(), minmax(), grid-column/row, gap), native Audio via WinMM, and local iframe (srcdoc / local HTML) work natively; WebGL and arbitrary external websites inside iframe do not replicate a full browser.",
+      lim_oauth: "Native OAuth (RFC 8252): Providers like Google and GitHub block embedded WebViews. Ract follows native desktop standards: use ractOAuth(authUrlWithPlaceholder) or window.open(url) to open the system browser and receive the loopback callback on http://127.0.0.1:<port>/callback.",
+      lim_node: "Electron / Node.js APIs: Electron apps calling ipcRenderer or Node built-ins require a RACT_PRELOAD script to bridge or stub those channels.",
+      lim_worker: "Web Workers: Each Worker spawns an isolated QuickJS runtime on its own thread with its own JS heap.",
+      h_overview: "Ract Documentation",
+      p_overview: "Ract is a desktop runtime written in Rust to run Web applications (React, TSX/JSX, HTML, CSS, JavaScript, and WebAssembly) directly as native OS windows — without Chromium, Electron, or WebView.",
+      c_why_t: "Why Ract?",
+      c_why_d: "Real apps like Heroic (73.2 MB), Element Web (119.6 MB), Bruno (164.5 MB), and Actual Budget (194.6 MB) run with 35% to 85% less RAM than Electron/Chromium while keeping standard Web compatibility.",
+      h_quick: "Quickstart: zero to executable in 3 commands",
+      p_quick: "Install the ract CLI from the workspace and scaffold, run, or build your app with ract build .:",
+      p_quick2: "If you already have a Vite or Webpack bundle (dist-ract/bundle.js and dist-ract/bundle.css), just run ract build . inside the app folder — the CLI auto-detects it.",
+      h_prereq: "Prerequisites & Installation",
+      p_rjson: "Optional project manifest at the root to configure title, entry file, public directory, preload script, and default backend:",
+      p_init: "Creates a minimal starter project with ract.json, app.tsx (React with hooks), and styles.css.",
+      p_dev: "Builds (if needed) and launches the app in a native window, setting RACT_PUBLIC_DIR and RACT_PRELOAD automatically.",
+      p_build: "Builds an optimized release binary and packages assets into dist-ract-build/ (or --out) with a launcher script.",
+      p_doc: "Checks rustc, cargo, core workspace path (RACT_HOME), and binary cache directory.",
+      h_arch: "Crate Map", col_role: "Responsibility",
+      r_pal: "Win32 native windowing, DPI scaling, input events, and DWM backdrop.",
+      r_layout: "Flexbox layout engine on taffy, colors, borders, gradients, and serializable types.",
+      r_render: "WinAPI GDI and wgpu DX12 renderers, WOFF2/TTF font decoding, and SVG (resvg).",
+      r_core: "Element tree, render loop, hit-testing, scrolling, focus, and text measurement.",
+      r_css: "CSS parser, custom properties, media queries, pseudo-elements, and .rcss binary cache.",
+      r_jsx: "Fast JSX/TSX/TS transpilation in Rust via oxc.",
+      r_js: "QuickJS runtime (rquickjs), Web APIs, Workers, Wasmtime, and .qbc bytecode cache.",
+      r_dom: "React DOM compatibility shim, element caching, and main app loop.",
+      r_cli: "Unified CLI (ract init, ract dev, ract build, ract doctor).",
+      h_back: "WinAPI GDI vs. wgpu DX12", h_cache: "Automatic Binary Caches (.qbc and .rcss)",
+      p_cache: "Enabled by default to speed up startup and avoid heap fragmentation spikes during parsing:",
+      h_ram: "Low-RAM Optimization", h_web: "DOM, CSS, SVG & Fonts",
+      p_web: "Supports React 18/19, Flexbox, CSS custom properties (--var), descendant/adjacent selectors, ::before/::after, @font-face (WOFF2/WOFF/TTF/OTF), PNG/JPEG/WebP images, and SVG via resvg.",
+      h_rust: "Rust Embedding (ract_dom)", h_env: "Environment Variables",
+      col_def: "Default", col_desc: "Description"
+    };
+    const pt = {};
+    document.querySelectorAll("[data-i18n]").forEach(el => { pt[el.dataset.i18n] = el.textContent; });
+    let lang = "pt";
+    document.getElementById("langToggle").addEventListener("click", () => {
+      lang = lang === "pt" ? "en" : "pt";
+      document.documentElement.lang = lang === "en" ? "en" : "pt-BR";
+      const dict = lang === "en" ? en : pt;
+      document.querySelectorAll("[data-i18n]").forEach(el => {
+        if (dict[el.dataset.i18n]) el.textContent = dict[el.dataset.i18n];
+      });
+    });
+  </script>
+</body>
+</html>

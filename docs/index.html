@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Ract — Native React Desktop Runtime Without Chromium</title>
+  <link rel="icon" type="image/svg+xml" href="assets/ract-icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand" href="#top">
+        <img src="assets/ract-logo-dark.svg" alt="Ract" height="34">
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#architecture" data-i18n="nav_arch">Arquitetura</a>
+        <a href="#benchmarks" data-i18n="nav_bench">Benchmarks</a>
+        <a href="docs.html" data-i18n="nav_docs">Documentação</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="langToggle" class="lang-btn" type="button" aria-label="Switch language">EN / PT</button>
+        <a class="gh-pill" href="https://github.com/erycson/ract" target="_blank" rel="noopener noreferrer">
+          <span>★</span>
+          <span id="ghStars">GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <section class="hero">
+      <div>
+        <h1>
+          <span class="accent">Ract:</span>
+          <span data-i18n="hero_title">Apps React Nativos, Sem Chromium</span>
+        </h1>
+        <p data-i18n="hero_sub">
+          Runtime desktop em Rust que executa HTML, CSS, JS/TSX e WebAssembly diretamente no sistema operacional com QuickJS, cache binário (.qbc/.rcss) e WinAPI GDI ou wgpu DX12.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="docs.html" data-i18n="cta_start">Ler Documentação</a>
+          <a class="btn btn-secondary" href="https://github.com/erycson/ract" target="_blank" rel="noopener noreferrer" data-i18n="cta_gh">Ver no GitHub</a>
+        </div>
+      </div>
+
+      <div class="hero-visual">
+        <div class="code-win">
+          <div class="win-titlebar">
+            <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+            <span>src/main.rs — ract-runner</span>
+          </div>
+          <pre><code><span class="kw">use</span> aura_core::{Backdrop, WindowConfig};
+<span class="kw">use</span> ract_dom::run_react_app_owned;
+
+<span class="kw">fn</span> <span class="fn">main</span>() {
+    <span class="kw">let</span> cfg = WindowConfig {
+        title: <span class="str">"My Ract App"</span>.into(),
+        width: 1280, height: 800,
+        backdrop: Backdrop::None, ..Default::default()
+    };
+    <span class="fn">run_react_app_owned</span>(cfg, css, js).unwrap();
+}</code></pre>
+        </div>
+
+        <div class="native-preview">
+          <div class="win-titlebar">
+            <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+            <span>Native OS Window (WinAPI / DX12)</span>
+          </div>
+          <div class="native-preview-body">
+            <div class="native-orb">R</div>
+            <strong data-i18n="win_ready">Janela Nativa · Zero WebView</strong>
+            <small data-i18n="win_sub">QuickJS + Wasmtime + Flexbox (taffy)</small>
+          </div>
+        </div>
+
+        <div class="floating-pills">
+          <div class="pill-card">
+            <strong>73.2 MB</strong>
+            <span data-i18n="badge_heroic">Heroic (GDI)</span>
+          </div>
+          <div class="pill-card">
+            <strong>822 ms</strong>
+            <span data-i18n="badge_boot">Boot .qbc+.rcss</span>
+          </div>
+          <div class="pill-card">
+            <strong>0</strong>
+            <span>WebView / Chromium</span>
+          </div>
+          <div class="pill-card orange">
+            <strong>Rust</strong>
+            <span data-i18n="badge_native">WinAPI + DX12</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="bento">
+      <article class="card span-5">
+        <h2 data-i18n="card_arch_t">Arquitetura Zero-Overhead</h2>
+        <p data-i18n="card_arch_d">Sem processo de navegador: seu bundle React/Web roda em QuickJS conectado ao layout Flexbox (taffy) e renderização nativa.</p>
+        <div class="arch-flow">
+          <div class="arch-node">React / CSS / JS</div>
+          <span class="arch-arrow">→</span>
+          <div class="arch-node core">Ract Engine</div>
+          <span class="arch-arrow">→</span>
+          <div class="arch-node">WinAPI GDI / DX12</div>
+        </div>
+      </article>
+
+      <article class="card span-4">
+        <h2 data-i18n="card_ram_t">Ract vs. Electron (RAM)</h2>
+        <div class="bars">
+          <div class="bar-row">
+            <span data-i18n="bar_elec">Electron (típ.)</span>
+            <div class="bar-track"><div class="bar-fill muted" style="width: 95%"></div></div>
+            <strong>~450 MB</strong>
+          </div>
+          <div class="bar-row">
+            <span>Heroic (GDI)</span>
+            <div class="bar-track"><div class="bar-fill" style="width: 16%"></div></div>
+            <strong>73.2 MB</strong>
+          </div>
+          <div class="bar-row">
+            <span>Element (GDI)</span>
+            <div class="bar-track"><div class="bar-fill" style="width: 26%"></div></div>
+            <strong>119.6 MB</strong>
+          </div>
+          <div class="bar-row">
+            <span>Bruno (GDI)</span>
+            <div class="bar-track"><div class="bar-fill orange" style="width: 36%"></div></div>
+            <strong>164.5 MB</strong>
+          </div>
+        </div>
+      </article>
+
+      <article class="card span-3">
+        <h2>WASM Ready</h2>
+        <p data-i18n="card_wasm_d">Módulos <code>.wasm</code> compilados para x64 nativo via Wasmtime (Cranelift) com suporte a <code>WebAssembly.Memory</code> e imports JS.</p>
+      </article>
+
+      <article class="card span-6">
+        <h3 data-i18n="card_web_t">Web Padrão (DOM / CSS)</h3>
+        <p data-i18n="card_web_d">Compatível com React DOM, Flexbox, CSS variables, <code>@font-face</code> (WOFF2/TTF), SVG via <code>resvg</code>, Web Workers, <code>fetch</code>, <code>localStorage</code> e <code>IndexedDB</code> — sem reescrever o app.</p>
+      </article>
+
+      <article class="card span-6">
+        <h3 data-i18n="card_bin_t">Cache Binário Automático (.qbc + .rcss)</h3>
+        <p data-i18n="card_bin_d">Ativo por padrão: pré-compila bundles JS para bytecode QuickJS e CSS para tabelas binárias <code>postcard</code> com invalidação automática por hash.</p>
+      </article>
+    </section>
+
+    <section id="benchmarks" class="section">
+      <h2 class="section-title" data-i18n="bench_title">Ract vs. Originais (Windows x64 Release)</h2>
+      <p class="section-sub" data-i18n="bench_sub">Medições reais de <code>WorkingSet64</code> e <code>PrivateMemorySize64</code> no Ract (.qbc + .rcss) comparadas à faixa típica multi-processo dos originais em Electron/Chromium.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>App</th>
+              <th data-i18n="col_orig">Original (Electron / Browser típ.)</th>
+              <th>Ract WinAPI GDI (WS / Priv)</th>
+              <th>Ract GPU DX12 (WS / Priv)</th>
+              <th data-i18n="col_gain">Economia (GDI)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Heroic Games Launcher</strong></td>
+              <td>~300–450 MB</td>
+              <td><strong>73.2 MB</strong> / 52.8 MB</td>
+              <td>163.0 MB / 203.8 MB</td>
+              <td><span class="gain-pill">~75–84% menor</span></td>
+            </tr>
+            <tr>
+              <td><strong>Element Web</strong></td>
+              <td>~400–800 MB</td>
+              <td><strong>119.6 MB</strong> / 99.7 MB</td>
+              <td>190.1 MB / 232.5 MB</td>
+              <td><span class="gain-pill">~70–85% menor</span></td>
+            </tr>
+            <tr>
+              <td><strong>Bruno</strong></td>
+              <td>~300–450 MB</td>
+              <td><strong>164.5 MB</strong> / 147.2 MB</td>
+              <td>245.4 MB / 287.9 MB</td>
+              <td><span class="gain-pill">~45–63% menor</span></td>
+            </tr>
+            <tr>
+              <td><strong>Actual Budget</strong></td>
+              <td>~300–500 MB</td>
+              <td><strong>194.6 MB</strong> / 175.4 MB</td>
+              <td>289.2 MB / 327.1 MB</td>
+              <td><span class="gain-pill">~35–61% menor</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="docs" class="section">
+      <h2 class="section-title" data-i18n="docs_title">Documentação Rápida</h2>
+      <p class="section-sub" data-i18n="docs_sub">Como compilar, rodar, configurar e extrair o menor uso de RAM possível.</p>
+      <div class="docs-grid">
+        <div class="card doc-block">
+          <h3 data-i18n="doc_build_t">1. CLI Simples (ract build .)</h3>
+          <p data-i18n="doc_build_d">Instale o CLI uma vez e crie, execute ou compile qualquer app com um único comando:</p>
+          <pre><code>cargo install --path crates/ract-cli
+ract init meu-app
+ract dev .
+ract build .             # WinAPI GDI (padrão)
+ract build . --backend gpu</code></pre>
+        </div>
+
+        <div class="card doc-block">
+          <h3 data-i18n="doc_run_t">2. Rodar um Bundle Web</h3>
+          <p data-i18n="doc_run_d">Passe o CSS, o JS/TSX e o título da janela para o <code>ract-runner.exe</code>:</p>
+          <pre><code>$env:RACT_PUBLIC_DIR = ".\dist-ract"
+$env:RACT_PRELOAD    = ".\preload.js"
+.\ract-runner.exe .\dist-ract\bundle.css .\dist-ract\bundle.js "Meu App"</code></pre>
+        </div>
+
+        <div class="card doc-block">
+          <h3 data-i18n="doc_env_t">3. Variáveis de Ambiente &amp; Cache</h3>
+          <pre><code>RACT_PUBLIC_DIR      # Raiz para assets, fontes e Workers
+RACT_PRELOAD         # Script JS injetado antes do bundle
+RACT_BYTECODE_CACHE  # "0" desativa cache .qbc (padrão: ativo >= 64KB)
+RACT_CSS_CACHE       # "0" desativa cache .rcss (padrão: ativo >= 16KB)
+RACT_CACHE_DIR       # Pasta customizada dos caches .qbc / .rcss
+RACT_PROFILE_DIR     # Pasta persistente de localStorage / IndexedDB
+RACT_DEBUG           # "1" habilita logs de cache, fontes e IPC</code></pre>
+        </div>
+
+        <div class="card doc-block">
+          <h3 data-i18n="doc_tips_t">4. Dicas para RAM Mínima</h3>
+          <p data-i18n="doc_tips_d">Prefira <code>backend-win32-gdi</code> para apps utilitários, use <code>run_react_app_owned</code> para liberar os strings de entrada após o boot e faça code-splitting em editores/importers pesados.</p>
+          <pre><code># Rodar suíte completa de testes
+$env:RUSTFLAGS='-C link-arg=/STACK:16777216'
+cargo test --workspace</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container site-footer">
+    <span>Ract Desktop Runtime · MIT License · Rust + QuickJS + Wasmtime + WinAPI / wgpu DX12</span>
+    <a href="GUIDE.md" data-i18n="footer_guide">Abrir Guia Completo (GUIDE.md)</a>
+  </footer>
+
+  <script>
+    const i18n = {
+      en: {
+        nav_arch: "Architecture",
+        nav_bench: "Benchmarks",
+        nav_docs: "Docs",
+        nav_guide: "Full Guide",
+        hero_title: "Native React Apps, Without Chromium",
+        hero_sub: "Rust desktop runtime that executes HTML, CSS, JS/TSX, and WebAssembly directly on the OS with QuickJS, binary caches (.qbc/.rcss), and WinAPI GDI or wgpu DX12.",
+        cta_start: "Get Started",
+        cta_gh: "View on GitHub",
+        win_ready: "Native Window · Zero WebView",
+        win_sub: "QuickJS + Wasmtime + Flexbox (taffy)",
+        badge_heroic: "Heroic (GDI)",
+        badge_boot: ".qbc+.rcss Boot",
+        badge_native: "WinAPI + DX12",
+        card_arch_t: "Zero-Overhead Architecture",
+        card_arch_d: "No browser process: your React/Web bundle runs in QuickJS wired to Flexbox (taffy) layout and native rendering.",
+        card_ram_t: "Ract vs. Electron (RAM)",
+        bar_elec: "Electron (typ.)",
+        card_wasm_d: "Compile .wasm modules to native x64 via Wasmtime (Cranelift) with WebAssembly.Memory and JS imports.",
+        card_web_t: "Standard Web (DOM / CSS)",
+        card_web_d: "Supports React DOM, Flexbox, CSS variables, @font-face (WOFF2/TTF), SVG via resvg, Web Workers, fetch, localStorage, and IndexedDB — without rewriting your app.",
+        card_bin_t: "Automatic Binary Cache (.qbc + .rcss)",
+        card_bin_d: "Enabled by default: pre-compiles JS bundles to QuickJS bytecode and CSS to postcard binary tables with automatic hash invalidation.",
+        bench_title: "Ract vs. Originals (Windows x64 Release)",
+        bench_sub: "Measured WorkingSet64 and PrivateMemorySize64 on Ract (.qbc + .rcss) compared against typical multi-process Electron/Chromium baselines.",
+        col_orig: "Original (Electron / Browser typ.)",
+        col_gain: "Savings (GDI)",
+        docs_title: "Quick Documentation",
+        docs_sub: "How to compile, run, configure, and minimize memory usage.",
+        doc_build_t: "1. Build (Windows x64)",
+        doc_build_d: "Set 16 MB MSVC linker stack and pick GDI (lowest RAM) or GPU DX12:",
+        doc_run_t: "2. Run a Web Bundle",
+        doc_run_d: "Pass CSS, JS/TSX, and window title to ract-runner.exe:",
+        doc_env_t: "3. Environment Variables & Cache",
+        doc_tips_t: "4. Low-RAM Best Practices",
+        doc_tips_d: "Prefer backend-win32-gdi for utility apps, use run_react_app_owned to drop input strings after boot, and code-split heavy editors/importers.",
+        footer_guide: "Open Full Guide (GUIDE.md)"
+      }
+    };
+    const pt = {};
+    document.querySelectorAll("[data-i18n]").forEach(el => { pt[el.dataset.i18n] = el.textContent; });
+    let lang = "pt";
+    document.getElementById("langToggle").addEventListener("click", () => {
+      lang = lang === "pt" ? "en" : "pt";
+      document.documentElement.lang = lang === "en" ? "en" : "pt-BR";
+      const dict = lang === "en" ? i18n.en : pt;
+      document.querySelectorAll("[data-i18n]").forEach(el => {
+        const key = el.dataset.i18n;
+        if (dict[key]) el.textContent = dict[key];
+      });
+    });
+    fetch("https://api.github.com/repos/erycson/ract")
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        if (d && typeof d.stargazers_count === "number") {
+          document.getElementById("ghStars").textContent = "Star " + d.stargazers_count;
+        }
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

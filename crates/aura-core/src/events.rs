@@ -1,0 +1,262 @@
+//! Hit-testing, hover/focus tracking, ScrollView offsets, and TextInput editing.
+
+use std::collections::{HashMap, HashSet};
+
+use aura_layout::ComputedRect;
+
+use crate::element::{ClickHandler, TextChangeHandler};
+
+pub struct HitTarget {
+    pub index: usize,
+    pub rect: ComputedRect,
+    pub on_click: ClickHandler,
+}
+
+thread_local! {
+    static CLICK_RECT: std::cell::Cell<Option<ComputedRect>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn current_click_rect() -> Option<ComputedRect> {
+    CLICK_RECT.get()
+}
+
+impl HitTarget {
+    pub fn click(&self) {
+        CLICK_RECT.with(|rect| {
+            let previous = rect.replace(Some(self.rect));
+            (self.on_click)();
+            rect.set(previous);
+        });
+    }
+}
+
+pub struct ScrollTarget {
+    pub id: String,
+    pub rect: ComputedRect,
+    pub content_height: f32,
+}
+
+pub struct TextInputTarget {
+    pub id: String,
+    pub rect: ComputedRect,
+    pub value: String,
+    pub multiline: bool,
+    pub auto_focus: bool,
+    pub on_change: Option<TextChangeHandler>,
+    pub on_key_down: Option<TextChangeHandler>,
+}
+
+#[derive(Default)]
+pub struct InteractionState {
+    pub hovered_index: Option<usize>,
+    pub focused_input: Option<String>,
+    pub scroll_offsets: HashMap<String, f32>,
+    pub cursor_pos: (f32, f32),
+    mounted_inputs: HashSet<String>,
+}
+
+impl InteractionState {
+    pub(crate) fn reconcile_input_focus(&mut self, inputs: &[TextInputTarget]) -> bool {
+        let previous = self.focused_input.clone();
+        if self.focused_input.as_ref().is_some_and(|id| !inputs.iter().any(|input| &input.id == id)) {
+            self.focused_input = None;
+        }
+        let mut mounted = HashSet::new();
+        let mut new_target = None;
+        for input in inputs {
+            if input.auto_focus && new_target.is_none() && !self.mounted_inputs.contains(&input.id) {
+                new_target = Some(input.id.clone());
+            }
+            mounted.insert(input.id.clone());
+        }
+        self.mounted_inputs = mounted;
+        if let Some(target) = new_target {
+            self.focused_input = Some(target);
+        }
+        self.focused_input != previous
+    }
+    pub fn update_hover(&mut self, x: f32, y: f32, hits: &[HitTarget]) -> bool {
+        self.cursor_pos = (x, y);
+        let new_hover = hits
+            .iter()
+            .rev()
+            .find(|h| h.rect.contains(x, y))
+            .map(|h| h.index);
+        if new_hover != self.hovered_index {
+            self.hovered_index = new_hover;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn handle_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        hits: &[HitTarget],
+        inputs: &[TextInputTarget],
+    ) -> bool {
+        let mut changed = false;
+
+        let new_focus = inputs
+            .iter()
+            .rev()
+            .find(|inp| inp.rect.contains(x, y))
+            .map(|inp| inp.id.clone());
+        if new_focus != self.focused_input {
+            self.focused_input = new_focus;
+            changed = true;
+        }
+
+        if let Some(hit) = hits.iter().rev().find(|h| h.rect.contains(x, y)) {
+            hit.click();
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn handle_wheel(&mut self, delta_y: f32, scrolls: &[ScrollTarget]) -> bool {
+        let (x, y) = self.cursor_pos;
+        for s in scrolls.iter().rev() {
+            if s.rect.contains(x, y) {
+                let max_scroll = (s.content_height - s.rect.height).max(0.0);
+                let cur = self.scroll_offsets.get(&s.id).copied().unwrap_or(0.0);
+                let next = (cur - delta_y).clamp(0.0, max_scroll);
+                if (next - cur).abs() > 0.01 {
+                    self.scroll_offsets.insert(s.id.clone(), next);
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    pub fn handle_char(&mut self, ch: char, inputs: &[TextInputTarget]) -> bool {
+        let Some(focused_id) = &self.focused_input else {
+            return false;
+        };
+        let Some(target) = inputs.iter().find(|i| &i.id == focused_id) else {
+            return false;
+        };
+        let mut next = target.value.clone();
+        match ch {
+            '\u{0008}' => {
+                // Backspace
+                next.pop();
+            }
+            '\r' | '\n' => {
+                if target.multiline {
+                    next.push('\n');
+                } else {
+                    return false;
+                }
+            }
+            '\t' => return false,
+            c if !c.is_control() => {
+                next.push(c);
+            }
+            _ => return false,
+        }
+        if let Some(cb) = &target.on_change {
+            cb(next);
+        }
+        true
+    }
+
+    pub fn handle_key_down(&self, key: &str, inputs: &[TextInputTarget]) -> bool {
+        let handler = self.focused_input.as_ref()
+            .and_then(|id| inputs.iter().find(|input| &input.id == id))
+            .and_then(|input| input.on_key_down.as_ref());
+        if let Some(handler) = handler {
+            handler(key.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn autofocus_runs_on_mount_and_allows_blur() {
+        let mut state = InteractionState::default();
+        let field = TextInputTarget {
+            id: "field".into(),
+            rect: ComputedRect::default(),
+            value: String::new(),
+            multiline: false,
+            auto_focus: true,
+            on_change: None,
+            on_key_down: None,
+        };
+        let inputs = std::slice::from_ref(&field);
+        assert!(state.reconcile_input_focus(inputs));
+        assert_eq!(state.focused_input.as_deref(), Some("field"));
+        state.focused_input = None;
+        assert!(!state.reconcile_input_focus(inputs));
+        assert!(!state.reconcile_input_focus(&[]));
+        assert!(state.reconcile_input_focus(inputs));
+        assert!(state.reconcile_input_focus(&[]));
+        assert!(state.focused_input.is_none());
+    }
+
+    #[test]
+    fn scroll_offset_clamps_within_content() {
+        let mut state = InteractionState::default();
+        state.cursor_pos = (50.0, 50.0);
+        let scrolls = vec![ScrollTarget {
+            id: "list".to_string(),
+            rect: ComputedRect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 },
+            content_height: 250.0,
+        }];
+
+        assert!(state.handle_wheel(-40.0, &scrolls));
+        assert_eq!(state.scroll_offsets.get("list").copied(), Some(40.0));
+
+        assert!(state.handle_wheel(-500.0, &scrolls));
+        assert_eq!(state.scroll_offsets.get("list").copied(), Some(150.0));
+
+        assert!(state.handle_wheel(500.0, &scrolls));
+        assert_eq!(state.scroll_offsets.get("list").copied(), Some(0.0));
+    }
+
+    #[test]
+    fn text_input_accepts_portuguese_chars_and_backspace() {
+        let mut state = InteractionState::default();
+        state.focused_input = Some("name".to_string());
+        let latest = Rc::new(std::cell::RefCell::new(String::from("Olá")));
+        let latest_cb = Rc::clone(&latest);
+        let inputs = vec![TextInputTarget {
+            id: "name".to_string(),
+            rect: ComputedRect { x: 0.0, y: 0.0, width: 200.0, height: 40.0 },
+            value: "Olá".to_string(),
+            multiline: false,
+            auto_focus: false,
+            on_change: Some(Rc::new(move |s| *latest_cb.borrow_mut() = s)),
+            on_key_down: None,
+        }];
+
+        assert!(state.handle_char('ç', &inputs));
+        assert_eq!(&*latest.borrow(), "Oláç");
+
+        let inputs2 = vec![TextInputTarget {
+            id: "name".to_string(),
+            rect: ComputedRect { x: 0.0, y: 0.0, width: 200.0, height: 40.0 },
+            value: "Oláç".to_string(),
+            multiline: false,
+            auto_focus: false,
+            on_change: Some(Rc::new(move |s| *latest.borrow_mut() = s)),
+            on_key_down: None,
+        }];
+        let changed = Cell::new(false);
+        assert!(state.handle_char('\u{0008}', &inputs2));
+        let _ = changed;
+    }
+}

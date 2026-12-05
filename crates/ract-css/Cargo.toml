@@ -1,0 +1,9 @@
+[package]
+name = "ract-css"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aura-layout = { path = "../aura-layout" }
+postcard = { version = "1", features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }

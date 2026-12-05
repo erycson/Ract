@@ -1,0 +1,120 @@
+# Ract — Guia Completo de Compilação, Configuração e Otimização
+
+Ract é um runtime desktop em **Rust** que executa aplicações Web (**React, HTML, CSS, JS/TSX, WebAssembly**) diretamente no sistema operacional, sem Chromium e sem WebView.
+
+---
+
+## 1. Pré-requisitos (Windows x64)
+- **Rust toolchain** (`stable-x86_64-pc-windows-msvc`)
+- **Visual Studio Build Tools** (MSVC linker + Windows SDK)
+- **Stack do linker de 16 MB** (necessário no Windows para compilação/testes de árvores profundas):
+  ```powershell
+  $env:RUSTFLAGS = '-C link-arg=/STACK:16777216'
+  ```
+
+---
+
+## 2. Como Compilar
+
+### Backend WinAPI GDI (menor consumo de RAM)
+Ideal para apps utilitários e consumo mínimo de memória (~73–195 MB em apps reais):
+```powershell
+$env:RUSTFLAGS = '-C link-arg=/STACK:16777216'
+cargo build --manifest-path ..\apps\ract-runner\Cargo.toml --release --no-default-features --features backend-win32-gdi --target-dir .\target-gdi
+```
+
+### Backend GPU (`wgpu` DX12)
+Usa apenas DirectX 12 + WGSL no Windows (`Backends::DX12`), com atlas `1024×1024` e `desired_maximum_frame_latency: 1`:
+```powershell
+$env:RUSTFLAGS = '-C link-arg=/STACK:16777216'
+cargo build --manifest-path ..\apps\ract-runner\Cargo.toml --release --target-dir .\target-cmp
+```
+
+### Rodar os testes do workspace
+```powershell
+$env:RUSTFLAGS = '-C link-arg=/STACK:16777216'
+cargo test --workspace --target-dir .\target-cmp
+```
+
+---
+
+## 3. Como Executar um App
+
+Via `ract-runner.exe`:
+```powershell
+$env:RACT_PUBLIC_DIR = "C:\caminho\para\dist-ract"
+$env:RACT_PRELOAD    = "C:\caminho\para\preload.js" # opcional
+.\target-gdi\release\ract-runner.exe .\dist-ract\bundle.css .\dist-ract\bundle.js "Titulo do App"
+```
+
+Via Rust diretamente (`ract_dom`):
+```rust
+use aura_core::{Backdrop, WindowConfig};
+use ract_dom::run_react_app_owned;
+
+fn main() {
+    let config = WindowConfig {
+        title: "Meu App".to_string(),
+        width: 1280,
+        height: 800,
+        dark_titlebar: false,
+        backdrop: Backdrop::None,
+        ..Default::default()
+    };
+    let css = std::fs::read_to_string("bundle.css").unwrap();
+    let js = std::fs::read_to_string("bundle.js").unwrap();
+    run_react_app_owned(config, css, js).unwrap();
+}
+```
+> Use `run_react_app_owned` / `run_react_tsx_app_owned` em vez de `run_react_app` quando quiser liberar as `String`s de entrada logo após o boot do engine.
+
+---
+
+## 4. Opções e Variáveis de Ambiente
+
+| Variável | Padrão | Descrição |
+| :--- | :--- | :--- |
+| `RACT_PUBLIC_DIR` | Pasta do `bundle.js` | Raiz usada para resolver assets locais, `@font-face` e scripts de `Worker` |
+| `RACT_PRELOAD` | *(nenhum)* | Caminho de um JS executado antes do bundle (ex.: polyfill de `ipcRenderer`) |
+| `RACT_BYTECODE_CACHE` | Ativo (`!= "0"`) | Cache automático `.qbc` (bytecode QuickJS) para scripts `>= 64 KB` |
+| `RACT_CSS_CACHE` | Ativo (`!= "0"`) | Cache automático `.rcss` (`postcard` binário) para CSS `>= 16 KB` |
+| `RACT_CACHE_DIR` | `%LOCALAPPDATA%\ract\{bytecode,css}-cache` | Diretório personalizado para armazenar os caches `.qbc` e `.rcss` |
+| `RACT_PROFILE_DIR` | Temporário / memória | Pasta persistente para `localStorage` e `IndexedDB` |
+| `RACT_DEBUG` | Desativado | Quando definido, imprime logs de cache (`HIT`/`MISS`), fontes, HTTP e `Worker` |
+
+---
+
+## 5. Configurações (`WindowConfig`)
+
+- `title: String` — título da janela nativa.
+- `width: u32`, `height: u32` — dimensões iniciais em pixels lógicos.
+- `dark_titlebar: bool` — aplica barra de título escura no DWM do Windows.
+- `backdrop: Backdrop` — `Backdrop::None`, `Backdrop::Mica`, `Backdrop::Acrylic`, `Backdrop::Tabbed`.
+- `custom_fonts: Vec<Vec<u8>>` — preenchido automaticamente a partir de `@font-face` (suporta `.woff2`, `.woff`, `.ttf`, `.otf`).
+- `sans_serif_family: Option<String>` — família fallback inferida do CSS ou definida manualmente.
+
+---
+
+## 6. Dicas de Performance e Consumo de RAM
+
+1. **Prefira `backend-win32-gdi` para apps focados em leveza:** economiza ~90–130 MB de runtime/driver DX12 em comparação ao `wgpu`.
+2. **Mantenha os caches `.qbc` e `.rcss` ativos:** no Bruno (`15,47 MB` JS), o cache reduziu o boot de `3.066 ms` para **`822 ms`** e cortou ~50 MB de pico/fragmentação de parse.
+3. **Use code-splitting no bundler (Webpack/Vite):** evitar avaliar editores pesados ou importers não usados no boot reduz diretamente a quantidade de funções vivas no heap do QuickJS.
+4. **Deduplicação de fontes:** mantenha `.woff2` primeiro nos `@font-face`; o Ract ignora fallbacks `.woff`/`.ttf` duplicados da mesma família/arquivo.
+
+---
+
+## 7. Benchmarks Reais Medidos (Windows x64 Release)
+
+| App | Original (Electron / Browser típ.) | Ract WinAPI GDI (`WS` / `Priv`) | Ract GPU `wgpu` DX12 (`WS` / `Priv`) | Economia (GDI) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Heroic Games Launcher** | ~300–450 MB | **73,2 MB** / 52,8 MB | 163,0 MB / 203,8 MB | **~75–84% menor** |
+| **Element Web** | ~400–800 MB | **119,6 MB** / 99,7 MB | 190,1 MB / 232,5 MB | **~70–85% menor** |
+| **Bruno** | ~300–450 MB | **164,5 MB** / 147,2 MB | 245,4 MB / 287,9 MB | **~45–63% menor** |
+| **Actual Budget** | ~300–500 MB | **194,6 MB** / 175,4 MB | 289,2 MB / 327,1 MB | **~35–61% menor** |
+
+---
+
+## 8. Licença
+
+O runtime base do Ract é distribuído sob a **[Licença MIT](../LICENSE)**. Módulos comerciais futuros (como DRM, LiveUpdate e suporte empresarial) podem ser mantidos como pacotes/serviços proprietários separados.

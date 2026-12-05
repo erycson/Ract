@@ -1,0 +1,23 @@
+[package]
+name = "aura-render"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["backend-wgpu"]
+backend-wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:cosmic-text"]
+backend-win32-gdi = ["dep:windows"]
+
+[dependencies]
+aura-layout = { path = "../aura-layout" }
+aura-pal = { path = "../aura-pal" }
+raw-window-handle.workspace = true
+image.workspace = true
+resvg.workspace = true
+wuff = "0.2"
+
+wgpu = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+cosmic-text = { workspace = true, optional = true }
+windows = { workspace = true, optional = true }

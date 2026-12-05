@@ -1,0 +1,256 @@
+//! Phase 2: Pure-Rust JS runtime (`rquickjs`) calling native Ract widgets without WebView.
+
+pub mod bridge;
+mod bridge_controls;
+mod bridge_elements;
+mod bridge_media;
+mod qjs;
+pub mod web_apis;
+mod wasm;
+mod worker;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use aura_core::{run_app_with_tick, WindowConfig};
+pub use bridge::JsEngine;
+
+pub fn run_js_app(config: WindowConfig, css_source: &str, js_source: &str) -> Result<(), String> {
+    run_tsx_app(config, css_source, js_source, "app.js")
+}
+
+pub fn run_tsx_app(
+    config: WindowConfig,
+    css_source: &str,
+    source: &str,
+    filename: &str,
+) -> Result<(), String> {
+    let mut engine = JsEngine::new(css_source)?;
+    engine.eval_source(source, filename)?;
+    let engine_rc = Rc::new(RefCell::new(engine));
+    let tick_eng = Rc::clone(&engine_rc);
+
+    run_app_with_tick(
+        config,
+        move || tick_eng.borrow_mut().tick(),
+        move |_cx| {
+            let eng = Rc::clone(&engine_rc);
+            let mut borrowed = eng.borrow_mut();
+            borrowed
+                .render_element(&engine_rc)
+                .unwrap_or_else(|err| {
+                    eprintln!("Ract JS render error: {err}");
+                    aura_core::Element::Fragment(Vec::new())
+                })
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aura_core::Element;
+
+    #[test]
+    fn js_runtime_renders_native_elements_and_handles_state() {
+        let js = r#"
+            function Counter() {
+                const [count, setCount] = Ract.useState(0);
+                return Ract.createElement(
+                    Ract.View,
+                    { style: { padding: 16 } },
+                    Ract.createElement(Ract.Text, null, "Count: " + count),
+                    Ract.createElement(Ract.Pressable, {
+                        onPress: () => setCount(c => c + 1)
+                    }, "Inc")
+                );
+            }
+            __ract_set_root(Counter);
+        "#;
+
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        match el {
+            Element::Div { children, .. } => {
+                assert_eq!(children.len(), 2);
+                if let Element::Button { on_click: Some(cb), .. } = &children[1] {
+                    cb();
+                } else {
+                    panic!("Expected Button with on_click callback");
+                }
+            }
+            _ => panic!("Expected root Div"),
+        }
+
+        let el2 = engine.borrow_mut().render_element(&engine).unwrap();
+        if let Element::Div { children, .. } = el2 {
+            if let Element::Span { text, .. } = &children[0] {
+                assert_eq!(text, "Count: 1");
+            } else {
+                panic!("Expected Span text");
+            }
+        }
+    }
+
+    #[test]
+    fn browser_apis_local_storage_and_timers_work() {
+        let js = r#"
+            const params = new URLSearchParams("?q=one+two&q=a%3Db");
+            const found = [];
+            params.forEach((value, key) => found.push([key, value]));
+            if (params.getAll("q").join("|") !== "one two|a=b" ||
+                new URLSearchParams(found).toString() !== "q=one+two&q=a%3Db") {
+                throw new Error("Search parameters lost order or duplicate names");
+            }
+            const storage = new Uint8Array(18).fill(255);
+            const binary = new Response(new Uint8Array([0, 97, 115, 109, 255]));
+            let binaryResult;
+            binary.arrayBuffer().then(value => { binaryResult = new Uint8Array(value).join(","); });
+            const entropy = storage.subarray(1, 17);
+            if (crypto.getRandomValues(entropy) !== entropy || storage[0] !== 255 ||
+                storage[17] !== 255 ||
+                !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID())) {
+                throw new Error("Unexpected random values API behavior");
+            }
+            localStorage.setItem("theme", "dark");
+            let fired = false;
+            const channel = new MessageChannel();
+            let portValue;
+            channel.port1.postMessage("queued");
+            channel.port2.onmessage = event => { portValue = event.data; };
+            setTimeout(value => {
+                fired = value;
+            }, 0, true);
+            clearTimeout(setTimeout(() => { fired = false; }, 0));
+            function App() {
+                const t = localStorage.getItem("theme");
+                const now = performance.now();
+                return Ract.createElement(Ract.Text, null, t + ":" + (now >= 0) + ":" + fired);
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        assert!(engine.borrow_mut().tick());
+        engine.borrow_mut()
+            .eval_script("if (portValue !== 'queued' || binaryResult !== '0,97,115,109,255') throw new Error('Message or binary body changed');")
+            .unwrap();
+
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        if let Element::Span { text, .. } = el {
+            assert_eq!(text, "dark:true:true");
+        } else {
+            panic!("Expected Span");
+        }
+    }
+
+    #[test]
+    fn classic_worker_exchanges_messages_in_isolated_scope() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            const worker = new Worker("/tests/fixtures/echo-worker.js");
+            let reply;
+            worker.onmessage = event => { reply = event.data; worker.terminate(); };
+            worker.postMessage({ value: "Olá" });
+            globalThis.__ract_dirty = false;
+        "#).unwrap();
+        for _ in 0..500 {
+            if engine.tick() {
+                engine.eval_script(r#"
+                    if (reply?.value !== "Olá" || reply.fromWindow !== false ||
+                        reply.script !== "/tests/fixtures/echo-worker.js") {
+                        throw new Error("Unexpected Worker reply");
+                    }
+                "#).unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("Worker reply timed out");
+    }
+    #[test]
+    fn indexed_db_enumerates_inline_keys_and_cursor_values() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            let observed;
+            const open = indexedDB.open("files-test");
+            open.onupgradeneeded = () => open.result.createObjectStore("files", {keyPath: "path"});
+            open.onsuccess = () => {
+                const files = open.result.transaction(["files"], "readwrite").objectStore("files");
+                files.put({path: "/b", value: 2});
+                files.put({path: "/a", value: 1});
+                const keys = files.getAllKeys();
+                const keysAndValues = [];
+                const request = files.openCursor(IDBKeyRange.lowerBound("/a"));
+                request.onsuccess = () => {
+                    const cursor = request.result;
+                    if (cursor) {
+                        keysAndValues.push(cursor.key + "=" + cursor.value.value);
+                        cursor.continue();
+                    } else {
+                        observed = [keys.result.join(","), keysAndValues.join(",")].join("|");
+                    }
+                };
+            };
+        "#).unwrap();
+        engine.eval_script("if (observed !== '/a,/b|/a=1,/b=2') throw Error('IndexedDB dropped path keys');")
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable RACT_PROFILE_DIR"]
+    fn indexed_db_persists_binary_values_across_contexts() {
+        assert!(std::env::var_os("RACT_PROFILE_DIR").is_some());
+        let mut writer = JsEngine::new("").unwrap();
+        writer.eval_script(r#"
+            const open = indexedDB.open("ract-persistence-test");
+            open.onupgradeneeded = () => open.result.createObjectStore("values");
+            open.onsuccess = () => {
+                const tx = open.result.transaction("values", "readwrite");
+                tx.objectStore("values").put(new Uint8Array([0, 42, 255]), 7);
+                tx.commit();
+            };
+        "#).unwrap();
+        writer.tick();
+        drop(writer);
+        let mut reader = JsEngine::new("").unwrap();
+        reader.eval_script(r#"
+            let observed;
+            const open = indexedDB.open("ract-persistence-test");
+            open.onsuccess = () => {
+                const req = open.result.transaction("values").objectStore("values").get(7);
+                req.onsuccess = () => { observed = req.result; };
+            };
+        "#).unwrap();
+        reader.eval_script("if (!(observed instanceof Uint8Array) || observed.join(',') !== '0,42,255') throw Error('IndexedDB did not persist bytes');").unwrap();
+    }
+
+    #[test]
+    fn bytecode_cache_hits_and_invalidates_on_source_change() {
+        let dir = std::env::temp_dir().join(format!("ract_qbc_test_{}", std::process::id()));
+        let path = dir.join("app.qbc");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let src1 = "globalThis.__qbc_val = 40 + 2;";
+        let mut e1 = JsEngine::new("").unwrap();
+        let hit1 = e1.eval_source_cached(src1, "app.js", Some(&path)).unwrap();
+        assert!(!hit1);
+        assert!(path.exists());
+        e1.eval_script("if (globalThis.__qbc_val !== 42) throw Error('Miss value mismatch');").unwrap();
+
+        let mut e2 = JsEngine::new("").unwrap();
+        let hit2 = e2.eval_source_cached(src1, "app.js", Some(&path)).unwrap();
+        assert!(hit2);
+        e2.eval_script("if (globalThis.__qbc_val !== 42) throw Error('Hit value mismatch');").unwrap();
+
+        let src2 = "globalThis.__qbc_val = 99;";
+        let mut e3 = JsEngine::new("").unwrap();
+        let hit3 = e3.eval_source_cached(src2, "app.js", Some(&path)).unwrap();
+        assert!(!hit3);
+        e3.eval_script("if (globalThis.__qbc_val !== 99) throw Error('Invalidated value mismatch');").unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

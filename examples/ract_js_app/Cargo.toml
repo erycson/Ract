@@ -1,0 +1,8 @@
+[package]
+name = "ract_js_app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aura-core = { path = "../../crates/aura-core" }
+ract-dom = { path = "../../crates/ract-dom" }

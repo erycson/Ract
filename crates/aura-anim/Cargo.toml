@@ -1,0 +1,4 @@
+[package]
+name = "aura-anim"
+version.workspace = true
+edition.workspace = true

@@ -1,0 +1,376 @@
+//! Win32 event loop runner, layout pass orchestration, and screenshot harness.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use aura_layout::{Color, Style, Val};
+use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
+use aura_render::{DisplayCommand, Renderer};
+use taffy::prelude::*;
+
+use crate::element::Element;
+use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
+use crate::hooks::HookContext;
+use crate::layout_tree::{build_taffy_node, BuiltKind, BuiltNode, TextMeasure};
+use crate::paint::{collect_commands, find_hit_by_label, CollectCtx};
+
+pub fn run_app<F>(config: WindowConfig, root_component: F) -> Result<(), String>
+where
+    F: FnMut(&mut HookContext) -> Element + 'static,
+{
+    run_app_with_tick(config, || false, root_component)
+}
+
+pub fn run_app_with_tick<T, F>(
+    config: WindowConfig,
+    on_tick: T,
+    mut root_component: F,
+) -> Result<(), String>
+where
+    T: FnMut() -> bool + 'static,
+    F: FnMut(&mut HookContext) -> Element + 'static,
+{
+    run_app_with_viewport(config, on_tick, move |cx, _, _, _| root_component(cx))
+}
+
+pub fn run_app_with_viewport<T, F>(
+    config: WindowConfig,
+    mut on_tick: T,
+    mut root_component: F,
+) -> Result<(), String>
+where
+    T: FnMut() -> bool + 'static,
+    F: FnMut(&mut HookContext, f64, f64, f64) -> Element + 'static,
+{
+    #[cfg(feature = "backend-win32-gdi")]
+    let config = {
+        let mut c = config;
+        // GDI BitBlt requires a redirection bitmap, which WS_EX_NOREDIRECTIONBITMAP disables.
+        c.backdrop = aura_pal::Backdrop::None;
+        c
+    };
+    let backdrop = config.backdrop;
+    let custom_fonts = config.custom_fonts.clone();
+    let sans_serif_family = config.sans_serif_family.clone();
+    aura_pal_win32::run_event_loop(config, move |window| {
+        let mut renderer = Renderer::new(window).expect("Failed to initialize Renderer");
+        for data in &custom_fonts {
+            renderer.register_font_bytes(data.clone());
+        }
+        if let Some(ref fam) = sans_serif_family {
+            renderer.set_sans_serif_family(fam);
+        }
+        let dirty = Rc::new(Cell::new(true));
+        let mut cx = HookContext::new(Rc::clone(&dirty));
+        let mut interaction = InteractionState::default();
+        let mut hits: Vec<HitTarget> = Vec::new();
+        let mut scrolls: Vec<ScrollTarget> = Vec::new();
+        let mut inputs: Vec<TextInputTarget> = Vec::new();
+        let hwnd = window.inner_hwnd();
+        let mut scale = window.scale_factor();
+        let mut win_size = window.inner_size();
+        let mut start_time: Option<std::time::Instant> = None;
+        let mut script_step: usize = 0;
+        let mut last_step_time: Option<std::time::Instant> = None;
+
+        Box::new(move |event| {
+            let mut needs_redraw = false;
+            match event {
+                WindowEvent::Resized {
+                    width,
+                    height,
+                    scale_factor,
+                } => {
+                    win_size = (width, height);
+                    scale = scale_factor;
+                    renderer.resize(width, height, scale_factor);
+                    needs_redraw = true;
+                }
+                WindowEvent::DpiChanged { scale_factor } => {
+                    scale = scale_factor;
+                    renderer.resize(win_size.0, win_size.1, scale_factor);
+                    needs_redraw = true;
+                }
+                WindowEvent::CursorMoved { x, y } => {
+                    if interaction.update_hover(x, y, &hits) {
+                        needs_redraw = true;
+                    }
+                }
+                WindowEvent::MouseInput {
+                    button: MouseButton::Left,
+                    state: ElementState::Released,
+                    x,
+                    y,
+                } => {
+                    if interaction.handle_click(x, y, &hits, &inputs) {
+                        needs_redraw = true;
+                    }
+                }
+                WindowEvent::MouseWheel { delta_y, .. } => {
+                    if interaction.handle_wheel(delta_y, &scrolls) {
+                        needs_redraw = true;
+                    }
+                }
+                WindowEvent::CharInput(ch) => {
+                    if interaction.handle_char(ch, &inputs) {
+                        needs_redraw = true;
+                    }
+                }
+                WindowEvent::KeyInput { virtual_key, state: ElementState::Pressed } => {
+                    let key = match virtual_key {
+                        0x08 => Some("Backspace"),
+                        0x09 => Some("Tab"),
+                        0x0D => Some("Enter"),
+                        0x1B => Some("Escape"),
+                        0x25 => Some("ArrowLeft"),
+                        0x26 => Some("ArrowUp"),
+                        0x27 => Some("ArrowRight"),
+                        0x28 => Some("ArrowDown"),
+                        0x2E => Some("Delete"),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        needs_redraw = interaction.handle_key_down(key, &inputs);
+                    }
+                }
+                WindowEvent::Tick => {
+                    if on_tick() {
+                        needs_redraw = true;
+                    }
+                    let shot_ms = std::env::var("RACT_SCREENSHOT_MS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(1000);
+                    if (std::env::var_os("RACT_SCREENSHOT").is_some()
+                        || std::env::var_os("RACT_SCREENSHOT_DIR").is_some())
+                        && start_time.map(|t| t.elapsed() >= std::time::Duration::from_millis(shot_ms)).unwrap_or(false)
+                    {
+                        needs_redraw = true;
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if start_time.is_none() {
+                        let now = std::time::Instant::now();
+                        start_time = Some(now);
+                        last_step_time = Some(now);
+                    }
+                    cx.reset_cursor();
+                    let ratio = f64::from(scale);
+                    let root_el = root_component(
+                        &mut cx,
+                        f64::from(win_size.0) / ratio,
+                        f64::from(win_size.1) / ratio,
+                        ratio,
+                    );
+                    dirty.set(false);
+                    cx.flush_effects();
+
+                    let vp = (win_size.0 as f32 / scale, win_size.1 as f32 / scale);
+                    let mut taffy: TaffyTree<TextMeasure> = TaffyTree::new();
+                    let mut roots = build_taffy_node(&mut taffy, &root_el, vp);
+                    let mut commands = Vec::new();
+                    hits.clear();
+                    scrolls.clear();
+                    inputs.clear();
+
+                    let root_node = if roots.len() == 1 {
+                        roots.pop()
+                    } else if !roots.is_empty() {
+                        let child_ids: Vec<NodeId> = roots.iter().map(|c| c.taffy_id).collect();
+                        let root_style = Style {
+                            width: Val::Percent(100.0),
+                            height: Val::Percent(100.0),
+                            ..Default::default()
+                        };
+                        let taffy_id = taffy.new_with_children(root_style.to_taffy(), &child_ids).unwrap();
+                        Some(BuiltNode {
+                            taffy_id,
+                            on_layout: None,
+                            background: None,
+                            kind: BuiltKind::Quad {
+                                style: root_style,
+                                hover_style: None,
+                                on_click: None,
+                            },
+                            children: roots,
+                        })
+                    } else {
+                        None
+                    };
+
+                    if let Some(root_node) = root_node {
+                        let logical_w = win_size.0 as f32 / scale;
+                        let logical_h = win_size.1 as f32 / scale;
+                        let mut root_taffy_style = taffy.style(root_node.taffy_id).unwrap().clone();
+                        if matches!(root_taffy_style.size.width, Dimension::Auto) {
+                            root_taffy_style.size.width = Dimension::Length(logical_w);
+                        }
+                        if matches!(root_taffy_style.size.height, Dimension::Auto) {
+                            root_taffy_style.size.height = Dimension::Length(logical_h);
+                        }
+                        let _ = taffy.set_style(root_node.taffy_id, root_taffy_style);
+                        let _ = taffy.compute_layout_with_measure(
+                            root_node.taffy_id,
+                            Size {
+                                width: AvailableSpace::Definite(logical_w),
+                                height: AvailableSpace::Definite(logical_h),
+                            },
+                            |known_dimensions, available_space, _node_id, node_context, _style| {
+                                if let Some(tm) = node_context {
+                                    let max_w = if tm.white_space_nowrap {
+                                        None
+                                    } else {
+                                        match known_dimensions.width {
+                                            Some(w) => Some(w),
+                                            None => match available_space.width {
+                                                AvailableSpace::Definite(w) => Some(w),
+                                                _ => None,
+                                            },
+                                        }
+                                    };
+                                    let (w, h) = renderer.measure_text(
+                                        &tm.text,
+                                        tm.font_size,
+                                        tm.font_weight,
+                                        tm.line_height,
+                                        max_w,
+                                    );
+                                    Size {
+                                        width: known_dimensions.width.unwrap_or(w),
+                                        height: known_dimensions.height.unwrap_or(h),
+                                    }
+                                } else {
+                                    Size::ZERO
+                                }
+                            },
+                        );
+                        let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, mw: Option<f32>| {
+                            renderer.measure_text(t, fs, fw, lh, mw)
+                        };
+                        let mut deferred = Vec::new();
+                        let mut cctx = CollectCtx {
+                            tree: &taffy,
+                            interaction: &interaction,
+                            commands: &mut commands,
+                            deferred: &mut deferred,
+                            hits: &mut hits,
+                            scrolls: &mut scrolls,
+                            inputs: &mut inputs,
+                            measure_text: &mut measure_fn,
+                            hit_counter: 0,
+                            active_z: 0,
+                        };
+                        collect_commands(&mut cctx, &root_node, 0.0, 0.0);
+                        if !deferred.is_empty() {
+                            deferred.sort_by_key(|(z, _, _)| *z);
+                            for (_, cmds, layer_hits) in deferred {
+                                commands.extend(cmds);
+                                hits.extend(layer_hits);
+                            }
+                        }
+                        if std::env::var_os("RACT_DEBUG").is_some() {
+                            eprintln!("[RACT_DEBUG] CMDS count={} sample={:?}", commands.len(), commands.iter().take(5).collect::<Vec<_>>());
+                        }
+                    } else if std::env::var_os("RACT_DEBUG").is_some() {
+                        eprintln!("[RACT_DEBUG] EMPTY_ROOT");
+                    }
+
+                    needs_redraw |= interaction.reconcile_input_focus(&inputs);
+                    let clear = if backdrop == Backdrop::None {
+                        Color::WHITE
+                    } else {
+                        Color::rgba(15, 17, 26, 0.72)
+                    };
+                    if render_or_screenshot(
+                        &mut renderer,
+                        &commands,
+                        &hits,
+                        clear,
+                        start_time.unwrap_or_else(std::time::Instant::now),
+                        &mut script_step,
+                        last_step_time.get_or_insert_with(std::time::Instant::now),
+                    ) {
+                        needs_redraw = true;
+                    }
+                }
+                _ => {}
+            }
+
+            if needs_redraw || dirty.get() {
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                }
+            }
+        })
+    })
+}
+
+fn render_or_screenshot(
+    renderer: &mut Renderer,
+    commands: &[DisplayCommand],
+    hits: &[HitTarget],
+    clear: Color,
+    start_time: std::time::Instant,
+    script_step: &mut usize,
+    last_step_time: &mut std::time::Instant,
+) -> bool {
+    if let Ok(dir) = std::env::var("RACT_SCREENSHOT_DIR") {
+        let ready = if *script_step == 0 {
+            let delay = std::env::var("RACT_SCREENSHOT_MS").ok()
+                .and_then(|value| value.parse().ok()).unwrap_or(1000);
+            start_time.elapsed() >= std::time::Duration::from_millis(delay)
+        } else {
+            last_step_time.elapsed() >= std::time::Duration::from_millis(350)
+        };
+        if ready {
+            let steps: Vec<(String, Option<String>)> = if let Ok(raw) = std::env::var("RACT_SCREENSHOT_STEPS") {
+                raw.split(';')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|entry| match entry.split_once(':') {
+                        Some((f, lbl)) => (f.trim().to_string(), Some(lbl.trim().to_string())),
+                        None => (entry.trim().to_string(), None),
+                    })
+                    .collect()
+            } else {
+                vec![("screenshot.png".to_string(), None)]
+            };
+            if let Some((fname, next_click)) = steps.get(*script_step) {
+                let out_path = std::path::Path::new(&dir).join(fname);
+                renderer.render_and_save_png(commands, clear, &out_path.to_string_lossy());
+                if let Some(label) = next_click {
+                    if let Some(hit) = find_hit_by_label(commands, hits, label) {
+                        hit.click();
+                        *script_step += 1;
+                        *last_step_time = std::time::Instant::now();
+                        return true;
+                    }
+                    eprintln!("[RACT_SCREENSHOT] Click target not found: {label}");
+                    *script_step += 1;
+                    *last_step_time = std::time::Instant::now();
+                } else {
+                    unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+                    }
+                }
+            }
+        } else {
+            renderer.render(commands, clear);
+        }
+    } else if let Ok(path) = std::env::var("RACT_SCREENSHOT") {
+        let shot_ms = std::env::var("RACT_SCREENSHOT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1000);
+        if start_time.elapsed() >= std::time::Duration::from_millis(shot_ms) {
+            renderer.render_and_save_png(commands, clear, &path);
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+            }
+        } else {
+            renderer.render(commands, clear);
+        }
+    } else {
+        renderer.render(commands, clear);
+    }
+    false
+}

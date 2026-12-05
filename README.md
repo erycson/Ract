@@ -1,0 +1,59 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ract-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/ract-logo-light.svg">
+    <img src="docs/assets/ract-logo-light.svg" alt="Ract Logo" height="76">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://erycson.github.io/ract/">Website</a> |
+  <a href="https://erycson.github.io/ract/#benchmarks">Benchmarks</a> |
+  <a href="https://erycson.github.io/ract/docs.html">Documentation</a> |
+  <a href="https://erycson.github.io/ract/#architecture">Architecture</a>
+</p>
+
+<p align="center">
+  <a href="https://deps.rs/repo/github/erycson/ract"><img src="https://deps.rs/repo/github/erycson/ract/status.svg" alt="dependency status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/erycson/ract/pulls"><img src="https://img.shields.io/badge/Merge%20Queues-enabled-brightgreen?logo=github" alt="Merge Queues: enabled"></a>
+</p>
+
+---
+
+**Native React Desktop Runtime in Rust — Without Chromium or WebView.**
+
+Ract executes standard Web apps (React, HTML, CSS, JS/TSX, WebAssembly) directly on the operating system using **QuickJS**, **Wasmtime**, **Taffy (Flexbox)**, and native **WinAPI GDI** or **wgpu DX12** rendering.
+
+- **Site & Docs (GitHub Pages):** https://erycson.github.io/ract/
+- **Full Build & Configuration Guide:** [docs/GUIDE.md](docs/GUIDE.md)
+
+## Real-World Benchmarks (Windows x64 Release)
+
+Measured with full production bundles and automatic binary caches (`.qbc` QuickJS bytecode + `.rcss` binary CSS):
+
+| App | Original (Electron / Browser typ.) | Ract WinAPI GDI (`WS` / `Priv`) | Ract GPU `wgpu` DX12 (`WS` / `Priv`) | Savings (GDI) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Heroic Games Launcher** | ~300–450 MB | **73.2 MB** / 52.8 MB | 163.0 MB / 203.8 MB | **~75–84% less** |
+| **Element Web** | ~400–800 MB | **119.6 MB** / 99.7 MB | 190.1 MB / 232.5 MB | **~70–85% less** |
+| **Bruno** | ~300–450 MB | **164.5 MB** / 147.2 MB *(822 ms boot)* | 245.4 MB / 287.9 MB | **~45–63% less** |
+| **Actual Budget** | ~300–500 MB | **194.6 MB** / 175.4 MB | 289.2 MB / 327.1 MB | **~35–61% less** |
+
+## Quick Build (Windows x64)
+
+```powershell
+$env:RUSTFLAGS = '-C link-arg=/STACK:16777216'
+
+# WinAPI GDI (lowest RAM)
+cargo build --manifest-path ..\apps\ract-runner\Cargo.toml --release --no-default-features --features backend-win32-gdi --target-dir .\target-gdi
+
+# GPU (wgpu DX12)
+cargo build --manifest-path ..\apps\ract-runner\Cargo.toml --release --target-dir .\target-cmp
+
+# Run workspace tests
+cargo test --workspace --target-dir .\target-cmp
+```
+
+## License
+
+[MIT](LICENSE)

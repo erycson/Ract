@@ -1,0 +1,367 @@
+//! Pure WinAPI (GDI) CPU Render Backend using Microsoft's official `windows` crate.
+//!
+//! Zero GPU (`wgpu`/`naga`), zero `cosmic-text` — renders directly into a Win32 GDI
+//! double-buffered 32bpp DIBSection and presents via `BitBlt`.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+use aura_layout::Color;
+use aura_pal::PlatformWindow;
+use raw_window_handle::RawWindowHandle;
+use windows::Win32::Foundation::{HANDLE, HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    AddFontMemResourceEx, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRect, GetDC, ReleaseDC, GetTextMetricsW, TEXTMETRICW,
+    RemoveFontMemResourceEx, SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_WORDBREAK, FF_SWISS, HBITMAP,
+    HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
+};
+
+use crate::gdi_media::{to_colorref, to_wide_vec, to_wide_z};
+use crate::DisplayCommand;
+
+pub struct Renderer {
+    hwnd: HWND,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) scale_factor: f32,
+    pub(crate) mem_dc: HDC,
+    dib: HBITMAP,
+    pub(crate) bits: *mut u8,
+    sans_family: String,
+    font_handles: Vec<HANDLE>,
+    font_cache: HashMap<(i32, u16, bool, bool, bool), HFONT>,
+    image_cache: HashMap<(u64, u32, u32), Vec<u8>>,
+}
+
+impl Renderer {
+    pub fn new<W: PlatformWindow>(window: &W) -> Result<Self, String> {
+        let hwnd = match window
+            .window_handle()
+            .map_err(|e| format!("window_handle error: {e}"))?
+            .as_raw()
+        {
+            RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as *mut c_void),
+            _ => return Err("Win32 GDI backend requires a Win32 window".to_string()),
+        };
+
+        let (w, h) = window.inner_size();
+        let scale_factor = window.scale_factor();
+        let mut r = Self {
+            hwnd,
+            width: 0,
+            height: 0,
+            scale_factor,
+            mem_dc: HDC::default(),
+            dib: HBITMAP::default(),
+            bits: std::ptr::null_mut(),
+            sans_family: "Segoe UI".to_string(),
+            font_handles: Vec::new(),
+            font_cache: HashMap::new(),
+            image_cache: HashMap::new(),
+        };
+        r.recreate_backbuffer(w.max(1), h.max(1));
+        Ok(r)
+    }
+
+    pub fn register_font_bytes(&mut self, data: Vec<u8>) {
+        let Some(ttf) = crate::decode_font_bytes(data) else {
+            return;
+        };
+        unsafe {
+            let mut count = 0u32;
+            let handle = AddFontMemResourceEx(
+                ttf.as_ptr() as *const c_void,
+                ttf.len() as u32,
+                None,
+                &mut count,
+            );
+            if !handle.is_invalid() {
+                self.font_handles.push(handle);
+            }
+        }
+    }
+
+    pub fn set_sans_serif_family(&mut self, family: &str) {
+        let chosen = family
+            .split(',')
+            .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\''))
+            .find(|p| !p.is_empty())
+            .map(|p| p.trim_end_matches("Variable").trim())
+            .unwrap_or("");
+        if !chosen.is_empty() && self.sans_family != chosen {
+            self.sans_family = chosen.to_string();
+            unsafe {
+                for (_, hf) in self.font_cache.drain() {
+                    let _ = DeleteObject(HGDIOBJ(hf.0));
+                }
+            }
+        }
+    }
+
+    fn recreate_backbuffer(&mut self, w: u32, h: u32) {
+        unsafe {
+            if !self.dib.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.dib.0));
+                self.dib = HBITMAP::default();
+            }
+            if !self.mem_dc.is_invalid() {
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+            let screen_dc = GetDC(self.hwnd);
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .unwrap_or_default();
+            if !dib.is_invalid() {
+                SelectObject(mem_dc, HGDIOBJ(dib.0));
+            }
+            let _ = ReleaseDC(self.hwnd, screen_dc);
+            self.mem_dc = mem_dc;
+            self.dib = dib;
+            self.bits = bits as *mut u8;
+            self.width = w;
+            self.height = h;
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32, scale_factor: f32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.scale_factor = scale_factor;
+        if width != self.width || height != self.height {
+            self.recreate_backbuffer(width, height);
+        }
+    }
+
+    pub(crate) fn get_or_create_font(&mut self, font_size: f32, font_weight: u16, italic: bool, underline: bool, strikeout: bool) -> HFONT {
+        let font_h = -(font_size * self.scale_factor).round() as i32;
+        if let Some(&hf) = self.font_cache.get(&(font_h, font_weight, italic, underline, strikeout)) {
+            return hf;
+        }
+        let face = to_wide_z(&self.sans_family);
+        let hf = unsafe {
+            CreateFontW(
+                font_h,
+                0,
+                0,
+                0,
+                font_weight as i32,
+                u32::from(italic),
+                u32::from(underline),
+                u32::from(strikeout),
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                windows::core::PCWSTR(face.as_ptr()),
+            )
+        };
+        self.font_cache.insert((font_h, font_weight, italic, underline, strikeout), hf);
+        hf
+    }
+
+    pub fn measure_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_weight: u16,
+        line_height_ratio: f32,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
+        let min_lh = font_size * line_height_ratio.max(0.85);
+        if text.is_empty() {
+            return (0.0, min_lh.ceil());
+        }
+        unsafe {
+            let font = self.get_or_create_font(font_size, font_weight, false, false, false);
+            let old = SelectObject(self.mem_dc, HGDIOBJ(font.0));
+            let mut wide = to_wide_vec(text);
+            let right_px = max_width
+                .map(|mw| (mw * self.scale_factor).ceil().max(1.0) as i32)
+                .unwrap_or(100_000);
+            let mut rc = RECT { left: 0, top: 0, right: right_px, bottom: 0 };
+            let flags = if max_width.is_some() {
+                DT_CALCRECT | DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX
+            } else {
+                DT_CALCRECT | DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX
+            };
+            DrawTextW(self.mem_dc, &mut wide, &mut rc, flags);
+            let mut metrics = TEXTMETRICW::default();
+            let measured = GetTextMetricsW(self.mem_dc, &mut metrics).as_bool();
+            SelectObject(self.mem_dc, old);
+            let w = (rc.right as f32 / self.scale_factor).ceil();
+            let h = if measured && metrics.tmHeight > 0 && rc.bottom == metrics.tmHeight {
+                min_lh.ceil()
+            } else {
+                (rc.bottom as f32 / self.scale_factor).max(min_lh).ceil()
+            };
+            (w, h)
+        }
+    }
+
+    pub fn render(&mut self, commands: &[DisplayCommand], clear_color: Color) {
+        self.render_internal(commands, clear_color, None);
+    }
+
+    pub fn render_and_save_png(&mut self, commands: &[DisplayCommand], clear_color: Color, path: &str) {
+        self.render_internal(commands, clear_color, Some(path));
+    }
+
+    fn current_clip(&self, clip_stack: &[RECT]) -> RECT {
+        clip_stack.last().copied().unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        })
+    }
+
+    fn render_internal(
+        &mut self,
+        commands: &[DisplayCommand],
+        clear_color: Color,
+        screenshot_path: Option<&str>,
+    ) {
+        if self.mem_dc.is_invalid() || self.bits.is_null() {
+            return;
+        }
+
+        let s = self.scale_factor;
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let mut clip_stack: Vec<RECT> = Vec::new();
+        let mut rounded_stack: Vec<Option<(f32, f32, f32, f32, f32)>> = Vec::new();
+
+        unsafe {
+            let bg_brush = CreateSolidBrush(to_colorref(clear_color));
+            let full_rect = RECT { left: 0, top: 0, right: w, bottom: h };
+            FillRect(self.mem_dc, &full_rect, bg_brush);
+            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+            SetBkMode(self.mem_dc, TRANSPARENT);
+
+            for cmd in commands {
+                match cmd {
+                    DisplayCommand::PushClip(crect) | DisplayCommand::PushRoundedClip(crect, _) => {
+                        let prev = self.current_clip(&clip_stack);
+                        let nr = RECT {
+                            left: ((crect.x * s).floor() as i32).max(prev.left),
+                            top: ((crect.y * s).floor() as i32).max(prev.top),
+                            right: (((crect.x + crect.width) * s).ceil() as i32).min(prev.right),
+                            bottom: (((crect.y + crect.height) * s).ceil() as i32).min(prev.bottom),
+                        };
+                        clip_stack.push(nr);
+                        if let DisplayCommand::PushRoundedClip(_, rad) = cmd {
+                            let rhw = crect.width * s * 0.5;
+                            let rhh = crect.height * s * 0.5;
+                            rounded_stack.push(Some((
+                                crect.x * s + rhw,
+                                crect.y * s + rhh,
+                                rhw,
+                                rhh,
+                                *rad * s,
+                            )));
+                        } else {
+                            rounded_stack.push(rounded_stack.last().copied().flatten());
+                        }
+                    }
+                    DisplayCommand::PopClip => {
+                        clip_stack.pop();
+                        rounded_stack.pop();
+                    }
+                    DisplayCommand::Quad { rect, style } => {
+                        let clip = self.current_clip(&clip_stack);
+                        let rclip = rounded_stack.last().copied().flatten();
+                        for shadow in style.shadows_in_paint_order() {
+                            self.draw_shadow(rect, style, shadow, clip, rclip);
+                        }
+                        self.draw_quad(rect, style, clip, rclip);
+                    }
+                    DisplayCommand::Text { rect, text, font_size, font_weight, rotation, italic, underline, strikeout, line_height, color, align } => {
+                        let clip = self.current_clip(&clip_stack);
+                        self.draw_text_gdi(rect, text, *font_size, *font_weight, *rotation, *italic, *underline, *strikeout, *line_height, *color, *align, clip);
+                    }
+                    DisplayCommand::Image {
+                        rect,
+                        key,
+                        rgba,
+                        width,
+                        height,
+                        border_radius,
+                        opacity,
+                    } => {
+                        let clip = self.current_clip(&clip_stack);
+                        let dw = (rect.width * s).round().max(1.0) as u32;
+                        let dh = (rect.height * s).round().max(1.0) as u32;
+                        if *width != dw || *height != dh {
+                            let ck = (*key, dw, dh);
+                            if !self.image_cache.contains_key(&ck) {
+                                if self.image_cache.len() >= 64 {
+                                    self.image_cache.clear();
+                                }
+                                let resized = crate::resize_rgba_lanczos3(rgba, *width, *height, dw, dh);
+                                self.image_cache.insert(ck, resized);
+                            }
+                            if let Some(cached) = self.image_cache.get(&ck) {
+                                self.blit_rgba_scaled(rect, cached, dw, dh, *border_radius, *opacity, clip);
+                            }
+                        } else {
+                            self.blit_rgba_scaled(rect, rgba, *width, *height, *border_radius, *opacity, clip);
+                        }
+                    }
+                }
+            }
+
+            let total = (self.width * self.height) as usize;
+            let buf_u32 = std::slice::from_raw_parts_mut(self.bits as *mut u32, total);
+            for px in buf_u32.iter_mut() {
+                *px |= 0xFF00_0000;
+            }
+
+            if let Some(out_path) = screenshot_path {
+                self.save_dib_png(out_path, total);
+                return;
+            }
+
+            let screen_dc = GetDC(self.hwnd);
+            let _ = BitBlt(screen_dc, 0, 0, w, h, self.mem_dc, 0, 0, SRCCOPY);
+            let _ = ReleaseDC(self.hwnd, screen_dc);
+        }
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, hf) in self.font_cache.drain() {
+                let _ = DeleteObject(HGDIOBJ(hf.0));
+            }
+            for h in self.font_handles.drain(..) {
+                let _ = RemoveFontMemResourceEx(h);
+            }
+            if !self.dib.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.dib.0));
+            }
+            if !self.mem_dc.is_invalid() {
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}

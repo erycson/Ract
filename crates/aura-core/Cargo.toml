@@ -1,0 +1,17 @@
+[package]
+name = "aura-core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["backend-wgpu"]
+backend-wgpu = ["aura-render/backend-wgpu"]
+backend-win32-gdi = ["aura-render/backend-win32-gdi"]
+
+[dependencies]
+aura-layout = { path = "../aura-layout" }
+aura-pal = { path = "../aura-pal" }
+aura-pal-win32 = { path = "../aura-pal-win32" }
+aura-render = { path = "../aura-render", default-features = false }
+taffy.workspace = true
+windows.workspace = true

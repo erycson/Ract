@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 96" width="360" height="96" role="img" aria-label="Ract — Rust Desktop Runtime">
+  <!-- Window Frame -->
+  <rect x="10" y="10" width="76" height="68" rx="8" fill="#0b0f14" stroke="#e2e8f0" stroke-width="4"/>
+  <path d="M10 18 a8 8 0 0 1 8 -8 h60 a8 8 0 0 1 8 8 v8 h-76 z" fill="#e2e8f0"/>
+  <circle cx="64" cy="18" r="2.2" fill="#0b0f14"/>
+  <circle cx="71" cy="18" r="2.2" fill="#0b0f14"/>
+  <circle cx="78" cy="18" r="2.2" fill="#0b0f14"/>
+  <!-- Gear Ring -->
+  <circle cx="48" cy="52" r="21" fill="none" stroke="#cbd5e1" stroke-width="7" stroke-dasharray="5.4 5.58"/>
+  <circle cx="48" cy="52" r="17" fill="#0b0f14" stroke="#cbd5e1" stroke-width="3.5"/>
+  <!-- Sharp R: Orange Left Leg + White Loop & Right Leg -->
+  <polygon points="44,35 52,35 28,84 36,53" fill="#f97316"/>
+  <path d="M44 35 H60 C70 35 72 49 59 53 L73 84 L55 57 H45 L48 48 H57 C62 48 63 41 57 41 H43 Z" fill="#f8fafc"/>
+  <!-- Wordmark -->
+  <text x="104" y="55" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="44" font-weight="800" letter-spacing="-1.2" fill="#f8fafc">Ract</text>
+  <text x="106" y="75" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="600" letter-spacing="0.4" fill="#94a3b8">Rust Desktop Runtime</text>
+</svg>

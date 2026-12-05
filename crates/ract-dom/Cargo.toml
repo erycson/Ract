@@ -1,0 +1,8 @@
+[package]
+name = "ract-dom"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aura-core = { path = "../aura-core", default-features = false }
+ract-js = { path = "../ract-js" }

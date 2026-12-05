@@ -1,0 +1,381 @@
+//! DisplayCommand collection, z-index layering, and hit-target lookup.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use aura_layout::{Color, ComputedRect, OverflowMode, Style, Val};
+use aura_render::DisplayCommand;
+use taffy::prelude::*;
+
+use crate::element::LayoutBox;
+use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
+use crate::layout_tree::{BuiltKind, BuiltNode, TextMeasure};
+
+pub(crate) struct CollectCtx<'a> {
+    pub tree: &'a TaffyTree<TextMeasure>,
+    pub interaction: &'a InteractionState,
+    pub commands: &'a mut Vec<DisplayCommand>,
+    pub deferred: &'a mut Vec<(i32, Vec<DisplayCommand>, Vec<HitTarget>)>,
+    pub hits: &'a mut Vec<HitTarget>,
+    pub scrolls: &'a mut Vec<ScrollTarget>,
+    pub inputs: &'a mut Vec<TextInputTarget>,
+    pub measure_text: &'a mut dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32),
+    pub hit_counter: usize,
+    pub active_z: i32,
+}
+
+pub(crate) fn collect_commands(
+    ctx: &mut CollectCtx<'_>,
+    node: &BuiltNode,
+    parent_x: f32,
+    parent_y: f32,
+) {
+    let layout = ctx.tree.layout(node.taffy_id).unwrap();
+    let rect = ComputedRect {
+        x: parent_x + layout.location.x,
+        y: parent_y + layout.location.y,
+        width: layout.size.width,
+        height: layout.size.height,
+    };
+    if let Some(on_layout) = &node.on_layout {
+        on_layout(LayoutBox {
+            rect,
+            padding: [layout.padding.top, layout.padding.right, layout.padding.bottom, layout.padding.left],
+            border: [layout.border.top, layout.border.right, layout.border.bottom, layout.border.left],
+        });
+    }
+
+    match &node.kind {
+        BuiltKind::Quad {
+            style,
+            hover_style,
+            on_click,
+        } => {
+            let idx = ctx.hit_counter;
+            ctx.hit_counter += 1;
+            let is_hovered = ctx.interaction.hovered_index == Some(idx);
+            let effective_style = if is_hovered {
+                hover_style.as_ref().unwrap_or(style).clone()
+            } else {
+                style.clone()
+            };
+
+            if effective_style.opacity <= 0.001 {
+                return;
+            }
+            let z = effective_style.z_index;
+            let lift_layer = z > 0 && z > ctx.active_z;
+            let mut layer_cmds = Vec::new();
+            let mut prev_cmds = Vec::new();
+            let mut layer_hits = Vec::new();
+            let mut prev_hits = Vec::new();
+            let prev_z = ctx.active_z;
+            if lift_layer {
+                std::mem::swap(ctx.commands, &mut prev_cmds);
+                std::mem::swap(ctx.commands, &mut layer_cmds);
+                std::mem::swap(ctx.hits, &mut prev_hits);
+                std::mem::swap(ctx.hits, &mut layer_hits);
+                ctx.active_z = z;
+            }
+
+            let mut rect = rect;
+            if let Val::Calc(_, px_off) = effective_style.inset.left {
+                rect.x += px_off;
+            }
+            if let Val::Calc(_, px_off) = effective_style.inset.top {
+                rect.y += px_off;
+            }
+
+            let clipped = effective_style.overflow != OverflowMode::Visible;
+            let after_box = effective_style.after_box;
+            if !effective_style.visibility_hidden {
+                ctx.commands.push(DisplayCommand::Quad { rect, style: effective_style });
+                paint_background(ctx.commands, rect, node);
+                if let Some(cb) = on_click {
+                    ctx.hits.push(HitTarget { index: idx, rect, on_click: Rc::clone(cb) });
+                }
+            }
+            if clipped {
+                if style.border_radius > 0.0 {
+                    ctx.commands.push(DisplayCommand::PushRoundedClip(rect, style.border_radius));
+                } else {
+                    ctx.commands.push(DisplayCommand::PushClip(rect));
+                }
+            }
+            if let Some(after) = after_box {
+                let ax = if let Some(l) = after.left {
+                    rect.x + l + after.translate_x
+                } else if let Some(r) = after.right {
+                    rect.x + rect.width - after.width - r + after.translate_x
+                } else {
+                    rect.x + after.translate_x
+                };
+                let ay = if let Some(t) = after.top {
+                    rect.y + t
+                } else if let Some(b) = after.bottom {
+                    rect.y + rect.height - after.height - b
+                } else {
+                    rect.y
+                };
+                let after_rect = ComputedRect { x: ax, y: ay, width: after.width, height: after.height };
+                let mut after_style = Style::default();
+                after_style.border_radius = after.border_radius;
+                if after.blur > 0.0 {
+                    after_style.box_shadow = Some(aura_layout::BoxShadow {
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                        blur_radius: after.blur * 2.5,
+                        spread_radius: 0.0,
+                        color: after.background_color,
+                    });
+                } else {
+                    after_style.background_color = after.background_color;
+                }
+                ctx.commands.push(DisplayCommand::Quad { rect: after_rect, style: after_style });
+            }
+            for child in &node.children {
+                collect_commands(ctx, child, rect.x, rect.y);
+            }
+            if clipped {
+                ctx.commands.push(DisplayCommand::PopClip);
+            }
+            if lift_layer {
+                let mut finished = Vec::new();
+                let mut finished_hits = Vec::new();
+                std::mem::swap(ctx.commands, &mut finished);
+                std::mem::swap(ctx.commands, &mut prev_cmds);
+                std::mem::swap(ctx.hits, &mut finished_hits);
+                std::mem::swap(ctx.hits, &mut prev_hits);
+                ctx.active_z = prev_z;
+                ctx.deferred.push((z, finished, finished_hits));
+            }
+        }
+        BuiltKind::Scroll { id, style } => {
+            ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
+            paint_background(ctx.commands, rect, node);
+            let scroll_y = ctx.interaction.scroll_offsets.get(id).copied().unwrap_or(0.0);
+            let mut max_bottom = layout.content_size.height;
+            for child in &node.children {
+                let cl = ctx.tree.layout(child.taffy_id).unwrap();
+                max_bottom = max_bottom.max(cl.location.y + cl.size.height);
+            }
+            ctx.scrolls.push(ScrollTarget {
+                id: id.clone(),
+                rect,
+                content_height: max_bottom + 12.0,
+            });
+            ctx.commands.push(DisplayCommand::PushClip(rect));
+            for child in &node.children {
+                collect_commands(ctx, child, rect.x, rect.y - scroll_y);
+            }
+            ctx.commands.push(DisplayCommand::PopClip);
+
+            if max_bottom > rect.height && rect.height > 10.0 {
+                let ratio = (rect.height / max_bottom).clamp(0.1, 1.0);
+                let bar_h = rect.height * ratio;
+                let max_scroll = (max_bottom - rect.height).max(1.0);
+                let bar_y = rect.y + (scroll_y / max_scroll) * (rect.height - bar_h);
+                ctx.commands.push(DisplayCommand::Quad {
+                    rect: ComputedRect {
+                        x: rect.x + rect.width - 6.0,
+                        y: bar_y,
+                        width: 4.0,
+                        height: bar_h,
+                    },
+                    style: Style {
+                        background_color: Color::rgba(255, 255, 255, 0.28),
+                        border_radius: 2.0,
+                        ..Default::default()
+                    },
+                });
+            }
+        }
+        BuiltKind::TextInput {
+            id,
+            value,
+            placeholder,
+            multiline,
+            auto_focus,
+            focused_style,
+            placeholder_style,
+            style,
+            on_change,
+            on_key_down,
+        } => {
+            let is_focused = ctx.interaction.focused_input.as_deref() == Some(id.as_str());
+            let style = if is_focused { focused_style } else { style };
+            ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
+            let display_text = if value.is_empty() { placeholder.clone() } else { value.clone() };
+            let text_style = if value.is_empty() { placeholder_style } else { style };
+            let left = layout.padding.left + layout.border.left;
+            let right = layout.padding.right + layout.border.right;
+            let top = layout.padding.top + layout.border.top;
+            let bottom = layout.padding.bottom + layout.border.bottom;
+            let width = (rect.width - left - right).max(0.0);
+            let height = (rect.height - top - bottom).max(0.0);
+            let line_height = style.font_size * style.line_height;
+            let text_rect = if *multiline {
+                ComputedRect {
+                    x: rect.x + left,
+                    y: rect.y + top,
+                    width,
+                    height,
+                }
+            } else {
+                ComputedRect {
+                    x: rect.x + left,
+                    y: rect.y + top + (height - line_height) * 0.5,
+                    width,
+                    height: line_height,
+                }
+            };
+            ctx.commands.push(DisplayCommand::PushClip(rect));
+            ctx.commands.push(DisplayCommand::Text {
+                rect: text_rect,
+                rotation: (style.rotate_deg, rect.x + rect.width * 0.5, rect.y + rect.height * 0.5),
+                text: display_text,
+                font_size: text_style.font_size,
+                font_weight: text_style.font_weight,
+                italic: text_style.font_italic,
+                underline: text_style.text_underline,
+                strikeout: text_style.text_line_through,
+                line_height: text_style.line_height,
+                align: text_style.text_align,
+                color: text_style.color,
+            });
+            if is_focused {
+                let lh_px = style.font_size * style.line_height.max(0.85);
+                let (last_line, line_idx) = if *multiline {
+                    let count = value.split('\n').count().saturating_sub(1);
+                    (value.rsplit('\n').next().unwrap_or(""), count)
+                } else {
+                    (value.as_str(), 0)
+                };
+                let text_w = if last_line.is_empty() {
+                    0.0
+                } else {
+                    (ctx.measure_text)(last_line, style.font_size, style.font_weight, style.line_height, None).0
+                };
+                let caret_x = (text_rect.x + text_w).min(text_rect.x + text_rect.width - 2.0);
+                let caret_y = text_rect.y + line_idx as f32 * lh_px;
+                let caret_color = if style.color.a > 0.1 { style.color } else { Color::BLACK };
+                ctx.commands.push(DisplayCommand::Quad {
+                    rect: ComputedRect {
+                        x: caret_x,
+                        y: caret_y,
+                        width: 1.5,
+                        height: (style.font_size * 1.2).max(14.0),
+                    },
+                    style: Style {
+                        background_color: caret_color,
+                        ..Default::default()
+                    },
+                });
+            }
+            ctx.commands.push(DisplayCommand::PopClip);
+            ctx.inputs.push(TextInputTarget {
+                id: id.clone(),
+                rect,
+                value: value.clone(),
+                multiline: *multiline,
+                auto_focus: *auto_focus,
+                on_change: on_change.clone(),
+                on_key_down: on_key_down.clone(),
+            });
+        }
+        BuiltKind::Image { key, rgba, width, height, style } => {
+            ctx.commands.push(DisplayCommand::Image {
+                rect,
+                key: *key,
+                rgba: Arc::clone(rgba),
+                width: *width,
+                height: *height,
+                border_radius: style.border_radius,
+                opacity: style.opacity,
+            });
+        }
+        BuiltKind::Text { text, style } => {
+            if style.background_color.a > 0.01
+                || style.border_width > 0.0
+                || style.box_shadow.is_some()
+            {
+                ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
+            }
+            paint_background(ctx.commands, rect, node);
+            let pad_l = match style.padding.left { Val::Px(v) => v, _ => 0.0 };
+            let pad_r = match style.padding.right { Val::Px(v) => v, _ => 0.0 };
+            let pad_t = match style.padding.top { Val::Px(v) => v, _ => 0.0 };
+            let pad_b = match style.padding.bottom { Val::Px(v) => v, _ => 0.0 };
+            let text_rect = ComputedRect {
+                x: rect.x + pad_l,
+                y: rect.y + pad_t,
+                width: (rect.width - pad_l - pad_r).max(0.0),
+                height: (rect.height - pad_t - pad_b).max(0.0),
+            };
+            if style.font_size <= 0.0 {
+                return;
+            }
+            let display_text = if style.text_uppercase { text.to_uppercase() } else { text.clone() };
+            ctx.commands.push(DisplayCommand::Text {
+                rect: text_rect,
+                rotation: (style.rotate_deg, rect.x + rect.width * 0.5, rect.y + rect.height * 0.5),
+                text: display_text,
+                font_size: style.font_size,
+                font_weight: style.font_weight,
+                italic: style.font_italic,
+                underline: style.text_underline,
+                strikeout: style.text_line_through,
+                line_height: style.line_height,
+                align: style.text_align,
+                color: style.color,
+            });
+        }
+    }
+}
+
+fn paint_background(commands: &mut Vec<DisplayCommand>, rect: ComputedRect, node: &BuiltNode) {
+    let Some(image) = &node.background else { return };
+    let (x, y) = image.style.background_position.unwrap_or((Val::Px(0.0), Val::Px(0.0)));
+    let offset = |position, available| match position {
+        Val::Px(px) => px,
+        Val::Percent(percent) => available * percent / 100.0,
+        _ => 0.0,
+    };
+    let width = image.width as f32;
+    let height = image.height as f32;
+    commands.push(DisplayCommand::PushRoundedClip(rect, image.style.border_radius));
+    commands.push(DisplayCommand::Image {
+        rect: ComputedRect {
+            x: rect.x + offset(x, rect.width - width),
+            y: rect.y + offset(y, rect.height - height),
+            width,
+            height,
+        },
+        key: image.key,
+        rgba: Arc::clone(&image.rgba),
+        width: image.width,
+        height: image.height,
+        border_radius: 0.0,
+        opacity: image.style.opacity,
+    });
+    commands.push(DisplayCommand::PopClip);
+}
+
+pub(crate) fn find_hit_by_label<'a>(
+    commands: &[DisplayCommand],
+    hits: &'a [HitTarget],
+    label: &str,
+) -> Option<&'a HitTarget> {
+    for cmd in commands {
+        if let DisplayCommand::Text { rect, text, .. } = cmd {
+            if text.trim() == label {
+                let cx = rect.x + rect.width * 0.5;
+                let cy = rect.y + rect.height * 0.5;
+                if let Some(hit) = hits.iter().rev().find(|h| h.rect.contains(cx, cy)) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}

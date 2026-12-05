@@ -1,0 +1,14 @@
+[package]
+name = "ract-js"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aura-core = { path = "../aura-core", default-features = false }
+aura-layout = { path = "../aura-layout" }
+ract-css = { path = "../ract-css" }
+ract-jsx = { path = "../ract-jsx" }
+rquickjs = { version = "0.15", features = ["array-buffer"] }
+image.workspace = true
+getrandom = "0.4"
+wasmtime = { version = "36.0.20", default-features = false, features = ["cranelift", "runtime", "std"] }

@@ -1,0 +1,305 @@
+//! Specialized HTML/React control builders (`input`, `select`, `text` containers).
+
+use std::rc::Rc;
+
+use aura_core::{ClickHandler, Element, Style, TextChangeHandler, TextInputProps};
+use rquickjs::{Ctx, Object, Value};
+
+use crate::bridge::{propagate_text_style, JsEngine};
+use crate::qjs::{arr_get, arr_len, get_bool, get_str, val_to_bool};
+
+impl JsEngine {
+    pub(crate) fn build_input_element<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        props: Option<&Object<'js>>,
+        style: Style,
+        on_click: Option<ClickHandler>,
+        on_change: Option<TextChangeHandler>,
+        on_key_down: Option<TextChangeHandler>,
+        multiline: bool,
+        node_path: &str,
+        ancestors: &[String],
+    ) -> Element {
+        let input_type = props
+            .and_then(|p| get_str(p, "type"))
+            .unwrap_or_default();
+        if input_type == "file" {
+            return Element::Fragment(Vec::new());
+        }
+        if input_type == "checkbox" {
+            let checked = props
+                .and_then(|p| get_bool(p, "checked"))
+                .unwrap_or(false);
+            let next_str = if checked { "false".to_string() } else { "true".to_string() };
+            let toggle_click: Option<ClickHandler> = on_change
+                .map(|cb| Rc::new(move || cb(next_str.clone())) as ClickHandler)
+                .or(on_click);
+            let sw_style = style;
+            return Element::button(sw_style, toggle_click, Vec::new());
+        }
+        let id = props
+            .and_then(|p| get_str(p, "id"))
+            .unwrap_or_else(|| format!("input-{node_path}"));
+        let value = props
+            .and_then(|p| get_str(p, "value"))
+            .unwrap_or_default();
+        let placeholder = props
+            .and_then(|p| get_str(p, "placeholder"))
+            .unwrap_or_default();
+        let auto_focus = props
+            .and_then(|p| p.get::<_, Value<'js>>("autoFocus").ok())
+            .is_some_and(|value| val_to_bool(&value));
+        let classes = props.and_then(|p| get_str(p, "className"));
+        let tag = if multiline { "textarea" } else { "input" };
+        let placeholder_style = self.stylesheet.resolve_placeholder(tag, ancestors, &style);
+        let mut focused_style = self.stylesheet.resolve_focus(tag, classes.as_deref(), &style);
+        if let Some(inline) = props.and_then(|p| p.get::<_, Value<'js>>("style").ok()) {
+            self.apply_js_style(ctx, &mut focused_style, &inline);
+        }
+        Element::TextInput(TextInputProps {
+            id,
+            value,
+            placeholder,
+            multiline,
+            auto_focus,
+            focused_style,
+            placeholder_style,
+            style,
+            on_change,
+            on_key_down,
+        })
+    }
+
+    pub(crate) fn build_content_editable_element<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        props: Option<&Object<'js>>,
+        style: Style,
+        on_change: Option<TextChangeHandler>,
+        node_path: &str,
+    ) -> Element {
+        let id = props
+            .and_then(|p| get_str(p, "id"))
+            .unwrap_or_else(|| format!("ce-{node_path}"));
+        let placeholder = props
+            .and_then(|p| {
+                get_str(p, "placeholder")
+                    .or_else(|| get_str(p, "data-placeholder"))
+            })
+            .unwrap_or_default();
+        let raw_html = props
+            .and_then(|p| p.get::<_, Value<'js>>("__ceRef").ok())
+            .and_then(|v| v.into_object())
+            .and_then(|r| r.get::<_, Value<'js>>("current").ok())
+            .and_then(|v| v.into_object())
+            .and_then(|c| get_str(&c, "innerHTML"))
+            .unwrap_or_default();
+        let value = strip_simple_html(&raw_html);
+        Element::TextInput(TextInputProps {
+            id,
+            auto_focus: false,
+            focused_style: style.clone(),
+            placeholder_style: style.clone(),
+            value,
+            placeholder,
+            multiline: true,
+            style,
+            on_change,
+            on_key_down: None,
+        })
+    }
+
+    pub(crate) fn build_select_element<'js>(
+        &mut self,
+        obj: &Object<'js>,
+        props: Option<&Object<'js>>,
+        style: Style,
+        on_change: Option<TextChangeHandler>,
+    ) -> Element {
+        let cur_val = props
+            .and_then(|p| get_str(p, "value"))
+            .unwrap_or_default();
+        let mut opts: Vec<(String, String)> = Vec::new();
+        if let Ok(arr_val) = obj.get::<_, Value<'js>>("children") {
+            if let Some(arr) = arr_val.as_object() {
+                let len = arr_len(arr);
+                for i in 0..len {
+                    let Ok(opt_v) = arr_get(arr, i) else { continue };
+                    let Some(opt_obj) = opt_v.as_object() else { continue };
+                    let opt_props = opt_obj
+                        .get::<_, Value<'js>>("props")
+                        .ok()
+                        .and_then(|v| v.into_object());
+                    let oval = opt_props
+                        .as_ref()
+                        .and_then(|op| get_str(op, "value"))
+                        .unwrap_or_default();
+                    let mut olabel = String::new();
+                    if let Ok(oc_v) = opt_obj.get::<_, Value<'js>>("children") {
+                        if let Some(oc) = oc_v.as_object() {
+                            let clen = arr_len(oc);
+                            for j in 0..clen {
+                                if let Ok(t_v) = arr_get(oc, j) {
+                                    if let Some(t_obj) = t_v.as_object() {
+                                        if let Some(tp) = t_obj
+                                            .get::<_, Value<'js>>("props")
+                                            .ok()
+                                            .and_then(|v| v.into_object())
+                                        {
+                                            if let Some(s) = get_str(&tp, "value") {
+                                                olabel.push_str(&s);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !olabel.is_empty() {
+                        opts.push((oval, olabel));
+                    }
+                }
+            }
+        }
+        let cur_idx = opts.iter().position(|(v, _)| v == &cur_val).unwrap_or(0);
+        let label = opts
+            .get(cur_idx)
+            .map(|(_, l)| format!("{l}  v"))
+            .unwrap_or_else(|| "v".to_string());
+        let next_val = if !opts.is_empty() {
+            opts[(cur_idx + 1) % opts.len()].0.clone()
+        } else {
+            String::new()
+        };
+        let cycle_click: Option<ClickHandler> =
+            on_change.map(|cb| Rc::new(move || cb(next_val.clone())) as ClickHandler);
+        let mut sel_style = style;
+        sel_style.flex_direction = aura_layout::FlexDir::Row;
+        sel_style.align_items = aura_layout::Align::Center;
+        sel_style.white_space_nowrap = true;
+        sel_style.gradients.clear();
+        let mut txt_style = Style::default();
+        txt_style.color = sel_style.color;
+        txt_style.font_size = sel_style.font_size;
+        txt_style.font_weight = sel_style.font_weight;
+        txt_style.white_space_nowrap = true;
+        Element::button(sel_style, cycle_click, vec![Element::span(txt_style, label)])
+    }
+
+    pub(crate) fn build_text_element<'js>(
+        &mut self,
+        tag: &str,
+        props: Option<&Object<'js>>,
+        mut style: Style,
+        children: Vec<Element>,
+        on_click: Option<ClickHandler>,
+    ) -> Element {
+        let class_str = props.and_then(|p| {
+            get_str(p, "className").or_else(|| get_str(p, "class"))
+        });
+        if style.inline {
+            style.white_space_nowrap = true;
+            style.flex_shrink = 0.0;
+        }
+        if !children.is_empty()
+            && children.iter().all(|c| match c {
+                Element::Span { style: cs, .. } => cs.font_weight == 400,
+                _ => false,
+            })
+        {
+            let mut joined = String::new();
+            for c in &children {
+                if let Element::Span { text, .. } = c {
+                    joined.push_str(text);
+                }
+            }
+            return Element::span(style, joined);
+        }
+        let has_class = class_str.is_some();
+        let child_has_block_hint = children.iter().any(|c| match c {
+            Element::Span { style: cs, .. } => {
+                cs.margin.top != aura_core::Val::Px(0.0) || cs.max_width != aura_core::Val::Auto
+            }
+            _ => false,
+        });
+        let mut s = style;
+        if children.len() > 1
+            && children
+                .iter()
+                .all(|c| matches!(c, Element::Span { .. } | Element::Image(_))
+                    || matches!(c, Element::Button { style, .. } if style.inline))
+            && s.flex_direction == aura_layout::FlexDir::Column
+            && (tag == "p"
+                || (!has_class && !child_has_block_hint)
+                || children.iter().any(|c| matches!(c, Element::Image(_))))
+        {
+            s.flex_direction = aura_layout::FlexDir::Row;
+            if tag == "p" {
+                s.display = aura_layout::DisplayMode::Flex;
+                s.justify_content = match s.text_align {
+                    aura_layout::Align::Center => aura_layout::Justify::Center,
+                    aura_layout::Align::End => aura_layout::Justify::End,
+                    _ => s.justify_content,
+                };
+            }
+            if children.iter().any(|c| matches!(c, Element::Image(_))) {
+                s.align_items = aura_layout::Align::Center;
+                s.white_space_nowrap = true;
+                s.flex_shrink = 0.0;
+            } else if matches!(tag, "kbd" | "code") {
+                s.white_space_nowrap = true;
+                s.flex_shrink = 0.0;
+                s.flex_wrap = false;
+            } else if !s.white_space_nowrap {
+                s.flex_wrap = true;
+            }
+        }
+        if children.len() == 1 {
+            if let Element::Image(ref img) = children[0] {
+                let iw = match img.style.width {
+                    aura_core::Val::Px(v) => v,
+                    _ => img.width as f32,
+                };
+                let ih = match img.style.height {
+                    aura_core::Val::Px(v) => v,
+                    _ => img.height as f32,
+                };
+                s.min_width = aura_core::Val::Px(iw);
+                if matches!(s.width, aura_core::Val::Auto) {
+                    s.width = aura_core::Val::Px(iw);
+                }
+                if matches!(s.height, aura_core::Val::Auto) {
+                    s.height = aura_core::Val::Px(ih);
+                }
+                s.flex_shrink = 0.0;
+            }
+        }
+        let kids = propagate_text_style(&s, children);
+        Element::div(s, on_click, kids)
+    }
+}
+
+fn strip_simple_html(html: &str) -> String {
+    let normalized = html
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("</p>", "\n")
+        .replace("</div>", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut in_tag = false;
+    for ch in normalized.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim_end_matches('\n')
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}

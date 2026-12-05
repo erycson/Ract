@@ -1,0 +1,71 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aura-pal",
+    "crates/aura-pal-win32",
+    "crates/aura-layout",
+    "crates/aura-render",
+    "crates/aura-anim",
+    "crates/aura-core",
+    "crates/aura-macros",
+    "crates/ract-css",
+    "crates/ract-jsx",
+    "crates/ract-js",
+    "crates/ract-dom",
+    "crates/ract-cli",
+    "examples/hello_app",
+    "examples/ract_js_app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Official Microsoft Windows bindings
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+raw-window-handle = "0.6"
+
+# Pure Rust GPU & Text & Layout
+wgpu = { version = "23", default-features = false, features = ["dx12", "wgsl"] }
+pollster = "0.4"
+bytemuck = { version = "1.19", features = ["derive"] }
+taffy = "0.7"
+cosmic-text = "0.12"
+
+# Low-RAM data structures
+slotmap = "1.0"
+smallvec = "1.13"
+
+# Proc-macros (compile-time only, zero runtime RAM)
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+
+# Pure-Rust JS engine & Images/SVG & TSX/JSX Transpiler
+boa_engine = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+resvg = "0.50"
+oxc_allocator = "=0.155.0"
+oxc_codegen = "=0.155.0"
+oxc_parser = "=0.155.0"
+oxc_semantic = "=0.155.0"
+oxc_span = "=0.155.0"
+oxc_transformer = "=0.155.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

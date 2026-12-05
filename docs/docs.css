@@ -1,0 +1,225 @@
+.docs-shell {
+  display: grid;
+  grid-template-columns: 268px minmax(0, 1fr);
+  gap: 2.5rem;
+  align-items: start;
+  padding-top: 2rem;
+  padding-bottom: 4rem;
+}
+
+.docs-sidebar {
+  position: sticky;
+  top: 86px;
+  max-height: calc(100vh - 104px);
+  overflow-y: auto;
+  padding: 4px 12px 16px 4px;
+  border-right: 1px solid var(--border);
+}
+
+.search-box {
+  position: relative;
+  margin-bottom: 1.25rem;
+}
+
+.search-box input {
+  width: 100%;
+  padding: 0.55rem 2.4rem 0.55rem 0.8rem;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 0.86rem;
+}
+
+.search-box input::placeholder {
+  color: var(--muted);
+}
+
+.search-kbd {
+  position: absolute;
+  right: 0.55rem;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 0.1rem 0.4rem;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.sb-group {
+  margin-bottom: 1.35rem;
+}
+
+.sb-title {
+  margin: 0 0 0.45rem;
+  font-family: var(--display);
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.sb-links {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.2rem;
+}
+
+.sb-links a {
+  display: block;
+  padding: 0.35rem 0.65rem;
+  border-radius: 7px;
+  font-size: 0.88rem;
+  color: #cbd5e1;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sb-links a:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+}
+
+.sb-links a.active {
+  background: rgba(255, 90, 31, 0.14);
+  color: #ff8c61;
+  font-weight: 600;
+}
+
+.docs-content {
+  min-width: 0;
+}
+
+.doc-section {
+  padding-bottom: 2.5rem;
+  margin-bottom: 2.5rem;
+  border-bottom: 1px solid var(--border);
+  scroll-margin-top: 86px;
+}
+
+.doc-section:last-child {
+  border-bottom: none;
+}
+
+.doc-section h1 {
+  margin: 0 0 0.6rem;
+  font-family: var(--display);
+  font-size: clamp(1.9rem, 3.2vw, 2.5rem);
+  letter-spacing: -0.03em;
+}
+
+.doc-section h2 {
+  margin: 0 0 0.7rem;
+  font-family: var(--display);
+  font-size: 1.45rem;
+  letter-spacing: -0.02em;
+}
+
+.doc-section h3 {
+  margin: 1.4rem 0 0.5rem;
+  font-family: var(--display);
+  font-size: 1.08rem;
+  color: var(--text);
+}
+
+.doc-section p, .doc-section li {
+  color: #cbd5e1;
+  font-size: 0.96rem;
+}
+
+.doc-section ul {
+  padding-left: 1.25rem;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.doc-section code:not(pre code) {
+  padding: 0.14rem 0.4rem;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  font-family: var(--mono);
+  font-size: 0.84em;
+  color: #e2e8f0;
+}
+
+.code-wrap {
+  position: relative;
+  margin: 0.85rem 0 1.1rem;
+}
+
+.code-wrap pre {
+  margin: 0;
+  padding: 1rem 3.8rem 1rem 1.1rem;
+  border-radius: 10px;
+  background: #0a0e14;
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 0.83rem;
+  line-height: 1.55;
+  overflow-x: auto;
+  color: #e2e8f0;
+}
+
+.copy-btn {
+  position: absolute;
+  top: 0.55rem;
+  right: 0.55rem;
+  padding: 0.25rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.copy-btn:hover {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.callout {
+  margin: 1rem 0;
+  padding: 0.9rem 1.1rem;
+  border-radius: 10px;
+  border-left: 3px solid var(--cyan);
+  background: rgba(56, 189, 248, 0.07);
+  font-size: 0.92rem;
+}
+
+.callout.tip {
+  border-left-color: var(--green);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.callout.warn {
+  border-left-color: var(--orange);
+  background: rgba(255, 90, 31, 0.08);
+}
+
+.callout strong {
+  display: block;
+  margin-bottom: 0.2rem;
+  font-family: var(--display);
+}
+
+@media (max-width: 900px) {
+  .docs-shell {
+    grid-template-columns: 1fr;
+  }
+  .docs-sidebar {
+    position: static;
+    max-height: none;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding-right: 0;
+    padding-bottom: 1.25rem;
+  }
+}

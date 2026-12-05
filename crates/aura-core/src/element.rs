@@ -1,0 +1,120 @@
+//! Declarative Element tree definitions for Aura / Ract UI.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use aura_layout::{ComputedRect, Style};
+
+pub type ClickHandler = Rc<dyn Fn()>;
+pub type TextChangeHandler = Rc<dyn Fn(String)>;
+pub type LayoutHandler = Rc<dyn Fn(LayoutBox)>;
+
+#[derive(Clone, Copy)]
+pub struct LayoutBox {
+    pub rect: ComputedRect,
+    /// Top, right, bottom, left.
+    pub padding: [f32; 4],
+    /// Top, right, bottom, left.
+    pub border: [f32; 4],
+}
+
+#[derive(Clone)]
+pub struct TextInputProps {
+    pub id: String,
+    pub value: String,
+    pub placeholder: String,
+    pub multiline: bool,
+    pub auto_focus: bool,
+    pub focused_style: Style,
+    pub placeholder_style: Style,
+    pub style: Style,
+    pub on_change: Option<TextChangeHandler>,
+    pub on_key_down: Option<TextChangeHandler>,
+}
+
+#[derive(Clone)]
+pub struct ScrollViewProps {
+    pub id: String,
+    pub style: Style,
+    pub children: Vec<Element>,
+}
+
+#[derive(Clone)]
+pub struct ImageProps {
+    pub key: u64,
+    pub rgba: Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub style: Style,
+}
+
+#[derive(Clone)]
+pub enum Element {
+    Div {
+        style: Style,
+        hover_style: Option<Style>,
+        on_click: Option<ClickHandler>,
+        children: Vec<Element>,
+    },
+    Span {
+        style: Style,
+        text: String,
+    },
+    Button {
+        style: Style,
+        hover_style: Option<Style>,
+        on_click: Option<ClickHandler>,
+        children: Vec<Element>,
+    },
+    ScrollView(ScrollViewProps),
+    TextInput(TextInputProps),
+    Image(ImageProps),
+    Fragment(Vec<Element>),
+    Measured(Box<Element>, LayoutHandler),
+    Background(Box<Element>, ImageProps),
+}
+
+impl Element {
+    pub fn div(style: Style, on_click: Option<ClickHandler>, children: Vec<Element>) -> Self {
+        Self::Div {
+            style,
+            hover_style: None,
+            on_click,
+            children,
+        }
+    }
+
+    pub fn span(style: Style, text: impl Into<String>) -> Self {
+        Self::Span {
+            style,
+            text: text.into(),
+        }
+    }
+
+    pub fn button(style: Style, on_click: Option<ClickHandler>, children: Vec<Element>) -> Self {
+        Self::Button {
+            style,
+            hover_style: None,
+            on_click,
+            children,
+        }
+    }
+}
+
+impl From<String> for Element {
+    fn from(text: String) -> Self {
+        Self::Span {
+            style: Style::default(),
+            text,
+        }
+    }
+}
+
+impl From<&str> for Element {
+    fn from(text: &str) -> Self {
+        Self::Span {
+            style: Style::default(),
+            text: text.to_string(),
+        }
+    }
+}
