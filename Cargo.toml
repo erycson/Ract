@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 
@@ -53,8 +53,7 @@ syn = { version = "2", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 
-# Pure-Rust JS engine & Images/SVG & TSX/JSX Transpiler
-boa_engine = "0.22"
+# Images/SVG & TSX/JSX Transpiler
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 resvg = "0.50"
 oxc_allocator = "=0.155.0"

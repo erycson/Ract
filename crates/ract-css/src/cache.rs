@@ -1,0 +1,56 @@
+//! Binary CSS stylesheet cache (`.rcss`) and shared FNV-1a 64-bit hash helper.
+
+use std::path::Path;
+
+use crate::CssStylesheet;
+
+/// Fast non-cryptographic 64-bit FNV-1a hash used for cache keys.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+impl CssStylesheet {
+    pub fn parse_cached(css: &str, cache_path: Option<&Path>) -> (Self, bool) {
+        const MAGIC: &[u8; 4] = b"RCSS";
+        const VERSION: u32 = 2;
+        let h = fnv1a64(css.as_bytes());
+        let len = css.len() as u64;
+
+        if let Some(path) = cache_path {
+            if let Ok(data) = std::fs::read(path) {
+                if data.len() > 24
+                    && &data[0..4] == MAGIC
+                    && u32::from_le_bytes(data[4..8].try_into().unwrap()) == VERSION
+                    && u64::from_le_bytes(data[8..16].try_into().unwrap()) == len
+                    && u64::from_le_bytes(data[16..24].try_into().unwrap()) == h
+                {
+                    if let Ok(sheet) = postcard::from_bytes::<Self>(&data[24..]) {
+                        return (sheet, true);
+                    }
+                }
+            }
+        }
+
+        let sheet = Self::parse(css);
+        if let Some(path) = cache_path {
+            if let Ok(payload) = postcard::to_allocvec(&sheet) {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let mut out = Vec::with_capacity(24 + payload.len());
+                out.extend_from_slice(MAGIC);
+                out.extend_from_slice(&VERSION.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&h.to_le_bytes());
+                out.extend_from_slice(&payload);
+                let _ = std::fs::write(path, out);
+            }
+        }
+        (sheet, false)
+    }
+}

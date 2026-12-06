@@ -7,13 +7,17 @@ use std::collections::{HashMap, HashSet};
 
 use aura_layout::{PseudoBox, Style};
 
+mod cache;
 mod properties;
 mod resolve;
+mod selector;
 mod stylesheet;
 mod values;
 
+pub use cache::fnv1a64;
 pub use properties::apply_property;
 pub use resolve::{apply_declarations, apply_declarations_with_vars};
+pub use selector::matches_media_query;
 pub use values::parse_color;
 
 pub(crate) const BIT_PADDING_TOP: u32 = 1 << 0;
@@ -89,8 +93,6 @@ pub struct CssStylesheet {
     #[serde(skip)]
     injected_hashes: HashSet<u64>,
 }
-
-pub use stylesheet::matches_media_query;
 
 #[cfg(test)]
 mod tests {

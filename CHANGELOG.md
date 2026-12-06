@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-06
+
+### Changed
+- **Workspace cleanup & refactoring**:
+  - Removed unused `boa_engine` workspace dependency and updated stale `Boa` doc comments in `ract-js`.
+  - Modularized `ract-css` by extracting `selector.rs` (selector parsing, media queries, unescaping) and `cache.rs` (`.rcss` binary cache and shared `fnv1a64` helper) out of `stylesheet.rs`.
+  - Deduplicated `fnv1a64` across `ract-css`, `ract-js`, and `ract-dom`.
+  - Consolidated `ract-dom` engine initialization (`create_engine_with_setup`, `compact_heap`) and moved unit tests to `crates/ract-dom/src/tests.rs`.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

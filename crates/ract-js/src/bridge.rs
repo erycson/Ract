@@ -1,4 +1,4 @@
-//! Native Rust <-> Boa JS bridge: converts JS VDOM into `aura_core::Element`
+//! Native Rust <-> QuickJS (`rquickjs`) bridge: converts JS VDOM into `aura_core::Element`
 //! and dispatches native UI events back into JS callbacks.
 
 use std::cell::RefCell;
@@ -196,7 +196,7 @@ impl JsEngine {
     ) -> Result<bool, String> {
         const MAGIC: &[u8; 4] = b"RQBC";
         const VERSION: u32 = 1;
-        let src_hash = crate::qjs::fnv1a64(source.as_bytes());
+        let src_hash = ract_css::fnv1a64(source.as_bytes());
         let src_len = source.len() as u64;
 
         if let Some(path) = cache_path {

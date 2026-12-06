@@ -20,6 +20,7 @@ use aura_core::{run_app_with_tick, WindowConfig};
 pub use bridge::JsEngine;
 pub use devtools::{DevToolsMemory, DevToolsSnapshot};
 pub use native_bridge::NativeValue;
+pub use ract_css::fnv1a64;
 
 pub fn run_js_app(config: WindowConfig, css_source: &str, js_source: &str) -> Result<(), String> {
     run_tsx_app(config, css_source, js_source, "app.js")

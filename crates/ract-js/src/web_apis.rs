@@ -1,4 +1,4 @@
-//! Native Browser/Web APIs for `boa_engine` (zero WebView):
+//! Native Browser/Web APIs for QuickJS (`rquickjs`, zero WebView):
 //! `console`, `performance.now()`, `localStorage`, `setTimeout`, `setInterval`, `requestAnimationFrame`.
 
 use std::cell::RefCell;
