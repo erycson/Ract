@@ -6,4 +6,6 @@ edition.workspace = true
 [dependencies]
 aura-pal = { path = "../aura-pal" }
 raw-window-handle.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

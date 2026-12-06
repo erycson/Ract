@@ -115,7 +115,7 @@ pub(crate) fn compile_script_bytecode(
         qjs::JS_Eval(
             ctx_ptr,
             c_code.as_ptr(),
-            script.len() as u64,
+            script.len() as _,
             c_file.as_ptr(),
             (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32,
         )
@@ -125,7 +125,7 @@ pub(crate) fn compile_script_bytecode(
         let exc = ctx.catch();
         return Err(format!("JS compile error: {}", exc_to_string(ctx, &exc)));
     }
-    let mut len: u64 = 0;
+    let mut len = 0;
     let ptr = unsafe {
         qjs::JS_WriteObject(
             ctx_ptr,
@@ -167,7 +167,7 @@ pub(crate) fn eval_script_bytecode(ctx: &Ctx<'_>, bytecode: &[u8]) -> Result<(),
         qjs::JS_ReadObject(
             ctx_ptr,
             bytecode.as_ptr(),
-            bytecode.len() as u64,
+            bytecode.len() as _,
             qjs::JS_READ_OBJ_BYTECODE as i32,
         )
     };

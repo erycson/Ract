@@ -4,7 +4,10 @@ pub mod bridge;
 mod bridge_controls;
 mod bridge_elements;
 mod bridge_media;
+pub mod canvas2d;
+pub mod devtools;
 pub mod native_bridge;
+pub mod node_compat;
 mod qjs;
 pub mod web_apis;
 mod wasm;
@@ -15,6 +18,7 @@ use std::rc::Rc;
 
 use aura_core::{run_app_with_tick, WindowConfig};
 pub use bridge::JsEngine;
+pub use devtools::{DevToolsMemory, DevToolsSnapshot};
 pub use native_bridge::NativeValue;
 
 pub fn run_js_app(config: WindowConfig, css_source: &str, js_source: &str) -> Result<(), String> {
@@ -311,5 +315,98 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("Async native command timed out");
+    }
+
+    #[test]
+    fn node_compat_fs_path_os_crypto_buffer_and_events() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.enable_node_compat().unwrap();
+        engine
+            .eval_script(
+                r#"
+                const fs = require("node:fs");
+                const path = require("node:path");
+                const os = require("node:os");
+                const crypto = require("node:crypto");
+                const { EventEmitter } = require("node:events");
+
+                const dir = path.join(os.tmpdir(), "ract_node_test_" + process.pid);
+                fs.mkdirSync(dir, { recursive: true });
+                const file = path.join(dir, "hello.txt");
+                fs.writeFileSync(file, "Ract v0.2");
+                if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== "Ract v0.2") {
+                    throw Error("fs read/write failed");
+                }
+                if (!fs.statSync(file).isFile() || fs.statSync(file).size !== 9) {
+                    throw Error("fs stat failed");
+                }
+                fs.rmSync(dir, { recursive: true, force: true });
+
+                const hash = crypto.createHash("sha256").update("abc").digest("hex");
+                if (hash !== "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+                    throw Error("sha256 mismatch: " + hash);
+                }
+                if (crypto.randomBytes(16).length !== 16) throw Error("randomBytes failed");
+
+                const b = Buffer.from("hello", "utf8");
+                if (b.toString("hex") !== "68656c6c6f" || Buffer.from("68656c6c6f", "hex").toString("utf8") !== "hello") {
+                    throw Error("Buffer hex failed");
+                }
+                const ee = new EventEmitter();
+                let seen = 0;
+                ee.once("ping", n => { seen += n; });
+                ee.emit("ping", 5);
+                ee.emit("ping", 10);
+                if (seen !== 5) throw Error("EventEmitter once failed");
+            "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn devtools_captures_logs_memory_and_http_eval() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let mut engine = JsEngine::new("").unwrap();
+        let port = engine.start_devtools(0).unwrap();
+        engine
+            .eval_script(
+                r#"
+                console.log("hello devtools");
+                globalThis.__dt_x = 123;
+                if (Ract.devtools.logs().length === 0) throw Error("Missing captured log");
+                if (Ract.devtools.memory().mallocBytes <= 0) throw Error("Missing memory stats");
+            "#,
+            )
+            .unwrap();
+
+        let snap = engine.devtools_snapshot();
+        assert!(snap.memory.malloc_bytes > 0);
+        assert!(snap.logs.iter().any(|(_, m)| m.contains("hello devtools")));
+
+        let handle = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let body = "globalThis.__dt_x + 7";
+            let req = format!(
+                "POST /api/eval HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        });
+
+        for _ in 0..400 {
+            engine.tick();
+            if handle.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let resp = handle.join().unwrap();
+        assert!(resp.contains("\"ok\":true") && resp.contains("130"), "resp={resp}");
     }
 }

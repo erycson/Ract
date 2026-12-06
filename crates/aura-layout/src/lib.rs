@@ -70,6 +70,11 @@ pub struct Style {
     pub text_line_through: bool,
     pub opacity: f32,
     pub rotate_deg: f32,
+    pub translate_x: f32,
+    pub translate_y: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub transition_ms: f32,
     pub visibility_hidden: bool,
 }
 
@@ -137,6 +142,11 @@ impl Default for Style {
             text_line_through: false,
             opacity: 1.0,
             rotate_deg: 0.0,
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            transition_ms: 0.0,
             visibility_hidden: false,
         }
     }

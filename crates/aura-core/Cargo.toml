@@ -11,7 +11,12 @@ backend-win32-gdi = ["aura-render/backend-win32-gdi"]
 [dependencies]
 aura-layout = { path = "../aura-layout" }
 aura-pal = { path = "../aura-pal" }
-aura-pal-win32 = { path = "../aura-pal-win32" }
 aura-render = { path = "../aura-render", default-features = false }
 taffy.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+aura-pal-win32 = { path = "../aura-pal-win32" }
 windows.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+aura-pal-desktop = { path = "../aura-pal-desktop" }

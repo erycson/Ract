@@ -74,6 +74,8 @@ pub struct CssStylesheet {
     before: Option<Box<CssStylesheet>>,
     pub rules: HashMap<String, CssRule>,
     pub descendant_rules: Vec<(Vec<String>, String, CssRule)>,
+    pub not_rules: Vec<(String, String, CssRule)>,
+    pub keyframes: HashMap<String, CssRule>,
     pub after_rules: HashMap<String, PseudoBox>,
     pub after_checked_rules: HashMap<String, PseudoBox>,
     pub used_attr_keys: HashSet<String>,
@@ -231,5 +233,63 @@ mod tests {
             parse_color("rgb(28 33 40 / var(--tw-bg-opacity, 0.5))"),
             Some(Color::rgba(28, 33, 40, 0.5))
         );
+    }
+
+    #[test]
+    fn supports_combinators_pseudo_classes_transforms_and_keyframes() {
+        let css = r#"
+            @keyframes fadeIn {
+                from { opacity: 0; }
+                to { opacity: 0.75; }
+            }
+            .nav > a { color: #38bdf8; }
+            input:checked ~ .panel { opacity: 0.5; }
+            .item:first-child { margin-top: 0px; }
+            .item:last-child { margin-bottom: 0px; }
+            button:disabled { opacity: 0.4; }
+            .tab:not(.active) { color: #94a3b8; }
+            .moved {
+                transform: translate(12px, 24px) scale(1.5) rotate(30deg);
+                transition: all 250ms ease;
+            }
+        "#;
+        let sheet = CssStylesheet::parse(css);
+        assert!(sheet.keyframes.contains_key("fadeIn"));
+        assert!((sheet.keyframes["fadeIn"].style.opacity - 0.75).abs() < 0.01);
+
+        let nav_link = sheet.resolve_with_ancestors("a", None, &["nav".to_string()], None);
+        assert_eq!(nav_link.color, Color::hex("#38bdf8"));
+
+        let panel = sheet.resolve_with_sibling(
+            "div",
+            Some("panel"),
+            &[],
+            &[],
+            Some(("input", "", true)),
+            None,
+        );
+        assert!((panel.opacity - 0.5).abs() < 0.01);
+
+        let first = sheet.resolve_with_attrs("div", Some("item"), &[("nth-child", "1")], &[], None);
+        assert_eq!(first.margin.top, Val::Px(0.0));
+
+        let last = sheet.resolve_with_attrs("div", Some("item"), &[("last-child", "true")], &[], None);
+        assert_eq!(last.margin.bottom, Val::Px(0.0));
+
+        let dis = sheet.resolve_with_attrs("button", None, &[("disabled", "true")], &[], None);
+        assert!((dis.opacity - 0.4).abs() < 0.01);
+
+        let inactive = sheet.resolve("div", Some("tab"), None);
+        assert_eq!(inactive.color, Color::hex("#94a3b8"));
+        let active = sheet.resolve("div", Some("tab active"), None);
+        assert_ne!(active.color, Color::hex("#94a3b8"));
+
+        let moved = sheet.resolve("div", Some("moved"), None);
+        assert!((moved.translate_x - 12.0).abs() < 0.01);
+        assert!((moved.translate_y - 24.0).abs() < 0.01);
+        assert!((moved.scale_x - 1.5).abs() < 0.01);
+        assert!((moved.scale_y - 1.5).abs() < 0.01);
+        assert!((moved.rotate_deg - 30.0).abs() < 0.01);
+        assert!((moved.transition_ms - 250.0).abs() < 0.01);
     }
 }

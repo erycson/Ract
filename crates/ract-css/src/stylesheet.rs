@@ -33,7 +33,7 @@ fn split_adjacent_selector(selector: &str) -> Option<(&str, &str)> {
             '\'' | '"' => quote = Some(character),
             '[' | '(' => depth += 1,
             ']' | ')' => depth = depth.saturating_sub(1),
-            '+' if depth == 0 => return Some((&selector[..index], &selector[index + 1..])),
+            '+' | '~' if depth == 0 => return Some((&selector[..index], &selector[index + 1..])),
             _ => {}
         }
     }
@@ -229,7 +229,7 @@ impl CssStylesheet {
 
     pub fn parse_cached(css: &str, cache_path: Option<&std::path::Path>) -> (Self, bool) {
         const MAGIC: &[u8; 4] = b"RCSS";
-        const VERSION: u32 = 1;
+        const VERSION: u32 = 2;
         let mut h: u64 = 0xcbf29ce484222325;
         for &b in css.as_bytes() {
             h ^= u64::from(b);
@@ -433,6 +433,8 @@ impl CssStylesheet {
 
         let mut rules: HashMap<String, CssRule> = HashMap::new();
         let mut descendant_rules: Vec<(Vec<String>, String, CssRule)> = Vec::new();
+        let mut not_rules: Vec<(String, String, CssRule)> = Vec::new();
+        let mut keyframes: HashMap<String, CssRule> = HashMap::new();
         let mut after_rules: HashMap<String, PseudoBox> = HashMap::new();
         let mut after_checked_rules: HashMap<String, PseudoBox> = HashMap::new();
         let mut used_attr_keys: HashSet<String> = HashSet::new();
@@ -467,10 +469,26 @@ impl CssStylesheet {
                         before_css.push_str(&format!("{host}{{{body}}}"));
                         continue;
                     }
-                    let parts: Vec<&str> = key.split_whitespace().collect();
+                    if let Some((base_part, rest)) = key.split_once(":not(") {
+                        if let Some(neg_end) = rest.find(')') {
+                            let neg = rest[..neg_end].trim().to_string();
+                            let base_sel = base_part.trim().to_string();
+                            if !neg.is_empty() {
+                                let mut rule = CssRule::default();
+                                rule.mask = apply_declarations_with_vars(&mut rule.style, body, &vars);
+                                let (lvars, vdecls) = extract_vars_and_var_decls(body);
+                                rule.local_vars = lvars;
+                                rule.var_decls = vdecls;
+                                not_rules.push((base_sel, neg, rule));
+                                continue;
+                            }
+                        }
+                    }
+                    let normalized_key = key.replace('>', " > ");
+                    let parts: Vec<&str> = normalized_key.split_whitespace().collect();
                     extract_attr_keys(&key, &mut used_attr_keys);
                     if let Some((left, right)) = split_adjacent_selector(&key) {
-                        let mut source = left.split_whitespace();
+                        let mut source = left.split_whitespace().filter(|p| *p != ">");
                         let Some(sibling) = source.next_back() else { continue };
                         let mut rule = CssRule::default();
                         rule.mask = apply_declarations_with_vars(&mut rule.style, body, &vars);
@@ -534,15 +552,15 @@ impl CssStylesheet {
                     } else if !parts.is_empty()
                         && !parts.contains(&"+")
                         && !parts.contains(&"~")
-                        && !parts.contains(&">")
                         && !key.contains('*')
                     {
-                        let ancs: Vec<String> = parts[..parts.len() - 1]
-                            .iter()
-                            .map(|s| s.to_string())
-                            .collect();
-                        let tgt = parts[parts.len() - 1].to_string();
-                        if !ancs.is_empty() {
+                        let filtered: Vec<&str> = parts.into_iter().filter(|p| *p != ">").collect();
+                        if filtered.len() >= 2 {
+                            let ancs: Vec<String> = filtered[..filtered.len() - 1]
+                                .iter()
+                                .map(|s| s.to_string())
+                                .collect();
+                            let tgt = filtered[filtered.len() - 1].to_string();
                             let mut rule = CssRule::default();
                             rule.mask = apply_declarations_with_vars(&mut rule.style, body, &vars);
                             let (lvars, vdecls) = extract_vars_and_var_decls(body);
@@ -555,6 +573,27 @@ impl CssStylesheet {
                     } else {
                         debug_log_missing("SKIPPED_SELECTOR", &key);
                     }
+                }
+            } else if selector.starts_with("@keyframes") {
+                let name = selector.trim_start_matches("@keyframes").trim().to_string();
+                let kf_body = &cleaned[open + 1..close];
+                if !name.is_empty() {
+                    let mut kf_pos = 0usize;
+                    let mut target_rule = CssRule::default();
+                    while let Some(rel_o) = kf_body[kf_pos..].find('{') {
+                        let o = kf_pos + rel_o;
+                        let step = kf_body[kf_pos..o].trim();
+                        let Some(c) = find_matching_brace(kf_body, o) else { break };
+                        if step.contains("to") || step.contains("100%") {
+                            target_rule.mask |= apply_declarations_with_vars(
+                                &mut target_rule.style,
+                                &kf_body[o + 1..c],
+                                &vars,
+                            );
+                        }
+                        kf_pos = c + 1;
+                    }
+                    keyframes.insert(name, target_rule);
                 }
             } else if selector.eq_ignore_ascii_case("@font-face") {
                 let body = &cleaned[open + 1..close];
@@ -602,6 +641,8 @@ impl CssStylesheet {
         }
         let mut rules = rules;
         let mut descendant_rules = descendant_rules;
+        let mut not_rules = not_rules;
+        let mut keyframes = keyframes;
         let mut after_rules = after_rules;
         let mut after_checked_rules = after_checked_rules;
         let mut used_attr_keys = used_attr_keys;
@@ -609,6 +650,8 @@ impl CssStylesheet {
         let mut font_faces = font_faces;
         rules.shrink_to_fit();
         descendant_rules.shrink_to_fit();
+        not_rules.shrink_to_fit();
+        keyframes.shrink_to_fit();
         after_rules.shrink_to_fit();
         after_checked_rules.shrink_to_fit();
         used_attr_keys.shrink_to_fit();
@@ -620,6 +663,8 @@ impl CssStylesheet {
             before,
             rules,
             descendant_rules,
+            not_rules,
+            keyframes,
             after_rules,
             after_checked_rules,
             used_attr_keys,
@@ -778,6 +823,81 @@ impl CssStylesheet {
                             }
                         }
                     }
+                }
+            }
+            if ak == "disabled" && (av == "true" || av.is_empty()) {
+                for key in [format!("{tag}:disabled"), ":disabled".to_string()] {
+                    if let Some(r) = self.rules.get(&key) {
+                        merge_rule(&mut out, r);
+                        matched_rules.push(r);
+                    }
+                }
+                for cls in &class_list {
+                    if let Some(r) = self.rules.get(&format!(".{cls}:disabled")) {
+                        merge_rule(&mut out, r);
+                        matched_rules.push(r);
+                    }
+                }
+            }
+            if (ak == "nth-child" && av == "1") || (ak == "first-child" && av == "true") {
+                for key in [format!("{tag}:first-child"), ":first-child".to_string()] {
+                    if let Some(r) = self.rules.get(&key) {
+                        merge_rule(&mut out, r);
+                        matched_rules.push(r);
+                    }
+                }
+                for cls in &class_list {
+                    if let Some(r) = self.rules.get(&format!(".{cls}:first-child")) {
+                        merge_rule(&mut out, r);
+                        matched_rules.push(r);
+                    }
+                }
+            }
+            if ak == "last-child" && av == "true" {
+                for key in [format!("{tag}:last-child"), ":last-child".to_string()] {
+                    if let Some(r) = self.rules.get(&key) {
+                        merge_rule(&mut out, r);
+                        matched_rules.push(r);
+                    }
+                }
+                for cls in &class_list {
+                    if let Some(r) = self.rules.get(&format!(".{cls}:last-child")) {
+                        merge_rule(&mut out, r);
+                        matched_rules.push(r);
+                    }
+                }
+            }
+        }
+        if !self.not_rules.is_empty() {
+            let matches_simple = |sel: &str| -> bool {
+                if sel.is_empty() || sel == "*" {
+                    return true;
+                }
+                if sel == ":disabled" {
+                    return attrs.iter().any(|&(k, v)| k == "disabled" && (v == "true" || v.is_empty()));
+                }
+                if sel == ":first-child" {
+                    return attrs.iter().any(|&(k, v)| (k == "nth-child" && v == "1") || (k == "first-child" && v == "true"));
+                }
+                if sel == ":last-child" {
+                    return attrs.iter().any(|&(k, v)| k == "last-child" && v == "true");
+                }
+                if let Some(cls) = sel.strip_prefix('.') {
+                    return class_list.contains(&cls);
+                }
+                if let Some(attr) = sel.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    if let Some((ak, av)) = attr.split_once('=') {
+                        let av = av.trim().trim_matches(|c| c == '"' || c == '\'');
+                        return attrs.iter().any(|&(k, v)| k == ak.trim() && v == av);
+                    }
+                    return attrs.iter().any(|&(k, _)| k == attr.trim());
+                }
+                sel == tag
+            };
+            for (base_sel, neg_sel, rule) in &self.not_rules {
+                if matches_simple(base_sel) && !matches_simple(neg_sel) {
+                    merge_rule(&mut out, rule);
+                    matched_rules.push(rule);
                 }
             }
         }

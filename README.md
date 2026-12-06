@@ -23,7 +23,7 @@
 
 **Native React Desktop Runtime in Rust — Without Chromium or WebView.**
 
-Ract executes standard Web apps (React, HTML, CSS, JS/TSX, WebAssembly) directly on the operating system using **QuickJS**, **Wasmtime**, **Taffy (Flexbox)**, and native **WinAPI GDI** or **wgpu DX12** rendering.
+Ract executes standard Web apps (React, HTML, CSS/Tailwind, JS/TSX, Canvas 2D, WebAssembly) directly on **Windows, Linux, and macOS** using **QuickJS**, **Wasmtime**, **Taffy (Flexbox + Grid)**, **tiny-skia**, native **WinAPI GDI** / **wgpu (DX12 / Metal / Vulkan)** rendering, built-in **DevTools**, **Rust↔JS bridge (`Ract.invoke`)**, and optional **Node.js core modules (`fs`, `path`, `os`, `crypto`, `Buffer`, `EventEmitter`)** implemented in Rust.
 
 - **Site & Docs (GitHub Pages):** https://erycson.github.io/ract/
 - **Full Build & Configuration Guide:** [docs/GUIDE.md](docs/GUIDE.md)

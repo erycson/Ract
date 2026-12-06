@@ -280,6 +280,11 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     }
     if src.opacity != def.opacity { target.opacity = src.opacity; }
     if src.rotate_deg.abs() > 0.01 { target.rotate_deg = src.rotate_deg; }
+    if src.translate_x.abs() > 0.01 { target.translate_x = src.translate_x; }
+    if src.translate_y.abs() > 0.01 { target.translate_y = src.translate_y; }
+    if (src.scale_x - def.scale_x).abs() > 0.001 { target.scale_x = src.scale_x; }
+    if (src.scale_y - def.scale_y).abs() > 0.001 { target.scale_y = src.scale_y; }
+    if src.transition_ms > 0.0 { target.transition_ms = src.transition_ms; }
 }
 
 pub(crate) fn parse_pseudo_box(body: &str, vars: &HashMap<String, String>) -> Option<PseudoBox> {

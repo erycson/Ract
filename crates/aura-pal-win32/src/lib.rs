@@ -6,6 +6,8 @@
 //! - Windows 11 Mica / Acrylic backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`)
 //! - Render-on-demand Win32 message loop (0% CPU when idle)
 
+#![cfg(target_os = "windows")]
+
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::num::NonZeroIsize;

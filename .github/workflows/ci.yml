@@ -9,16 +9,29 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-C link-arg=/STACK:16777216"
 
 jobs:
-  test-windows:
-    runs-on: windows-latest
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run workspace unit tests
+      - name: Install Linux desktop dev libs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev
+      - name: Run workspace unit tests (Windows)
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: "-C link-arg=/STACK:16777216"
+        run: cargo test --workspace --lib
+      - name: Run workspace unit tests (Linux/macOS)
+        if: runner.os != 'Windows'
         run: cargo test --workspace --lib
       - name: Build ract CLI
         run: cargo build --release -p ract-cli

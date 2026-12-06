@@ -123,6 +123,33 @@ const out = await Ract.invoke("processar_bytes", new Uint8Array([1, 2, 3]));
 
 ---
 
+## 3.2. Camada Node.js Core em Rust (`Ract.require` / `RACT_NODE_COMPAT=1`)
+
+Para facilitar a migração de apps Electron sem embutir o Node.js, o Ract inclui módulos core escritos em Rust: `fs` (e `fs/promises`), `path`, `os`, `crypto` (`sha256`, `randomBytes`, `randomUUID`), `Buffer`, `EventEmitter` e `process`.
+
+- **Sempre disponível sem poluir globais Web:** `const fs = Ract.require("node:fs");`
+- **Globais compatíveis (`require`, `Buffer`, `process`):** ative via `engine.enable_node_compat()` no Rust ou `RACT_NODE_COMPAT=1`.
+
+---
+
+## 3.3. DevTools Embutido (`RACT_DEVTOOLS=1`)
+
+O Ract inclui um servidor HTTP local leve (zero dependências externas) para inspecionar o app em tempo real:
+
+- Ative com `RACT_DEVTOOLS=1` (porta padrão `9229`, ou `RACT_DEVTOOLS=9333`) ou `engine.start_devtools(9229)`.
+- Acesse `http://127.0.0.1:9229` para ver **heap do QuickJS** (`malloc`, objetos, funções, strings), **logs de console**, **snapshot da árvore DOM** e **REPL JS ao vivo** (`POST /api/eval`).
+- No JS, também há `Ract.devtools.memory()`, `Ract.devtools.logs()` e `Ract.devtools.tree()`.
+
+---
+
+## 3.4. CSS Avançado, Canvas 2D e Multiplataforma
+
+- **CSS:** Flexbox, CSS Grid, Tailwind v3 (seletores escapados como `.bg-\[\#1c2128\]`, `.py-2\.5`, `rgb(r g b / var(--..., 1))`), combinadores `>`, `+`, `~`, pseudo-classes `:first-child`, `:last-child`, `:disabled`, `:not(...)`, `transform` (`translate`, `scale`, `rotate`), `transition` e `@keyframes`.
+- **Canvas 2D:** `document.createElement("canvas").getContext("2d")` rasterizado via `tiny-skia` (`fillRect`, `strokeRect`, `clearRect`, paths/arcs, `save`/`restore`/transforms, `getImageData`, `toDataURL("image/png")`).
+- **Multiplataforma:** no Windows usa `aura-pal-win32` (zero `winit`, WinAPI GDI ou `wgpu` DX12); no Linux e macOS usa `aura-pal-desktop` (`winit`) + `wgpu` (Vulkan/Metal).
+
+---
+
 ## 4. Opções e Variáveis de Ambiente
 
 | Variável | Padrão | Descrição |
@@ -133,6 +160,8 @@ const out = await Ract.invoke("processar_bytes", new Uint8Array([1, 2, 3]));
 | `RACT_CSS_CACHE` | Ativo (`!= "0"`) | Cache automático `.rcss` (`postcard` binário) para CSS `>= 16 KB` |
 | `RACT_CACHE_DIR` | `%LOCALAPPDATA%\ract\{bytecode,css}-cache` | Diretório personalizado para armazenar os caches `.qbc` e `.rcss` |
 | `RACT_PROFILE_DIR` | Temporário / memória | Pasta persistente para `localStorage` e `IndexedDB` |
+| `RACT_NODE_COMPAT` | Desativado (`0`) | Quando `1`, expõe `require`, `Buffer` e `process` globalmente (módulos Rust) |
+| `RACT_DEVTOOLS` | Desativado (`0`) | Quando `1` (ou número da porta), abre o DevTools HTTP em `127.0.0.1:<porta>` |
 | `RACT_DEBUG` | Desativado | Quando definido, imprime logs de cache (`HIT`/`MISS`), fontes, HTTP e `Worker` |
 
 ---

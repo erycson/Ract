@@ -709,4 +709,26 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn canvas_2d_renders_pixels_and_exports_png_data_url() {
+        let js = r##"
+            const c = document.createElement("canvas");
+            c.width = 16;
+            c.height = 16;
+            const ctx = c.getContext("2d");
+            ctx.fillStyle = "#ff0000";
+            ctx.fillRect(0, 0, 16, 16);
+            const img = ctx.getImageData(4, 4, 1, 1);
+            if (img.data[0] !== 255 || img.data[1] !== 0 || img.data[2] !== 0 || img.data[3] !== 255) {
+                throw Error("Unexpected canvas pixel: " + Array.from(img.data).join(","));
+            }
+            const url = c.toDataURL();
+            if (!url.startsWith("data:image/png;base64,iVBOR")) {
+                throw Error("Unexpected PNG data URL: " + url.slice(0, 40));
+            }
+        "##;
+        let res = create_react_engine("", js);
+        assert!(res.is_ok(), "{}", res.err().unwrap_or_default());
+    }
 }

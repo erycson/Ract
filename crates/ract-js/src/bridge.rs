@@ -19,6 +19,7 @@ pub struct JsEngine {
     base_css_len: usize,
     rendered_css: String,
     pub(crate) background_images: HashMap<String, Option<aura_core::ImageProps>>,
+    devtools: std::sync::Arc<crate::devtools::DevToolsState>,
 }
 
 thread_local! {
@@ -37,6 +38,7 @@ impl JsEngine {
         let rt = Runtime::new().map_err(|e| format!("Failed to create QuickJS runtime: {e}"))?;
         rt.set_max_stack_size(8 * 1024 * 1024);
         rt.set_gc_threshold(8 * 1024 * 1024);
+        let devtools = crate::devtools::DevToolsState::new();
         let ctx = Context::full(&rt).map_err(|e| format!("Failed to create QuickJS context: {e}"))?;
         ctx.with(|qctx| -> Result<(), String> {
             if std::env::var_os("RACT_DEBUG").is_some() {
@@ -44,6 +46,7 @@ impl JsEngine {
             }
             crate::web_apis::install(&qctx)?;
             crate::native_bridge::install(&qctx)?;
+            crate::canvas2d::install(&qctx)?;
             let fn_prop = Function::new(qctx.clone(), |name: String| -> String {
                 COMPUTED_PROPS.with(|p| p.borrow().get(&name).cloned().unwrap_or_default())
             })
@@ -53,8 +56,19 @@ impl JsEngine {
                 .map_err(|e| format_error(&qctx, e))?;
             qctx.eval::<(), _>(include_str!("runtime.js"))
                 .map_err(|e| format!("Failed to load Ract JS runtime: {}", format_error(&qctx, e)))?;
+            crate::node_compat::install(&qctx)?;
+            crate::devtools::install(&qctx, &devtools)?;
             Ok(())
         })?;
+
+        if let Ok(val) = std::env::var("RACT_DEVTOOLS") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false") {
+                let port = trimmed.parse::<u16>().unwrap_or(9229);
+                let _ = devtools.start_http_server(port);
+            }
+        }
+        devtools.update_memory(&rt);
 
         let (stylesheet, css_hit) = CssStylesheet::parse_cached(css_source, css_cache_path);
         let base_css_len = stylesheet.raw_css_len();
@@ -66,6 +80,7 @@ impl JsEngine {
                 base_css_len,
                 rendered_css: String::new(),
                 background_images: HashMap::new(),
+                devtools,
             },
             css_hit,
         ))
@@ -95,6 +110,19 @@ impl JsEngine {
         });
     }
 
+    pub fn enable_node_compat(&mut self) -> Result<(), String> {
+        self.ctx.with(|qctx| crate::node_compat::enable_globals(&qctx))
+    }
+
+    pub fn start_devtools(&mut self, port: u16) -> Result<u16, String> {
+        self.devtools.update_memory(&self.rt);
+        self.devtools.start_http_server(port)
+    }
+
+    pub fn devtools_snapshot(&self) -> crate::devtools::DevToolsSnapshot {
+        self.devtools.snapshot(&self.rt)
+    }
+
     pub fn is_dirty(&mut self) -> bool {
         self.ctx.with(|qctx| {
             qctx.globals()
@@ -112,10 +140,15 @@ impl JsEngine {
             Self::run_jobs_in(&qctx);
             let native_cmd = crate::native_bridge::poll(&qctx);
             Self::run_jobs_in(&qctx);
+            let dev_eval = self.devtools.poll_evals(&qctx);
+            Self::run_jobs_in(&qctx);
             let worker_message = crate::worker::poll(&qctx);
-            f || native_cmd || worker_message
+            (f || native_cmd || dev_eval || worker_message, dev_eval)
         });
-        fired || self.is_dirty()
+        if fired.1 {
+            self.devtools.update_memory(&self.rt);
+        }
+        fired.0 || self.is_dirty()
     }
 
     pub fn eval_script(&mut self, script: &str) -> Result<(), String> {

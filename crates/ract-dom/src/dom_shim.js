@@ -351,22 +351,52 @@
       },
       createElement: function (tag) {
         if (String(tag).toLowerCase() === "canvas") {
+          let w = 300, h = 150;
+          const cid = typeof global.__ract_canvas_create === "function" ? global.__ract_canvas_create(w, h) : 0;
           let drawnSrc = "";
+          const ctx2d = {
+            fillStyle: "#000000",
+            strokeStyle: "#000000",
+            lineWidth: 1,
+            _alpha: 1,
+            get globalAlpha() { return this._alpha; },
+            set globalAlpha(v) {
+              this._alpha = Number(v);
+              if (cid) global.__ract_canvas_path(cid, "alpha", this._alpha);
+            },
+            clearRect(x, y, rw, rh) { if (cid) global.__ract_canvas_clear_rect(cid, x, y, rw, rh); },
+            fillRect(x, y, rw, rh) { if (cid) global.__ract_canvas_fill_rect(cid, x, y, rw, rh, String(this.fillStyle)); },
+            strokeRect(x, y, rw, rh) { if (cid) global.__ract_canvas_stroke_rect(cid, x, y, rw, rh, String(this.strokeStyle), Number(this.lineWidth) || 1); },
+            beginPath() { if (cid) global.__ract_canvas_path(cid, "begin"); },
+            closePath() { if (cid) global.__ract_canvas_path(cid, "close"); },
+            moveTo(x, y) { if (cid) global.__ract_canvas_path(cid, "moveTo", x, y); },
+            lineTo(x, y) { if (cid) global.__ract_canvas_path(cid, "lineTo", x, y); },
+            rect(x, y, rw, rh) { if (cid) global.__ract_canvas_path(cid, "rect", x, y, rw, rh); },
+            arc(x, y, r, s, e) { if (cid) global.__ract_canvas_path(cid, "arc", x, y, r, s, e); },
+            fill() { if (cid) global.__ract_canvas_paint(cid, false, String(this.fillStyle), 1); },
+            stroke() { if (cid) global.__ract_canvas_paint(cid, true, String(this.strokeStyle), Number(this.lineWidth) || 1); },
+            save() { if (cid) global.__ract_canvas_path(cid, "save"); },
+            restore() { if (cid) global.__ract_canvas_path(cid, "restore"); },
+            translate(x, y) { if (cid) global.__ract_canvas_path(cid, "translate", x, y); },
+            scale(x, y) { if (cid) global.__ract_canvas_path(cid, "scale", x, y); },
+            rotate(rad) { if (cid) global.__ract_canvas_path(cid, "rotate", rad); },
+            getImageData(x, y, rw, rh) {
+              return cid ? global.__ract_canvas_get_image_data(cid, x | 0, y | 0, rw | 0, rh | 0) : { width: rw, height: rh, data: new Uint8Array(rw * rh * 4) };
+            },
+            drawImage(img) { if (img && img.src) drawnSrc = img.src; },
+          };
           return {
             tagName: "CANVAS",
-            width: 0,
-            height: 0,
+            nodeName: "CANVAS",
+            nodeType: 1,
+            _canvasId: cid,
+            get width() { return w; },
+            set width(v) { w = Math.max(1, v | 0); if (cid) global.__ract_canvas_resize(cid, w, h); },
+            get height() { return h; },
+            set height(v) { h = Math.max(1, v | 0); if (cid) global.__ract_canvas_resize(cid, w, h); },
             style: {},
-            getContext: function () {
-              return {
-                drawImage: function (img) {
-                  if (img && img.src) drawnSrc = img.src;
-                },
-              };
-            },
-            toDataURL: function () {
-              return drawnSrc || "data:image/png;base64,";
-            },
+            getContext(kind) { return kind === "2d" || !kind ? ctx2d : null; },
+            toDataURL() { return drawnSrc || (cid ? global.__ract_canvas_to_data_url(cid) : "data:image/png;base64,"); },
           };
         }
         const childNodes = [];

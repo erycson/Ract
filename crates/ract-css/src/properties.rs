@@ -458,6 +458,70 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
                     }
                 }
             }
+            if let Some(start) = val.find("translateX(") {
+                if let Some(end) = val[start + 11..].find(')') {
+                    if let Some(px) = parse_px(val[start + 11..start + 11 + end].trim()) {
+                        style.translate_x = px;
+                    }
+                }
+            }
+            if let Some(start) = val.find("translateY(") {
+                if let Some(end) = val[start + 11..].find(')') {
+                    if let Some(px) = parse_px(val[start + 11..start + 11 + end].trim()) {
+                        style.translate_y = px;
+                    }
+                }
+            }
+            if let Some(start) = val.find("translate(") {
+                if let Some(end) = val[start + 10..].find(')') {
+                    let inner = &val[start + 10..start + 10 + end];
+                    let mut parts = inner.split(',');
+                    if let Some(x) = parts.next().and_then(|s| parse_px(s.trim())) {
+                        style.translate_x = x;
+                    }
+                    if let Some(y) = parts.next().and_then(|s| parse_px(s.trim())) {
+                        style.translate_y = y;
+                    }
+                }
+            }
+            if let Some(start) = val.find("scaleX(") {
+                if let Some(end) = val[start + 7..].find(')') {
+                    if let Ok(s) = val[start + 7..start + 7 + end].trim().parse::<f32>() {
+                        style.scale_x = s;
+                    }
+                }
+            }
+            if let Some(start) = val.find("scaleY(") {
+                if let Some(end) = val[start + 7..].find(')') {
+                    if let Ok(s) = val[start + 7..start + 7 + end].trim().parse::<f32>() {
+                        style.scale_y = s;
+                    }
+                }
+            }
+            if let Some(start) = val.find("scale(") {
+                if let Some(end) = val[start + 6..].find(')') {
+                    let inner = &val[start + 6..start + 6 + end];
+                    let mut parts = inner.split(',');
+                    if let Some(sx) = parts.next().and_then(|s| s.trim().parse::<f32>().ok()) {
+                        style.scale_x = sx;
+                        style.scale_y = parts
+                            .next()
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(sx);
+                    }
+                }
+            }
+        }
+        "transition" | "transition-duration" => {
+            for part in val.split_whitespace() {
+                if let Some(ms) = part.strip_suffix("ms").and_then(|s| s.parse::<f32>().ok()) {
+                    style.transition_ms = ms;
+                    break;
+                } else if let Some(sec) = part.strip_suffix('s').and_then(|s| s.parse::<f32>().ok()) {
+                    style.transition_ms = sec * 1000.0;
+                    break;
+                }
+            }
         }
         _ => return false,
     }

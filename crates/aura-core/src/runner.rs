@@ -52,7 +52,11 @@ where
     let backdrop = config.backdrop;
     let custom_fonts = config.custom_fonts.clone();
     let sans_serif_family = config.sans_serif_family.clone();
-    aura_pal_win32::run_event_loop(config, move |window| {
+    #[cfg(target_os = "windows")]
+    use aura_pal_win32::run_event_loop;
+    #[cfg(not(target_os = "windows"))]
+    use aura_pal_desktop::run_event_loop;
+    run_event_loop(config, move |window| {
         let mut renderer = Renderer::new(window).expect("Failed to initialize Renderer");
         for data in &custom_fonts {
             renderer.register_font_bytes(data.clone());
@@ -66,6 +70,7 @@ where
         let mut hits: Vec<HitTarget> = Vec::new();
         let mut scrolls: Vec<ScrollTarget> = Vec::new();
         let mut inputs: Vec<TextInputTarget> = Vec::new();
+        #[cfg(target_os = "windows")]
         let hwnd = window.inner_hwnd();
         let mut scale = window.scale_factor();
         let mut win_size = window.inner_size();
@@ -297,9 +302,12 @@ where
             }
 
             if needs_redraw || dirty.get() {
+                #[cfg(target_os = "windows")]
                 unsafe {
                     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
                 }
+                #[cfg(not(target_os = "windows"))]
+                aura_pal_desktop::request_redraw_current();
             }
         })
     })
@@ -348,9 +356,7 @@ fn render_or_screenshot(
                     *script_step += 1;
                     *last_step_time = std::time::Instant::now();
                 } else {
-                    unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
-                    }
+                    quit_app();
                 }
             }
         } else {
@@ -363,9 +369,7 @@ fn render_or_screenshot(
             .unwrap_or(1000);
         if start_time.elapsed() >= std::time::Duration::from_millis(shot_ms) {
             renderer.render_and_save_png(commands, clear, &path);
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
-            }
+            quit_app();
         } else {
             renderer.render(commands, clear);
         }
@@ -373,4 +377,13 @@ fn render_or_screenshot(
         renderer.render(commands, clear);
     }
     false
+}
+
+fn quit_app() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+    }
+    #[cfg(not(target_os = "windows"))]
+    aura_pal_desktop::request_exit_current();
 }

@@ -11,4 +11,5 @@ ract-jsx = { path = "../ract-jsx" }
 rquickjs = { version = "0.15", features = ["array-buffer"] }
 image.workspace = true
 getrandom = "0.4"
+tiny-skia = "0.12"
 wasmtime = { version = "36.0.20", default-features = false, features = ["cranelift", "runtime", "std"] }

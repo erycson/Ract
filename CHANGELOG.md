@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-06
+
+### Added
+- **Cross-Platform Desktop Support (Windows, Linux, macOS)**:
+  - Added `aura-pal-desktop` (`winit 0.30`) used automatically on Linux (X11/Wayland) and macOS (Cocoa), while keeping `aura-pal-win32` zero-`winit` on Windows.
+  - Per-OS `wgpu` backend selection (DX12 on Windows, Metal on macOS, Vulkan/GLES via `wgc` on Linux) and multi-OS CI & Release workflows.
+- **Built-in Ract DevTools (`RACT_DEVTOOLS=1`)**:
+  - Lightweight local HTTP inspector (`http://127.0.0.1:9229`) with live QuickJS heap metrics, console log stream, DOM tree snapshot, and live JS REPL (`POST /api/eval`), plus JS APIs `Ract.devtools.{memory,logs,tree}()`.
+- **Rust-Backed Node.js Core Compatibility Layer**:
+  - `node:fs` (and `fs/promises`), `node:path`, `node:os`, `node:crypto` (pure-Rust SHA-256, `randomBytes`, `randomUUID`), `Buffer`, `EventEmitter`, and `process` available via `Ract.require(...)` or globally with `RACT_NODE_COMPAT=1` / `JsEngine::enable_node_compat()`.
+- **Advanced CSS & HTML5 Canvas 2D**:
+  - Added `>` (child) and `~` (general sibling) combinators, `:first-child`, `:last-child`, `:disabled`, `:not(...)`, `transform` (`translate`/`translateX`/`translateY`/`scale`/`scaleX`/`scaleY`/`rotate`), `transition`, and `@keyframes` parsing in `ract-css` + `aura-layout` (`.rcss` cache bumped to v2).
+  - Real HTML5 `<canvas>` 2D context backed by `tiny-skia` (`fillRect`, `strokeRect`, `clearRect`, paths/arcs, transforms, `getImageData`, PNG `toDataURL()`).
+
 ## [0.1.0] - 2026-12-06
 
 ### Added
