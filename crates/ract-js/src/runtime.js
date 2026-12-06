@@ -803,7 +803,33 @@
     return tree;
   };
 
+  const cmdCallbacks = new Map();
+  let nextCmdId = 1;
+  global.__ract_resolve_command = function (id, ok, val) {
+    const entry = cmdCallbacks.get(id);
+    if (!entry) return;
+    cmdCallbacks.delete(id);
+    if (ok) entry.resolve(val);
+    else entry.reject(new Error(String(val)));
+    global.__ract_dirty = true;
+  };
+
   global.Ract = {
+    invokeSync(cmd, payload) {
+      return global.__ract_invoke_sync(String(cmd), payload);
+    },
+    invoke(cmd, payload) {
+      return new Promise(function (resolve, reject) {
+        const id = nextCmdId++;
+        cmdCallbacks.set(id, { resolve, reject });
+        try {
+          global.__ract_invoke_async(String(cmd), payload, id);
+        } catch (e) {
+          cmdCallbacks.delete(id);
+          reject(e);
+        }
+      });
+    },
     createElement,
     Fragment,
     Suspense,

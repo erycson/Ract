@@ -32,6 +32,7 @@ pub(crate) const BIT_FONT_WEIGHT: u32 = 1 << 14;
 pub(crate) const BIT_CLEAR_SHADOW: u32 = 1 << 15;
 pub(crate) const BIT_CLEAR_BACKGROUND_IMAGE: u32 = 1 << 16;
 pub(crate) const BIT_COLOR_INHERIT: u32 = 1 << 17;
+pub(crate) const BIT_BORDER_COLOR: u32 = 1 << 18;
 pub(crate) const BIT_BORDER_RADIUS: u32 = 1 << 2;
 pub(crate) const BIT_BORDER_WIDTH: u32 = 1 << 3;
 pub(crate) const BIT_FLEX_DIR: u32 = 1 << 4;
@@ -188,5 +189,47 @@ mod tests {
         assert_eq!(g.row_gap, Some(8.0));
         let w = sheet.resolve("div", Some("wide"), None);
         assert_eq!(w.grid_column, Some(aura_layout::GridLine { start: 1, end: 0, span: 2 }));
+    }
+
+    #[test]
+    fn supports_tailwind_v3_escaped_selectors_color4_and_borders() {
+        let css = r#"
+            .bg-\[\#1c2128\] {
+                --tw-bg-opacity: 1;
+                background-color: rgb(28 33 40 / var(--tw-bg-opacity, 1));
+            }
+            .w-\[804px\] { width: 804px; }
+            .text-\[14px\] { font-size: 14px; }
+            .py-2\.5 { padding-top: 10px; padding-bottom: 10px; }
+            .border { border-width: 1px; }
+            .border-b { border-bottom-width: 1px; }
+            .border-\[\#444e5c\] {
+                --tw-border-opacity: 1;
+                border-color: rgb(68 78 92 / var(--tw-border-opacity, 1));
+            }
+        "#;
+        let sheet = CssStylesheet::parse(css);
+        let s = sheet.resolve(
+            "div",
+            Some("bg-[#1c2128] w-[804px] text-[14px] py-2.5 border border-[#444e5c]"),
+            None,
+        );
+        assert_eq!(s.background_color, Color::rgba(28, 33, 40, 1.0));
+        assert_eq!(s.width, Val::Px(804.0));
+        assert_eq!(s.font_size, 14.0);
+        assert_eq!(s.padding.top, Val::Px(10.0));
+        assert_eq!(s.padding.bottom, Val::Px(10.0));
+        assert_eq!(s.border_width, 1.0);
+        assert_eq!(s.border_color, Color::rgba(68, 78, 92, 1.0));
+
+        let sb = sheet.resolve("div", Some("border-b border-[#444e5c]"), None);
+        assert_eq!(sb.border_widths[2], 1.0);
+        assert_eq!(sb.border_color, Color::rgba(68, 78, 92, 1.0));
+
+        // Direct parse_color with Color 4 var() fallback
+        assert_eq!(
+            parse_color("rgb(28 33 40 / var(--tw-bg-opacity, 0.5))"),
+            Some(Color::rgba(28, 33, 40, 0.5))
+        );
     }
 }

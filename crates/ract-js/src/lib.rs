@@ -4,6 +4,7 @@ pub mod bridge;
 mod bridge_controls;
 mod bridge_elements;
 mod bridge_media;
+pub mod native_bridge;
 mod qjs;
 pub mod web_apis;
 mod wasm;
@@ -14,6 +15,7 @@ use std::rc::Rc;
 
 use aura_core::{run_app_with_tick, WindowConfig};
 pub use bridge::JsEngine;
+pub use native_bridge::NativeValue;
 
 pub fn run_js_app(config: WindowConfig, css_source: &str, js_source: &str) -> Result<(), String> {
     run_tsx_app(config, css_source, js_source, "app.js")
@@ -252,5 +254,62 @@ mod tests {
         e3.eval_script("if (globalThis.__qbc_val !== 99) throw Error('Invalidated value mismatch');").unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_command_bridge_supports_sync_async_and_bytes() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.register_command("double_num", |arg| match arg {
+            NativeValue::Number(n) => Ok((n * 2.0).into()),
+            _ => Err("Expected number".into()),
+        });
+        engine.register_command("xor_bytes", |arg| match arg {
+            NativeValue::Bytes(mut b) => {
+                for x in &mut b {
+                    *x ^= 0xFF;
+                }
+                Ok(NativeValue::Bytes(b))
+            }
+            _ => Err("Expected bytes".into()),
+        });
+        engine.register_async_command("async_echo_json", |arg| match arg {
+            NativeValue::Json(raw) => Ok(NativeValue::Json(raw)),
+            other => Err(format!("Unexpected payload: {other:?}")),
+        });
+
+        engine
+            .eval_script(
+                r#"
+                if (Ract.invokeSync("double_num", 21) !== 42) {
+                    throw Error("Sync number failed");
+                }
+                const out = Ract.invokeSync("xor_bytes", new Uint8Array([0, 255, 10]));
+                if (!(out instanceof Uint8Array) || out.join(",") !== "255,0,245") {
+                    throw Error("Sync bytes failed");
+                }
+                let threw = false;
+                try { Ract.invokeSync("double_num", "bad"); } catch { threw = true; }
+                if (!threw) throw Error("Expected error propagation");
+
+                globalThis.__async_res = null;
+                Ract.invoke("async_echo_json", { ok: true, count: 7 }).then(v => {
+                    globalThis.__async_res = v;
+                });
+            "#,
+            )
+            .unwrap();
+
+        for _ in 0..200 {
+            if engine.tick() {
+                let done = engine
+                    .eval_script("if (!globalThis.__async_res || globalThis.__async_res.count !== 7 || globalThis.__async_res.ok !== true) throw Error('Async mismatch');")
+                    .is_ok();
+                if done {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("Async native command timed out");
     }
 }

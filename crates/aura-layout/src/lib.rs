@@ -307,4 +307,28 @@ mod tests {
         assert!((l3.location.x - 110.0).abs() < 0.1);
         assert!((l2.location.y - 60.0).abs() < 0.1);
     }
+
+    #[test]
+    fn border_box_is_default_for_root_width_with_padding() {
+        let mut tree: TaffyTree<()> = TaffyTree::new();
+        let root = tree.new_leaf(
+            Style {
+                width: Val::Percent(100.0),
+                height: Val::Px(100.0),
+                padding: Edges::all(Val::Px(24.0)),
+                border_width: 1.0,
+                ..Default::default()
+            }
+            .to_taffy_with_viewport(804.0, 600.0),
+        ).unwrap();
+        tree.compute_layout(
+            root,
+            Size {
+                width: AvailableSpace::Definite(804.0),
+                height: AvailableSpace::Definite(600.0),
+            },
+        ).unwrap();
+        let l = tree.layout(root).unwrap();
+        assert!((l.size.width - 804.0).abs() < 0.1);
+    }
 }

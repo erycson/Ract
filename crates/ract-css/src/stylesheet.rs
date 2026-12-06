@@ -381,7 +381,7 @@ impl CssStylesheet {
                 });
                 let matches_root_cls = !runtime_root_classes.is_empty()
                     && selector.split(',').any(|s| {
-                        let t = s.trim();
+                        let t = unescape_css_selector(s.trim());
                         if !t.starts_with('.') || t.contains(' ') || t.contains('>') || t.contains(':') {
                             return false;
                         }
@@ -457,7 +457,7 @@ impl CssStylesheet {
             if !selector.starts_with('@') {
                 let body = &cleaned[open + 1..close];
                 for sel in selector.split(',') {
-                    let key = sel.trim()
+                    let key = unescape_css_selector(sel.trim())
                         .replace("::-webkit-input-placeholder", "::placeholder")
                         .replace("::-moz-placeholder", "::placeholder");
                     if key.is_empty() {
@@ -904,4 +904,40 @@ impl CssStylesheet {
         }
         out
     }
+}
+
+pub(crate) fn unescape_css_selector(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 && chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+            hex.push(chars.next().unwrap());
+        }
+        if !hex.is_empty() {
+            if chars
+                .peek()
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+            {
+                let _ = chars.next();
+            }
+            if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                if let Some(decoded) = char::from_u32(code) {
+                    out.push(decoded);
+                    continue;
+                }
+            }
+        }
+        if let Some(escaped) = chars.next() {
+            out.push(escaped);
+        }
+    }
+    out
 }

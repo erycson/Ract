@@ -31,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_OWNDC,
-    CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+    CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
@@ -191,7 +191,32 @@ where
         );
 
         let dpi = GetDpiForWindow(hwnd);
-        let initial_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        let win_dpi = if dpi == 0 { sys_dpi } else { dpi };
+        let initial_scale = win_dpi as f32 / 96.0;
+        if win_dpi != sys_dpi {
+            let mut adj = RECT {
+                left: 0,
+                top: 0,
+                right: (config.width as f32 * initial_scale).round() as i32,
+                bottom: (config.height as f32 * initial_scale).round() as i32,
+            };
+            let _ = AdjustWindowRectExForDpi(
+                &mut adj,
+                WS_OVERLAPPEDWINDOW,
+                false,
+                Default::default(),
+                win_dpi,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                adj.right - adj.left,
+                adj.bottom - adj.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
 
         let mut client_rect = RECT::default();
         let _ = GetClientRect(hwnd, &mut client_rect);
@@ -264,6 +289,10 @@ unsafe extern "system" fn wnd_proc(
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             if w > 0 && h > 0 {
                 *state.size.borrow_mut() = (w, h);
+                let dpi = GetDpiForWindow(hwnd);
+                if dpi != 0 {
+                    *state.scale_factor.borrow_mut() = (dpi as f32 / 96.0).max(1.0);
+                }
                 let scale = *state.scale_factor.borrow();
                 (state.handler)(WindowEvent::Resized {
                     width: w,

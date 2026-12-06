@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use aura_core::{runner::run_app_with_viewport, Element, WindowConfig};
-use ract_js::JsEngine;
+pub use ract_js::{JsEngine, NativeValue};
 
 pub fn create_react_engine(css_source: &str, js_source: &str) -> Result<Rc<RefCell<JsEngine>>, String> {
     create_react_engine_with_filename(css_source, js_source, "app.js")
@@ -146,6 +146,15 @@ pub fn run_react_app_owned(
     run_react_tsx_app_owned(config, css_source, js_source, "app.js")
 }
 
+pub fn run_react_app_with_setup(
+    config: WindowConfig,
+    css_source: String,
+    js_source: String,
+    setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
+) -> Result<(), String> {
+    run_react_tsx_app_with_setup(config, css_source, js_source, "app.js", setup)
+}
+
 pub fn run_react_tsx_app(
     config: WindowConfig,
     css_source: &str,
@@ -175,6 +184,34 @@ pub fn run_react_tsx_app_owned(
         }
     }
     run_engine_loop(config, engine_rc)
+}
+
+pub fn run_react_tsx_app_with_setup(
+    config: WindowConfig,
+    css_source: String,
+    source: String,
+    filename: &str,
+    setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
+) -> Result<(), String> {
+    let css_cache = css_cache_path(&css_source);
+    let (mut engine, _css_hit) = JsEngine::new_with_css_cache(&css_source, css_cache.as_deref())?;
+    engine.eval_script(include_str!("dom_shim.js"))?;
+    set_viewport(&mut engine, f64::from(config.width), f64::from(config.height), 1.0)?;
+    setup(&mut engine)?;
+    let cache_path = bytecode_cache_path(&source, filename);
+    engine.eval_source_cached(&source, filename, cache_path.as_deref())?;
+    drop(css_source);
+    drop(source);
+    #[cfg(windows)]
+    {
+        extern "C" {
+            fn _heapmin() -> i32;
+        }
+        unsafe {
+            _heapmin();
+        }
+    }
+    run_engine_loop(config, Rc::new(RefCell::new(engine)))
 }
 
 fn run_engine_loop(

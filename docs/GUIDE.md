@@ -70,6 +70,59 @@ fn main() {
 
 ---
 
+## 3.1. Ponte Nativa Rust <-> JS (`Ract.invoke` / `Ract.invokeSync`)
+
+Como o QuickJS roda **no mesmo processo** do Rust, você pode expor funções de baixo nível ou alto desempenho em Rust para o JavaScript sem IPC entre processos:
+
+- **Síncrono (`register_command` -> `Ract.invokeSync`)**: execução direta na hora (ideal para cálculos rápidos, estado nativo, hash).
+- **Assíncrono (`register_async_command` -> `await Ract.invoke`)**: roda em thread separada e resolve uma `Promise` no JS sem travar a UI (ideal para I/O, SQLite, rede, processamento pesado).
+- **Binário sem JSON (`NativeValue::Bytes`)**: `Uint8Array` / `ArrayBuffer` vão e voltam direto como `Vec<u8>`.
+
+### Exemplo em Rust (`ract_dom`)
+
+```rust
+use aura_core::{Backdrop, WindowConfig};
+use ract_dom::{run_react_app_with_setup, NativeValue};
+
+fn main() {
+    let config = WindowConfig { title: "Meu App".into(), width: 1280, height: 800, ..Default::default() };
+    let css = std::fs::read_to_string("bundle.css").unwrap();
+    let js = std::fs::read_to_string("bundle.js").unwrap();
+
+    run_react_app_with_setup(config, css, js, |engine| {
+        // Chamada síncrona direta
+        engine.register_command("dobrar", |arg| match arg {
+            NativeValue::Number(n) => Ok((n * 2.0).into()),
+            _ => Err("Esperado número".into()),
+        });
+
+        // Chamada assíncrona em thread separada (retorna Promise no JS)
+        engine.register_async_command("processar_bytes", |arg| match arg {
+            NativeValue::Bytes(mut buf) => {
+                for b in &mut buf { *b ^= 0xFF; }
+                Ok(NativeValue::Bytes(buf))
+            }
+            _ => Err("Esperado Uint8Array".into()),
+        });
+        Ok(())
+    }).unwrap();
+}
+```
+
+### Exemplo em JavaScript / React
+
+```js
+// Síncrono (microssegundos)
+const n = Ract.invokeSync("dobrar", 21); // 42
+
+// Assíncrono (retorna Promise, não trava a interface)
+const out = await Ract.invoke("processar_bytes", new Uint8Array([1, 2, 3]));
+```
+
+> Objetos e arrays JS chegam ao Rust como `NativeValue::Json(String)`, e `Ok(NativeValue::Json(...))` volta automaticamente parseado como objeto JS.
+
+---
+
 ## 4. Opções e Variáveis de Ambiente
 
 | Variável | Padrão | Descrição |

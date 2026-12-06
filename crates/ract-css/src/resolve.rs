@@ -7,7 +7,8 @@ use aura_layout::{Color, FlexDir, PseudoBox, Style};
 use crate::properties::apply_property;
 use crate::values::{parse_color, parse_grid_cols_fr, parse_px, split_top_level, to_kebab_case};
 use crate::{
-    debug_log_missing, CssRule, BIT_BG, BIT_BORDER_RADIUS, BIT_BORDER_WIDTH, BIT_COLOR,
+    debug_log_missing, CssRule, BIT_BG, BIT_BORDER_COLOR, BIT_BORDER_RADIUS, BIT_BORDER_WIDTH,
+    BIT_COLOR,
     BIT_FLEX_DIR, BIT_FONT_WEIGHT, BIT_MARGIN, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
     BIT_MARGIN_RIGHT, BIT_MARGIN_TOP, BIT_MAX_WIDTH, BIT_PADDING, BIT_PADDING_BOTTOM,
     BIT_PADDING_LEFT, BIT_PADDING_RIGHT, BIT_PADDING_TOP,
@@ -100,6 +101,11 @@ pub fn apply_declarations_with_vars(
             "margin-left" => mask |= BIT_MARGIN_LEFT,
             "border-radius" => mask |= BIT_BORDER_RADIUS,
             "border-width" | "border" => mask |= BIT_BORDER_WIDTH,
+            "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color" => mask |= BIT_BORDER_COLOR,
             "flex-direction" => {
                 explicit_flex_dir = true;
                 mask |= BIT_FLEX_DIR;
@@ -239,7 +245,7 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     if src.after_box.is_some() { target.after_box = src.after_box; }
     if (m & BIT_BORDER_RADIUS) != 0 || src.border_radius != def.border_radius { target.border_radius = src.border_radius; }
     if (m & BIT_BORDER_WIDTH) != 0 || src.border_width != def.border_width { target.border_width = src.border_width; }
-    if src.border_color != def.border_color { target.border_color = src.border_color; }
+    if (m & BIT_BORDER_COLOR) != 0 || src.border_color != def.border_color { target.border_color = src.border_color; }
     if (m & BIT_COLOR) != 0 || src.color != def.color { target.color = src.color; }
     if src.font_size != def.font_size { target.font_size = src.font_size; }
     if (m & BIT_FONT_WEIGHT) != 0 || src.font_weight != def.font_weight { target.font_weight = src.font_weight; }

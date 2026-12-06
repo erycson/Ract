@@ -185,9 +185,10 @@ pub fn parse_color(val: &str) -> Option<Color> {
         "brown" => Some(Color::rgba(165, 42, 42, 1.0)),
         _ if v.starts_with("rgb(") || v.starts_with("rgba(") => {
             let inner = v
-                .trim_start_matches("rgba(")
-                .trim_start_matches("rgb(")
-                .trim_end_matches(')');
+                .strip_prefix("rgba(")
+                .or_else(|| v.strip_prefix("rgb("))
+                .unwrap_or(v);
+            let inner = inner.strip_suffix(')').unwrap_or(inner);
             let (body, alpha_part) = match inner.split_once('/') {
                 Some((b, a)) => (b, Some(a.trim())),
                 None => (inner, None),
@@ -197,13 +198,27 @@ pub fn parse_color(val: &str) -> Option<Color> {
                 .filter(|s| !s.is_empty())
                 .filter_map(|s| s.trim().parse::<f32>().ok())
                 .collect();
+            let parse_alpha = |raw: &str| -> Option<f32> {
+                let s = raw.trim();
+                let s = if let Some(inner_var) = s.strip_prefix("var(").and_then(|x| x.strip_suffix(')')) {
+                    inner_var.split_once(',').map(|(_, fb)| fb.trim()).unwrap_or("1")
+                } else {
+                    s
+                };
+                if let Some(p) = s.strip_suffix('%') {
+                    p.parse::<f32>().ok().map(|p| p / 100.0)
+                } else {
+                    s.parse::<f32>().ok()
+                }
+            };
             if nums.len() >= 3 {
                 let a = alpha_part
-                    .and_then(|x| {
-                        if let Some(p) = x.strip_suffix('%') {
-                            p.parse::<f32>().ok().map(|p| p / 100.0)
+                    .and_then(parse_alpha)
+                    .or_else(|| {
+                        if alpha_part.is_none() {
+                            body.split(',').nth(3).and_then(parse_alpha)
                         } else {
-                            x.parse::<f32>().ok()
+                            None
                         }
                     })
                     .or_else(|| nums.get(3).copied())

@@ -43,6 +43,7 @@ impl JsEngine {
                 let _ = qctx.eval::<(), _>("globalThis.__ract_debug = true;");
             }
             crate::web_apis::install(&qctx)?;
+            crate::native_bridge::install(&qctx)?;
             let fn_prop = Function::new(qctx.clone(), |name: String| -> String {
                 COMPUTED_PROPS.with(|p| p.borrow().get(&name).cloned().unwrap_or_default())
             })
@@ -70,6 +71,30 @@ impl JsEngine {
         ))
     }
 
+    pub fn register_command<F>(&mut self, name: impl Into<String>, handler: F)
+    where
+        F: FnMut(crate::native_bridge::NativeValue) -> Result<crate::native_bridge::NativeValue, String>
+            + 'static,
+    {
+        let name = name.into();
+        self.ctx.with(|qctx| {
+            crate::native_bridge::register_sync(&qctx, name, handler);
+        });
+    }
+
+    pub fn register_async_command<F>(&mut self, name: impl Into<String>, handler: F)
+    where
+        F: Fn(crate::native_bridge::NativeValue) -> Result<crate::native_bridge::NativeValue, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let name = name.into();
+        self.ctx.with(|qctx| {
+            crate::native_bridge::register_async(&qctx, name, handler);
+        });
+    }
+
     pub fn is_dirty(&mut self) -> bool {
         self.ctx.with(|qctx| {
             qctx.globals()
@@ -85,8 +110,10 @@ impl JsEngine {
             Self::run_jobs_in(&qctx);
             let f = crate::web_apis::tick_timers(&qctx);
             Self::run_jobs_in(&qctx);
+            let native_cmd = crate::native_bridge::poll(&qctx);
+            Self::run_jobs_in(&qctx);
             let worker_message = crate::worker::poll(&qctx);
-            f || worker_message
+            f || native_cmd || worker_message
         });
         fired || self.is_dirty()
     }
@@ -492,4 +519,12 @@ pub(crate) fn propagate_text_style(parent_style: &Style, children: Vec<Element>)
             other => other,
         })
         .collect()
+}
+
+impl Drop for JsEngine {
+    fn drop(&mut self) {
+        self.ctx.with(|qctx| {
+            crate::native_bridge::remove_context(&qctx);
+        });
+    }
 }
