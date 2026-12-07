@@ -35,20 +35,25 @@
     createRef: R.createRef,
     StrictMode: function (props) { return R.createElement(R.Fragment, null, props && props.children); },
     memo: function (Comp) { return Comp; },
-    forwardRef: function (render) { return function (props) { return render(props, props && props.ref !== undefined ? props.ref : null); }; },
+    // The runtime calls __ractRender(props, element.ref) for these (see expandNode).
+    forwardRef: function (render) {
+      const wrapper = function (props) { return render(props, null); };
+      wrapper.__ractRender = render;
+      wrapper.render = render;
+      wrapper.displayName = render.displayName || render.name;
+      return wrapper;
+    },
     cloneElement: function (el, props) {
       if (!el || typeof el !== "object") return el;
       const mergedProps = Object.assign({}, el.props || {}, props || {});
-      let children = el.children || [];
+      // The element's ref survives unless the clone names a new one (React keeps both rules).
+      if (mergedProps.ref === undefined && el.ref !== undefined) mergedProps.ref = el.ref;
       if (arguments.length > 2) {
         const extra = [];
         for (let i = 2; i < arguments.length; i++) extra.push(arguments[i]);
         return R.createElement.apply(null, [el.type, mergedProps].concat(extra));
       }
-      if (props && props.children !== undefined) {
-        return R.createElement(el.type, mergedProps, props.children);
-      }
-      return { type: el.type, props: mergedProps, children: children };
+      return R.createElement(el.type, mergedProps);
     },
     isValidElement: function (el) { return Boolean(el && typeof el === "object" && el.type); },
     Children: {
@@ -90,16 +95,16 @@
     useContext,
   };
 
-  global.jsx = function (type, props) {
-    if (props && props.children !== undefined) {
-      return R.createElement(type, props, props.children);
-    }
+  // The automatic runtime passes the key as a separate argument, never inside props.
+  global.jsx = function (type, props, key) {
+    if (key !== undefined) props = Object.assign({}, props, { key: key });
     return R.createElement(type, props);
   };
   global.jsxs = global.jsx;
   global.jsxDEV = global.jsx;
 
   global.ReactDOM = {
+    findDOMNode: function (target) { return global.__ract_find_dom_node(target); },
     // The container only changes where events go (see eventParent in the runtime); rendering stays inline.
     createPortal: function (children, container) {
       if (container && container._connected === false) return null;
@@ -168,6 +173,12 @@
       global[name] = function () {};
     }
   }
+  if (typeof global.DocumentFragment !== "function") {
+    global.DocumentFragment = function DocumentFragment() { return global.__ract_create_fragment(); };
+    Object.defineProperty(global.DocumentFragment, Symbol.hasInstance, {
+      value: function (v) { return !!v && v.nodeType === 11; },
+    });
+  }
   if (!global.navigator) {
     global.navigator = {
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Ract/1.0",
@@ -178,6 +189,7 @@
         writeText: function () { return Promise.resolve(); },
         readText: function () { return Promise.resolve(""); },
       },
+      getGamepads: function () { return []; },
     };
   }
   function makeClassList(el) {
@@ -320,6 +332,14 @@
           _vars: {},
           setProperty: function (k, v) { this._vars[String(k)] = String(v); },
           getPropertyValue: function (k) { return this._vars[String(k)] || ""; },
+          removeProperty: function (k) { const old = this._vars[String(k)] || ""; delete this._vars[String(k)]; return old; },
+          getPropertyPriority: function () { return ""; },
+        },
+        scrollTop: 0,
+        scrollLeft: 0,
+        getBoundingClientRect: function () {
+          const w = global.innerWidth, h = global.innerHeight;
+          return { x: 0, y: 0, left: 0, top: 0, width: w, height: h, right: w, bottom: h };
         },
         dataset: {},
         classList: null,
@@ -406,6 +426,9 @@
       },
       createTextNode: function (t) {
         return global.__ract_text_node(String(t ?? ""));
+      },
+      createDocumentFragment: function () {
+        return global.__ract_create_fragment();
       },
       querySelector: function (sel) {
         if (sel === "html" || sel === ":root") return this.documentElement;
@@ -596,14 +619,6 @@
       port: "",
     };
   }
-  if (!global.navigator) {
-    global.navigator = {
-      userAgent: "Ract/0.1 (Windows)",
-      language: "pt-BR",
-      clipboard: { writeText: function () { return Promise.resolve(); } },
-      getGamepads: function () { return []; },
-    };
-  }
   if (!global.addEventListener) {
     const listeners = new Map();
     global.addEventListener = function (type, listener) {
@@ -683,11 +698,26 @@
     Object.defineProperty(global.document, "currentScript", {
       configurable: true,
       get: function () {
+        // Libraries that read currentScript (Prism, for one) go straight on to the
+        // attribute methods, so the stand-in has to carry the whole element surface.
+        const attrs = {};
         return {
           tagName: "SCRIPT",
           nodeName: "SCRIPT",
           nodeType: 1,
           src: (global.location && global.location.href) || "http://localhost/",
+          dataset: {},
+          parentNode: null,
+          getAttribute: function (name) {
+            const key = String(name).toLowerCase();
+            if (key === "src") return this.src;
+            return Object.prototype.hasOwnProperty.call(attrs, key) ? attrs[key] : null;
+          },
+          setAttribute: function (name, value) { attrs[String(name).toLowerCase()] = String(value); },
+          removeAttribute: function (name) { delete attrs[String(name).toLowerCase()]; },
+          hasAttribute: function (name) { return this.getAttribute(name) !== null; },
+          addEventListener: function () {},
+          removeEventListener: function () {},
         };
       },
     });
@@ -742,5 +772,26 @@
   }
   if (global.isSecureContext === undefined) global.isSecureContext = true;
   if (!global.CSS) global.CSS = { supports: function () { return true; } };
+  // CSSOM serialize-an-identifier, which selector-building code relies on.
+  if (!global.CSS.escape) {
+    global.CSS.escape = function (value) {
+      const str = String(value);
+      let out = "";
+      for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        const ch = str.charAt(i);
+        if (code === 0) out += "\uFFFD";
+        else if ((code >= 1 && code <= 31) || code === 127 ||
+                 (i === 0 && code >= 48 && code <= 57) ||
+                 (i === 1 && code >= 48 && code <= 57 && str.charCodeAt(0) === 45)) {
+          out += "\\" + code.toString(16) + " ";
+        } else if (i === 0 && str.length === 1 && code === 45) out += "\\" + ch;
+        else if (code >= 128 || code === 45 || code === 95 || (code >= 48 && code <= 57) ||
+                 (code >= 65 && code <= 90) || (code >= 97 && code <= 122)) out += ch;
+        else out += "\\" + ch;
+      }
+      return out;
+    };
+  }
   if (!global.SVGFEColorMatrixElement) global.SVGFEColorMatrixElement = { SVG_FECOLORMATRIX_TYPE_SATURATE: 2 };
 })(globalThis);

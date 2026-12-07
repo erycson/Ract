@@ -203,11 +203,13 @@
 
   function lazy(loader) {
     let modulePromise;
-    return function LazyWrapper(props) {
+    function LazyWrapper(props, ref) {
       if (!modulePromise) modulePromise = Promise.resolve().then(loader);
       const mod = use(modulePromise);
-      return createElement(mod.default, props);
-    };
+      return createElement(mod.default, ref ? Object.assign({}, props, { ref }) : props);
+    }
+    LazyWrapper.__ractRender = LazyWrapper;
+    return LazyWrapper;
   }
 
   function Component(props) {
@@ -215,17 +217,132 @@
     this.state = {};
   }
   Component.prototype.isReactComponent = {};
-  Component.prototype.setState = function (partial) {
+  Component.prototype.setState = function (partial, callback) {
     const next = typeof partial === "function" ? partial(this.state, this.props) : partial;
-    this.state = Object.assign({}, this.state, next);
+    if (next != null) this.state = Object.assign({}, this.state, next);
+    if (typeof callback === "function") (this.__ractAfterUpdate || (this.__ractAfterUpdate = [])).push(callback);
+    this.__ractForce = true;
     global.__ract_dirty = true;
   };
-  Component.prototype.forceUpdate = function () {
+  Component.prototype.forceUpdate = function (callback) {
+    if (typeof callback === "function") (this.__ractAfterUpdate || (this.__ractAfterUpdate = [])).push(callback);
+    this.__ractForce = true;
     global.__ract_dirty = true;
   };
   Component.prototype.render = function () {
     return null;
   };
+
+  const instanceEntry = new WeakMap();
+
+  // findDOMNode: the first host the component's last expansion produced.
+  function findDOMNode(target) {
+    if (target == null) return null;
+    if (target.nodeType) return target;
+    const entry = instanceEntry.get(target);
+    let node = entry ? entry.out : null;
+    while (node && node.type === "__fragment__") node = node.children[0];
+    if (!node || node.type === "__text__" || node.slot == null) return null;
+    const record = hostNodes.get(node.slot + ":" + node.type);
+    return record ? record.host : null;
+  }
+
+  function PureComponent(props) {
+    Component.call(this, props);
+  }
+  PureComponent.prototype = Object.create(Component.prototype);
+  PureComponent.prototype.constructor = PureComponent;
+  PureComponent.prototype.isPureReactComponent = true;
+
+  function shallowEqual(a, b) {
+    if (Object.is(a, b)) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    const ka = Object.keys(a);
+    if (ka.length !== Object.keys(b).length) return false;
+    for (const k of ka) {
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !Object.is(a[k], b[k])) return false;
+    }
+    return true;
+  }
+
+  // Class components run on the hook slots of their entry, so lifecycles ride on useEffect:
+  // mount/unmount on a [] effect, didUpdate and setState callbacks on an every-commit effect.
+  function renderClass(entry, Ctor, props, ref) {
+    let inst = entry.instance;
+    const mounting = !inst;
+    if (mounting) {
+      inst = entry.instance = new Ctor(props);
+      if (inst.state == null) inst.state = {};
+      instanceEntry.set(inst, entry);
+    }
+    const prevProps = mounting ? props : inst.props;
+    const prevState = mounting ? inst.state : entry.committedState;
+    if (typeof Ctor.getDerivedStateFromProps === "function") {
+      const derived = Ctor.getDerivedStateFromProps(props, inst.state);
+      if (derived != null) inst.state = Object.assign({}, inst.state, derived);
+    }
+    const nextContext = Ctor.contextType ? Ctor.contextType._current : inst.context;
+    let skip = false;
+    const forced = inst.__ractForce === true;
+    if (!mounting && !forced) {
+      if (typeof inst.shouldComponentUpdate === "function") {
+        skip = inst.shouldComponentUpdate(props, inst.state, nextContext) === false;
+      } else if (inst.isPureReactComponent) {
+        skip = shallowEqual(prevProps, props) && shallowEqual(prevState, inst.state);
+      }
+    }
+    inst.__ractForce = false;
+    inst.props = props;
+    inst.context = nextContext;
+    const rendered = skip ? entry.lastRendered : inst.render();
+    entry.lastRendered = rendered;
+    const state = inst.state;
+    // Ract re-expands the whole tree on any dirty frame, so "re-rendered" alone says little:
+    // didUpdate fires when this component's inputs actually changed.
+    const changed = forced || !shallowEqual(prevState, state) || !shallowEqual(prevProps, props);
+    useEffect(function () {
+      if (typeof inst.componentDidMount === "function") inst.componentDidMount();
+      return function () {
+        if (typeof inst.componentWillUnmount === "function") inst.componentWillUnmount();
+      };
+    }, []);
+    useEffect(function () {
+      setHostRef(ref, inst);
+      return function () { setHostRef(ref, null); };
+    }, [ref]);
+    useEffect(function () {
+      if (!mounting && !skip && changed && typeof inst.componentDidUpdate === "function") {
+        inst.componentDidUpdate(prevProps, prevState);
+      }
+      const after = inst.__ractAfterUpdate;
+      if (after) {
+        inst.__ractAfterUpdate = null;
+        for (const cb of after) cb.call(inst);
+      }
+    });
+    entry.committedState = state;
+    return rendered;
+  }
+
+  // Error boundary: a child that throws (not a suspension) re-renders the boundary from
+  // getDerivedStateFromError, and componentDidCatch runs after the commit.
+  function catchInBoundary(entry, Ctor, error) {
+    const inst = entry.instance;
+    if (!inst || (typeof Ctor.getDerivedStateFromError !== "function" && typeof inst.componentDidCatch !== "function")) {
+      return false;
+    }
+    if (error && typeof error.then === "function") return false;
+    if (typeof Ctor.getDerivedStateFromError === "function") {
+      const derived = Ctor.getDerivedStateFromError(error);
+      if (derived != null) inst.state = Object.assign({}, inst.state, derived);
+    }
+    if (typeof inst.componentDidCatch === "function") {
+      Promise.resolve().then(function () { inst.componentDidCatch(error, { componentStack: "" }); });
+    }
+    entry.committedState = inst.state;
+    global.__ract_dirty = true;
+    return true;
+  }
 
   function useEffect(effect, deps) {
     const hooks = activeHooks;
@@ -239,40 +356,65 @@
     }
   }
 
-  function flattenChildren(arr, out) {
+  // Each kept child records its React position ("2", or "1:0" inside a nested array), so a
+  // `cond && <A/>` hole does not shift its siblings onto new paths (and remount them).
+  function flattenChildren(arr, out, slots, prefix) {
+    const own = arr.__ractSlots;
     for (let i = 0; i < arr.length; i++) {
       const c = arr[i];
       if (c === null || c === undefined || c === false || c === true) continue;
+      const slot = prefix === undefined ? String(own ? own[i] : i) : prefix + ":" + (own ? own[i] : i);
       if (Array.isArray(c)) {
-        flattenChildren(c, out);
-      } else if (typeof c === "string" || typeof c === "number") {
+        flattenChildren(c, out, slots, slot);
+        continue;
+      }
+      if (typeof c === "string" || typeof c === "number") {
         out.push({ type: "__text__", props: { value: String(c) }, children: [] });
       } else {
         out.push(c);
       }
+      slots.push(slot);
     }
   }
 
   const Fragment = "__fragment__";
 
   function createElement(type, props) {
-    const rawChildren = [];
+    let rawChildren = [];
     if (arguments.length > 2) {
       for (let i = 2; i < arguments.length; i++) {
         rawChildren.push(arguments[i]);
       }
     } else if (props && props.children !== undefined) {
-      rawChildren.push(props.children);
+      // jsx() passes static children as one array: its entries are positions, like arguments.
+      if (Array.isArray(props.children)) rawChildren = props.children;
+      else rawChildren.push(props.children);
     }
     const children = [];
-    flattenChildren(rawChildren, children);
+    let slots = [];
+    flattenChildren(rawChildren, children, slots);
+    if (slots.every((slot, i) => slot === String(i))) slots = null;
+    else Object.defineProperty(children, "__ractSlots", { value: slots });
 
     const safeProps = props ? Object.assign({}, props) : {};
+    const elementRef = safeProps.ref;
+    if (type && type.defaultProps) {
+      for (const name in type.defaultProps) {
+        if (safeProps[name] === undefined) safeProps[name] = type.defaultProps[name];
+      }
+    }
     if (children.length > 0 && safeProps.children === undefined) {
       safeProps.children = children.length === 1 ? children[0] : children;
     }
 
     if (typeof type === "function" || (typeof type === "object" && type !== null && type.$$typeof === "ract.context")) {
+      // As in React 18, a component never sees `ref` in its props: forwardRef receives it as the
+      // second argument and a class instance is assigned to it. Libraries read it as element.ref.
+      if (safeProps.ref !== undefined) {
+        const ref = safeProps.ref;
+        delete safeProps.ref;
+        return { type: type, props: safeProps, children: children, ref: ref };
+      }
       return { type: type, props: safeProps, children: children };
     }
 
@@ -301,7 +443,9 @@
       let inputEl = (typeof refArg === "object" && refArg.current && refArg.current.__ractInput) ? refArg.current : null;
       if (!inputEl) {
         const initVal = safeProps.value !== undefined ? String(safeProps.value) : (safeProps.defaultValue !== undefined ? String(safeProps.defaultValue) : "");
-        inputEl = {
+        // A real host (HostProto) so DOM queries and attribute reads work on input refs too.
+        inputEl = Object.create(HostProto);
+        Object.defineProperties(inputEl, Object.getOwnPropertyDescriptors({
           __ractInput: true,
           _val: initVal,
           get value() { return this._val; },
@@ -316,7 +460,7 @@
           blur: function () {},
           select: function () {},
           setSelectionRange: function () {},
-        };
+        }));
       }
       if (safeProps.value !== undefined) {
         inputEl._val = String(safeProps.value);
@@ -347,7 +491,10 @@
       delete safeProps.ref;
     }
 
-    return { type: String(type), props: safeProps, children };
+    const vnode = { type: String(type), props: safeProps, children };
+    if (slots) vnode.slots = slots;
+    if (elementRef !== undefined) vnode.ref = elementRef;
+    return vnode;
   }
 
   function bindHostEvents(type, safeProps) {
@@ -429,7 +576,7 @@
     return ".k" + String(key).replace(/[.%]/g, c => (c === "." ? "%2E" : "%25"));
   }
 
-  function slotPaths(list, base) {
+  function slotPaths(list, base, slots) {
     let keys = null;
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
@@ -438,10 +585,10 @@
         keys[i] = String(item.props.key);
       }
     }
-    if (!keys) return null;
+    if (!keys) return slots ? slots.map(slot => base + "." + slot) : null;
     const counts = new Map();
     for (const key of keys) if (key !== null) counts.set(key, (counts.get(key) ?? 0) + 1);
-    return keys.map((key, i) => key !== null && counts.get(key) === 1 ? base + keySegment(key) : base + "." + i);
+    return keys.map((key, i) => key !== null && counts.get(key) === 1 ? base + keySegment(key) : base + "." + (slots ? slots[i] : i));
   }
 
   // Components not reached in the latest frame are unmounted: their effects are cleaned up.
@@ -532,12 +679,9 @@
       let rendered;
       try {
         if (vnode.type.prototype && vnode.type.prototype.isReactComponent) {
-          if (!entry.instance) {
-            entry.instance = new vnode.type(vnode.props || {});
-          } else {
-            entry.instance.props = vnode.props || {};
-          }
-          rendered = entry.instance.render();
+          rendered = renderClass(entry, vnode.type, vnode.props || {}, vnode.ref);
+        } else if (vnode.type.__ractRender) {
+          rendered = vnode.type.__ractRender(vnode.props || {}, vnode.ref ?? null);
         } else {
           rendered = vnode.type(vnode.props || {});
         }
@@ -555,6 +699,17 @@
       }
       // A keyed element returned by a component is identified by its key, so changing it remounts the host.
       const renderedKey = rendered && rendered.props && rendered.props.key != null ? keySegment(rendered.props.key) : "";
+      if (entry.instance) {
+        try {
+          return (entry.out = expandNode(rendered, path + ".c" + renderedKey));
+        } catch (error) {
+          if (!catchInBoundary(entry, vnode.type, error)) throw error;
+          const fallback = entry.instance.render();
+          entry.lastRendered = fallback;
+          const fallbackKey = fallback && fallback.props && fallback.props.key != null ? keySegment(fallback.props.key) : "";
+          return (entry.out = expandNode(fallback, path + ".c" + fallbackKey));
+        }
+      }
       return expandNode(rendered, path + ".c" + renderedKey);
     }
     if (vnode.type === "style") {
@@ -566,7 +721,7 @@
     }
     const expandedChildren = [];
     if (vnode.children) {
-      const slots = slotPaths(vnode.children, path);
+      const slots = slotPaths(vnode.children, path, vnode.slots);
       for (let i = 0; i < vnode.children.length; i++) {
         const exp = expandNode(vnode.children[i], slots ? slots[i] : path + "." + i);
         if (exp !== null) expandedChildren.push(exp);
@@ -1104,6 +1259,8 @@
         const value = styleGet(record, cssName(name));
         return value == null ? "" : String(value);
       },
+      // shortcut: !important is not modelled (setProperty keeps the value, drops the priority).
+      getPropertyPriority() { return ""; },
     };
     if (typeof Proxy !== "function") return methods;
     return new Proxy(methods, {
@@ -1472,6 +1629,11 @@
         if (a === child) return child;
       }
     }
+    // Inserting a DocumentFragment moves its children and leaves it empty, as in the DOM.
+    if (isHost && child.nodeType === 11) {
+      for (const item of ownImp(hostGeometry.get(child)).slice()) insertImp(parent, item, before);
+      return child;
+    }
     detachImp(child);
     let at = before ? record.imp.indexOf(before) : -1;
     let anchor = null;
@@ -1732,6 +1894,16 @@
   const recordOf = host => hostGeometry.get(host);
   const asNode = item => (typeof item === "string" ? makeTextNode(item) : item);
 
+  function siblingOf(host, step, elementsOnly) {
+    const parent = host.parentElement;
+    const record = parent ? hostGeometry.get(parent) : null;
+    if (!record) return null;
+    const list = elementsOnly ? childHosts(record) : renderedChildren(record);
+    const at = list.indexOf(host);
+    const next = at < 0 ? undefined : list[at + step];
+    return next === undefined ? null : elementsOnly ? next : asNode(next);
+  }
+
   const HostProto = {
     get tagName() { return String(recordOf(this).tag).toUpperCase(); },
     get nodeName() { return String(recordOf(this).tag).toUpperCase(); },
@@ -1741,8 +1913,41 @@
     set _connected(_value) {},
     getAttribute(name) { return readAttribute(recordOf(this), name); },
     setAttribute(name, value) { writeAttribute(recordOf(this), name, String(value)); },
+    // shortcut: no programmatic scrolling yet (ScrollView offsets are native-only); these keep
+    // apps from crashing and report an unscrolled element. Upgrade by plumbing an offset to ScrollView.
+    scrollTo() {},
+    scroll() {},
+    scrollBy() {},
+    scrollIntoView() {},
+    scrollTop: 0,
+    scrollLeft: 0,
     removeAttribute(name) { writeAttribute(recordOf(this), name, null); },
     hasAttribute(name) { return readAttribute(recordOf(this), name) !== null; },
+    getAttributeNames() {
+      const record = recordOf(this);
+      const names = [];
+      const seen = new Set();
+      const add = prop => {
+        const attr = PROP_ATTR.get(prop) ?? String(prop).toLowerCase();
+        if (seen.has(attr)) return;
+        seen.add(attr);
+        if (readAttribute(record, attr) !== null) names.push(attr);
+      };
+      for (const key of Object.keys(record.props)) {
+        const value = record.props[key];
+        if (key === "children" || key === "key" || key === "ref" || key.startsWith("__")) continue;
+        if (typeof value === "function" || (value !== null && typeof value === "object" && key !== "style")) continue;
+        add(key);
+      }
+      if (record.attributes) for (const key of record.attributes.keys()) add(key);
+      add("className");
+      add("style");
+      return names;
+    },
+    // Libraries detect elements with Object.prototype.toString ("[object HTMLDivElement]").
+    get [Symbol.toStringTag]() {
+      return this.nodeType === 11 ? "DocumentFragment" : "HTMLElement";
+    },
     getBoundingClientRect() {
       const record = recordOf(this);
       requestBounds(record);
@@ -1791,6 +1996,22 @@
     set innerHTML(value) { setImpHtml(recordOf(this), value == null ? "" : String(value)); },
     get childNodes() { return renderedChildren(recordOf(this)).map(asNode); },
     get firstChild() { return renderedChildren(recordOf(this)).map(asNode)[0] ?? null; },
+    get lastChild() {
+      const list = renderedChildren(recordOf(this));
+      return list.length ? asNode(list[list.length - 1]) : null;
+    },
+    get firstElementChild() { return childHosts(recordOf(this))[0] ?? null; },
+    get lastElementChild() {
+      const list = childHosts(recordOf(this));
+      return list[list.length - 1] ?? null;
+    },
+    get childElementCount() { return childHosts(recordOf(this)).length; },
+    get parentNode() { return this.parentElement ?? null; },
+    set parentNode(value) { this.parentElement = value; },
+    get nextSibling() { return siblingOf(this, 1, false); },
+    get previousSibling() { return siblingOf(this, -1, false); },
+    get nextElementSibling() { return siblingOf(this, 1, true); },
+    get previousElementSibling() { return siblingOf(this, -1, true); },
     get offsetLeft() { const r = recordOf(this); requestBounds(r); return r.bounds?.[0] ?? 0; },
     get offsetTop() { const r = recordOf(this); requestBounds(r); return r.bounds?.[1] ?? 0; },
     get offsetWidth() { const r = recordOf(this); requestBounds(r); return r.bounds?.[2] ?? 0; },
@@ -1875,6 +2096,16 @@
     return { ownFunctions, lazyMaps: lazy, imperativeChildren: record.imp.length };
   };
   global.__ract_create_element = tag => createHost(tag);
+  global.__ract_find_dom_node = findDOMNode;
+  global.__ract_create_fragment = function () {
+    const fragment = createHost("#document-fragment");
+    Object.defineProperties(fragment, {
+      nodeType: { value: 11 },
+      nodeName: { value: "#document-fragment" },
+      tagName: { value: undefined },
+    });
+    return fragment;
+  };
   global.__ract_text_node = text => makeTextNode(text);
   global.__ract_wire_event_target = target => wireEventTarget(target);
 
@@ -2103,7 +2334,7 @@
     lazy,
     use,
     Component,
-    PureComponent: Component,
+    PureComponent,
     createRef,
     useState,
     useReducer,

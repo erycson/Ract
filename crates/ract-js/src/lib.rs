@@ -319,6 +319,80 @@ mod tests {
     }
 
     #[test]
+    fn electron_compat_runs_a_preload_against_native_commands() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.register_command("get-version", |_| Ok(NativeValue::Json("\"1.2.3\"".into())));
+        engine.register_async_command("sum", |arg| match arg {
+            NativeValue::Json(raw) => {
+                let total: i64 = raw
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .split(',')
+                    .map(|n| n.trim().parse::<i64>().unwrap_or(0))
+                    .sum();
+                Ok(NativeValue::Json(total.to_string()))
+            }
+            other => Err(format!("Unexpected payload: {other:?}")),
+        });
+        engine.enable_electron_compat().unwrap();
+        engine
+            .eval_script(
+                r#"
+                if (typeof globalThis.require === "function") throw Error("global require must stay untouched");
+                const { contextBridge, ipcRenderer } = Ract.require("electron");
+                contextBridge.exposeInMainWorld("api", {
+                    version: () => ipcRenderer.sendSync("get-version"),
+                    sum: (a, b, c) => ipcRenderer.invoke("sum", a, b, c),
+                    missing: () => ipcRenderer.invoke("not-registered"),
+                    onTick: (fn) => { ipcRenderer.on("tick", fn); return () => ipcRenderer.removeListener("tick", fn); },
+                });
+                if (api.version() !== "1.2.3") throw Error("sendSync failed");
+                Ract.electron.handle("get-version", (e, suffix) => "js-" + suffix);
+                if (ipcRenderer.sendSync("get-version", "x") !== "js-x") throw Error("JS handler failed");
+                Ract.electron.removeHandler("get-version");
+
+                const util = Ract.require("util");
+                const assert = Ract.require("assert");
+                assert.strictEqual(util.format("%s=%d", "n", 4), "n=4");
+                assert.deepStrictEqual({ a: [1, { b: 2 }] }, { a: [1, { b: 2 }] });
+                assert.throws(() => assert.deepStrictEqual([1], [2]));
+                let exited = false;
+                Ract.require("process").on("exit", () => { exited = true; });
+                Ract.require("process").emit("exit");
+                assert.ok(exited, "process should be an EventEmitter");
+
+                let ticks = [];
+                const off = api.onTick((e, n) => ticks.push(n));
+                __ract_electron_emit("tick", 1);
+                off();
+                __ract_electron_emit("tick", 2);
+                if (ticks.join() !== "1") throw Error("listener add/remove failed: " + ticks.join());
+
+                globalThis.__sum = null;
+                globalThis.__missing = "pending";
+                api.sum(1, 2, 39).then(v => { globalThis.__sum = v; });
+                api.missing().then(v => { globalThis.__missing = v; });
+
+                Ract.electron.config.lenient = false;
+                globalThis.__strict = "pending";
+                ipcRenderer.invoke("not-registered").catch(() => { globalThis.__strict = "rejected"; });
+            "#,
+            )
+            .unwrap();
+
+        for _ in 0..200 {
+            engine.tick();
+            let done = engine
+                .eval_script("if (__sum !== 42 || __missing !== undefined || __strict !== 'rejected') throw Error('pending');")
+                .is_ok();
+            if done {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        engine.eval_script("throw Error('sum=' + __sum + ' missing=' + __missing + ' strict=' + __strict)").unwrap();
+    }
+
+    #[test]
     fn node_compat_fs_path_os_crypto_buffer_and_events() {
         let mut engine = JsEngine::new("").unwrap();
         engine.enable_node_compat().unwrap();
@@ -341,7 +415,22 @@ mod tests {
                 if (!fs.statSync(file).isFile() || fs.statSync(file).size !== 9) {
                     throw Error("fs stat failed");
                 }
+                const tmp = path.join(dir, "atomic.tmp");
+                const fd = fs.openSync(tmp, "w");
+                fs.writeSync(fd, "ab");
+                fs.writeSync(fd, new Uint8Array([99, 100]), 0, 2);
+                fs.fsyncSync(fd);
+                fs.closeSync(fd);
+                fs.renameSync(tmp, file);
+                if (fs.readFileSync(file, "utf8") !== "abcd") throw Error("fd write/rename failed");
+                fs.chmodSync(file, 0o644);
+                if (!fs.realpathSync(file).endsWith("hello.txt")) throw Error("realpath failed");
+                if (typeof fs.stat !== "function" || typeof fs.promises.rename !== "function") {
+                    throw Error("callback/promise forms missing");
+                }
                 fs.rmSync(dir, { recursive: true, force: true });
+                try { fs.readFileSync(file, "utf8"); throw Error("expected ENOENT"); }
+                catch (e) { if (e.code !== "ENOENT" || e.syscall !== "open") throw Error("fs error code missing: " + e.message); }
 
                 const hash = crypto.createHash("sha256").update("abc").digest("hex");
                 if (hash !== "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {

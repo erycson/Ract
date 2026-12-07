@@ -12,26 +12,42 @@ use rquickjs::{Array, Ctx, Object, Result as QjsResult, TypedArray, Value};
 
 use crate::qjs::{format_error, throw_err, val_to_bool, val_to_str};
 
+/// Node-style fs error message: `ENOENT: <os message>, open '<path>'`. node_compat.js turns
+/// the leading code into `err.code`, which libraries branch on.
+fn io_err(ctx: &Ctx<'_>, syscall: &str, path: &str, e: std::io::Error) -> rquickjs::Error {
+    use std::io::ErrorKind::*;
+    let code = match e.kind() {
+        NotFound => "ENOENT",
+        PermissionDenied => "EACCES",
+        AlreadyExists => "EEXIST",
+        DirectoryNotEmpty => "ENOTEMPTY",
+        NotADirectory => "ENOTDIR",
+        IsADirectory => "EISDIR",
+        _ => "EIO",
+    };
+    throw_err(ctx, format!("{code}: {e}, {syscall} '{path}'"))
+}
+
 fn fs_read_bytes<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<Value<'js>> {
-    let bytes = std::fs::read(&path).map_err(|e| throw_err(&ctx, format!("ENOENT/EIO {path}: {e}")))?;
+    let bytes = std::fs::read(&path).map_err(|e| io_err(&ctx, "open", &path, e))?;
     let ta = TypedArray::<u8>::new_copy(ctx, &bytes)?;
     Ok(ta.into_value())
 }
 
 fn fs_read_text<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<String> {
-    std::fs::read_to_string(&path).map_err(|e| throw_err(&ctx, format!("ENOENT/EIO {path}: {e}")))
+    std::fs::read_to_string(&path).map_err(|e| io_err(&ctx, "open", &path, e))
 }
 
 fn fs_write<'js>(ctx: Ctx<'js>, path: String, data: Value<'js>) -> QjsResult<()> {
     if let Ok(ta) = TypedArray::<u8>::from_value(data.clone()) {
         if let Some(bytes) = unsafe { ta.as_bytes() } {
             return std::fs::write(&path, bytes)
-                .map_err(|e| throw_err(&ctx, format!("EIO write {path}: {e}")));
+                .map_err(|e| io_err(&ctx, "open", &path, e));
         }
     }
     let text = val_to_str(&data).unwrap_or_default();
     std::fs::write(&path, text.as_bytes())
-        .map_err(|e| throw_err(&ctx, format!("EIO write {path}: {e}")))
+        .map_err(|e| io_err(&ctx, "open", &path, e))
 }
 
 fn fs_exists(path: String) -> bool {
@@ -45,12 +61,12 @@ fn fs_mkdir<'js>(ctx: Ctx<'js>, path: String, recursive: Opt<Value<'js>>) -> Qjs
     } else {
         std::fs::create_dir(&path)
     };
-    res.map_err(|e| throw_err(&ctx, format!("EIO mkdir {path}: {e}")))
+    res.map_err(|e| io_err(&ctx, "mkdir", &path, e))
 }
 
 fn fs_readdir<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<Value<'js>> {
     let entries =
-        std::fs::read_dir(&path).map_err(|e| throw_err(&ctx, format!("EIO readdir {path}: {e}")))?;
+        std::fs::read_dir(&path).map_err(|e| io_err(&ctx, "scandir", &path, e))?;
     let arr = Array::new(ctx.clone())?;
     let mut i = 0usize;
     for entry in entries.flatten() {
@@ -64,7 +80,7 @@ fn fs_readdir<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<Value<'js>> {
 
 fn fs_stat<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<Value<'js>> {
     let meta =
-        std::fs::metadata(&path).map_err(|e| throw_err(&ctx, format!("ENOENT stat {path}: {e}")))?;
+        std::fs::metadata(&path).map_err(|e| io_err(&ctx, "stat", &path, e))?;
     let obj = Object::new(ctx.clone())?;
     obj.set("size", meta.len() as f64)?;
     obj.set("_isFile", meta.is_file())?;
@@ -80,7 +96,7 @@ fn fs_stat<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<Value<'js>> {
 }
 
 fn fs_unlink<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<()> {
-    std::fs::remove_file(&path).map_err(|e| throw_err(&ctx, format!("EIO unlink {path}: {e}")))
+    std::fs::remove_file(&path).map_err(|e| io_err(&ctx, "unlink", &path, e))
 }
 
 fn fs_rm<'js>(ctx: Ctx<'js>, path: String, recursive: Opt<Value<'js>>, force: Opt<Value<'js>>) -> QjsResult<()> {
@@ -91,7 +107,7 @@ fn fs_rm<'js>(ctx: Ctx<'js>, path: String, recursive: Opt<Value<'js>>, force: Op
         return if frc {
             Ok(())
         } else {
-            Err(throw_err(&ctx, format!("ENOENT rm {path}")))
+            Err(throw_err(&ctx, format!("ENOENT: no such file or directory, rm '{path}'")))
         };
     }
     let res = if p.is_dir() && rec {
@@ -101,7 +117,97 @@ fn fs_rm<'js>(ctx: Ctx<'js>, path: String, recursive: Opt<Value<'js>>, force: Op
     } else {
         std::fs::remove_file(p)
     };
-    res.map_err(|e| throw_err(&ctx, format!("EIO rm {path}: {e}")))
+    res.map_err(|e| io_err(&ctx, "rm", &path, e))
+}
+
+thread_local! {
+    // Open file descriptors for openSync/writeSync/fsyncSync/closeSync. Numbers start at 3
+    // like Node (0-2 are stdio).
+    static FDS: std::cell::RefCell<(i32, std::collections::HashMap<i32, std::fs::File>)> =
+        std::cell::RefCell::new((3, std::collections::HashMap::new()));
+}
+
+fn bad_fd(ctx: &Ctx<'_>, syscall: &str, fd: i32) -> rquickjs::Error {
+    throw_err(ctx, format!("EBADF: bad file descriptor, {syscall} '{fd}'"))
+}
+
+fn fs_open<'js>(ctx: Ctx<'js>, path: String, flags: String) -> QjsResult<i32> {
+    let mut o = std::fs::OpenOptions::new();
+    match flags.as_str() {
+        "r" | "rs" | "sr" => o.read(true),
+        "r+" | "rs+" | "sr+" => o.read(true).write(true),
+        "w" => o.write(true).create(true).truncate(true),
+        "wx" | "xw" => o.write(true).create_new(true),
+        "w+" => o.read(true).write(true).create(true).truncate(true),
+        "wx+" | "xw+" => o.read(true).write(true).create_new(true),
+        "a" | "as" | "sa" => o.append(true).create(true),
+        "ax" | "xa" => o.append(true).create_new(true),
+        "a+" | "as+" | "sa+" => o.read(true).append(true).create(true),
+        "ax+" | "xa+" => o.read(true).append(true).create_new(true),
+        other => return Err(throw_err(&ctx, format!("EINVAL: unsupported open flags '{other}', open '{path}'"))),
+    };
+    let file = o.open(&path).map_err(|e| io_err(&ctx, "open", &path, e))?;
+    Ok(FDS.with(|f| {
+        let mut f = f.borrow_mut();
+        let fd = f.0;
+        f.0 += 1;
+        f.1.insert(fd, file);
+        fd
+    }))
+}
+
+fn fs_write_fd<'js>(ctx: Ctx<'js>, fd: i32, data: Value<'js>, position: Opt<f64>) -> QjsResult<usize> {
+    use std::io::{Seek, SeekFrom, Write};
+    let bytes: Vec<u8> = match TypedArray::<u8>::from_value(data.clone()) {
+        Ok(ta) => unsafe { ta.as_bytes() }.map(|b| b.to_vec()).unwrap_or_default(),
+        Err(_) => val_to_str(&data).unwrap_or_default().into_bytes(),
+    };
+    FDS.with(|f| {
+        let mut f = f.borrow_mut();
+        let file = f.1.get_mut(&fd).ok_or_else(|| bad_fd(&ctx, "write", fd))?;
+        if let Some(pos) = position.0.filter(|p| *p >= 0.0) {
+            file.seek(SeekFrom::Start(pos as u64)).map_err(|e| io_err(&ctx, "write", &fd.to_string(), e))?;
+        }
+        file.write_all(&bytes).map_err(|e| io_err(&ctx, "write", &fd.to_string(), e))?;
+        Ok(bytes.len())
+    })
+}
+
+fn fs_fsync<'js>(ctx: Ctx<'js>, fd: i32) -> QjsResult<()> {
+    FDS.with(|f| {
+        let f = f.borrow();
+        let file = f.1.get(&fd).ok_or_else(|| bad_fd(&ctx, "fsync", fd))?;
+        file.sync_all().map_err(|e| io_err(&ctx, "fsync", &fd.to_string(), e))
+    })
+}
+
+fn fs_close<'js>(ctx: Ctx<'js>, fd: i32) -> QjsResult<()> {
+    FDS.with(|f| f.borrow_mut().1.remove(&fd)).map(drop).ok_or_else(|| bad_fd(&ctx, "close", fd))
+}
+
+fn fs_rename<'js>(ctx: Ctx<'js>, from: String, to: String) -> QjsResult<()> {
+    std::fs::rename(&from, &to).map_err(|e| io_err(&ctx, "rename", &from, e))
+}
+
+fn fs_realpath<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<String> {
+    let real = std::fs::canonicalize(&path).map_err(|e| io_err(&ctx, "realpath", &path, e))?;
+    let s = real.to_string_lossy().into_owned();
+    // Windows canonicalize returns a verbatim (\\?\) path; Node returns the plain one.
+    Ok(s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(s))
+}
+
+fn fs_chmod<'js>(ctx: Ctx<'js>, path: String, mode: f64) -> QjsResult<()> {
+    let meta = std::fs::metadata(&path).map_err(|e| io_err(&ctx, "chmod", &path, e))?;
+    let mut perms = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(mode as u32);
+    }
+    // Windows only has a read-only bit, which Node maps to the owner write bit.
+    #[cfg(not(unix))]
+    perms.set_readonly((mode as u32) & 0o200 == 0);
+    std::fs::set_permissions(&path, perms).map_err(|e| io_err(&ctx, "chmod", &path, e))
 }
 
 fn os_info<'js>(ctx: Ctx<'js>) -> QjsResult<Value<'js>> {
@@ -257,6 +363,20 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         .map_err(|e| format_error(ctx, e))?;
     g.set("__ract_node_fs_rm", Func::from(fs_rm))
         .map_err(|e| format_error(ctx, e))?;
+    g.set("__ract_node_fs_open", Func::from(fs_open))
+        .map_err(|e| format_error(ctx, e))?;
+    g.set("__ract_node_fs_write_fd", Func::from(fs_write_fd))
+        .map_err(|e| format_error(ctx, e))?;
+    g.set("__ract_node_fs_fsync", Func::from(fs_fsync))
+        .map_err(|e| format_error(ctx, e))?;
+    g.set("__ract_node_fs_close", Func::from(fs_close))
+        .map_err(|e| format_error(ctx, e))?;
+    g.set("__ract_node_fs_rename", Func::from(fs_rename))
+        .map_err(|e| format_error(ctx, e))?;
+    g.set("__ract_node_fs_realpath", Func::from(fs_realpath))
+        .map_err(|e| format_error(ctx, e))?;
+    g.set("__ract_node_fs_chmod", Func::from(fs_chmod))
+        .map_err(|e| format_error(ctx, e))?;
     g.set("__ract_node_os_info", Func::from(os_info))
         .map_err(|e| format_error(ctx, e))?;
     g.set("__ract_node_env", Func::from(env_object))
@@ -272,7 +392,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     if std::env::var_os("RACT_NODE_COMPAT").is_some_and(|v| v == "1" || v == "true") {
         enable_globals(ctx)?;
     }
+    if std::env::var_os("RACT_ELECTRON_COMPAT").is_some_and(|v| v == "1" || v == "true") {
+        enable_electron(ctx)?;
+    }
     Ok(())
+}
+
+/// Loads the Electron renderer shim (`Ract.require("electron")`); see electron_compat.js.
+pub(crate) fn enable_electron<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
+    ctx.eval::<(), _>(include_str!("electron_compat.js"))
+        .map_err(|e| format!("Failed to load electron_compat.js: {}", format_error(ctx, e)))
 }
 
 pub(crate) fn enable_globals<'js>(ctx: &Ctx<'js>) -> Result<(), String> {

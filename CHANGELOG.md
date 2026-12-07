@@ -5,6 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Opt-in Electron renderer compatibility** (`RACT_ELECTRON_COMPAT=1` or
+  `JsEngine::enable_electron_compat()`), so an app's own Electron preload runs unchanged:
+  `Ract.require("electron")` provides `ipcRenderer` (`invoke`, `send`, `sendSync`, `on`, `once`,
+  `removeListener`, ...), `contextBridge.exposeInMainWorld`, `shell.openExternal` (system browser),
+  `webUtils.getPathForFile` and `webFrame`. Channels route to native commands of the same name;
+  `Ract.electron.handle(channel, fn)` answers one in JS (the `ipcMain.handle` equivalent) and
+  `__ract_electron_emit(channel, ...args)` pushes main-to-renderer messages. Unregistered channels
+  resolve to `Ract.electron.config.fallback` while `config.lenient` is on (default), or reject as in
+  Electron when it is off. The global `require` is left alone on purpose.
+- Node compat: `util` (`format`, `inspect`, `promisify`, `callbackify`, `inherits`, `deprecate`,
+  `isDeepStrictEqual`, `types`), `assert` / `assert/strict`, `perf_hooks`; `process` is an
+  `EventEmitter`; fs gains file descriptors (`openSync`, `writeSync`, `fsyncSync`, `closeSync`),
+  `renameSync`, `realpathSync`, `chmodSync`, `chownSync`, plus callback and `fs.promises` forms of
+  every sync function; fs errors carry Node's `code` / `syscall` / `path` (`ENOENT`, `EEXIST`, ...).
+- Class components: `getDerivedStateFromProps`, `componentDidMount` / `componentDidUpdate` /
+  `componentWillUnmount`, `shouldComponentUpdate`, a real `PureComponent`, `contextType`, the
+  `setState` / `forceUpdate` callback, error boundaries (`getDerivedStateFromError`,
+  `componentDidCatch`) and class refs that receive the instance.
+- `defaultProps`, `ReactDOM.findDOMNode`, `DocumentFragment` / `document.createDocumentFragment()`,
+  `CSS.escape`, `getAttributeNames()`, `parentNode`, `lastChild`, `firstElementChild`,
+  `lastElementChild`, `childElementCount`, `next/previousSibling`, `next/previousElementSibling`,
+  `getPropertyPriority()`, element `scrollTo` / `scrollBy` / `scrollIntoView` (no-ops, see below)
+  and `document.documentElement.getBoundingClientRect()`.
+
+### Fixed
+- `ref` no longer leaks into component props (React 18 rules): `forwardRef` receives it as the second
+  argument, it is exposed as `element.ref`, and `cloneElement` keeps or replaces it. A leaked ref
+  used to override refs set by `cloneElement` (MUI transitions never saw their node).
+- The automatic JSX runtime dropped keys: `jsx(type, props, key)` ignored `key`.
+- A `cond && <A/>` hole no longer shifts its siblings onto new paths, which remounted them and lost
+  their state; children keep their React position, including inside nested arrays.
+- `<input ref>` objects are real hosts, so `querySelector`, `getElementById`, `addEventListener`
+  and attribute reads work on them.
+- `navigator` was defined twice and the live copy lacked `getGamepads`.
+- `Object.prototype.toString` on a host now reports an element (`[object HTMLElement]`), which
+  libraries such as Tippy use to accept a target.
+- `document.currentScript` is a complete stand-in element (Prism-style libraries read its
+  attributes).
+
+### Known limitations
+- Programmatic scrolling (`scrollTo`, `scrollTop` writes) is not wired to native scroll views yet.
+- Workers copy messages, so `SharedArrayBuffer` stays hidden; Actual's legacy (absurd-sql) storage
+  reports it missing, as in a non-isolated browser.
+- CSS `!important` priority is not modelled.
+
 ## [0.2.2] - 2026-12-07
 
 ### Added

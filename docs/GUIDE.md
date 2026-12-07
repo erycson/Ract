@@ -17,7 +17,7 @@ Ract é um runtime desktop em **Rust** que executa aplicações Web (**React, HT
 ## 2. Como Compilar
 
 ### Backend WinAPI GDI (menor consumo de RAM)
-Ideal para apps utilitários e consumo mínimo de memória (~73–195 MB em apps reais):
+Ideal para apps utilitários e consumo mínimo de memória (~86–197 MB em apps reais):
 ```powershell
 $env:RUSTFLAGS = '-C link-arg=/STACK:16777216'
 cargo build --manifest-path ..\apps\ract-runner\Cargo.toml --release --no-default-features --features backend-win32-gdi --target-dir .\target-gdi
@@ -125,14 +125,31 @@ const out = await Ract.invoke("processar_bytes", new Uint8Array([1, 2, 3]));
 
 ## 3.2. Camada Node.js Core em Rust (`Ract.require` / `RACT_NODE_COMPAT=1`)
 
-Para facilitar a migração de apps Electron sem embutir o Node.js, o Ract inclui módulos core escritos em Rust: `fs` (e `fs/promises`), `path`, `os`, `crypto` (`sha256`, `randomBytes`, `randomUUID`), `Buffer`, `EventEmitter` e `process`.
+Para facilitar a migração de apps Electron sem embutir o Node.js, o Ract inclui módulos core escritos em Rust: `fs` (e `fs/promises`, com descritores de arquivo, `rename`, `realpath` e erros com `code` no padrão do Node), `path`, `os`, `crypto` (`sha256`, `randomBytes`, `randomUUID`), `util`, `assert`, `perf_hooks`, `Buffer`, `EventEmitter` e `process`.
 
 - **Sempre disponível sem poluir globais Web:** `const fs = Ract.require("node:fs");`
 - **Globais compatíveis (`require`, `Buffer`, `process`):** ative via `engine.enable_node_compat()` no Rust ou `RACT_NODE_COMPAT=1`.
 
+## 3.3. Compatibilidade com o preload do Electron (`RACT_ELECTRON_COMPAT=1`)
+
+Roda o preload original de um app Electron sem alterações. Ative com `RACT_ELECTRON_COMPAT=1` ou `engine.enable_electron_compat()`; `Ract.require("electron")` passa a fornecer `ipcRenderer`, `contextBridge`, `shell.openExternal`, `webUtils` e `webFrame`.
+
+- `ipcRenderer.invoke("canal", ...)` / `sendSync` chamam o comando nativo de mesmo nome (`engine.register_async_command` / `register_command`).
+- `Ract.electron.handle("canal", fn)` responde um canal em JS (equivalente ao `ipcMain.handle`).
+- `__ract_electron_emit("canal", ...args)` envia eventos do "main" para os `ipcRenderer.on(...)`.
+- Canal sem handler resolve com `Ract.electron.config.fallback` enquanto `config.lenient` estiver ligado (padrão); desligado, rejeita como no Electron.
+
+Empacote o preload para o Ract (o `require` do bundle vai para `Ract.require`):
+
+```powershell
+npx esbuild src/preload.ts --bundle --format=iife --platform=node --external:electron --outfile=preload.raw.js
+```
+
+Depois envolva a saída em `(function (require, process) { ... })(function (m) { return Ract.require(m); }, Ract.require("process"));` e aponte `RACT_PRELOAD` para o arquivo.
+
 ---
 
-## 3.3. DevTools Embutido (`RACT_DEVTOOLS=1`)
+## 3.4. DevTools Embutido (`RACT_DEVTOOLS=1`)
 
 O Ract inclui um servidor HTTP local leve (zero dependências externas) para inspecionar o app em tempo real:
 
@@ -142,7 +159,7 @@ O Ract inclui um servidor HTTP local leve (zero dependências externas) para ins
 
 ---
 
-## 3.4. CSS Avançado, Canvas 2D e Multiplataforma
+## 3.5. CSS Avançado, Canvas 2D e Multiplataforma
 
 - **CSS:** Flexbox, CSS Grid, Tailwind v3 (seletores escapados como `.bg-\[\#1c2128\]`, `.py-2\.5`, `rgb(r g b / var(--..., 1))`), combinadores `>`, `+`, `~`, pseudo-classes `:first-child`, `:last-child`, `:disabled`, `:not(...)`, `transform` (`translate`, `scale`, `rotate`), `transition` e `@keyframes`.
 - **Canvas 2D:** `document.createElement("canvas").getContext("2d")` rasterizado via `tiny-skia` (`fillRect`, `strokeRect`, `clearRect`, paths/arcs, `save`/`restore`/transforms, `getImageData`, `toDataURL("image/png")`).
@@ -161,6 +178,7 @@ O Ract inclui um servidor HTTP local leve (zero dependências externas) para ins
 | `RACT_CACHE_DIR` | `%LOCALAPPDATA%\ract\{bytecode,css}-cache` | Diretório personalizado para armazenar os caches `.qbc` e `.rcss` |
 | `RACT_PROFILE_DIR` | Temporário / memória | Pasta persistente para `localStorage` e `IndexedDB` |
 | `RACT_NODE_COMPAT` | Desativado (`0`) | Quando `1`, expõe `require`, `Buffer` e `process` globalmente (módulos Rust) |
+| `RACT_ELECTRON_COMPAT` | Desativado (`0`) | Quando `1`, carrega o shim de `electron` (`ipcRenderer`, `contextBridge`, ...) para rodar o preload do app |
 | `RACT_DEVTOOLS` | Desativado (`0`) | Quando `1` (ou número da porta), abre o DevTools HTTP em `127.0.0.1:<porta>` |
 | `RACT_DEBUG` | Desativado | Quando definido, imprime logs de cache (`HIT`/`MISS`), fontes, HTTP e `Worker` |
 
@@ -190,10 +208,12 @@ O Ract inclui um servidor HTTP local leve (zero dependências externas) para ins
 
 | App | Original (Electron / Browser típ.) | Ract WinAPI GDI (`WS` / `Priv`) | Ract GPU `wgpu` DX12 (`WS` / `Priv`) | Economia (GDI) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Heroic Games Launcher** | ~300–450 MB | **73,2 MB** / 52,8 MB | 163,0 MB / 203,8 MB | **~75–84% menor** |
+| **Heroic Games Launcher** | ~300–450 MB | **85,6 MB** / 74,0 MB | 163,0 MB / 203,8 MB | **~71–81% menor** |
 | **Element Web** | ~400–800 MB | **119,6 MB** / 99,7 MB | 190,1 MB / 232,5 MB | **~70–85% menor** |
-| **Bruno** | ~300–450 MB | **164,5 MB** / 147,2 MB | 245,4 MB / 287,9 MB | **~45–63% menor** |
+| **Bruno** | ~300–450 MB | **196,8 MB** / 190,1 MB | 245,4 MB / 287,9 MB | **~34–56% menor** |
 | **Actual Budget** | ~300–500 MB | **194,6 MB** / 175,4 MB | 289,2 MB / 327,1 MB | **~35–61% menor** |
+
+Heroic e Bruno (GDI) foram medidos de novo em 07/12/2026 rodando o preload Electron original de cada app via `RACT_ELECTRON_COMPAT=1`, então agora renderizam a UI real em vez de uma versão com stubs; os números subiram porque mais do app roda. A coluna `wgpu` e as linhas do Element Web e do Actual são da medição anterior.
 
 ---
 

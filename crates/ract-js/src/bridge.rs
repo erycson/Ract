@@ -114,6 +114,10 @@ impl JsEngine {
         self.ctx.with(|qctx| crate::node_compat::enable_globals(&qctx))
     }
 
+    pub fn enable_electron_compat(&mut self) -> Result<(), String> {
+        self.ctx.with(|qctx| crate::node_compat::enable_electron(&qctx))
+    }
+
     pub fn start_devtools(&mut self, port: u16) -> Result<u16, String> {
         self.devtools.update_memory(&self.rt);
         self.devtools.start_http_server(port)

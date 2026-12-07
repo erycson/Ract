@@ -1305,3 +1305,229 @@ fn react_hosts_own_no_closures_and_no_lazy_maps() {
         }
     "#).unwrap();
 }
+
+#[test]
+fn input_refs_are_real_hosts_for_dom_queries() {
+    let js = r#"
+        globalThis.field = React.createRef();
+        function App() {
+            return React.createElement("div", null,
+                React.createElement("input", { ref: field, id: "q", name: "search", defaultValue: "hi" }));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        if (document.getElementById("q") !== field.current) throw Error("getElementById must find the input ref");
+        if (document.querySelector("input[name=search]") !== field.current) throw Error("attribute query failed");
+        if (field.current.getAttribute("name") !== "search" || field.current.value !== "hi") {
+            throw Error("input host surface broken");
+        }
+    "#).unwrap();
+}
+
+#[test]
+fn class_components_run_lifecycles_derived_state_and_error_boundaries() {
+    let js = r#"
+        globalThis.log = [];
+        class Derived extends React.Component {
+            static getDerivedStateFromProps(props, state) { return { doubled: props.n * 2 }; }
+            componentDidMount() { log.push("mount:" + this.state.doubled); }
+            componentDidUpdate(prevProps) { log.push("update:" + prevProps.n + "->" + this.props.n); }
+            componentWillUnmount() { log.push("unmount"); }
+            render() { return React.createElement("span", null, "d" + this.state.doubled); }
+        }
+        class Pure extends React.PureComponent {
+            render() { log.push("pure-render"); return React.createElement("span", null, "p"); }
+        }
+        function Boom() { throw new Error("kaboom"); }
+        class Boundary extends React.Component {
+            constructor(props) { super(props); this.state = { failed: false }; }
+            static getDerivedStateFromError() { return { failed: true }; }
+            componentDidCatch(error) { log.push("caught:" + error.message); }
+            render() { return this.state.failed ? React.createElement("span", null, "fallback") : React.createElement(Boom); }
+        }
+        globalThis.setN = null;
+        function App() {
+            const [n, set] = React.useState(1);
+            setN = set;
+            return React.createElement("div", null,
+                n < 3 ? React.createElement(Derived, { n }) : null,
+                React.createElement(Pure, { label: "same" }),
+                React.createElement(Boundary));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let text = element_text(&el);
+    assert!(text.contains("fallback"), "boundary must render its fallback: {text}");
+    assert!(text.contains("d2"), "getDerivedStateFromProps must run before render: {text}");
+    for step in ["setN(2);", "setN(3);"] {
+        engine.borrow_mut().eval_script(step).unwrap();
+        for _ in 0..5 {
+            engine.borrow_mut().tick();
+            let _ = engine.borrow_mut().render_element(&engine).unwrap();
+        }
+    }
+    engine.borrow_mut().eval_script(r#"
+        const got = log.join();
+        if (!got.includes("mount:2")) throw Error("mount: " + got);
+        if (log.filter(x => x.startsWith("update:")).length !== 1) throw Error("didUpdate must fire once per real change: " + got);
+        if (log.filter(x => x.startsWith("caught:")).length !== 1) throw Error("a null sibling must not remount the boundary: " + got);
+        if (!got.includes("update:1->2")) throw Error("didUpdate: " + got);
+        if (!got.includes("unmount")) throw Error("willUnmount: " + got);
+        if (!got.includes("caught:kaboom")) throw Error("componentDidCatch: " + got);
+        if (log.filter(x => x === "pure-render").length !== 1) throw Error("PureComponent re-rendered: " + got);
+    "#).unwrap();
+}
+
+#[test]
+fn document_fragments_move_their_children_on_insert() {
+    let js = r#"
+        globalThis.box = React.createRef();
+        function App() { return React.createElement("div", { ref: box }); }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const frag = document.createDocumentFragment();
+        if (!(frag instanceof DocumentFragment) || frag.nodeType !== 11) throw Error("not a fragment");
+        if (box.current instanceof DocumentFragment) throw Error("a div is not a fragment");
+        const a = document.createElement("span"); a.textContent = "one";
+        const b = document.createElement("span"); b.textContent = "two";
+        frag.appendChild(a); frag.appendChild(b);
+        box.current.appendChild(frag);
+        if (box.current.children.length !== 2 || frag.childNodes.length !== 0) {
+            throw Error("fragment children must move: " + box.current.children.length + "/" + frag.childNodes.length);
+        }
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let text = element_text(&el);
+    assert!(text.contains("one") && text.contains("two"), "moved children must render: {text}");
+}
+
+#[test]
+fn default_props_apply_and_find_dom_node_returns_the_first_host() {
+    let js = r#"
+        globalThis.found = null;
+        class Box extends React.Component {
+            componentDidMount() { found = ReactDOM.findDOMNode(this); }
+            render() { return React.createElement("section", { className: this.props.tone }, this.props.label); }
+        }
+        Box.defaultProps = { tone: "calm", label: "fallback-label" };
+        function App() { return React.createElement(Box, { label: undefined }); }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    assert!(element_text(&el).contains("fallback-label"), "defaultProps must fill undefined props");
+    for _ in 0..3 {
+        engine.borrow_mut().tick();
+        let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    }
+    engine.borrow_mut().eval_script(r#"
+        if (!found || found.tagName !== "SECTION" || found.className !== "calm") {
+            throw Error("findDOMNode: " + (found && found.tagName));
+        }
+    "#).unwrap();
+}
+
+#[test]
+fn refs_follow_react_18_rules_and_jsx_keeps_keys() {
+    let js = r#"
+        globalThis.log = [];
+        class Transition extends React.Component {
+            render() {
+                const { children, ...childProps } = this.props;
+                if ("ref" in this.props) log.push("leak:class");
+                return children(childProps);
+            }
+        }
+        const Root = React.forwardRef(function Root(props, ref) {
+            return React.createElement("div", { ref, className: "root" });
+        });
+        function Fade({ children }) {
+            const own = React.useCallback(n => { if (n) log.push("fade:" + n.tagName); }, []);
+            if (children.ref === undefined) log.push("no-element-ref");
+            return jsx(Transition, { children: childProps => React.cloneElement(children, Object.assign({ ref: own }, childProps)) });
+        }
+        globalThis.outer = React.createRef();
+        globalThis.inst = React.createRef();
+        function Plain(props) { if ("ref" in props) log.push("leak:fn"); return null; }
+        function App() {
+            return jsx(React.Fragment, { children: [
+                jsx(Fade, { children: jsx(Root, { ref: outer }) }, "a"),
+                jsx(Transition, { ref: inst, children: () => null }, "b"),
+                jsx(Plain, { ref: outer }, "c"),
+            ] });
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+        const el = jsx("li", { id: "x" }, "k1");
+        if (el.props.key !== "k1") throw Error("jsx dropped the key");
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    for _ in 0..3 {
+        let _ = engine.borrow_mut().render_element(&engine).unwrap();
+        engine.borrow_mut().tick();
+    }
+    engine.borrow_mut().eval_script(r#"
+        const got = log.join();
+        if (got.includes("leak") || got.includes("no-element-ref")) throw Error(got);
+        if (!got.includes("fade:DIV")) throw Error("clone ref must win over leaked props: " + got);
+        if (!(inst.current instanceof React.Component)) throw Error("class ref must be the instance");
+    "#).unwrap();
+}
+
+#[test]
+fn hosts_list_attribute_names_and_report_an_element_tag() {
+    let js = r#"
+        globalThis.box = React.createRef();
+        function App() {
+            return React.createElement("div", { ref: box, className: "a", id: "x", tabIndex: 0, "data-tooltip-id": "t", onClick: () => {} });
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        box.current.setAttribute("aria-label", "hi");
+        const names = box.current.getAttributeNames().sort().join();
+        if (names !== "aria-label,class,data-tooltip-id,id,tabindex") throw Error("names: " + names);
+        const tag = Object.prototype.toString.call(box.current);
+        if (tag.indexOf("Element") < 0) throw Error("toString tag: " + tag);
+    "#).unwrap();
+}
+
+#[test]
+fn hosts_walk_first_last_and_sibling_elements() {
+    let js = r#"
+        globalThis.box = React.createRef();
+        function App() { return React.createElement("div", { ref: box }); }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const a = document.createElement("i"), b = document.createElement("b");
+        box.current.appendChild(a); box.current.appendChild(b);
+        const ok = box.current.firstElementChild === a && box.current.lastElementChild === b &&
+            box.current.childElementCount === 2 && a.nextElementSibling === b && b.previousElementSibling === a &&
+            a.previousElementSibling === null && b.nextSibling === null && box.current.lastChild === b &&
+            a.parentNode === box.current;
+        if (!ok) throw Error("element navigation broken");
+    "#).unwrap();
+}
+
+#[test]
+fn css_escape_follows_the_cssom_rules() {
+    let engine = create_react_engine("", "").unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const cases = [["a.b", "a\\.b"], ["1x", "\\31 x"], ["-", "\\-"], ["-2", "-\\32 "], ["ok_-z", "ok_-z"], ["a b", "a\\ b"]];
+        for (const [input, want] of cases) {
+            if (CSS.escape(input) !== want) throw Error(input + " => " + CSS.escape(input));
+        }
+    "#).unwrap();
+}

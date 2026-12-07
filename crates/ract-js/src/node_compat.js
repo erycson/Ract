@@ -207,6 +207,29 @@
     rmSync(p, opts) {
       global.__ract_node_fs_rm(String(p), !!(opts && opts.recursive), !!(opts && opts.force));
     },
+    openSync(p, flags) {
+      return global.__ract_node_fs_open(String(p), flags == null ? "r" : String(flags));
+    },
+    // writeSync(fd, buffer[, offset[, length[, position]]]) or writeSync(fd, string[, position])
+    writeSync(fd, data, a, b, c) {
+      if (typeof data === "string") {
+        return global.__ract_node_fs_write_fd(fd, data, typeof a === "number" ? a : -1);
+      }
+      const bytes = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+      const offset = typeof a === "number" ? a : 0;
+      const length = typeof b === "number" ? b : bytes.length - offset;
+      return global.__ract_node_fs_write_fd(fd, bytes.subarray(offset, offset + length), typeof c === "number" ? c : -1);
+    },
+    fsyncSync(fd) { global.__ract_node_fs_fsync(fd); },
+    fdatasyncSync(fd) { global.__ract_node_fs_fsync(fd); },
+    closeSync(fd) { global.__ract_node_fs_close(fd); },
+    renameSync(from, to) { global.__ract_node_fs_rename(String(from), String(to)); },
+    realpathSync(p) { return global.__ract_node_fs_realpath(String(p)); },
+    chmodSync(p, mode) {
+      global.__ract_node_fs_chmod(String(p), typeof mode === "string" ? parseInt(mode, 8) : Number(mode));
+    },
+    // Node's chown is a no-op on Windows; elsewhere this runtime has no uid/gid model yet.
+    chownSync() {},
     promises: {
       readFile: (p, opts) => Promise.resolve().then(() => fsMod.readFileSync(p, opts)),
       writeFile: (p, d) => Promise.resolve().then(() => fsMod.writeFileSync(p, d)),
@@ -249,7 +272,8 @@
     },
   };
 
-  const processMod = {
+  // Like Node, process is an EventEmitter (libraries hook process.on("exit"), etc.).
+  const processMod = Object.assign(new EventEmitter(), {
     platform: info.platform,
     arch: info.arch,
     pid: info.pid,
@@ -257,9 +281,189 @@
     env: global.__ract_node_env(),
     cwd() { return info.cwd; },
     nextTick(fn, ...args) { Promise.resolve().then(() => fn(...args)); },
+  });
+
+  function isDeepStrictEqual(a, b) {
+    if (Object.is(a, b)) return true;
+    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+    if (a instanceof Date) return a.getTime() === b.getTime();
+    if (a instanceof RegExp) return String(a) === String(b);
+    if (a instanceof Map || a instanceof Set) {
+      if (a.size !== b.size) return false;
+      return isDeepStrictEqual(Array.from(a), Array.from(b));
+    }
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (const k of ka) {
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !isDeepStrictEqual(a[k], b[k])) return false;
+    }
+    return true;
+  }
+
+  function inspect(value) {
+    if (typeof value === "string") return "'" + value + "'";
+    if (typeof value === "function") return "[Function: " + (value.name || "anonymous") + "]";
+    if (value instanceof Error) return value.stack || String(value);
+    try {
+      const seen = new WeakSet();
+      return JSON.stringify(value, function (_k, v) {
+        if (typeof v === "bigint") return v.toString() + "n";
+        if (typeof v === "object" && v !== null) {
+          if (seen.has(v)) return "[Circular]";
+          seen.add(v);
+        }
+        return v;
+      }) ?? String(value);
+    } catch (_) {
+      return String(value);
+    }
+  }
+
+  function format(fmt) {
+    const args = Array.prototype.slice.call(arguments, 1);
+    let out = typeof fmt === "string"
+      ? fmt.replace(/%[sdifjoO%]/g, function (tok) {
+          if (tok === "%%") return "%";
+          if (!args.length) return tok;
+          const v = args.shift();
+          if (tok === "%s") return typeof v === "string" ? v : inspect(v);
+          if (tok === "%d" || tok === "%i") return String(tok === "%i" ? parseInt(v, 10) : Number(v));
+          if (tok === "%f") return String(parseFloat(v));
+          return inspect(v);
+        })
+      : inspect(fmt);
+    for (const v of args) out += " " + (typeof v === "string" ? v : inspect(v));
+    return out;
+  }
+
+  const utilMod = {
+    format: format,
+    inspect: inspect,
+    isDeepStrictEqual: isDeepStrictEqual,
+    inherits(ctor, superCtor) {
+      Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+      Object.setPrototypeOf(ctor, superCtor);
+      ctor.super_ = superCtor;
+    },
+    promisify(fn) {
+      return function () {
+        const args = Array.prototype.slice.call(arguments);
+        const self = this;
+        return new Promise(function (resolve, reject) {
+          fn.apply(self, args.concat(function (err, val) { err ? reject(err) : resolve(val); }));
+        });
+      };
+    },
+    callbackify(fn) {
+      return function () {
+        const args = Array.prototype.slice.call(arguments);
+        const cb = args.pop();
+        fn.apply(this, args).then(function (v) { cb(null, v); }, function (e) { cb(e); });
+      };
+    },
+    deprecate(fn, msg) {
+      let warned = false;
+      return function () {
+        if (!warned) { warned = true; console.warn("DeprecationWarning: " + msg); }
+        return fn.apply(this, arguments);
+      };
+    },
+    types: {
+      isDate: (v) => v instanceof Date,
+      isRegExp: (v) => v instanceof RegExp,
+      isPromise: (v) => v instanceof Promise,
+      isUint8Array: (v) => v instanceof Uint8Array,
+    },
+    TextEncoder: global.TextEncoder,
+    TextDecoder: global.TextDecoder,
   };
 
+  class AssertionError extends Error {
+    constructor(options) {
+      super(options.message);
+      this.name = "AssertionError";
+      this.code = "ERR_ASSERTION";
+      this.actual = options.actual;
+      this.expected = options.expected;
+      this.operator = options.operator;
+    }
+  }
+  function check(ok, message, actual, expected, operator) {
+    if (ok) return;
+    if (message instanceof Error) throw message;
+    throw new AssertionError({
+      message: message || inspect(actual) + " " + operator + " " + inspect(expected),
+      actual: actual, expected: expected, operator: operator,
+    });
+  }
+  function assertMod(value, message) { check(!!value, message || "The expression evaluated to a falsy value", value, true, "=="); }
+  Object.assign(assertMod, {
+    AssertionError: AssertionError,
+    ok: assertMod,
+    equal: (a, b, m) => check(a == b, m, a, b, "=="),
+    notEqual: (a, b, m) => check(a != b, m, a, b, "!="),
+    strictEqual: (a, b, m) => check(Object.is(a, b), m, a, b, "==="),
+    notStrictEqual: (a, b, m) => check(!Object.is(a, b), m, a, b, "!=="),
+    deepEqual: (a, b, m) => check(isDeepStrictEqual(a, b), m, a, b, "deepEqual"),
+    deepStrictEqual: (a, b, m) => check(isDeepStrictEqual(a, b), m, a, b, "deepStrictEqual"),
+    notDeepStrictEqual: (a, b, m) => check(!isDeepStrictEqual(a, b), m, a, b, "notDeepStrictEqual"),
+    fail: (m) => check(false, m || "Failed", undefined, undefined, "fail"),
+    throws(fn, _expected, m) {
+      let threw = false;
+      try { fn(); } catch (_) { threw = true; }
+      check(threw, typeof _expected === "string" ? _expected : m || "Missing expected exception", undefined, undefined, "throws");
+    },
+  });
+  assertMod.strict = assertMod;
+
+  // Rust raises "CODE: message, syscall 'path'"; expose those parts like Node's SystemError.
+  for (const name of Object.keys(fsMod)) {
+    const fn = fsMod[name];
+    if (typeof fn !== "function" || !name.endsWith("Sync")) continue;
+    fsMod[name] = function () {
+      try {
+        return fn.apply(fsMod, arguments);
+      } catch (e) {
+        const m = /^([A-Z]+): .*, (\w+) '(.*)'$/.exec(e && e.message);
+        if (m) { e.code = m[1]; e.syscall = m[2]; e.path = m[3]; e.errno = -1; }
+        throw e;
+      }
+    };
+  }
+
+  // Callback (fs.open(p, cb)) and promise (fs.promises.open) forms of every Sync function.
+  for (const name of Object.keys(fsMod)) {
+    if (!name.endsWith("Sync") || name === "existsSync") continue;
+    const base = name.slice(0, -4);
+    const sync = fsMod[name];
+    if (!fsMod[base]) {
+      fsMod[base] = function () {
+        const args = Array.prototype.slice.call(arguments);
+        const cb = typeof args[args.length - 1] === "function" ? args.pop() : null;
+        Promise.resolve().then(function () {
+          let out;
+          try { out = sync.apply(fsMod, args); } catch (e) { if (cb) cb(e); return; }
+          if (cb) cb(null, out);
+        });
+      };
+    }
+    if (!fsMod.promises[base]) {
+      fsMod.promises[base] = function () {
+        const args = arguments;
+        return Promise.resolve().then(function () { return sync.apply(fsMod, args); });
+      };
+    }
+  }
+  fsMod.realpathSync.native = fsMod.realpathSync;
+  fsMod.realpath.native = fsMod.realpath;
+
   const modules = {
+    util: utilMod,
+    // web_apis may install performance after this file runs.
+    get perf_hooks() { return { performance: global.performance }; },
+    assert: assertMod,
+    "assert/strict": assertMod,
     fs: fsMod,
     "fs/promises": fsMod.promises,
     path: pathMod,
@@ -279,6 +483,10 @@
   }
 
   global.__ract_require = ractRequire;
+  // Opt-in compat layers (e.g. electron_compat.js) add their modules here.
+  global.__ract_register_module = function (name, exports) {
+    modules[String(name).replace(/^node:/, "")] = exports;
+  };
   global.__ract_enable_node_globals = function () {
     if (!global.require) global.require = ractRequire;
     if (!global.Buffer) global.Buffer = NodeBuffer;

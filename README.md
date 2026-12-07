@@ -34,10 +34,12 @@ Measured with full production bundles and automatic binary caches (`.qbc` QuickJ
 
 | App | Original (Electron / Browser typ.) | Ract WinAPI GDI (`WS` / `Priv`) | Ract GPU `wgpu` DX12 (`WS` / `Priv`) | Savings (GDI) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Heroic Games Launcher** | ~300–450 MB | **73.2 MB** / 52.8 MB | 163.0 MB / 203.8 MB | **~75–84% less** |
+| **Heroic Games Launcher** | ~300–450 MB | **85.6 MB** / 74.0 MB | 163.0 MB / 203.8 MB | **~71–81% less** |
 | **Element Web** | ~400–800 MB | **119.6 MB** / 99.7 MB | 190.1 MB / 232.5 MB | **~70–85% less** |
-| **Bruno** | ~300–450 MB | **164.5 MB** / 147.2 MB *(822 ms boot)* | 245.4 MB / 287.9 MB | **~45–63% less** |
+| **Bruno** | ~300–450 MB | **196.8 MB** / 190.1 MB | 245.4 MB / 287.9 MB | **~34–56% less** |
 | **Actual Budget** | ~300–500 MB | **194.6 MB** / 175.4 MB | 289.2 MB / 327.1 MB | **~35–61% less** |
+
+Heroic and Bruno (GDI) were re-measured on 2026-12-07 running their own, unmodified Electron preload through `RACT_ELECTRON_COMPAT=1`, so they now render the real UI instead of a stubbed one; the numbers are higher because more of the app runs. The `wgpu` column and the Element Web and Actual rows are from the previous measurement.
 
 ## Quick Build (Windows x64)
 
