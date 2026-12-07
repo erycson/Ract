@@ -100,11 +100,13 @@
   global.jsxDEV = global.jsx;
 
   global.ReactDOM = {
+    // The container only changes where events go (see eventParent in the runtime); rendering stays inline.
     createPortal: function (children, container) {
       if (container && container._connected === false) return null;
-      return children;
+      return R.createElement(R.Fragment, { portal: container }, children);
     },
     createRoot: function (container) {
+      global.__ract_set_root_container(container);
       return {
         render: function (elementOrComponent) {
           if (global.__ract_document_tree) {
@@ -218,6 +220,7 @@
   }
   if (!global.document) {
     const mountPoints = new Map();
+    const hostQuery = sel => (typeof global.__ract_query_hosts === "function" ? global.__ract_query_hosts(sel) : []);
     class Document {
       constructor() { throw new TypeError("Illegal constructor"); }
     }
@@ -287,6 +290,8 @@
       },
       getElementById: function (id) {
         const key = String(id);
+        const hostHit = hostQuery('[id="' + key + '"]')[0];
+        if (hostHit) return hostHit;
         if (mountPoints.has(key)) return mountPoints.get(key);
         const element = {
           _connected: true,
@@ -297,6 +302,7 @@
           removeChild: function (c) { if (c) c._connected = false; return c; },
         };
         element.classList = makeClassList(element);
+        global.__ract_wire_event_target(element);
         mountPoints.set(key, element);
         return element;
       },
@@ -325,25 +331,8 @@
         appendChild: function (c) { if (c) { c._connected = true; c.parentNode = this; } return c; },
         removeChild: function (c) { if (c) { c._connected = false; c.parentNode = null; } return c; },
       },
-      body: {
-        _connected: true,
-        tagName: "BODY",
-        nodeName: "BODY",
-        nodeType: 1,
-        parentNode: null,
-        style: {},
-        dataset: {},
-        classList: null,
-        _attrs: {},
-        setAttribute: function (k, v) { this._attrs[String(k)] = String(v); },
-        getAttribute: function (k) { return Object.prototype.hasOwnProperty.call(this._attrs, String(k)) ? this._attrs[String(k)] : null; },
-        hasAttribute: function (k) { return Object.prototype.hasOwnProperty.call(this._attrs, String(k)); },
-        removeAttribute: function (k) { delete this._attrs[String(k)]; },
-        appendChild: function (c) { if (c) { c._connected = true; c.parentNode = this; } return c; },
-        removeChild: function (c) { if (c) { c._connected = false; c.parentNode = null; } return c; },
-      },
-      addEventListener: function () {},
-      removeEventListener: function () {},
+      // A runtime host: its imperative children render after the React tree.
+      body: global.__ract_body_host(),
       styleSheets: [],
       implementation: {
         hasFeature: function () { return true; },
@@ -399,116 +388,32 @@
             toDataURL() { return drawnSrc || (cid ? global.__ract_canvas_to_data_url(cid) : "data:image/png;base64,"); },
           };
         }
-        const childNodes = [];
-        const el = {
-          _connected: false,
-          tagName: String(tag).toUpperCase(),
-          nodeName: String(tag).toUpperCase(),
-          nodeType: 1,
-          parentNode: null,
-          offsetLeft: 0,
-          offsetTop: 0,
-          offsetWidth: 0,
-          offsetHeight: 0,
-          style: {},
-          dataset: {},
-          childNodes: childNodes,
-          children: childNodes,
-          content: { childNodes: [] },
-          sheet: {
-            cssRules: [],
-            insertRule: function (rule, idx) {
-              const pos = idx || 0;
-              const txt = String(rule || "");
-              this.cssRules.splice(pos, 0, { cssText: txt });
-              if (typeof global.__ract_inject_css === "function" && txt) global.__ract_inject_css(txt);
-              return pos;
-            },
-            deleteRule: function (idx) { this.cssRules.splice(idx, 1); },
+        const el = global.__ract_create_element(tag);
+        el.sheet = {
+          cssRules: [],
+          insertRule: function (rule, idx) {
+            const pos = idx || 0;
+            const txt = String(rule || "");
+            this.cssRules.splice(pos, 0, { cssText: txt });
+            if (typeof global.__ract_inject_css === "function" && txt) global.__ract_inject_css(txt);
+            return pos;
           },
-          classList: { add: function () {}, remove: function () {}, toggle: function () {}, contains: function () { return false; } },
-          setAttribute: function (k, v) { this[k] = v; },
-          getAttribute: function (k) { return this[k] !== undefined ? String(this[k]) : null; },
-          hasAttribute: function (k) { return this[k] !== undefined; },
-          removeAttribute: function (k) { delete this[k]; },
-          nextSibling: null,
-          addEventListener: function () {},
-          removeEventListener: function () {},
-          appendChild: function (c) {
-            if (c) {
-              c._connected = !!el._connected;
-              c.parentNode = el;
-              childNodes.push(c);
-              if (el.tagName === "STYLE" && c.data && typeof global.__ract_inject_css === "function") {
-                global.__ract_inject_css(String(c.data));
-              }
-            }
-            return c;
-          },
-          insertBefore: function (c, ref) {
-            if (c) {
-              c._connected = !!el._connected;
-              c.parentNode = el;
-              const idx = ref ? childNodes.indexOf(ref) : -1;
-              if (idx >= 0) childNodes.splice(idx, 0, c);
-              else childNodes.push(c);
-              if (el.tagName === "STYLE" && c.data && typeof global.__ract_inject_css === "function") {
-                global.__ract_inject_css(String(c.data));
-              }
-            }
-            return c;
-          },
-          removeChild: function (c) {
-            if (c) c._connected = false;
-            const idx = childNodes.indexOf(c);
-            if (idx !== -1) childNodes.splice(idx, 1);
-            return c;
-          },
+          deleteRule: function (idx) { this.cssRules.splice(idx, 1); },
         };
-        Object.defineProperty(el, "firstChild", {
-          get: function () { return childNodes[0] || null; },
-          configurable: true,
-        });
-        let _text = "";
-        Object.defineProperty(el, "innerHTML", {
-          get: function () { return _text; },
-          set: function (v) {
-            _text = String(v || "");
-            childNodes.length = 0;
-            if (_text.length > 0) {
-              childNodes.push({ nodeType: 3, data: _text, nodeValue: _text });
-              if (el.tagName === "STYLE" && typeof global.__ract_inject_css === "function") {
-                global.__ract_inject_css(_text);
-              }
-            }
-          },
-          configurable: true,
-        });
-        Object.defineProperty(el, "textContent", {
-          get: function () { return _text; },
-          set: function (v) {
-            _text = String(v || "");
-            childNodes.length = 0;
-            if (_text.length > 0) {
-              childNodes.push({ nodeType: 3, data: _text, nodeValue: _text });
-              if (el.tagName === "STYLE" && typeof global.__ract_inject_css === "function") {
-                global.__ract_inject_css(_text);
-              }
-            }
-          },
-          configurable: true,
-        });
+        el.dataset = {};
+        if (el.tagName === "TEMPLATE") el.content = { childNodes: [] };
         return el;
       },
       createTextNode: function (t) {
-        const s = String(t || "");
-        return { nodeType: 3, data: s, nodeValue: s };
+        return global.__ract_text_node(String(t ?? ""));
       },
       querySelector: function (sel) {
         if (sel === "html" || sel === ":root") return this.documentElement;
         if (sel === "head") return this.head;
         if (sel === "body") return this.body;
-        if (typeof sel === "string" && sel.charAt(0) === "#") {
+        const hostHit = hostQuery(sel)[0];
+        if (hostHit) return hostHit;
+        if (typeof sel === "string" && /^#[A-Za-z_][\w-]*$/.test(sel)) {
           return this.getElementById(sel.slice(1));
         }
         const headMatch = this.head.querySelector(sel);
@@ -519,10 +424,11 @@
         return null;
       },
       querySelectorAll: function (sel) {
-        if (global.__ract_debug && typeof console !== "undefined") {
+        const hits = hostQuery(sel);
+        if (hits.length === 0 && global.__ract_debug && typeof console !== "undefined") {
           console.warn("[RACT_DEBUG][DOM] querySelectorAll miss:", sel);
         }
-        return [];
+        return hits;
       },
       getElementsByTagName: function (tag) {
         const name = String(tag).toUpperCase();
@@ -538,7 +444,8 @@
       activeElement: null,
     };
     global.document.documentElement.classList = makeClassList(global.document.documentElement);
-    global.document.body.classList = makeClassList(global.document.body);
+    global.__ract_wire_event_target(global.document);
+    global.__ract_wire_event_target(global.document.documentElement);
     global.__ract_install_document = function (bodyAttributes, children) {
       global.document.body.className = bodyAttributes.class || "";
       function visit(items, convert) {

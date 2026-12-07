@@ -66,6 +66,9 @@ fn notely_bundle_boots_and_renders_in_ract() {
                             aura_core::Element::ScrollView(p) => {
                                 p.children.iter().any(|c| has_text(c, target))
                             }
+                            // A measured or background node wraps the real element.
+                            aura_core::Element::Measured(inner, _)
+                            | aura_core::Element::Background(inner, _) => has_text(inner, target),
                             _ => false,
                         }
                     }
@@ -100,6 +103,9 @@ fn notely_bundle_boots_and_renders_in_ract() {
                                 }
                                 None
                             }
+                            // A measured or background node wraps the real element.
+                            aura_core::Element::Measured(inner, _)
+                            | aura_core::Element::Background(inner, _) => find_button(inner, target),
                             _ => None,
                         }
                     }

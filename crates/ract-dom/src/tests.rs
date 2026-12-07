@@ -448,3 +448,860 @@ fn canvas_2d_renders_pixels_and_exports_png_data_url() {
     let res = create_react_engine("", js);
     assert!(res.is_ok(), "{}", res.err().unwrap_or_default());
 }
+
+
+/// A `ref` makes Ract measure the node *and its parent*, so a subtree that holds one
+/// comes back wrapped in `Element::Measured`.
+fn unwrap_measured(el: &Element) -> &Element {
+    match el {
+        Element::Measured(inner, _) => inner.as_ref(),
+        other => other,
+    }
+}
+
+#[test]
+fn imperative_class_writes_survive_the_next_render() {
+    let css = ".tall { gap: 7px; }";
+    let js = r#"
+        const box = React.createRef();
+        function App() {
+            React.useLayoutEffect(() => { box.current.classList.add("tall"); }, []);
+            return React.createElement("div", null, React.createElement("div", { ref: box }));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine(css, js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected root div") };
+    let Element::Div { style, .. } = unwrap_measured(&children[0]) else {
+        panic!("Expected inner div")
+    };
+    assert_eq!(style.gap, 7.0, "classList.add must reach the native tree");
+}
+
+#[test]
+fn react_reclaims_a_class_it_changes_itself() {
+    let css = ".tall { gap: 7px; } .other { gap: 2px; }";
+    let js = r#"
+        const box = React.createRef();
+        function App() {
+            const [cls, setCls] = React.useState("base");
+            React.useLayoutEffect(() => { box.current.classList.add("tall"); }, []);
+            return React.createElement("div", null,
+                React.createElement("div", { ref: box, className: cls }),
+                React.createElement("button", { onClick: () => setCls("other") }, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine(css, js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected root div") };
+    let Element::Div { style, .. } = unwrap_measured(&children[0]) else {
+        panic!("Expected inner div")
+    };
+    assert_eq!(style.gap, 7.0, "override applies while React keeps its own value");
+    let Element::Button { on_click: Some(click), .. } = &children[1] else {
+        panic!("Expected button")
+    };
+    click();
+
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected root div") };
+    let Element::Div { style, .. } = unwrap_measured(&children[0]) else {
+        panic!("Expected inner div")
+    };
+    assert_eq!(style.gap, 2.0, "React changing className must drop the stale override");
+}
+
+#[test]
+fn query_selector_all_reaches_every_matching_host() {
+    let css = ".item { gap: 1px; } .lit { gap: 11px; }";
+    let js = r#"
+        function App() {
+            return React.createElement("div", null,
+                React.createElement("div", { className: "item" }),
+                React.createElement("div", { className: "item" }),
+                React.createElement("button", {
+                    onClick: () => {
+                        const hits = document.querySelectorAll(".item");
+                        for (let i = 0; i < hits.length; i++) hits[i].classList.add("lit");
+                    },
+                }, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine(css, js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected root div") };
+    let Element::Button { on_click: Some(click), .. } = &children[2] else {
+        panic!("Expected button")
+    };
+    click();
+
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected root div") };
+    for index in 0..2 {
+        let Element::Div { style, .. } = unwrap_measured(&children[index]) else {
+            panic!("Expected item div")
+        };
+        assert_eq!(style.gap, 11.0, "querySelectorAll must return host {index}");
+    }
+}
+
+#[test]
+fn native_clicks_bubble_to_ancestor_listeners() {
+    let css = ".lit { gap: 11px; }";
+    let js = r#"
+        const panel = React.createRef();
+        function App() {
+            React.useLayoutEffect(() => {
+                panel.current.addEventListener("click", (event) => {
+                    if (event.target.tagName !== "BUTTON") throw Error("target must stay the origin");
+                    panel.current.classList.add("lit");
+                });
+            }, []);
+            return React.createElement("div", null,
+                React.createElement("div", { ref: panel },
+                    React.createElement("button", { onClick: () => {} }, "x")));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine(css, js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected root div") };
+    let Element::Div { children: inner, .. } = unwrap_measured(&children[0]) else {
+        panic!("Expected panel div")
+    };
+    let Element::Button { on_click: Some(click), .. } = &inner[0] else {
+        panic!("Expected button")
+    };
+    click();
+
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected root div") };
+    let Element::Div { style, .. } = unwrap_measured(&children[0]) else {
+        panic!("Expected panel div")
+    };
+    assert_eq!(style.gap, 11.0, "a native click must bubble to ancestor listeners");
+}
+
+#[test]
+fn delegated_clicks_reach_document_listeners_without_react_handlers() {
+    let js = r#"
+        const picked = [];
+        function App() {
+            React.useLayoutEffect(() => {
+                document.addEventListener("click", event => {
+                    const item = event.target.closest(".item");
+                    if (item) {
+                        item.classList.add("picked");
+                        picked.push(event.target.tagName);
+                    }
+                });
+            }, []);
+            return React.createElement("ul", null,
+                React.createElement("li", { className: "item" }, "first"),
+                React.createElement("li", { className: "item" }, "second"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let css = ".item { gap: 5px; } .picked { gap: 9px; }";
+    let engine = create_react_engine(css, js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    assert!(engine.borrow_mut().tick(), "registering the first click listener must schedule a render");
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
+    let Element::Div { on_click: Some(click), .. } = &children[1] else {
+        panic!("A document listener must make the item natively clickable");
+    };
+    click();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
+    let Element::Div { style: first, .. } = &children[0] else { panic!("Expected first item") };
+    let Element::Div { style: second, .. } = &children[1] else { panic!("Expected second item") };
+    assert_eq!(first.gap, 5.0, "only the clicked item is picked");
+    assert_eq!(second.gap, 9.0, "the delegated handler must have run once");
+    engine.borrow_mut().eval_script(r#"
+        if (picked.join() !== "LI") throw Error("Unexpected delegated targets: " + picked.join());
+    "#).unwrap();
+}
+
+#[test]
+fn clicks_without_imperative_listeners_inject_no_native_handler() {
+    let engine = create_react_engine("", r#"
+        ReactDOM.createRoot(document.getElementById("root")).render(
+            React.createElement("div", null, React.createElement("span", null, "x")));
+    "#).unwrap();
+    let Element::Div { on_click, .. } = engine.borrow_mut().render_element(&engine).unwrap() else {
+        panic!("Expected div")
+    };
+    assert!(on_click.is_none(), "pages without imperative listeners must not gain click handlers");
+}
+
+#[test]
+fn capture_target_and_bubble_phases_run_in_dom_order() {
+    let js = r#"
+        const log = [];
+        const panel = React.createRef();
+        function App() {
+            React.useLayoutEffect(() => {
+                document.addEventListener("click", () => log.push("doc-capture"), true);
+                document.addEventListener("click", () => log.push("doc-bubble"));
+                panel.current.addEventListener("click", () => log.push("panel-bubble"));
+                panel.current.addEventListener("click", () => log.push("panel-capture"), { capture: true });
+                window.addEventListener("click", () => log.push("window-bubble"));
+            }, []);
+            return React.createElement("div", { ref: panel },
+                React.createElement("button", { onClick: () => log.push("button") }, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected panel") };
+    let Element::Button { on_click: Some(click), .. } = &children[0] else { panic!("Expected button") };
+    click();
+    engine.borrow_mut().eval_script(r#"
+        const expected = "doc-capture,panel-capture,panel-bubble,button,doc-bubble,window-bubble";
+        if (log.join() !== expected) throw Error("Unexpected order: " + log.join());
+    "#).unwrap();
+}
+
+#[test]
+fn stop_immediate_propagation_halts_the_node_and_its_ancestors() {
+    let js = r#"
+        const log = [];
+        const outer = React.createRef();
+        const inner = React.createRef();
+        function App() {
+            React.useLayoutEffect(() => {
+                document.addEventListener("click", () => log.push("document"));
+                outer.current.addEventListener("click", () => log.push("outer"));
+                inner.current.addEventListener("click", e => { log.push("stop-prop"); e.stopPropagation(); });
+                inner.current.addEventListener("click", () => log.push("after-stop-prop"));
+                inner.current.addEventListener("click", e => { log.push("immediate"); e.stopImmediatePropagation(); });
+                inner.current.addEventListener("click", () => log.push("after-immediate"));
+            }, []);
+            return React.createElement("div", { ref: outer },
+                React.createElement("div", { ref: inner }, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        inner.current.dispatchEvent(new Event("click", { bubbles: true }));
+        const expected = "stop-prop,after-stop-prop,immediate";
+        if (log.join() !== expected) throw Error("Unexpected propagation: " + log.join());
+    "#).unwrap();
+}
+
+#[test]
+fn imperative_attributes_use_react_prop_names_and_style_text_round_trips() {
+    let js = r#"
+        const box = React.createRef();
+        let tab = 1;
+        function App() {
+            return React.createElement("div", { ref: box, className: "plain", tabIndex: tab });
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const el = box.current;
+        el.setAttribute("tabindex", "3");
+        if (el.getAttribute("tabindex") !== "3") throw Error("tabindex override not readable");
+        el.setAttribute("style", "gap: 4px; background-image: url(data:image/png;base64,AAA;BBB); padding: 6px");
+        if (el.getAttribute("style").indexOf("url(data:image/png;base64,AAA;BBB)") < 0)
+            throw Error("style split inside url(): " + el.getAttribute("style"));
+        if (el.style.gap !== "4px") throw Error("gap lost: " + el.getAttribute("style"));
+        tab = 5;
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = unwrap_measured(&el);
+    let Element::Div { style, .. } = el else { panic!("Expected box") };
+    assert_eq!(style.gap, 4.0, "override must reach the native tree");
+    assert_eq!(style.padding.top, aura_core::Val::Px(6.0));
+    engine.borrow_mut().eval_script(r#"
+        if (box.current.getAttribute("tabindex") !== "5")
+            throw Error("React changing tabIndex must drop the stale override");
+        box.current.style.cssText = "gap: 2px";
+        if (box.current.getAttribute("style") !== "gap: 2px;")
+            throw Error("cssText must replace all declarations: " + box.current.getAttribute("style"));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { style, .. } = unwrap_measured(&el) else { panic!("Expected box") };
+    assert_eq!(style.gap, 2.0);
+    assert_eq!(style.padding.top, aura_core::Style::default().padding.top);
+}
+
+#[test]
+fn selectors_support_combinators_attributes_and_structural_pseudo_classes() {
+    let js = r#"
+        function App() {
+            React.useLayoutEffect(() => {
+                document.querySelector(".a + .b").classList.add("hit");
+            }, []);
+            return React.createElement("section", { className: "root" },
+                React.createElement("div", { className: "a" }),
+                React.createElement("div", { className: "b" }),
+                React.createElement("span", { className: "c" }, React.createElement("i", null)));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let css = ".hit { gap: 8px; }";
+    let engine = create_react_engine(css, js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const root = document.querySelector(".root");
+        const checks = [
+            ["section > div", 2], [".a + .b", 1], [".a ~ span", 1], ["div:first-child", 1],
+            ["div:not(.a)", 1], ["[class^=a]", 1], ["[class$=hit]", 1], ["[class*=c]", 1],
+            ["[class~=b]", 1], ['[class="a"]', 1], ["[class='a']", 1], ['[class^="a"]', 1], ["[class^='b']", 1], [".root > *", 3], ["span:last-child", 1], ["div:last-child", 0],
+            ["i:only-child", 1], ["section span i", 1], ["div:hover", 0], ["div:nth-child(2)", 0],
+            ["div, span", 3],
+        ];
+        for (const [sel, want] of checks) {
+            const got = root.querySelectorAll(sel).length;
+            if (got !== want) throw Error("selector " + sel + " matched " + got + ", wanted " + want);
+        }
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected section") };
+    let Element::Div { style: a, .. } = &children[0] else { panic!("Expected first div") };
+    let Element::Div { style: b, .. } = &children[1] else { panic!("Expected second div") };
+    assert_eq!(a.gap, 0.0, "only the selected sibling gets the class");
+    assert_eq!(b.gap, 8.0, "the adjacent sibling selector must have matched");
+}
+
+#[test]
+fn created_elements_join_the_react_tree_after_its_children() {
+    let js = r#"
+        const list = React.createRef();
+        function App() {
+            React.useLayoutEffect(() => {
+                const row = document.createElement("div");
+                row.textContent = "imperative";
+                list.current.appendChild(row);
+                window.row = row;
+            }, []);
+            return React.createElement("div", { ref: list }, React.createElement("span", null, "react"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
+    assert_eq!(children.len(), 2, "React child first, then the imperative child");
+    assert!(matches!(&children[0], Element::Span { text, .. } if text == "react"));
+    let Element::Div { children: row, .. } = &children[1] else { panic!("Expected imperative div") };
+    assert!(matches!(&row[0], Element::Span { text, .. } if text == "imperative"));
+    engine.borrow_mut().eval_script(r#"
+        if (list.current.children[1] !== window.row || window.row.parentElement !== list.current)
+            throw Error("appendChild must link parentElement and children");
+        list.current.removeChild(window.row);
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
+    assert_eq!(children.len(), 1, "removeChild must take the node out of the native tree");
+}
+
+#[test]
+fn inner_html_replaces_only_imperative_children() {
+    let js = r#"
+        const list = React.createRef();
+        function App() {
+            React.useLayoutEffect(() => {
+                list.current.innerHTML = "<i>first</i><!-- hidden --><b>&amp;</b>";
+            }, []);
+            return React.createElement("div", { ref: list }, React.createElement("span", null, "react"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
+    assert_eq!(children.len(), 3, "React child, then <i> and <b>; the comment is dropped");
+    assert!(matches!(&children[0], Element::Span { text, .. } if text == "react"));
+    assert!(matches!(&children[1], Element::Span { text, .. } if text == "first"));
+    engine.borrow_mut().eval_script(r#"
+        list.current.innerHTML = "<i>second</i>";
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
+    assert_eq!(children.len(), 2, "a second innerHTML replaces the imperative children only");
+    assert!(matches!(&children[1], Element::Span { text, .. } if text == "second"));
+    engine.borrow_mut().eval_script(r#"list.current.textContent = "plain";"#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
+    assert!(matches!(&children[0], Element::Span { text, .. } if text == "react"));
+    assert!(matches!(&children[1], Element::Span { text, .. } if text == "plain"));
+}
+
+#[test]
+fn inner_html_parser_handles_quotes_voids_entities_and_skips_unknown_markup() {
+    let engine = create_react_engine("", "").unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const p = document.createElement("p");
+        p.innerHTML = '<b class="x" tabindex=\'2\'>A &amp; B</b><br/><!-- note --><img src=pic.png>Tail &#65;&nbsp;<weird <<';
+        if (p.children.length !== 3) throw Error("Expected b, br and img, got " + p.children.length);
+        if (p.children[0].tagName !== "B" || p.children[0].parentElement !== p)
+            throw Error("Unexpected first child or parent");
+        if (p.children[0].getAttribute("tabindex") !== "2" || p.children[0].className !== "x")
+            throw Error("Quoted attributes lost");
+        if (p.children[0].textContent !== "A & B") throw Error("Entity not decoded: " + p.children[0].textContent);
+        const html = p.innerHTML;
+        const expected = '<b class="x" tabindex="2">A &amp; B</b><br><img src="pic.png">Tail A\u00a0';
+        if (html !== expected) throw Error("Unexpected serialization: " + html);
+    "#).unwrap();
+}
+
+#[test]
+fn remove_event_listener_matches_the_capture_flag() {
+    let js = r#"
+        const box = React.createRef();
+        const log = [];
+        const onBubble = () => log.push("bubble");
+        const onCapture = () => log.push("capture");
+        function App() {
+            React.useLayoutEffect(() => {
+                box.current.addEventListener("click", onBubble);
+                box.current.addEventListener("click", onCapture, true);
+                box.current.removeEventListener("click", onCapture);
+                box.current.removeEventListener("click", onBubble, true);
+            }, []);
+            return React.createElement("div", { ref: box }, "x");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        box.current.dispatchEvent(new Event("click", { bubbles: true }));
+        if (log.join() !== "capture,bubble") throw Error("mismatched remove touched a listener: " + log.join());
+        log.length = 0;
+        box.current.removeEventListener("click", onCapture, true);
+        box.current.removeEventListener("click", onBubble);
+        box.current.dispatchEvent(new Event("click", { bubbles: true }));
+        if (log.length !== 0) throw Error("matching remove left a listener: " + log.join());
+    "#).unwrap();
+}
+
+#[test]
+fn removing_the_last_click_listener_drops_injected_handlers() {
+    let js = r#"
+        const box = React.createRef();
+        const onDoc = () => {};
+        function App() {
+            React.useLayoutEffect(() => { document.addEventListener("click", onDoc); }, []);
+            return React.createElement("div", { ref: box }, "x");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { on_click, .. } = unwrap_measured(&el) else { panic!("Expected div") };
+    assert!(on_click.is_some(), "a document click listener must inject a native handler");
+    engine.borrow_mut().eval_script(r#"
+        document.removeEventListener("click", onDoc);
+        if (__ract_dirty !== true) throw Error("removing the last click listener must schedule a redraw");
+    "#).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { on_click, .. } = unwrap_measured(&el) else { panic!("Expected div") };
+    assert!(on_click.is_none(), "injected handlers must go away with the last click listener");
+}
+
+#[test]
+fn discarded_hosts_release_their_click_listeners() {
+    let js = r#"
+        const box = React.createRef();
+        let show = true;
+        let listened = false;
+        function App() {
+            React.useLayoutEffect(() => {
+                if (box.current && !listened) {
+                    listened = true;
+                    box.current.addEventListener("click", () => {});
+                }
+            });
+            return show
+                ? React.createElement("div", { key: "a", ref: box }, "x")
+                : React.createElement("div", { key: "b" }, "y");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { on_click, .. } = unwrap_measured(&el) else { panic!("Expected div") };
+    assert!(on_click.is_some(), "the box listener must inject a native handler");
+    engine.borrow_mut().eval_script("show = false;").unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { on_click, .. } = unwrap_measured(&el) else { panic!("Expected div") };
+    assert!(on_click.is_none(), "a discarded host must stop counting toward injection");
+}
+
+#[test]
+fn body_html_and_root_container_are_in_the_propagation_path() {
+    let js = r#"
+        const box = React.createRef();
+        const log = [];
+        function App() {
+            React.useLayoutEffect(() => {
+                document.getElementById("root").addEventListener("click", () => log.push("root"));
+                document.body.addEventListener("click", () => log.push("body"));
+                document.documentElement.addEventListener("click", () => log.push("html"));
+            }, []);
+            return React.createElement("div", { ref: box }, "x");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        box.current.dispatchEvent(new Event("click", { bubbles: true }));
+        if (log.join() !== "root,body,html") throw Error("unexpected path: " + log.join());
+    "#).unwrap();
+}
+
+fn contains_button(el: &Element) -> bool {
+    match el {
+        Element::Button { .. } => true,
+        Element::Div { children, .. } | Element::Fragment(children) => {
+            children.iter().any(contains_button)
+        }
+        Element::Measured(inner, _) => contains_button(inner),
+        _ => false,
+    }
+}
+
+/// Concatenated text of the rendered elements, in order.
+fn element_text(el: &Element) -> String {
+    match el {
+        Element::Span { text, .. } => text.clone(),
+        Element::Div { children, .. } | Element::Fragment(children) => children.iter().map(element_text).collect(),
+        Element::Measured(inner, _) => element_text(inner),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn keyed_reorder_keeps_each_host_and_component_state() {
+    let js = r#"
+        const refs = { a: React.createRef(), b: React.createRef(), c: React.createRef() };
+        const marks = {};
+        let order = ["a", "b", "c"];
+        let mounts = 0;
+        function Item({ id }) {
+            const [mark] = React.useState(() => ++mounts);
+            marks[id] = mark;
+            return React.createElement("li", { ref: refs[id] }, id);
+        }
+        function App() {
+            return React.createElement("ul", null, order.map(id => React.createElement(Item, { key: id, id })));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script("var before = { a: refs.a.current, b: refs.b.current, c: refs.c.current };").unwrap();
+    engine.borrow_mut().eval_script(r#"order = ["c", "a", "b"];"#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    assert_eq!(element_text(unwrap_measured(&el)), "cab", "the reordered list must render in key order");
+    engine.borrow_mut().eval_script(r#"
+        for (const id of ["a", "b", "c"]) {
+            if (refs[id].current !== before[id]) throw Error("host of " + id + " was recreated");
+        }
+        if (mounts !== 3) throw Error("components remounted: " + mounts);
+        if (JSON.stringify(marks) !== JSON.stringify({ a: 1, b: 2, c: 3 })) throw Error("state lost");
+    "#).unwrap();
+}
+
+#[test]
+fn duplicate_keys_fall_back_to_index_without_merging_hosts() {
+    let js = r#"
+        ReactDOM.createRoot(document.getElementById("root")).render(
+            React.createElement("ul", null,
+                React.createElement("li", { key: "x" }, "one"),
+                React.createElement("li", { key: "x" }, "two")));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const items = document.querySelectorAll("li");
+        if (items.length !== 2 || items[0] === items[1]) throw Error("duplicate keys merged hosts");
+    "#).unwrap();
+}
+
+#[test]
+fn geometry_is_measured_only_for_hosts_that_were_read() {
+    let js = r#"
+        function App() {
+            return React.createElement("div", null, React.createElement("p", null, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = &el else { panic!("Expected root div without a measurement") };
+    assert!(!matches!(children[0], Element::Measured(..)), "an unread host must not be measured");
+    engine.borrow_mut().eval_script(r#"
+        if (document.querySelector("p").offsetWidth !== 0) throw Error("unmeasured width must read as 0");
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the measured root div") };
+    let Element::Measured(_, on_layout) = &children[0] else {
+        panic!("A read must request measurement for the next frame")
+    };
+    let mut layout = aura_core::element::LayoutBox { rect: Default::default(), padding: [0.0; 4], border: [0.0; 4] };
+    layout.rect.width = 120.0;
+    layout.rect.height = 30.0;
+    on_layout(layout);
+    engine.borrow_mut().eval_script(r#"
+        if (document.querySelector("p").offsetWidth !== 120) throw Error("measured width did not reach the host");
+    "#).unwrap();
+}
+
+#[test]
+fn clickable_text_elements_keep_their_handler_and_stay_inline() {
+    let js = r#"
+        globalThis.log = [];
+        function App() {
+            return React.createElement("p", null,
+                "Go ",
+                React.createElement("span", { onClick: () => log.push("span") }, "here"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { style, children, .. } = &el else { panic!("A clickable paragraph must not collapse to a span") };
+    assert_eq!(style.flex_direction, aura_core::FlexDir::Row, "inline text children share a row");
+    let Element::Div { on_click: Some(click), .. } = &children[1] else {
+        panic!("The clickable span must keep its handler")
+    };
+    click();
+    engine.borrow_mut().eval_script(r#"
+        if (log.join() !== "span") throw Error("handler did not run: " + log.join());
+    "#).unwrap();
+}
+
+#[test]
+fn dom_properties_reflect_into_the_native_tree() {
+    let js = r#"
+        function App() {
+            return React.createElement("div", null,
+                React.createElement("input", { defaultValue: "start" }),
+                React.createElement("img", { src: "a.png", alt: "A" }),
+                React.createElement("input", { type: "checkbox" }));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        document.querySelector("div").title = "Hello";
+        document.querySelector("input").value = "typed";
+        document.querySelector("img").src = "b.png";
+        document.querySelector("img").alt = "B";
+        document.querySelector("img").disabled = true;
+        document.querySelectorAll("input")[1].checked = true;
+        const tree = __ract_render_frame();
+        if (tree.props.title !== "Hello") throw Error("title not reflected");
+        if (tree.children[0].props.value !== "typed") throw Error("uncontrolled value not reflected");
+        const img = tree.children[1].props;
+        if (img.src !== "b.png" || img.alt !== "B" || img.disabled !== true) throw Error("img props: " + JSON.stringify(img));
+        if (tree.children[2].props.checked !== true) throw Error("checked not reflected");
+        if (document.querySelector("img").src !== "b.png") throw Error("getter disagrees with the native tree");
+    "#).unwrap();
+}
+
+#[test]
+fn controlled_input_takes_property_writes_until_react_changes_it() {
+    let js = r#"
+        function App() {
+            const [text, setText] = React.useState("x");
+            globalThis.setText = setText;
+            return React.createElement("input", { value: text, onChange: e => setText(e.target.value) });
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        document.querySelector("input").value = "y";
+        if (__ract_render_frame().props.value !== "y") throw Error("controlled write was dropped");
+        setText("z");
+        if (__ract_render_frame().props.value !== "z") throw Error("React value did not win after its change");
+    "#).unwrap();
+}
+
+#[test]
+fn text_input_property_value_reaches_the_native_field() {
+    let js = r#"
+        ReactDOM.createRoot(document.getElementById("root")).render(
+            React.createElement("input", { defaultValue: "start" }));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"document.querySelector("input").value = "typed";"#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::TextInput(props) = &el else { panic!("Expected a text field") };
+    assert_eq!(props.value, "typed");
+}
+
+#[test]
+fn insert_before_places_imperative_children_before_their_react_anchor() {
+    let js = r#"
+        const list = React.createRef();
+        function App() {
+            return React.createElement("ul", { ref: list },
+                React.createElement("li", { key: "a" }, "A"),
+                React.createElement("li", { key: "b" }, "B"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const x = document.createElement("li");
+        x.textContent = "X";
+        list.current.insertBefore(x, list.current.childNodes[1]);
+        if (Array.from(list.current.childNodes).map(n => n.textContent).join() !== "A,X,B") {
+            throw Error("order: " + Array.from(list.current.childNodes).map(n => n.textContent).join());
+        }
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    assert_eq!(element_text(unwrap_measured(&el)), "AXB", "the rendered order must match the DOM order");
+}
+
+#[test]
+fn text_content_and_inner_html_read_react_children() {
+    let js = r#"
+        const box = React.createRef();
+        function App() {
+            return React.createElement("div", { ref: box }, "Hello ",
+                React.createElement("span", null, "world"), " & more");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        if (box.current.textContent !== "Hello world & more") throw Error("textContent: " + box.current.textContent);
+        if (box.current.innerHTML !== "Hello <span>world</span> &amp; more") throw Error("innerHTML: " + box.current.innerHTML);
+    "#).unwrap();
+}
+
+#[test]
+fn imperative_children_of_body_and_head_render() {
+    let js = r#"
+        const box = document.createElement("div");
+        box.className = "brand";
+        box.textContent = "Footer text";
+        document.body.appendChild(box);
+        const style = document.createElement("style");
+        style.textContent = ".brand { gap: 9px; }";
+        document.head.appendChild(style);
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement("main", null, "Main"));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Fragment(children) = &el else { panic!("Body children must render after the React tree") };
+    assert_eq!(element_text(&children[0]), "Main");
+    let Element::Div { style, .. } = &children[1] else { panic!("Expected the appended div") };
+    assert_eq!(style.gap, 9.0, "a stylesheet appended to head must apply to body children");
+    assert!(element_text(&children[1]).contains("Footer text"));
+}
+
+#[test]
+fn portal_events_follow_the_container_while_rendering_stays_inline() {
+    let js = r#"
+        globalThis.log = [];
+        const target = document.createElement("section");
+        document.body.appendChild(target);
+        target.addEventListener("click", () => log.push("target"));
+        document.body.addEventListener("click", () => log.push("body"));
+        const button = React.createRef();
+        function App() {
+            return React.createElement("div", null,
+                ReactDOM.createPortal(React.createElement("button", { ref: button }, "go"), target));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        button.current.dispatchEvent(new Event("click", { bubbles: true }));
+        if (log.join() !== "target,body") throw Error("portal path: " + log.join());
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Fragment(parts) = &el else { panic!("Expected the app div next to the body items") };
+    // The portal button has a ref, so its parent app div is measured too.
+    let Element::Div { .. } = unwrap_measured(&parts[0]) else { panic!("Expected the app div") };
+    assert!(contains_button(&parts[0]), "the portal renders where it is written");
+}
+
+#[test]
+fn react_click_handlers_bubble_from_the_target_to_the_root() {
+    let js = r#"
+        globalThis.log = [];
+        function App() {
+            return React.createElement("div", { onClick: () => log.push("panel") },
+                React.createElement("button", { onClick: () => log.push("button") }, "x"),
+                React.createElement("button", { onClick: e => { e.stopPropagation(); log.push("stop"); } }, "y"));
+        }
+        document.addEventListener("click", () => log.push("document"));
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = &el else { panic!("Expected the app div") };
+    let Element::Button { on_click: Some(first), .. } = &children[0] else { panic!("Expected the first button") };
+    first();
+    engine.borrow_mut().eval_script(r#"
+        if (log.join() !== "button,panel,document") throw Error("order: " + log.join());
+        log.length = 0;
+    "#).unwrap();
+    let Element::Button { on_click: Some(second), .. } = &children[1] else { panic!("Expected the second button") };
+    second();
+    engine.borrow_mut().eval_script(r#"
+        if (log.join() !== "stop") throw Error("stopPropagation must end the chain: " + log.join());
+    "#).unwrap();
+}
+
+#[test]
+fn react_hosts_own_no_closures_and_no_lazy_maps() {
+    let js = r#"
+        const box = React.createRef();
+        function App() {
+            return React.createElement("div", { ref: box, className: "a" }, React.createElement("span", null, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const fp = __ract_host_footprint(box.current);
+        if (fp.ownFunctions !== 0 || fp.lazyMaps !== 0 || fp.imperativeChildren !== 0) {
+            throw Error("host footprint: " + JSON.stringify(fp));
+        }
+    "#).unwrap();
+}

@@ -202,7 +202,9 @@ impl JsEngine {
             style.white_space_nowrap = true;
             style.flex_shrink = 0.0;
         }
-        if !children.is_empty()
+        // A clickable text element must keep its handler, so it never collapses into a bare Span.
+        if on_click.is_none()
+            && !children.is_empty()
             && children.iter().all(|c| match c {
                 Element::Span { style: cs, .. } => cs.font_weight == 400,
                 _ => false,
@@ -227,8 +229,11 @@ impl JsEngine {
         if children.len() > 1
             && children
                 .iter()
+                // A clickable text child arrives as an inline Div (propagate_text_style recurses into Div,
+                // not into Button), so an inline Div must count as inline or the parent loses its row.
                 .all(|c| matches!(c, Element::Span { .. } | Element::Image(_))
-                    || matches!(c, Element::Button { style, .. } if style.inline))
+                    || matches!(c, Element::Button { style, .. } if style.inline)
+                    || matches!(c, Element::Div { style, .. } if style.inline))
             && s.flex_direction == aura_layout::FlexDir::Column
             && (tag == "p"
                 || (!has_class && !child_has_block_hint)

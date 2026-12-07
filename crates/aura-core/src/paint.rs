@@ -53,7 +53,11 @@ pub(crate) fn collect_commands(
         } => {
             let idx = ctx.hit_counter;
             ctx.hit_counter += 1;
-            let is_hovered = ctx.interaction.hovered_index == Some(idx);
+            if idx == 0 {
+                // The first quad of a pass is the first one visited, so the regions start empty here.
+                ctx.interaction.begin_hover_pass();
+            }
+            let is_hovered = ctx.interaction.is_hovered(idx);
             let effective_style = if is_hovered {
                 hover_style.as_ref().unwrap_or(style).clone()
             } else {
@@ -93,6 +97,9 @@ pub(crate) fn collect_commands(
                 paint_background(ctx.commands, rect, node);
                 if let Some(cb) = on_click {
                     ctx.hits.push(HitTarget { index: idx, rect, on_click: Rc::clone(cb) });
+                }
+                if hover_style.is_some() {
+                    ctx.interaction.add_hover_region(idx, rect);
                 }
             }
             if clipped {
@@ -378,4 +385,87 @@ pub(crate) fn find_hit_by_label<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::Element;
+    use crate::layout_tree::build_taffy_node;
+
+    fn paint(
+        root: &BuiltNode,
+        tree: &TaffyTree<TextMeasure>,
+        interaction: &InteractionState,
+    ) -> (Vec<DisplayCommand>, Vec<HitTarget>) {
+        let mut commands = Vec::new();
+        let mut deferred = Vec::new();
+        let mut hits = Vec::new();
+        let mut scrolls = Vec::new();
+        let mut inputs = Vec::new();
+        let mut measure = |_: &str, _: f32, _: u16, _: f32, _: Option<f32>| (0.0f32, 0.0f32);
+        let mut ctx = CollectCtx {
+            tree,
+            interaction,
+            commands: &mut commands,
+            deferred: &mut deferred,
+            hits: &mut hits,
+            scrolls: &mut scrolls,
+            inputs: &mut inputs,
+            measure_text: &mut measure,
+            hit_counter: 0,
+            active_z: 0,
+        };
+        collect_commands(&mut ctx, root, 0.0, 0.0);
+        (commands, hits)
+    }
+
+    fn container_background(commands: &[DisplayCommand]) -> Color {
+        commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DisplayCommand::Quad { rect, style } if rect.width == 200.0 => Some(style.background_color),
+                _ => None,
+            })
+            .expect("the container quad is painted")
+    }
+
+    #[test]
+    fn hover_style_survives_a_clickable_child_under_the_cursor() {
+        let child = Element::div(
+            Style { width: Val::Px(50.0), height: Val::Px(50.0), ..Default::default() },
+            Some(Rc::new(|| {})),
+            Vec::new(),
+        );
+        let container = Element::Div {
+            style: Style { width: Val::Px(200.0), height: Val::Px(200.0), ..Default::default() },
+            hover_style: Some(Style { background_color: Color::rgba(200, 0, 0, 1.0), ..Default::default() }),
+            on_click: None,
+            children: vec![child],
+        };
+        let mut tree: TaffyTree<TextMeasure> = TaffyTree::new();
+        let root = build_taffy_node(&mut tree, &container, (400.0, 400.0)).pop().unwrap();
+        tree.compute_layout(
+            root.taffy_id,
+            Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) },
+        )
+        .unwrap();
+
+        let mut interaction = InteractionState::default();
+        let (commands, hits) = paint(&root, &tree, &interaction);
+        assert_eq!(hits.len(), 1, "only the clickable child is a click target");
+        assert_eq!(container_background(&commands), Style::default().background_color);
+
+        assert!(interaction.update_hover(25.0, 25.0, &hits));
+        let (commands, _) = paint(&root, &tree, &interaction);
+        assert_eq!(
+            container_background(&commands),
+            Color::rgba(200, 0, 0, 1.0),
+            "the container keeps its hover style while the cursor is over the child"
+        );
+
+        assert!(interaction.update_hover(300.0, 300.0, &hits));
+        let (commands, _) = paint(&root, &tree, &interaction);
+        assert_eq!(container_background(&commands), Style::default().background_color);
+    }
 }

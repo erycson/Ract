@@ -10,6 +10,8 @@
   let rootComponent = null;
   let callbacks = [];
   const reportedSuspensions = new WeakSet();
+  // Bumped per frame; components not reached in the latest frame are unmounted (see pruneComponents).
+  let renderGen = 0;
 
   global.__ract_dirty = true;
 
@@ -373,8 +375,11 @@
         } else if (key === "onChangeText") {
           safeProps.__onChangeId = registerCallback(fn);
         } else {
-          safeProps.__onClickId = registerCallback(function (bounds) {
-            const target = {
+          const onClick = function (bounds) {
+            const host = clickHostOf.get(onClick);
+            const hostRecord = host ? hostGeometry.get(host) : null;
+            if (hostRecord) hostRecord.clickRect = bounds ?? null;
+            const target = host ?? {
               tagName: String(type).toUpperCase(),
               ownerDocument: global.document,
               isConnected: true,
@@ -387,13 +392,13 @@
                 return { x, y, width, height, left: x, top: y, right: x + width, bottom: y + height };
               },
             };
-            const event = new global.Event(key === "onPress" ? "press" : "click", { bubbles: true, cancelable: true });
-            Object.assign(event, {
-              target, currentTarget: target, button: 0, detail: 0, pointerType: "",
-              ctrlKey: false, altKey: false, shiftKey: false, metaKey: false,
-            });
-            event.nativeEvent = event;
-            if (typeof fn === "function") fn(event);
+            const event = makeMouseEvent(key === "onPress" ? "press" : "click", target);
+            if (host) {
+              dispatchThrough(host, event);
+            } else {
+              trackStopPropagation(event);
+              if (typeof fn === "function") fn(event);
+            }
             if (fragmentLink && !event.defaultPrevented) {
               const oldURL = global.location.href;
               const href = new global.URL(safeProps.href, oldURL).href;
@@ -407,12 +412,49 @@
                 global.dispatchEvent(hashchange);
               }
             }
-          });
+          };
+          onClick.reactFn = typeof fn === "function" ? fn : null;
+          safeProps.__onClickId = registerCallback(onClick);
         }
         delete safeProps[key];
       }
     }
 
+  }
+
+  // Sibling slots: a unique key names the slot, so reordering keeps each host and component. Duplicate
+  // or missing keys fall back to the index. Returns null for lists without keys (the common case).
+  // A key becomes one path segment; '.' and '%' are escaped so a key cannot forge separators.
+  function keySegment(key) {
+    return ".k" + String(key).replace(/[.%]/g, c => (c === "." ? "%2E" : "%25"));
+  }
+
+  function slotPaths(list, base) {
+    let keys = null;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (item && typeof item === "object" && item.props && item.props.key != null) {
+        if (!keys) keys = new Array(list.length).fill(null);
+        keys[i] = String(item.props.key);
+      }
+    }
+    if (!keys) return null;
+    const counts = new Map();
+    for (const key of keys) if (key !== null) counts.set(key, (counts.get(key) ?? 0) + 1);
+    return keys.map((key, i) => key !== null && counts.get(key) === 1 ? base + keySegment(key) : base + "." + i);
+  }
+
+  // Components not reached in the latest frame are unmounted: their effects are cleaned up.
+  function pruneComponents() {
+    for (const [path, entry] of componentStore) {
+      if (entry.gen === renderGen) continue;
+      componentStore.delete(path);
+      for (const slot of entry.hooks) {
+        if (slot && typeof slot.cleanup === "function") {
+          try { slot.cleanup(); } catch (_) {}
+        }
+      }
+    }
   }
 
   function expandNode(vnode, path) {
@@ -424,8 +466,9 @@
     }
     if (Array.isArray(vnode)) {
       const out = [];
+      const slots = slotPaths(vnode, path);
       for (let i = 0; i < vnode.length; i++) {
-        const exp = expandNode(vnode[i], path + "[" + i + "]");
+        const exp = expandNode(vnode[i], slots ? slots[i] : path + "[" + i + "]");
         if (exp !== null) out.push(exp);
       }
       return { type: "__fragment__", props: {}, children: out };
@@ -481,6 +524,7 @@
         entry = { type: vnode.type, key: vkey, hooks: [] };
         componentStore.set(path, entry);
       }
+      entry.gen = renderGen;
       const prevHooks = activeHooks;
       const prevCursor = hookCursor;
       activeHooks = entry.hooks;
@@ -509,7 +553,9 @@
         activeHooks = prevHooks;
         hookCursor = prevCursor;
       }
-      return expandNode(rendered, path + ".c");
+      // A keyed element returned by a component is identified by its key, so changing it remounts the host.
+      const renderedKey = rendered && rendered.props && rendered.props.key != null ? keySegment(rendered.props.key) : "";
+      return expandNode(rendered, path + ".c" + renderedKey);
     }
     if (vnode.type === "style") {
       const text = vnode.props?.dangerouslySetInnerHTML?.__html ??
@@ -520,18 +566,36 @@
     }
     const expandedChildren = [];
     if (vnode.children) {
+      const slots = slotPaths(vnode.children, path);
       for (let i = 0; i < vnode.children.length; i++) {
-        const exp = expandNode(vnode.children[i], path + "." + i);
+        const exp = expandNode(vnode.children[i], slots ? slots[i] : path + "." + i);
         if (exp !== null) expandedChildren.push(exp);
       }
     }
     let props = { ...vnode.props };
+    let inputKey = null;
+    let inputUncontrolled = false;
     bindHostEvents(vnode.type, props);
-    if ((vnode.type === "input" && !["checkbox", "radio", "file"].includes(props.type))
+    if (vnode.type === "input" && (props.type === "checkbox" || props.type === "radio")) {
+      inputKey = path;
+      renderedInputs.add(inputKey);
+      const uncontrolled = props.checked == null;
+      inputUncontrolled = uncontrolled;
+      if (uncontrolled && !inputValues.has(inputKey)) inputValues.set(inputKey, props.defaultChecked === true);
+      props = { ...props, checked: uncontrolled ? inputValues.get(inputKey) === true : props.checked === true };
+      if (uncontrolled) {
+        const onChange = callbacks[props.__onChangeId];
+        props.__onChangeId = registerCallback(next => {
+          inputValues.set(inputKey, next === true || next === "true");
+          onChange?.(next);
+        });
+      }
+    } else if ((vnode.type === "input" && !["checkbox", "radio", "file"].includes(props.type))
         || vnode.type === "textarea") {
-      const inputKey = path + ":" + (props.key ?? "");
+      inputKey = path;
       renderedInputs.add(inputKey);
       const uncontrolled = props.value == null;
+      inputUncontrolled = uncontrolled;
       if (uncontrolled && !inputValues.has(inputKey)) {
         inputValues.set(inputKey, String(props.defaultValue ?? ""));
       }
@@ -552,7 +616,7 @@
         });
       }
     }
-    return { type: vnode.type, props, children: expandedChildren };
+    return { type: vnode.type, props, children: expandedChildren, slot: path, inputKey, uncontrolled: inputUncontrolled };
   }
 
   const StyleSheet = {
@@ -578,6 +642,7 @@
 
   let hostNodes = new Map();
   const hostGeometry = new WeakMap();
+  const clickHostOf = new WeakMap();
 
   const rectValues = new WeakMap();
   class DOMRectReadOnly {
@@ -611,24 +676,178 @@
       Math.max(0, height - top - bottom - borderTop - borderBottom));
   }
 
-  function hostEvents(host) {
-    const listeners = new Map();
-    host.addEventListener = (type, listener) => {
-      if (!listener) return;
-      if (!listeners.has(type)) listeners.set(type, new Set());
-      listeners.get(type).add(listener);
-    };
-    host.removeEventListener = (type, listener) => listeners.get(type)?.delete(listener);
-    host.dispatchEvent = event => {
-      const registered = listeners.get(event.type);
-      for (const listener of Array.from(registered ?? [])) {
-        if (!registered.has(listener)) continue;
-        if (typeof listener === "function") listener.call(host, event);
-        else listener.handleEvent?.(event);
-      }
-      return !event.defaultPrevented;
-    };
+  // One listener store for hosts, document and window: target -> type -> {capture, bubble} sets.
+  // The click counter is what commit reads to decide whether handlers must be injected.
+  const eventListeners = new WeakMap();
+  let clickListeners = 0;
+  const isClickType = type => type === "click" || type === "press";
+
+  function listenersFor(target, type, create) {
+    let byType = eventListeners.get(target);
+    if (!byType) {
+      if (!create) return null;
+      byType = new Map();
+      eventListeners.set(target, byType);
+    }
+    let sets = byType.get(type);
+    if (!sets && create) {
+      sets = { capture: new Set(), bubble: new Set() };
+      byType.set(type, sets);
+    }
+    return sets ?? null;
   }
+
+  function isCapture(options) {
+    return options === true || (options !== null && typeof options === "object" && !!options.capture);
+  }
+
+  function addListener(target, type, listener, options) {
+    if (!listener) return;
+    type = String(type);
+    const sets = listenersFor(target, type, true);
+    const set = isCapture(options) ? sets.capture : sets.bubble;
+    if (set.has(listener)) return;
+    set.add(listener);
+    if (isClickType(type) && ++clickListeners === 1) global.__ract_dirty = true;
+  }
+
+  function removeListener(target, type, listener, options) {
+    type = String(type);
+    const sets = listenersFor(target, type, false);
+    if (!sets) return;
+    const set = isCapture(options) ? sets.capture : sets.bubble;
+    if (set.delete(listener) && isClickType(type) && --clickListeners === 0) global.__ract_dirty = true;
+  }
+
+  // A discarded host cannot be reached by events again, so its click listeners stop counting.
+  function dropListeners(target) {
+    const byType = eventListeners.get(target);
+    if (!byType) return;
+    eventListeners.delete(target);
+    let dropped = 0;
+    for (const [type, sets] of byType) {
+      if (isClickType(type)) dropped += sets.capture.size + sets.bubble.size;
+    }
+    if (dropped === 0) return;
+    clickListeners -= dropped;
+    if (clickListeners === 0) global.__ract_dirty = true;
+  }
+
+  function wireEventTarget(target) {
+    target.addEventListener = (type, listener, options) => addListener(target, type, listener, options);
+    target.removeEventListener = (type, listener, options) => removeListener(target, type, listener, options);
+    target.dispatchEvent = event => dispatchThrough(target, event);
+  }
+
+  function makeMouseEvent(type, target) {
+    const event = new global.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, {
+      target, currentTarget: target, button: 0, detail: 0, pointerType: "",
+      ctrlKey: false, altKey: false, shiftKey: false, metaKey: false,
+    });
+    event.nativeEvent = event;
+    return event;
+  }
+
+  // Stop flags live on the event instance, because Event implementations differ (shim vs web_apis).
+  // stopPropagation lets the current node finish; stopImmediatePropagation also stops its listeners.
+  function trackStopPropagation(event) {
+    if (event.__ractStops) return event.__ractStops;
+    const stops = { stop: false, immediate: false };
+    Object.defineProperty(event, "__ractStops", { value: stops, configurable: true });
+    const nativeStop = event.stopPropagation;
+    const nativeImmediate = event.stopImmediatePropagation;
+    event.stopPropagation = function () {
+      stops.stop = true;
+      event.cancelBubble = true;
+      if (typeof nativeStop === "function") nativeStop.call(event);
+    };
+    event.stopImmediatePropagation = function () {
+      stops.stop = true;
+      stops.immediate = true;
+      event.cancelBubble = true;
+      if (typeof nativeImmediate === "function") nativeImmediate.call(event);
+    };
+    return stops;
+  }
+
+  function fireAt(node, event, phase, stops) {
+    const sets = listenersFor(node, event.type, false);
+    if (!sets) return;
+    event.currentTarget = node;
+    const lists = phase === "capture" ? [sets.capture]
+      : phase === "bubble" ? [sets.bubble]
+        : [sets.capture, sets.bubble];
+    for (const set of lists) {
+      for (const listener of Array.from(set)) {
+        if (!set.has(listener)) continue;
+        if (typeof listener === "function") listener.call(node, event);
+        else if (listener && typeof listener.handleEvent === "function") listener.handleEvent(event);
+        if (stops.immediate) return;
+      }
+    }
+  }
+
+  // Path: host -> parent host -> root container -> body -> html -> document (while connected) -> window.
+  // The container is the element given to createRoot; the runtime knows no other mount points.
+  let rootContainer = null;
+  global.__ract_set_root_container = function (container) { rootContainer = container ?? null; };
+  function eventParent(node) {
+    if (node === global) return null;
+    const doc = global.document;
+    if (!doc) return null;
+    if (node === doc) return global;
+    const portal = hostGeometry.get(node)?.portalFrom;
+    if (portal) return portal;
+    if (node.parentElement) return node.parentElement;
+    if (node === rootContainer) return doc.body;
+    if (node === doc.body) return doc.documentElement;
+    if (node === doc.documentElement) return doc;
+    if (!node.isConnected || !hostGeometry.has(node)) return null;
+    return rootContainer ?? doc.body;
+  }
+
+  // Order follows React 17+: capture root-to-target, the target's own listeners, native bubble listeners
+  // below the root container, React handlers target-to-root (click and press only), then native bubble
+  // listeners on the root container and above. stopPropagation applies across all of these.
+  function dispatchThrough(origin, event) {
+    const stops = trackStopPropagation(event);
+    event.target = origin;
+    const path = [];
+    for (let node = origin; node; node = eventParent(node)) path.push(node);
+    const top = rootContainer ? path.indexOf(rootContainer) : -1;
+    const reactTop = top < 0 ? path.length : top;
+    const reactAware = event.type === "click" || event.type === "press";
+    try {
+      for (let i = path.length - 1; i > 0 && !stops.stop; i--) fireAt(path[i], event, "capture", stops);
+      if (!stops.stop) {
+        event.currentTarget = origin;
+        if (!stops.immediate) fireAt(origin, event, "target", stops);
+      }
+      if (event.bubbles) {
+        for (let i = 1; i < reactTop && !stops.stop; i++) fireAt(path[i], event, "bubble", stops);
+      }
+      if (reactAware) {
+        for (let i = 0; i < reactTop && !stops.stop; i++) {
+          if (i > 0 && !event.bubbles) break;
+          const handler = hostGeometry.get(path[i])?.reactClick;
+          if (typeof handler !== "function") continue;
+          event.currentTarget = path[i];
+          handler(event);
+        }
+      }
+      if (event.bubbles) {
+        for (let i = Math.max(reactTop, 1); i < path.length && !stops.stop; i++) fireAt(path[i], event, "bubble", stops);
+      }
+    } finally {
+      stops.stop = false;
+      stops.immediate = false;
+      event.cancelBubble = false;
+    }
+    return !event.defaultPrevented;
+  }
+
+  wireEventTarget(global);
 
   class ResizeObserver {
     constructor(callback) {
@@ -643,12 +862,13 @@
       const box = options.box ?? "content-box";
       if (this.targets.get(target)?.box === box) return;
       this.targets.set(target, { box, size: null });
+      if (!geometry.observers) geometry.observers = new Set();
       geometry.observers.add(this);
       global.__ract_dirty = true;
       this.schedule();
     }
     unobserve(target) {
-      hostGeometry.get(target)?.observers.delete(this);
+      hostGeometry.get(target)?.observers?.delete(this);
       this.targets.delete(target);
     }
     disconnect() {
@@ -678,50 +898,1059 @@
     }
   }
   global.ResizeObserver = ResizeObserver;
-  global.__ract_layout_edges = element => hostGeometry.get(element)?.bounds?.slice(4);
+  global.__ract_layout_edges = element => {
+    const record = hostGeometry.get(element);
+    if (!record) return undefined;
+    requestBounds(record);
+    return record.bounds?.slice(4);
+  };
 
   function setHostRef(ref, value) {
     if (typeof ref === "function") ref(value);
     else if (ref && typeof ref === "object") ref.current = value;
   }
 
+  // Imperative writes (className/classList, attributes, style) live on the host record and are
+  // merged into node.props at commit. Each override remembers the React value it was created
+  // against and is dropped as soon as React changes that prop.
+  function hasOverrides(record) {
+    return record.classOverride !== undefined || record.styleOverride !== undefined || (record.attributes?.size ?? 0) > 0;
+  }
+
+  function pruneOverrides(record, props) {
+    if (record.classOverride !== undefined && !Object.is(props.className, record.classBase)) {
+      record.classOverride = undefined;
+      record.classBase = undefined;
+    }
+    if (record.styleOverride) {
+      for (const name of Object.keys(record.styleOverride)) {
+        if (!Object.is(props.style?.[name], record.styleBase?.get(name))) {
+          delete record.styleOverride[name];
+          record.styleBase?.delete(name);
+        }
+      }
+      if (Object.keys(record.styleOverride).length === 0) record.styleOverride = undefined;
+    }
+    for (const name of Array.from(record.attributes?.keys() ?? [])) {
+      if (!Object.is(props[name], record.attrBase.get(name))) {
+        record.attributes.delete(name);
+        record.attrBase.delete(name);
+      }
+    }
+  }
+
+  function mergeOverrides(record, props) {
+    const merged = { ...props };
+    if (record.classOverride !== undefined) merged.className = record.classOverride;
+    if (record.styleOverride) merged.style = mergeStyle(props.style, record.styleOverride);
+    for (const [name, value] of record.attributes ?? []) {
+      if (value === null) delete merged[name];
+      else merged[name] = value;
+    }
+    return merged;
+  }
+
+  // A null entry in overrides is a removal marker for a React style key.
+  function mergeStyle(base, overrides) {
+    const merged = { ...base };
+    for (const name of Object.keys(overrides)) {
+      if (overrides[name] === null) delete merged[name];
+      else merged[name] = overrides[name];
+    }
+    return merged;
+  }
+
+  function classValue(record) {
+    return record.classOverride !== undefined ? record.classOverride : record.props.className;
+  }
+
+  function setClassValue(record, value) {
+    const next = value == null ? "" : String(value);
+    if (next === String(classValue(record) ?? "")) return;
+    if (record.classOverride === undefined) record.classBase = record.props.className;
+    record.classOverride = next;
+    global.__ract_dirty = true;
+  }
+
+  function makeHostClassList(record) {
+    const names = () => String(classValue(record) ?? "").split(/\s+/).filter(Boolean);
+    const write = list => setClassValue(record, list.join(" "));
+    return {
+      get length() { return names().length; },
+      item(index) { return names()[index] ?? null; },
+      contains(token) { return names().includes(String(token)); },
+      add(...tokens) {
+        const list = names();
+        for (const token of tokens.map(String)) if (!list.includes(token)) list.push(token);
+        write(list);
+      },
+      remove(...tokens) {
+        const drop = tokens.map(String);
+        write(names().filter(token => !drop.includes(token)));
+      },
+      toggle(token, force) {
+        token = String(token);
+        const has = names().includes(token);
+        const want = force === undefined ? !has : Boolean(force);
+        if (want && !has) write([...names(), token]);
+        else if (!want && has) write(names().filter(name => name !== token));
+        return want;
+      },
+      toString() { return names().join(" "); },
+    };
+  }
+
+  function cssName(name) {
+    const s = String(name);
+    return s.startsWith("--") ? s : s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  }
+
+  function styleGet(record, name) {
+    const overrides = record.styleOverride;
+    if (overrides && Object.prototype.hasOwnProperty.call(overrides, name)) return overrides[name] ?? undefined;
+    return record.props.style?.[name];
+  }
+
+  function styleSet(record, name, value) {
+    name = cssName(name);
+    const next = value == null || value === "" ? undefined : value;
+    if (styleGet(record, name) === next) return;
+    const reactValue = record.props.style?.[name];
+    if (next === undefined && reactValue === undefined) {
+      if (record.styleOverride) delete record.styleOverride[name];
+      record.styleBase?.delete(name);
+    } else {
+      if (!record.styleBase) record.styleBase = new Map();
+      if (!record.styleBase.has(name)) record.styleBase.set(name, reactValue);
+      if (!record.styleOverride) record.styleOverride = {};
+      record.styleOverride[name] = next === undefined ? null : next;
+    }
+    if (record.styleOverride && Object.keys(record.styleOverride).length === 0) record.styleOverride = undefined;
+    global.__ract_dirty = true;
+  }
+
+  // Splits a declaration list at top-level ';' only, so url(data:...;base64,...) and quoted text survive.
+  function parseDeclarations(text) {
+    const out = [];
+    const src = String(text);
+    let depth = 0;
+    let quote = "";
+    let start = 0;
+    for (let i = 0; i <= src.length; i++) {
+      const ch = src[i];
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        if (depth > 0) depth--;
+      } else if ((ch === ";" && depth === 0) || i === src.length) {
+        const decl = src.slice(start, i);
+        const colon = decl.indexOf(":");
+        if (colon > 0) {
+          const name = decl.slice(0, colon).trim();
+          const value = decl.slice(colon + 1).trim();
+          if (name && value) out.push([name, value]);
+        }
+        start = i + 1;
+      }
+    }
+    return out;
+  }
+
+  // Replaces every declaration: names missing from the new text are removed.
+  function setCssText(record, text) {
+    const next = parseDeclarations(text);
+    const keep = new Set(next.map(([name]) => cssName(name)));
+    const current = new Set([...Object.keys(record.props.style ?? {}), ...Object.keys(record.styleOverride ?? {})]);
+    for (const name of current) if (!keep.has(name)) styleSet(record, name, null);
+    for (const [name, value] of next) styleSet(record, name, value);
+  }
+
+  const UNITLESS = new Set(["flex", "flexGrow", "flexShrink", "fontWeight", "lineHeight", "opacity", "order", "zIndex", "zoom"]);
+
+  function cssProperty(name) {
+    if (name.startsWith("--")) return name;
+    const kebab = name.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
+    return /^(webkit|moz|ms)-/.test(kebab) ? "-" + kebab : kebab;
+  }
+
+  // Serializes the effective style (React props merged with overrides) as CSS text, or null if empty.
+  function styleText(record) {
+    const merged = mergeStyle(record.props.style, record.styleOverride ?? {});
+    const parts = [];
+    for (const name of Object.keys(merged)) {
+      const value = merged[name];
+      if (value == null || value === "") continue;
+      const px = typeof value === "number" && value !== 0 && !UNITLESS.has(name) && !name.startsWith("--");
+      parts.push(cssProperty(name) + ": " + (px ? value + "px" : String(value)) + ";");
+    }
+    return parts.length ? parts.join(" ") : null;
+  }
+
+  function makeHostStyle(record) {
+    const methods = {
+      get cssText() { return styleText(record) ?? ""; },
+      set cssText(value) { setCssText(record, value == null ? "" : String(value)); },
+      setProperty(name, value) { styleSet(record, name, value); },
+      removeProperty(name) {
+        const old = styleGet(record, cssName(name));
+        styleSet(record, name, null);
+        return old == null ? "" : String(old);
+      },
+      getPropertyValue(name) {
+        const value = styleGet(record, cssName(name));
+        return value == null ? "" : String(value);
+      },
+    };
+    if (typeof Proxy !== "function") return methods;
+    return new Proxy(methods, {
+      get(target, key) {
+        if (typeof key !== "string" || key in target) return target[key];
+        return styleGet(record, key);
+      },
+      set(target, key, value) {
+        if (typeof key !== "string") return true;
+        if (key in target) target[key] = value;
+        else styleSet(record, key, value);
+        return true;
+      },
+      deleteProperty(target, key) {
+        if (typeof key === "string" && !(key in target)) styleSet(record, key, null);
+        return true;
+      },
+    });
+  }
+
+  // HTML attribute names whose React prop is camelCase (or differs from the attribute).
+  const REACT_PROP = new Map([
+    ["tabindex", "tabIndex"], ["for", "htmlFor"], ["class", "className"], ["colspan", "colSpan"],
+    ["rowspan", "rowSpan"], ["maxlength", "maxLength"], ["readonly", "readOnly"],
+    ["contenteditable", "contentEditable"], ["autocomplete", "autoComplete"], ["autofocus", "autoFocus"],
+    ["spellcheck", "spellCheck"], ["srcset", "srcSet"], ["crossorigin", "crossOrigin"],
+    ["datetime", "dateTime"], ["enctype", "encType"], ["formaction", "formAction"],
+    ["novalidate", "noValidate"], ["usemap", "useMap"],
+  ]);
+  const PROP_ATTR = new Map([...REACT_PROP].map(([attr, prop]) => [prop, attr]));
+
+  // Canonical key used for overrides, so setAttribute('tabindex') meets React's tabIndex prop.
+  function attrName(name) {
+    const lower = String(name).toLowerCase();
+    return REACT_PROP.get(lower) ?? lower;
+  }
+
+  function ownProp(props, name) {
+    return Object.prototype.hasOwnProperty.call(props, name) ? props[name] : undefined;
+  }
+
+  function readAttribute(record, name) {
+    name = attrName(name);
+    if (name === "className") {
+      const value = classValue(record);
+      return value == null ? null : String(value);
+    }
+    if (name === "style") return styleText(record);
+    if (record.attributes?.has(name)) {
+      const stored = record.attributes.get(name);
+      return typeof stored === "boolean" ? (stored ? "" : null) : stored;
+    }
+    const value = ownProp(record.props, name);
+    return value != null ? String(value) : null;
+  }
+
+  function isCheckable(record) {
+    const type = record.props.type;
+    return type === "checkbox" || type === "radio";
+  }
+
+  // Boolean reflection (disabled, checked): the value stays a real boolean for the native tree.
+  function readBool(record, name) {
+    const value = record.attributes?.has(name) ? record.attributes.get(name) : ownProp(record.props, name);
+    return value === true || value === "true";
+  }
+
+  // value is a string, a boolean (reflected booleans), or null for removeAttribute.
+  function writeAttribute(record, name, value) {
+    name = attrName(name);
+    if (name === "className") return setClassValue(record, value);
+    if (name === "style") return setCssText(record, value ?? "");
+    if ((typeof value === "boolean" ? readBool(record, name) : readAttribute(record, name)) === value) return;
+    const reactValue = ownProp(record.props, name);
+    if (value === null && reactValue == null) {
+      record.attributes?.delete(name);
+      record.attrBase?.delete(name);
+    } else {
+      if (!record.attributes) {
+        record.attributes = new Map();
+        record.attrBase = new Map();
+      }
+      if (!record.attrBase.has(name)) record.attrBase.set(name, reactValue);
+      record.attributes.set(name, value);
+    }
+    global.__ract_dirty = true;
+  }
+
+  // Selectors: type, universal, #id, .class, [attr] with = ~= ^= $= *=, :first-child, :last-child,
+  // :only-child, :not(compound), and the descendant, >, + and ~ combinators. Each compound is
+  // [parts], each complex selector is [{c: compound, comb}] where comb joins it to the previous one.
+  // Anything unsupported parses to no groups, so queries return nothing instead of throwing.
+  function parseSelectors(text) {
+    let rest = String(text).trim();
+    const groups = [];
+    let complex = [];
+    let compound = null;
+    let comb = null;
+    const flush = () => {
+      if (compound) complex.push({ c: compound, comb });
+      compound = null;
+    };
+    const add = part => {
+      if (!compound) compound = [];
+      compound.push(part);
+    };
+    while (rest.length) {
+      let m;
+      if ((m = /^\s*([>+~])\s*/.exec(rest))) {
+        if (!compound) return [];
+        flush();
+        comb = m[1];
+      } else if ((m = /^\s*,\s*/.exec(rest))) {
+        if (!compound) return [];
+        flush();
+        groups.push(complex);
+        complex = [];
+        comb = null;
+      } else if ((m = /^\s+/.exec(rest))) {
+        if (!compound) return [];
+        flush();
+        comb = " ";
+      } else if ((m = /^(\*|[A-Za-z_][\w-]*)/.exec(rest))) {
+        if (compound) return [];
+        compound = [m[1] === "*" ? ["any"] : ["tag", m[1].toLowerCase()]];
+      } else if ((m = /^\.([A-Za-z_][\w-]*)/.exec(rest))) {
+        add(["attr", "class", "~=", m[1]]);
+      } else if ((m = /^#([A-Za-z_][\w-]*)/.exec(rest))) {
+        add(["attr", "id", "=", m[1]]);
+      } else if ((m = /^\[\s*([A-Za-z_][\w-]*)\s*(?:([~^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\s"'\]]+))\s*)?\]/.exec(rest))) {
+        add(["attr", m[1].toLowerCase(), m[2] ?? null, m[3] ?? m[4] ?? m[5] ?? null]);
+      } else if ((m = /^:(first|last|only)-child/.exec(rest))) {
+        add([m[1]]);
+      } else if ((m = /^:not\(([^()]*)\)/.exec(rest))) {
+        const inner = parseSelectors(m[1]);
+        if (inner.length !== 1 || inner[0].length !== 1) return [];
+        add(["not", inner[0][0].c]);
+      } else {
+        return [];
+      }
+      rest = rest.slice(m[0].length);
+    }
+    if (!compound) return [];
+    flush();
+    groups.push(complex);
+    return groups;
+  }
+
+  function matchAttr(host, name, op, expected) {
+    const value = host.getAttribute(name);
+    if (value === null) return false;
+    if (op === null) return true;
+    if (op === "=") return value === expected;
+    if (op === "~=") return expected !== "" && value.split(/\s+/).includes(expected);
+    if (expected === "") return false;
+    if (op === "^=") return value.startsWith(expected);
+    if (op === "$=") return value.endsWith(expected);
+    if (op === "*=") return value.includes(expected);
+    return false;
+  }
+
+  // Element sibling at an offset from host (-1 previous, +1 next), in commit order.
+  function siblingAt(host, delta) {
+    const parent = host.parentElement;
+    const parentRecord = parent ? hostGeometry.get(parent) : null;
+    const list = parentRecord ? childHosts(parentRecord) : [host];
+    const i = list.indexOf(host);
+    const j = i + delta;
+    return i >= 0 && j >= 0 && j < list.length ? list[j] : null;
+  }
+
+  function matchCompound(host, compound) {
+    for (const part of compound) {
+      switch (part[0]) {
+        case "any": break;
+        case "tag": if (String(host.tagName).toLowerCase() !== part[1]) return false; break;
+        case "attr": if (!matchAttr(host, part[1], part[2], part[3])) return false; break;
+        case "first": if (siblingAt(host, -1)) return false; break;
+        case "last": if (siblingAt(host, 1)) return false; break;
+        case "only": if (siblingAt(host, -1) || siblingAt(host, 1)) return false; break;
+        case "not": if (matchCompound(host, part[1])) return false; break;
+      }
+    }
+    return true;
+  }
+
+  // Right-to-left with backtracking: each combinator may match several candidates.
+  function matchFrom(host, complex, k) {
+    if (!matchCompound(host, complex[k].c)) return false;
+    if (k === 0) return true;
+    const comb = complex[k].comb;
+    if (comb === ">") {
+      const parent = host.parentElement;
+      return !!parent && matchFrom(parent, complex, k - 1);
+    }
+    if (comb === " ") {
+      for (let a = host.parentElement; a; a = a.parentElement) {
+        if (matchFrom(a, complex, k - 1)) return true;
+      }
+      return false;
+    }
+    if (comb === "+") {
+      const prev = siblingAt(host, -1);
+      return !!prev && matchFrom(prev, complex, k - 1);
+    }
+    for (let s = siblingAt(host, -1); s; s = siblingAt(s, -1)) {
+      if (matchFrom(s, complex, k - 1)) return true;
+    }
+    return false;
+  }
+
+  function matchComplex(host, complex) {
+    return matchFrom(host, complex, complex.length - 1);
+  }
+
+  function matchesSelector(host, selector) {
+    return parseSelectors(selector).some(complex => matchComplex(host, complex));
+  }
+
+  function childHosts(record) {
+    return renderedChildren(record).filter(item => hostGeometry.has(item));
+  }
+
+  function collectHosts(record, hit, out) {
+    if (!record) return;
+    for (const host of childHosts(record)) {
+      if (hit(host)) out.push(host);
+      collectHosts(hostGeometry.get(host), hit, out);
+    }
+  }
+
+  // Without a root, only connected hosts are searched (hostNodes); with a root, its subtree.
+  function queryHosts(selector, root) {
+    const groups = parseSelectors(selector);
+    const out = [];
+    if (groups.length === 0) return out;
+    const hit = host => groups.some(complex => matchComplex(host, complex));
+    if (root) {
+      collectHosts(hostGeometry.get(root), hit, out);
+    } else {
+      for (const record of hostNodes.values()) {
+        if (hit(record.host)) out.push(record.host);
+      }
+    }
+    return out;
+  }
+  global.__ract_query_hosts = queryHosts;
+
+  // Host records are created by commit (React children) or by document.createElement (imperative).
+  let nextHostId = 1;
+  const EMPTY_PROPS = {};
+  const NO_ITEMS = [];
+  // Host records are created by commit (React children) or by document.createElement (imperative).
+  function createRecord(tag) {
+    return {
+      id: nextHostId++, tag, host: null, props: EMPTY_PROPS, bounds: null, clickRect: null,
+      ref: null, seq: 0, index: 0, texts: null, reactClick: null, portalFrom: null,
+      observers: null, attributes: null, attrBase: null, classOverride: undefined,
+      classBase: undefined, styleOverride: undefined, styleBase: null, classList: null, style: null,
+      imp: NO_ITEMS, clickFn: null, wantsBounds: false, inputKey: null, uncontrolled: false,
+    };
+  }
+
+  // Imperative children are created on first write, so a host without them owns no array.
+  function ownImp(record) {
+    if (record.imp === NO_ITEMS) record.imp = [];
+    return record.imp;
+  }
+
+  // Imperative child items: a host, or a text node. impOwner maps each item to the host holding it.
+  const impOwner = new WeakMap();
+  // item -> the React child it renders before (insertBefore). Items without an anchor render last.
+  const impAnchor = new WeakMap();
+  // Parent host -> React host children, rebuilt on demand. Dropped when the tree or the imperative
+  // parent links change.
+  let childIndex = null;
+  function invalidateChildIndex() { childIndex = null; }
+
+  function renderedChildren(record) {
+    if (!childIndex) {
+      childIndex = new Map();
+      for (const entry of hostNodes.values()) {
+        const parent = entry.host.parentElement;
+        if (!parent || impOwner.has(entry.host)) continue;
+        let list = childIndex.get(parent);
+        if (!list) {
+          list = [];
+          childIndex.set(parent, list);
+        }
+        list.push(entry);
+      }
+      for (const list of childIndex.values()) list.sort((a, b) => a.index - b.index);
+    }
+    const pieces = (childIndex.get(record.host) ?? []).map(entry => ({ index: entry.index, item: entry.host }));
+    if (record.texts) {
+      for (let i = 0; i < record.texts.length; i += 2) pieces.push({ index: record.texts[i], item: record.texts[i + 1] });
+    }
+    pieces.sort((a, b) => a.index - b.index);
+    return orderImp(pieces.map(piece => piece.item), record);
+  }
+
+  // Imperative items go before their anchor, or after every React child.
+  function orderImp(react, record) {
+    if (record.imp.length === 0) return react;
+    const anchored = new Map();
+    const tail = [];
+    for (const item of record.imp) {
+      const anchor = impAnchor.get(item);
+      if (anchor && react.indexOf(anchor) >= 0) {
+        let list = anchored.get(anchor);
+        if (!list) {
+          list = [];
+          anchored.set(anchor, list);
+        }
+        list.push(item);
+      } else {
+        tail.push(item);
+      }
+    }
+    const out = [];
+    for (const host of react) {
+      const group = anchored.get(host);
+      if (group) out.push(...group);
+      out.push(host);
+    }
+    return out.concat(tail);
+  }
+
+  function makeTextNode(text) {
+    let value = String(text);
+    const node = {
+      nodeType: 3,
+      nodeName: "#text",
+      get data() { return value; },
+      set data(next) { value = String(next ?? ""); global.__ract_dirty = true; },
+      get nodeValue() { return value; },
+      set nodeValue(next) { value = String(next ?? ""); global.__ract_dirty = true; },
+      get textContent() { return value; },
+    };
+    return node;
+  }
+
+  function detachImp(child) {
+    impAnchor.delete(child);
+    invalidateChildIndex();
+    const owner = impOwner.get(child);
+    if (owner) {
+      const record = hostGeometry.get(owner);
+      const i = record ? record.imp.indexOf(child) : -1;
+      if (i >= 0) record.imp.splice(i, 1);
+      impOwner.delete(child);
+    }
+    if (hostGeometry.has(child)) child.parentElement = null;
+  }
+
+  // before: an imperative sibling, or null to append. A React child cannot be ordered against, so
+  // the node goes first among the imperative children (after all React ones).
+  // shortcut: React children always render before imperative ones, so insertBefore a React child is approximate.
+  function insertImp(parent, child, before) {
+    const record = hostGeometry.get(parent);
+    if (!record || !child || typeof child !== "object" || child === before) return child;
+    const isHost = hostGeometry.has(child);
+    if (!isHost && child.nodeType !== 3) return child;
+    if (isHost) {
+      for (let a = parent; a; a = a.parentElement) {
+        if (a === child) return child;
+      }
+    }
+    detachImp(child);
+    let at = before ? record.imp.indexOf(before) : -1;
+    let anchor = null;
+    if (before && at >= 0) anchor = impAnchor.get(before) ?? null;
+    else if (before && renderedChildren(record).indexOf(before) >= 0) anchor = before;
+    const list = ownImp(record);
+    if (at < 0) list.push(child);
+    else list.splice(at, 0, child);
+    if (anchor) impAnchor.set(child, anchor);
+    impOwner.set(child, parent);
+    invalidateChildIndex();
+    if (isHost) {
+      child.parentElement = parent;
+      // A host added under a connected parent is connected at once, so portals into it render this frame.
+      child.isConnected = parent.isConnected === true;
+    }
+    if (!isHost && record.tag === "style" && typeof global.__ract_inject_css === "function") {
+      global.__ract_inject_css(String(child.data));
+    }
+    global.__ract_dirty = true;
+    return child;
+  }
+
+  function removeImp(parent, child) {
+    const record = hostGeometry.get(parent);
+    const i = record ? record.imp.indexOf(child) : -1;
+    if (i < 0) return child;
+    record.imp.splice(i, 1);
+    impOwner.delete(child);
+    impAnchor.delete(child);
+    invalidateChildIndex();
+    if (hostGeometry.has(child)) {
+      child.parentElement = null;
+      child.isConnected = false;
+    }
+    global.__ract_dirty = true;
+    return child;
+  }
+
+  function detachAll(record) {
+    for (const item of record.imp) {
+      impOwner.delete(item);
+      if (hostGeometry.has(item)) {
+        item.parentElement = null;
+        item.isConnected = false;
+      }
+    }
+    record.imp = NO_ITEMS;
+    global.__ract_dirty = true;
+  }
+
+  function textOf(record) {
+    let out = "";
+    for (const item of renderedChildren(record)) {
+      if (typeof item === "string") out += item;
+      else out += hostGeometry.has(item) ? textOf(hostGeometry.get(item)) : item.data;
+    }
+    return out;
+  }
+
+  function setImpText(record, text) {
+    detachAll(record);
+    if (text === "") return;
+    if (record.tag === "style" && typeof global.__ract_inject_css === "function") global.__ract_inject_css(text);
+    const node = makeTextNode(text);
+    impOwner.set(node, record.host);
+    ownImp(record).push(node);
+    global.__ract_dirty = true;
+  }
+
+  function escapeHtml(text, attribute) {
+    const out = String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return attribute ? out.replace(/"/g, "&quot;") : out;
+  }
+
+  function attributesText(record) {
+    let out = "";
+    const cls = classValue(record);
+    if (cls) out += ' class="' + escapeHtml(cls, true) + '"';
+    const style = styleText(record);
+    if (style) out += ' style="' + escapeHtml(style, true) + '"';
+    for (const [name, value] of record.attributes ?? []) {
+      if (value === null || name === "className" || name === "style") continue;
+      if (typeof value === "boolean") {
+        if (value) out += " " + name.toLowerCase();
+        continue;
+      }
+      out += " " + (PROP_ATTR.get(name) ?? name.toLowerCase()) + '="' + escapeHtml(value, true) + '"';
+    }
+    return out;
+  }
+
+  function serializeImp(record) {
+    let out = "";
+    for (const item of renderedChildren(record)) {
+      if (typeof item === "string") {
+        out += escapeHtml(item, false);
+        continue;
+      }
+      const child = hostGeometry.get(item);
+      if (!child) {
+        out += escapeHtml(item.data, false);
+        continue;
+      }
+      out += "<" + child.tag + attributesText(child) + ">";
+      if (!VOID_TAGS.has(child.tag)) out += serializeImp(child) + "</" + child.tag + ">";
+    }
+    return out;
+  }
+
+  const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+  const ENTITY = new Map([["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", '"'], ["apos", "'"], ["nbsp", " "]]);
+
+  function decodeEntities(text) {
+    return String(text).replace(/&(#[xX][0-9a-fA-F]+|#\d+|[A-Za-z]+);/g, (all, name) => {
+      if (name[0] === "#") {
+        const code = name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+        return code <= 0x10ffff ? String.fromCodePoint(code) : all;
+      }
+      return ENTITY.get(name.toLowerCase()) ?? all;
+    });
+  }
+
+  function applyAttributes(host, text) {
+    const record = hostGeometry.get(host);
+    const re = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let m;
+    while ((m = re.exec(text))) {
+      writeAttribute(record, m[1], decodeEntities(m[2] ?? m[3] ?? m[4] ?? ""));
+    }
+  }
+
+  // Small HTML subset for innerHTML: elements, void tags, quoted or bare attributes, text, comments
+  // and raw style/script bodies. Anything it does not understand is skipped, never thrown.
+  function parseHtml(html) {
+    const src = String(html);
+    const top = [];
+    const stack = [{ tag: null, host: null, items: top }];
+    const addText = raw => {
+      if (!raw) return;
+      const node = makeTextNode(decodeEntities(raw));
+      const owner = stack[stack.length - 1];
+      impOwner.set(node, owner.host);
+      owner.items.push(node);
+    };
+    let i = 0;
+    while (i < src.length) {
+      const lt = src.indexOf("<", i);
+      if (lt < 0) {
+        addText(src.slice(i));
+        break;
+      }
+      addText(src.slice(i, lt));
+      i = lt;
+      const rest = src.slice(i);
+      if (rest.startsWith("<!--")) {
+        const end = src.indexOf("-->", i + 4);
+        i = end < 0 ? src.length : end + 3;
+        continue;
+      }
+      let m = /^<\/([A-Za-z][\w-]*)[^>]*>/.exec(rest);
+      if (m) {
+        const tag = m[1].toLowerCase();
+        for (let k = stack.length - 1; k > 0; k--) {
+          if (stack[k].tag === tag) {
+            stack.length = k;
+            break;
+          }
+        }
+        i += m[0].length;
+        continue;
+      }
+      m = /^<([A-Za-z][\w-]*)((?:\s+[^\s"'<>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>/.exec(rest);
+      if (!m) {
+        if (/^<[A-Za-z\/!]/.test(rest)) {
+          const gt = src.indexOf(">", i);
+          i = gt < 0 ? src.length : gt + 1;
+        } else {
+          addText("<");
+          i += 1;
+        }
+        continue;
+      }
+      const tag = m[1].toLowerCase();
+      const owner = stack[stack.length - 1];
+      const host = createHost(tag);
+      applyAttributes(host, m[2]);
+      impOwner.set(host, owner.host);
+      host.parentElement = owner.host;
+      owner.items.push(host);
+      i += m[0].length;
+      const record = hostGeometry.get(host);
+      if (tag === "style" || tag === "script") {
+        const close = src.toLowerCase().indexOf("</" + tag, i);
+        const raw = src.slice(i, close < 0 ? src.length : close);
+        if (raw) {
+          const node = makeTextNode(raw);
+          impOwner.set(node, host);
+          ownImp(record).push(node);
+          if (tag === "style" && typeof global.__ract_inject_css === "function") global.__ract_inject_css(raw);
+        }
+        const gt = close < 0 ? -1 : src.indexOf(">", close);
+        i = gt < 0 ? src.length : gt + 1;
+      } else if (!m[3] && !VOID_TAGS.has(tag)) {
+        stack.push({ tag, host, items: ownImp(record) });
+      }
+    }
+    return top;
+  }
+
+  function setImpHtml(record, html) {
+    detachAll(record);
+    if (record.tag === "style" && html && typeof global.__ract_inject_css === "function") global.__ract_inject_css(html);
+    let items = [];
+    try {
+      items = parseHtml(html);
+    } catch (_) {
+      // shortcut: a parser bug drops this innerHTML instead of throwing into the app; no error surfaces.
+      items = [];
+    }
+    for (const item of items) {
+      impOwner.set(item, record.host);
+      if (hostGeometry.has(item)) item.parentElement = record.host;
+    }
+    record.imp = items;
+    global.__ract_dirty = true;
+  }
+
+  function impVnode(item) {
+    const record = hostGeometry.get(item);
+    if (!record) return { type: "__text__", props: { value: String(item.data) }, children: [], imp: item };
+    if (record.tag === "style" || record.tag === "script") return null;
+    return { type: record.tag, props: record.props, children: [], imp: record };
+  }
+
+
+  // The record's click closure is created once and reused, so a frame only pushes its id.
+  function clickFnOf(record) {
+    if (!record.clickFn) {
+      const onClick = function (bounds) {
+        const host = clickHostOf.get(onClick);
+        hostGeometry.get(host).clickRect = bounds ?? null;
+        dispatchThrough(host, makeMouseEvent("click", host));
+      };
+      record.clickFn = onClick;
+      clickHostOf.set(onClick, record.host);
+    }
+    return record.clickFn;
+  }
+
+  // Reading geometry asks the next commit to measure this host; hosts never read stay unmeasured.
+  function requestBounds(record) {
+    if (record.wantsBounds) return;
+    record.wantsBounds = true;
+    global.__ract_dirty = true;
+  }
+
+  const recordOf = host => hostGeometry.get(host);
+  const asNode = item => (typeof item === "string" ? makeTextNode(item) : item);
+
+  const HostProto = {
+    get tagName() { return String(recordOf(this).tag).toUpperCase(); },
+    get nodeName() { return String(recordOf(this).tag).toUpperCase(); },
+    nodeType: 1,
+    get ownerDocument() { return global.document; },
+    get _connected() { return this.isConnected === true; },
+    set _connected(_value) {},
+    getAttribute(name) { return readAttribute(recordOf(this), name); },
+    setAttribute(name, value) { writeAttribute(recordOf(this), name, String(value)); },
+    removeAttribute(name) { writeAttribute(recordOf(this), name, null); },
+    hasAttribute(name) { return readAttribute(recordOf(this), name) !== null; },
+    getBoundingClientRect() {
+      const record = recordOf(this);
+      requestBounds(record);
+      return rectFromBounds(record.bounds ?? record.clickRect ?? [0, 0, 0, 0]);
+    },
+    contains(candidate) {
+      for (let current = candidate; current; current = current.parentElement) {
+        if (current === this) return true;
+      }
+      return false;
+    },
+    querySelector(selector) { return queryHosts(selector, this)[0] ?? null; },
+    querySelectorAll(selector) { return queryHosts(selector, this); },
+    matches(selector) { return matchesSelector(this, selector); },
+    closest(selector) {
+      for (let el = this; el; el = el.parentElement) {
+        if (matchesSelector(el, selector)) return el;
+      }
+      return null;
+    },
+    appendChild(child) { return insertImp(this, child, null); },
+    insertBefore(child, before) { return insertImp(this, child, before ?? null); },
+    removeChild(child) { return removeImp(this, child); },
+    replaceChild(child, old) {
+      if (child !== old) {
+        insertImp(this, child, old);
+        removeImp(this, old);
+      }
+      return old;
+    },
+    remove() {
+      if (this.parentElement) removeImp(this.parentElement, this);
+    },
+    focus() {},
+    addEventListener(type, listener, options) { addListener(this, type, listener, options); },
+    removeEventListener(type, listener, options) { removeListener(this, type, listener, options); },
+    dispatchEvent(event) { return dispatchThrough(this, event); },
+    get className() { return String(classValue(recordOf(this)) ?? ""); },
+    set className(value) { setClassValue(recordOf(this), value); },
+    get id() { return readAttribute(recordOf(this), "id") ?? ""; },
+    set id(value) { writeAttribute(recordOf(this), "id", String(value)); },
+    get children() { return childHosts(recordOf(this)); },
+    get textContent() { return textOf(recordOf(this)); },
+    set textContent(value) { setImpText(recordOf(this), value == null ? "" : String(value)); },
+    get innerHTML() { return serializeImp(recordOf(this)); },
+    set innerHTML(value) { setImpHtml(recordOf(this), value == null ? "" : String(value)); },
+    get childNodes() { return renderedChildren(recordOf(this)).map(asNode); },
+    get firstChild() { return renderedChildren(recordOf(this)).map(asNode)[0] ?? null; },
+    get offsetLeft() { const r = recordOf(this); requestBounds(r); return r.bounds?.[0] ?? 0; },
+    get offsetTop() { const r = recordOf(this); requestBounds(r); return r.bounds?.[1] ?? 0; },
+    get offsetWidth() { const r = recordOf(this); requestBounds(r); return r.bounds?.[2] ?? 0; },
+    get offsetHeight() { const r = recordOf(this); requestBounds(r); return r.bounds?.[3] ?? 0; },
+    get classList() {
+      const record = recordOf(this);
+      if (!record.classList) record.classList = makeHostClassList(record);
+      return record.classList;
+    },
+    get style() {
+      const record = recordOf(this);
+      if (!record.style) record.style = makeHostStyle(record);
+      return record.style;
+    },
+    set style(value) {
+      const record = recordOf(this);
+      if (typeof value === "string") setCssText(record, value);
+      else if (value && typeof value === "object") {
+        for (const name of Object.keys(value)) styleSet(record, name, value[name]);
+      }
+    },
+    get title() { return readAttribute(recordOf(this), "title") ?? ""; },
+    set title(value) { writeAttribute(recordOf(this), "title", value == null ? null : String(value)); },
+    get alt() { return readAttribute(recordOf(this), "alt") ?? ""; },
+    set alt(value) { writeAttribute(recordOf(this), "alt", value == null ? null : String(value)); },
+    get src() { return readAttribute(recordOf(this), "src") ?? ""; },
+    set src(value) { writeAttribute(recordOf(this), "src", value == null ? null : String(value)); },
+    get href() { return readAttribute(recordOf(this), "href") ?? ""; },
+    set href(value) { writeAttribute(recordOf(this), "href", value == null ? null : String(value)); },
+    get disabled() { return readBool(recordOf(this), "disabled"); },
+    set disabled(value) { writeAttribute(recordOf(this), "disabled", Boolean(value)); },
+    get value() {
+      const record = recordOf(this);
+      if (record.uncontrolled && !isCheckable(record)) return String(inputValues.get(record.inputKey) ?? "");
+      return readAttribute(record, "value") ?? "";
+    },
+    set value(value) {
+      const record = recordOf(this);
+      const next = value == null ? "" : String(value);
+      if (record.uncontrolled && !isCheckable(record)) {
+        inputValues.set(record.inputKey, next);
+        global.__ract_dirty = true;
+      } else {
+        writeAttribute(record, "value", next);
+      }
+    },
+    get checked() {
+      const record = recordOf(this);
+      if (record.uncontrolled && isCheckable(record)) return inputValues.get(record.inputKey) === true;
+      return readBool(record, "checked");
+    },
+    set checked(value) {
+      const record = recordOf(this);
+      if (record.uncontrolled && isCheckable(record)) {
+        inputValues.set(record.inputKey, Boolean(value));
+        global.__ract_dirty = true;
+      } else {
+        writeAttribute(record, "checked", Boolean(value));
+      }
+    },
+  };
+
+  function createHost(tag) {
+    const record = createRecord(String(tag).toLowerCase());
+    const host = Object.create(HostProto);
+    record.host = host;
+    hostGeometry.set(host, record);
+    host.isConnected = false;
+    host.parentElement = null;
+    return host;
+  }
+
+  // Debug aid for the footprint claim: own function properties and lazily allocated maps of a host.
+  global.__ract_host_footprint = function (host) {
+    const record = hostGeometry.get(host);
+    if (!record) return null;
+    let ownFunctions = 0;
+    for (const key of Object.getOwnPropertyNames(host)) {
+      if (typeof host[key] === "function") ownFunctions++;
+    }
+    const lazy = [record.attributes, record.attrBase, record.styleBase, record.observers].filter(Boolean).length;
+    return { ownFunctions, lazyMaps: lazy, imperativeChildren: record.imp.length };
+  };
+  global.__ract_create_element = tag => createHost(tag);
+  global.__ract_text_node = text => makeTextNode(text);
+  global.__ract_wire_event_target = target => wireEventTarget(target);
+
+  // Splices imperative items into the committed children, before their anchors where they have one.
+  function interleaveImp(children, record) {
+    const pending = new Map();
+    const tail = [];
+    for (const item of record.imp) {
+      const vnode = impVnode(item);
+      if (!vnode) continue;
+      const anchor = impAnchor.get(item);
+      if (anchor) {
+        let list = pending.get(anchor);
+        if (!list) {
+          list = [];
+          pending.set(anchor, list);
+        }
+        list.push(vnode);
+      } else {
+        tail.push(vnode);
+      }
+    }
+    const out = [];
+    for (const child of children) {
+      const entry = child.type !== "__text__" && child.slot !== undefined
+        ? hostNodes.get(child.slot + ":" + child.type) : undefined;
+      const group = entry ? pending.get(entry.host) : undefined;
+      if (group) {
+        out.push(...group);
+        pending.delete(entry.host);
+      }
+      out.push(child);
+    }
+    for (const group of pending.values()) out.push(...group);
+    return out.concat(tail);
+  }
+
   function commitHostNodes(tree) {
     const next = new Map();
     const attach = [];
-    function visit(node, path, parent) {
+    const seq = ++commitSeq;
+    const inject = clickListeners > 0;
+    let order = 0;
+    function visit(node, parent, portal) {
       if (!node || node.type === "__text__") return;
-      if (node.type !== "__fragment__") {
+      let reach = portal ?? null;
+      if (node.type === "__fragment__") {
+        if (node.props && node.props.portal != null) reach = node.props.portal;
+      } else {
         const props = node.props;
-        const key = path + ":" + node.type + ":" + (props.key ?? "");
-        let record = hostNodes.get(key);
+        const imp = node.imp;
+        const key = imp ? "#" + imp.id : node.slot + ":" + node.type;
+        let record = imp ?? hostNodes.get(key);
         if (!record || (props.__ractExistingRef && props.__ractExistingRef !== record.host)) {
-          const host = props.__ractExistingRef ?? {};
-          record = { host, bounds: null, observers: new Set(), ref: null, attributes: new Map() };
-          hostGeometry.set(host, record);
-          hostEvents(host);
-          Object.assign(host, {
-            tagName: node.type.toUpperCase(), nodeType: 1, ownerDocument: global.document,
-            getBoundingClientRect() { return rectFromBounds(record.bounds ?? [0, 0, 0, 0]); },
-            contains(candidate) {
-              for (let current = candidate; current; current = current.parentElement) {
-                if (current === host) return true;
-              }
-              return false;
-            },
-            getAttribute(name) {
-              name = String(name).toLowerCase();
-              if (record.attributes.has(name)) return record.attributes.get(name);
-              const value = record.props[name === "class" ? "className" : name];
-              return value != null ? String(value) : null;
-            },
-            setAttribute(name, value) { record.attributes.set(String(name).toLowerCase(), String(value)); },
-            removeAttribute(name) { record.attributes.set(String(name).toLowerCase(), null); },
-            hasAttribute(name) { return host.getAttribute(name) !== null; },
-          });
+          record = createRecord(node.type);
+          record.host = props.__ractExistingRef ?? Object.create(HostProto);
+          hostGeometry.set(record.host, record);
         }
+        record.seq = seq;
         record.props = props;
-        record.host.parentElement = parent?.record.host ?? null;
-        record.host.style = props.style;
+        record.inputKey = node.inputKey ?? null;
+        record.uncontrolled = node.uncontrolled === true;
+        if (hasOverrides(record)) {
+          pruneOverrides(record, props);
+          if (hasOverrides(record)) node.props = mergeOverrides(record, props);
+        }
+        if (inject && node.props.__onClickId == null) {
+          node.props = { ...node.props, __onClickId: registerCallback(clickFnOf(record)) };
+        }
+        if (node.props.__onClickId != null) {
+          const onClick = callbacks[node.props.__onClickId];
+          if (onClick) clickHostOf.set(onClick, record.host);
+        }
+        record.reactClick = node.props.__onClickId != null ? (callbacks[node.props.__onClickId]?.reactFn ?? null) : null;
+        record.portalFrom = reach && (!parent || parent.portal !== reach) ? reach : null;
+        if (!imp) record.host.parentElement = parent?.record.host ?? null;
         record.host.isConnected = true;
         next.set(key, record);
         const ref = props.ref;
@@ -730,13 +1959,25 @@
           record.ref = ref;
           attach.push(() => setHostRef(ref, record.host));
         }
-        if (ref || props.__ractExistingRef || record.observers.size) {
+        if (ref || props.__ractExistingRef || record.observers?.size || record.wantsBounds) {
           measure(node, record);
           if (parent) measure(parent.node, parent.record);
         }
-        parent = { node, record };
+        record.index = ++order;
+        record.texts = null;
+        if (record.imp.length) node.children = interleaveImp(node.children, record);
+        parent = { node, record, portal: reach };
       }
-      node.children.forEach((child, index) => visit(child, path + "." + index, parent));
+      for (const child of node.children) {
+        if (child.type !== "__text__") {
+          visit(child, parent, reach);
+        } else if (parent && !child.imp) {
+          // React text is numbered like a sibling, so textContent keeps its place among the elements.
+          const owner = parent.record;
+          if (!owner.texts) owner.texts = [];
+          owner.texts.push(++order, child.props.value);
+        }
+      }
     }
     function measure(node, record) {
       if (node.props.__onLayoutId != null) return;
@@ -744,21 +1985,45 @@
         if (record.bounds?.every((value, index) => value === bounds[index])) return;
         record.bounds = bounds;
         global.__ract_dirty = true;
-        for (const observer of record.observers) observer.schedule();
+        if (record.observers) for (const observer of record.observers) observer.schedule();
       }) };
     }
-    visit(tree, "root", null);
-    for (const [key, record] of hostNodes) {
-      if (next.get(key) === record) continue;
+    visit(tree, null);
+    // Records not visited this commit are gone. A host that another record now owns is skipped.
+    for (const record of hostNodes.values()) {
+      if (record.seq === seq || hostGeometry.get(record.host) !== record) continue;
       record.host.isConnected = false;
       setHostRef(record.ref, null);
+      dropListeners(record.host);
     }
     hostNodes = next;
+    invalidateChildIndex();
     for (const apply of attach) apply();
+  }
+  let commitSeq = 0;
+
+  let bodyHost = null;
+  global.__ract_body_host = function () {
+    if (!bodyHost) {
+      bodyHost = createHost("body");
+      bodyHost.isConnected = true;
+    }
+    return bodyHost;
+  };
+
+  function withBodyItems(tree) {
+    if (!bodyHost || hostGeometry.get(bodyHost).imp.length === 0) return tree;
+    const extra = [];
+    for (const item of hostGeometry.get(bodyHost).imp) {
+      const vnode = impVnode(item);
+      if (vnode) extra.push(vnode);
+    }
+    return { type: "__fragment__", props: {}, children: tree ? [tree, ...extra] : extra };
   }
 
   global.__ract_render_frame = function () {
     if (!rootComponent) return null;
+    renderGen++;
     activeHooks = [];
     hookCursor = 0;
     callbacks = [];
@@ -775,10 +2040,12 @@
       trackSuspensePromise(error);
       return null;
     }
+    pruneComponents();
     for (const key of inputValues.keys()) {
       if (!renderedInputs.has(key)) inputValues.delete(key);
     }
-    commitHostNodes(tree);
+    const root = withBodyItems(tree);
+    commitHostNodes(root);
     global.__ract_rendered_styles = renderedStyles.join("\n");
     for (let i = 0; i < pendingEffects.length; i++) {
       const item = pendingEffects[i];
@@ -800,7 +2067,7 @@
         if (typeof console !== "undefined") console.error("EFFECT_THROW:", e && e.message ? e.message : String(e), e && e.stack ? e.stack : "");
       }
     }
-    return tree;
+    return root;
   };
 
   const cmdCallbacks = new Map();

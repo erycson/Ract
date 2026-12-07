@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-07
+
+### Added
+- **Imperative DOM compatibility layer** (jQuery-style code on top of the React runtime):
+  - Imperative writes survive re-renders: `className`, `classList`, `setAttribute`/`removeAttribute`
+    and `style` (property access, `cssText`, `setProperty`, `removeProperty`, `getPropertyValue`)
+    are stored as per-node overrides and merged into the tree at commit time. Each override
+    remembers the React value it was created against and is dropped as soon as React changes it.
+  - Real selector engine behind `querySelector`/`querySelectorAll`/`matches`/`closest` on both
+    `document` and elements: type, `.class`, `#id`, `*`, `[attr]` with `=`, `^=`, `$=`, `*=`, `~=`
+    (quoted or unquoted), the `>`, `+`, `~` and descendant combinators, comma lists, and
+    `:first-child`, `:last-child`, `:only-child`, `:not(simple)`.
+  - Full event propagation: capture, target and bubble phases through hosts, the root container,
+    `body`, `html`, `document` and `window`, honouring `stopPropagation` and
+    `stopImmediatePropagation`. Event delegation works, and a click id is wired to every node only
+    while an imperative click listener exists.
+  - Imperative nodes: `document.createElement`, `appendChild`, `insertBefore`, `removeChild`,
+    `replaceChild`, `textContent` and `innerHTML` (with a small built-in HTML parser). Imperative
+    children render after the React children and never replace them.
+  - DOM properties reflected into the native tree: `title`, `alt`, `src`, `href`, `disabled`,
+    `value` and `checked`, reusing the controlled/uncontrolled input paths.
+  - Geometry on demand: reading `getBoundingClientRect` or `offset*` on a host found by a selector
+    schedules its measurement, so jQuery's `.width()` / `.offset()` return real values.
+
+### Fixed
+- Reordering a keyed list no longer resets component state or host identity; child slots are keyed
+  by `key` when present and fall back to the index on duplicates.
+- Effect cleanup now runs when a component unmounts, not only when its type or key changes.
+- Text-only elements (`span`, `p`, `label`, `h1`-`h6`, `strong`, `em`, `code`, ...) keep their click
+  handler instead of collapsing into a non-clickable `Span`.
+- Hover targets are tracked separately from click targets, so a hoverable container no longer loses
+  its hover state to a clickable descendant.
+
+### Changed
+- A React `onClick` on an ancestor now fires when a descendant is clicked, matching DOM bubbling.
+- Host elements share a prototype and allocate their override maps lazily, removing the per-node
+  closures the previous host objects carried.
+
+### Known limitations
+- `ract-css` still does not resolve `:hover`, so `hover_style` is never populated and the new hover
+  tracking has no visible effect yet.
+- Native hit-testing still reports the nearest clickable ancestor as the event target for a child
+  that has no handler of its own.
+
 ## [0.2.1] - 2026-12-06
 
 ### Changed

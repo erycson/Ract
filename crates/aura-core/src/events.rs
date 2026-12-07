@@ -1,5 +1,6 @@
 //! Hit-testing, hover/focus tracking, ScrollView offsets, and TextInput editing.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use aura_layout::ComputedRect;
@@ -53,6 +54,10 @@ pub struct InteractionState {
     pub scroll_offsets: HashMap<String, f32>,
     pub cursor_pos: (f32, f32),
     mounted_inputs: HashSet<String>,
+    // (quad index, rect) of every element with a hover style, in paint order. Filled by paint.
+    // Kept apart from HitTarget: an element's hover must not depend on whether it is clickable.
+    hover_regions: RefCell<Vec<(usize, ComputedRect)>>,
+    hovered: HashSet<usize>,
 }
 
 impl InteractionState {
@@ -75,19 +80,39 @@ impl InteractionState {
         }
         self.focused_input != previous
     }
-    pub fn update_hover(&mut self, x: f32, y: f32, hits: &[HitTarget]) -> bool {
+    /// Every hover region under the cursor is hovered, as CSS :hover applies to ancestors too.
+    /// `hovered_index` keeps the deepest one. Click targets are not consulted here.
+    pub fn update_hover(&mut self, x: f32, y: f32, _hits: &[HitTarget]) -> bool {
         self.cursor_pos = (x, y);
-        let new_hover = hits
+        let regions = self.hover_regions.borrow();
+        let hovered: HashSet<usize> = regions
+            .iter()
+            .filter(|(_, rect)| rect.contains(x, y))
+            .map(|(index, _)| *index)
+            .collect();
+        let deepest = regions
             .iter()
             .rev()
-            .find(|h| h.rect.contains(x, y))
-            .map(|h| h.index);
-        if new_hover != self.hovered_index {
-            self.hovered_index = new_hover;
-            true
-        } else {
-            false
-        }
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(index, _)| *index);
+        drop(regions);
+        let changed = hovered != self.hovered || deepest != self.hovered_index;
+        self.hovered = hovered;
+        self.hovered_index = deepest;
+        changed
+    }
+
+    pub fn is_hovered(&self, index: usize) -> bool {
+        self.hovered.contains(&index)
+    }
+
+    /// Paint calls this when the first quad of a pass starts, so regions never outlive their frame.
+    pub(crate) fn begin_hover_pass(&self) {
+        self.hover_regions.borrow_mut().clear();
+    }
+
+    pub(crate) fn add_hover_region(&self, index: usize, rect: ComputedRect) {
+        self.hover_regions.borrow_mut().push((index, rect));
     }
 
     pub fn handle_click(
@@ -258,5 +283,23 @@ mod tests {
         let changed = Cell::new(false);
         assert!(state.handle_char('\u{0008}', &inputs2));
         let _ = changed;
+    }
+
+    #[test]
+    fn hover_is_not_stolen_by_a_clickable_child() {
+        let mut state = InteractionState::default();
+        state.begin_hover_pass();
+        state.add_hover_region(0, ComputedRect { x: 0.0, y: 0.0, width: 200.0, height: 200.0 });
+        let hits = vec![HitTarget {
+            index: 1,
+            rect: ComputedRect { x: 0.0, y: 0.0, width: 50.0, height: 50.0 },
+            on_click: Rc::new(|| {}),
+        }];
+        assert!(state.update_hover(25.0, 25.0, &hits));
+        assert!(state.is_hovered(0), "the container must stay hovered over its clickable child");
+        assert_eq!(state.hovered_index, Some(0));
+        assert!(!state.update_hover(25.0, 25.0, &hits), "an unchanged cursor reports no change");
+        assert!(state.update_hover(500.0, 500.0, &hits));
+        assert!(!state.is_hovered(0));
     }
 }
