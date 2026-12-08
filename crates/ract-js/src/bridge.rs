@@ -596,13 +596,15 @@ impl RenderState {
                 background_color: body_style.background_color,
                 ..Style::default()
             };
-            let mut body = Element::div(body_style, None, vec![root_el]);
-            ensure_root_fills_width(&mut body);
+            // The body is an auto-width block, so its user-agent margin comes off the width it fills.
+            let body = Element::div(body_style, None, vec![root_el]);
             return Ok(Element::div(viewport, None, vec![body]));
         }
         Ok(root_el)
     }
 
+    /// The base style of a tag: the inherited colour and size, the box sizing, and whether it is an inline box. The
+    /// tag's other defaults (display, margins, headings, emphasis) come from the user-agent sheet in the cascade.
     pub(crate) fn default_tag_style(
         &self,
         tag: &str,
@@ -611,25 +613,9 @@ impl RenderState {
     ) -> Style {
         let mut s = Style::default();
         s.color = inherited_color;
-        s.font_size = match tag {
-            "h1" => 28.0,
-            "h2" => 22.0,
-            "h3" => 18.0,
-            _ => inherited_font_size,
-        };
-        s.font_weight = match tag {
-            "h1" | "h2" | "h3" | "strong" | "b" => 700,
-            _ => 400,
-        };
+        s.font_size = inherited_font_size;
         if tag.starts_with(|c: char| c.is_ascii_lowercase()) {
             s.content_box = Some(!matches!(tag, "button" | "select" | "table"));
-        }
-        if matches!(tag, "footer" | "p") {
-            s.display = aura_core::DisplayMode::Block;
-        }
-        if tag == "p" {
-            s.margin.top = aura_core::Val::Px(s.font_size);
-            s.margin.bottom = aura_core::Val::Px(s.font_size);
         }
         s.inline = matches!(
             tag,

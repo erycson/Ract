@@ -116,6 +116,42 @@ mod tests {
         }
     }
 
+    /// The style of the first box in `el` that holds text or children, whatever its element kind.
+    fn box_style(el: &Element) -> Option<&aura_core::Style> {
+        match el {
+            Element::Span { style, .. } | Element::Paragraph { style, .. } | Element::Div { style, .. } => Some(style),
+            Element::Button { style, .. } => Some(style),
+            Element::Measured(inner, _) | Element::Background(inner, _) => box_style(inner),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn heading_and_paragraph_take_their_sizes_and_spacing_from_the_ua_sheet() {
+        let js = r#"
+            function App() {
+                return Ract.createElement(
+                    Ract.View, null,
+                    Ract.createElement("h1", null, "Title"),
+                    Ract.createElement("p", null, "Body")
+                );
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let Element::Div { children, .. } = el else {
+            panic!("expected the view as a Div");
+        };
+        let heading = box_style(&children[0]).expect("h1 box");
+        assert_eq!((heading.font_size, heading.font_weight), (32.0, 700), "h1 is 2em, bold");
+        let para = box_style(&children[1]).expect("p box");
+        assert_eq!(para.font_size, 16.0, "p inherits the 16px root size");
+        assert_eq!(para.margin.top, aura_core::Val::Px(16.0), "p has a 1em top margin");
+        assert_eq!(para.margin.bottom, aura_core::Val::Px(16.0), "p has a 1em bottom margin");
+    }
+
     #[test]
     fn browser_apis_local_storage_and_timers_work() {
         let js = r#"
