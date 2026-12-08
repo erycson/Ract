@@ -819,6 +819,35 @@ mod tests {
     }
 
     #[test]
+    fn calc_inset_is_a_percent_of_the_parent_padding_box() {
+        // The 200px parent has 20px of padding on the right. left: calc(100% - 9px) is 191px, not 171px, from the
+        // padding box.
+        let handle = Element::div(
+            Style {
+                position_absolute: true,
+                width: Val::Px(18.0),
+                height: Val::Px(10.0),
+                inset: aura_layout::Edges { left: Val::Calc(100.0, -9.0), ..aura_layout::Edges::all(Val::Auto) },
+                ..Default::default()
+            },
+            None,
+            Vec::new(),
+        );
+        let parent = Element::div(
+            Style {
+                width: Val::Px(200.0),
+                height: Val::Px(100.0),
+                padding: aura_layout::Edges { right: Val::Px(20.0), ..Default::default() },
+                ..Default::default()
+            },
+            None,
+            vec![handle],
+        );
+        let (tree, root) = crate::runner::layout_frame(&parent, 400.0, 400.0, &mut fake_measure).unwrap();
+        assert_eq!(tree.layout(root.children[0].taffy_id).unwrap().location.x, 191.0);
+    }
+
+    #[test]
     fn display_contents_children_are_direct_flex_items_of_the_parent() {
         // The wrapper has no box, so its two 100px children take the first two slots of the 300px row.
         let fixed = || Element::div(Style { width: Val::Px(100.0), height: Val::Px(10.0), ..Default::default() }, None, Vec::new());

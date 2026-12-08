@@ -375,15 +375,14 @@ fn built_style(kind: &BuiltKind) -> &Style {
 // different size each pass, and the caller stops after a fixed number of passes, upgrade when TaffyTree resolves calc().
 pub(crate) fn resolve_calc(tree: &mut TaffyTree<TextMeasure>, node: &BuiltNode, viewport: (f32, f32)) -> bool {
     let style = built_style(&node.kind);
-    let (bw, bh) = match tree.parent(node.taffy_id) {
-        None => viewport,
+    // Sizes, margins and padding are percents of the parent's content box; insets of its padding box.
+    let ((bw, bh), (pw, ph)) = match tree.parent(node.taffy_id) {
+        None => (viewport, viewport),
         Some(parent) => {
             let layout = tree.layout(parent).unwrap();
             let (p, b) = (layout.padding, layout.border);
-            (
-                layout.size.width - p.left - p.right - b.left - b.right,
-                layout.size.height - p.top - p.bottom - b.top - b.bottom,
-            )
+            let padding_box = (layout.size.width - b.left - b.right, layout.size.height - b.top - b.bottom);
+            ((padding_box.0 - p.left - p.right, padding_box.1 - p.top - p.bottom), padding_box)
         }
     };
     let mut ts = tree.style(node.taffy_id).unwrap().clone();
@@ -422,7 +421,7 @@ pub(crate) fn resolve_calc(tree: &mut TaffyTree<TextMeasure>, node: &BuiltNode, 
             *slot = LengthPercentage::length(l);
         }
     }
-    for (slot, v, basis) in [(&mut ts.inset.top, i.top, bh), (&mut ts.inset.right, i.right, bw), (&mut ts.inset.bottom, i.bottom, bh), (&mut ts.inset.left, i.left, bw)] {
+    for (slot, v, basis) in [(&mut ts.inset.top, i.top, ph), (&mut ts.inset.right, i.right, pw), (&mut ts.inset.bottom, i.bottom, ph), (&mut ts.inset.left, i.left, pw)] {
         if let Some(l) = calc(v, basis) {
             *slot = LengthPercentageAuto::length(l);
         }
