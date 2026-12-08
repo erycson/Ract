@@ -124,6 +124,7 @@
     claim() {
       return askPage("claim", {}).then(() => undefined);
     },
+    // shortcut: matchAll lists window clients only, so the worker and sharedworker types match nothing; upgrade when workers can be clients
     matchAll(options) {
       const args = { includeUncontrolled: Boolean(options?.includeUncontrolled), type: options?.type ?? "window" };
       return askPage("matchAll", args).then(list => list.map(descriptor => new Client(descriptor)));
@@ -246,6 +247,7 @@
       scriptURL: url,
       get state() { return workerState; },
     };
+    // shortcut: the worker registration exposes only scope and active; installing and waiting are always null and update and unregister are absent; upgrade when workers need their pending versions
     global.registration = {
       scope,
       get active() { return selfWorker; },
@@ -267,6 +269,7 @@
 
   // ---------- Window: navigator.serviceWorker ----------
 
+  // shortcut: registrations live in memory for this engine only, so a restarted app starts with none; upgrade when Ract persists registrations
   const registrations = new Map();
   const fetches = new Map();
   let controller = null;
@@ -552,6 +555,7 @@
     }
   }
 
+  // shortcut: each engine has one window client, so a worker sees only its own page; upgrade when one engine can host several pages
   function windowClient() {
     return { id: windowClientId, url: pageHref(), type: "window" };
   }

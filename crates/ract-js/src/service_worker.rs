@@ -60,6 +60,7 @@ fn same_url(stored: &str, key: &str, ignore_search: bool) -> bool {
     }
 }
 
+// shortcut: cache names map to files by a 64-bit FNV hash with no collision check, so a collision overwrites the other cache file; upgrade by keying the index on the stored name
 fn file_name(name: &str) -> String {
     format!("{:016x}.rcache", ract_css::fnv1a64(name.as_bytes()))
 }
@@ -173,6 +174,7 @@ impl CacheStore {
         Ok(true)
     }
 
+    // shortcut: each mutation rewrites the whole bucket file, so a large cache costs a full write per put; upgrade with an append log
     fn persist(&self, index: usize) -> std::io::Result<()> {
         let Some(dir) = &self.dir else { return Ok(()) };
         let bucket = &self.buckets[index];

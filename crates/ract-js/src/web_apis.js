@@ -787,6 +787,7 @@
     // service_worker.js sets __ract_sw_route while a service worker controls this page. It returns null
     // when no controller applies, else a promise of the worker's Response, or undefined to fall through.
     global.__ract_network_fetch = networkFetch;
+    // shortcut: only fetch and XHR reach the worker, so a worker never sees <img>, CSS url() or audio and video loads, and remote image and CSS sources do not load at all; upgrade by loading those through global.fetch in bridge_elements.rs and bridge_media.rs
     global.fetch = function fetch(input, init) {
       const routed = global.__ract_sw_route ? global.__ract_sw_route(input, init) : null;
       if (!routed) return networkFetch(input, init);
