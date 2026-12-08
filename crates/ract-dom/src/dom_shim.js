@@ -752,12 +752,14 @@
   // session stack keeps one parsed URL and one state per entry. Fragment changes and traversals fire their
   // events from queued tasks, as the browser does; pushState and replaceState fire nothing.
   if (!global.location || !global.history) {
-    const entries = [{ url: new global.URL("http://localhost/"), state: null }];
+    const entries = [{ url: new global.URL((global.location && global.location.href) || "http://localhost/"), state: null }];
     let index = 0;
     let scrollRestoration = "auto";
     const current = () => entries[index].url;
     const base = url => url.origin + url.pathname + url.search;
     const queueTask = fn => global.setTimeout(fn, 0);
+    // A scheme with no "//" (mailto:, tel:, javascript:, blob:, data:) is one the URL shim cannot parse.
+    const hasOpaqueScheme = raw => /^[a-z][a-z0-9+.-]*:(?!\/\/)/i.test(raw);
 
     if (!global.PopStateEvent) {
       global.PopStateEvent = class PopStateEvent extends global.Event {
@@ -785,8 +787,9 @@
     // pushState and replaceState resolve their URL against the current one. Another origin is refused.
     function updateLoc(url, method) {
       if (url == null) return current();
-      const next = new global.URL(String(url), current().href);
-      if (next.origin !== current().origin) {
+      const raw = String(url);
+      const next = new global.URL(raw, current().href);
+      if (hasOpaqueScheme(raw) || next.origin !== current().origin) {
         throw new global.DOMException("Failed to execute '" + method + "' on 'History': the URL must be same-origin.", "SecurityError");
       }
       return next;
@@ -803,7 +806,7 @@
     function navigate(next, replaceEntry) {
       const from = current();
       if (next.origin !== from.origin) {
-        // shortcut: only an http(s) URL leaves the app, opened in the system browser; file: and blob: URLs are dropped, upgrade when an app needs them in place
+        // shortcut: only an http(s) URL leaves the app, opened in the system browser; other cross-origin URLs (file:) are dropped, upgrade when an app needs one loaded in place
         if (/^https?:$/.test(next.protocol) && typeof global.__ract_open_external === "function") global.__ract_open_external(next.href);
         return;
       }
@@ -856,8 +859,9 @@
       get hash() { return current().hash; }
       set hash(value) { const text = String(value); navigate(rebuild({ hash: text === "" || text[0] === "#" ? text : "#" + text })); }
       get ancestorOrigins() { return []; }
-      assign(url) { navigate(new global.URL(String(url), current().href)); }
-      replace(url) { navigate(new global.URL(String(url), current().href), true); }
+      // shortcut: a URL with a scheme but no "//" (mailto:, tel:, javascript:, blob:, data:) is ignored, not handed to the system; upgrade when an app needs one, such as mailto: in the mail client
+      assign(url) { if (!hasOpaqueScheme(String(url))) navigate(new global.URL(String(url), current().href)); }
+      replace(url) { if (!hasOpaqueScheme(String(url))) navigate(new global.URL(String(url), current().href), true); }
       reload() {
         // shortcut: reload fires nothing and the app keeps running; a real reload needs a native that tears down and re-runs the app script, and none exists in the crates yet
       }
@@ -910,9 +914,14 @@
       });
     }
 
+    // Browsers make the Location members own properties of the instance, so spreading or Object.assign copies them.
+    const locationObject = Object.create(Location.prototype);
+    for (const key of Object.getOwnPropertyNames(Location.prototype)) {
+      if (key !== "constructor") Object.defineProperty(locationObject, key, { ...Object.getOwnPropertyDescriptor(Location.prototype, key), enumerable: true });
+    }
     global.Location = Location;
     global.History = History;
-    global.location = Object.create(Location.prototype);
+    global.location = locationObject;
     global.history = Object.create(History.prototype);
   }
   if (!global.addEventListener) {

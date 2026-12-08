@@ -2824,6 +2824,30 @@ fn location_is_a_location_and_stringifies_to_its_href() {
         if (hashEvent.newURL !== "http://localhost/#b" || new PopStateEvent("popstate", { state: 3 }).state !== 3) {
             throw Error("The event constructors lost their init");
         }
+        const copy = { ...location };
+        if (copy.href !== location.href || copy.pathname !== "/") throw Error("Location members must be own properties");
     "##);
     assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
+}
+
+#[test]
+fn location_ignores_schemes_the_window_cannot_load() {
+    let engine = create_react_engine("", r##"
+        globalThis.seen = [];
+        addEventListener("popstate", () => seen.push("pop"));
+        addEventListener("hashchange", () => seen.push("hash"));
+        location.assign("#/room/x");
+        location.href = "mailto:a@b.c";
+        location.assign("javascript:void 0");
+        location.replace("blob:http://localhost/a");
+        let thrown = null;
+        try { history.pushState(null, "", "mailto:a@b.c"); } catch (error) { thrown = error; }
+        if (!thrown || thrown.name !== "SecurityError") throw Error("pushState must refuse another scheme");
+        if (history.length !== 2) throw Error("An unsupported scheme pushed an entry: " + history.length);
+    "##).unwrap();
+    after_queued_tasks(&engine, r##"
+        if (seen.join() !== "pop,hash" || location.href !== "http://localhost/#/room/x") {
+            throw Error("An unsupported scheme changed the location: " + location.href + " " + seen.join());
+        }
+    "##);
 }
