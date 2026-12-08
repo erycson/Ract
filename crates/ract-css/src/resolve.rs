@@ -214,6 +214,18 @@ pub(crate) fn resolve_css_vars(val: &str, vars: &HashMap<String, String>) -> Str
     out
 }
 
+/// A rule sets only the edges it names, so a longhand in one rule keeps the other edge from an earlier rule.
+fn merge_grid_line(target: &mut Option<aura_layout::GridLine>, src: &Option<aura_layout::GridLine>) {
+    let Some(src) = src else { return };
+    let line = target.get_or_insert_with(Default::default);
+    if src.start.is_some() {
+        line.start.clone_from(&src.start);
+    }
+    if src.end.is_some() {
+        line.end.clone_from(&src.end);
+    }
+}
+
 pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     let src = &rule.style;
     let m = rule.mask;
@@ -293,8 +305,9 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     if !src.grid_cols_fr.is_empty() { target.grid_cols_fr = src.grid_cols_fr.clone(); }
     if !src.grid_template_columns.is_empty() { target.grid_template_columns = src.grid_template_columns.clone(); }
     if !src.grid_template_rows.is_empty() { target.grid_template_rows = src.grid_template_rows.clone(); }
-    if src.grid_column.is_some() { target.grid_column = src.grid_column; }
-    if src.grid_row.is_some() { target.grid_row = src.grid_row; }
+    merge_grid_line(&mut target.grid_column, &src.grid_column);
+    merge_grid_line(&mut target.grid_row, &src.grid_row);
+    if !src.grid_template_areas.is_empty() { target.grid_template_areas.clone_from(&src.grid_template_areas); }
     if src.row_gap.is_some() { target.row_gap = src.row_gap; }
     if src.column_gap.is_some() { target.column_gap = src.column_gap; }
     if src.vertical_align.is_some() { target.vertical_align = src.vertical_align; }

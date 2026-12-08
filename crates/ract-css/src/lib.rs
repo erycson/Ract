@@ -275,7 +275,10 @@ mod tests {
         assert_eq!(g.column_gap, Some(12.0));
         assert_eq!(g.row_gap, Some(8.0));
         let w = sheet.resolve("div", Some("wide"), None);
-        assert_eq!(w.grid_column, Some(aura_layout::GridLine { start: 1, end: 0, span: 2 }));
+        assert_eq!(
+            w.grid_column,
+            Some(aura_layout::GridLine { start: Some(aura_layout::GridEdge::Line(1)), end: Some(aura_layout::GridEdge::Span(2)) })
+        );
     }
 
     #[test]

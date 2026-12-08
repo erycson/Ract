@@ -806,24 +806,64 @@ pub(crate) fn parse_grid_tracks(val: &str) -> Vec<aura_layout::GridTrack> {
     out
 }
 
+/// A `grid-row` or `grid-column` value: `start / end`, or one edge. A lone name is also the end, as CSS has it.
 pub(crate) fn parse_grid_line(val: &str) -> Option<aura_layout::GridLine> {
+    use aura_layout::GridEdge;
     let v = val.trim();
-    if v.is_empty() || v == "auto" {
+    if v.is_empty() {
         return None;
     }
-    if let Some((s_part, e_part)) = v.split_once('/') {
-        let start = s_part.trim().parse::<i16>().unwrap_or(0);
-        let e_trim = e_part.trim();
-        if let Some(sp) = e_trim.strip_prefix("span").and_then(|x| x.trim().parse::<u16>().ok()) {
-            return Some(aura_layout::GridLine { start, end: 0, span: sp });
+    let (start, end) = match v.split_once('/') {
+        Some((start, end)) => (parse_grid_edge(start), parse_grid_edge(end)),
+        None => {
+            let start = parse_grid_edge(v);
+            let end = if matches!(start, GridEdge::Name(_)) { start.clone() } else { GridEdge::Auto };
+            (start, end)
         }
-        let end = e_trim.parse::<i16>().unwrap_or(0);
-        return Some(aura_layout::GridLine { start, end, span: 0 });
+    };
+    Some(aura_layout::GridLine { start: Some(start), end: Some(end) })
+}
+
+/// One grid edge: `auto`, `span N`, a line number (negative counts from the end), or a line or area name.
+pub(crate) fn parse_grid_edge(val: &str) -> aura_layout::GridEdge {
+    use aura_layout::GridEdge;
+    let v = val.trim();
+    let mut words = v.split_whitespace();
+    if let (Some("span"), Some(n), None) = (words.next(), words.next(), words.next()) {
+        return n.parse::<u16>().ok().filter(|n| *n > 0).map_or(GridEdge::Auto, GridEdge::Span);
     }
-    if let Some(sp) = v.strip_prefix("span").and_then(|x| x.trim().parse::<u16>().ok()) {
-        return Some(aura_layout::GridLine { start: 0, end: 0, span: sp });
+    if let Ok(line) = v.parse::<i16>() {
+        return if line == 0 { GridEdge::Auto } else { GridEdge::Line(line) };
     }
-    v.parse::<i16>()
-        .ok()
-        .map(|start| aura_layout::GridLine { start, end: 0, span: 0 })
+    if v.is_empty() || v == "auto" {
+        GridEdge::Auto
+    } else {
+        GridEdge::Name(v.to_string())
+    }
+}
+
+/// `grid-area`: `row-start / column-start / row-end / column-end`. An omitted edge is the name before it when that
+/// is a name, and auto otherwise.
+pub(crate) fn parse_grid_area(val: &str) -> (aura_layout::GridLine, aura_layout::GridLine) {
+    use aura_layout::GridEdge;
+    let edges: Vec<GridEdge> = val.split('/').map(parse_grid_edge).collect();
+    let name_or_auto = |edge: &GridEdge| if matches!(edge, GridEdge::Name(_)) { edge.clone() } else { GridEdge::Auto };
+    let row_start = edges[0].clone();
+    let column_start = edges.get(1).cloned().unwrap_or_else(|| name_or_auto(&row_start));
+    let row_end = edges.get(2).cloned().unwrap_or_else(|| name_or_auto(&row_start));
+    let column_end = edges.get(3).cloned().unwrap_or_else(|| name_or_auto(&column_start));
+    (
+        aura_layout::GridLine { start: Some(row_start), end: Some(row_end) },
+        aura_layout::GridLine { start: Some(column_start), end: Some(column_end) },
+    )
+}
+
+/// The rows of a `grid-template-areas` value: each quoted string is one row of cell names, and `.` is an empty cell.
+pub(crate) fn parse_grid_areas(val: &str) -> Vec<Vec<String>> {
+    val.split(['\'', '"'])
+        .skip(1)
+        .step_by(2)
+        .map(|row| row.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .filter(|row| !row.is_empty())
+        .collect()
 }

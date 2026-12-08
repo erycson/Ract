@@ -2454,7 +2454,7 @@ fn colspan_attribute_makes_the_cell_span_its_columns() {
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
     let span_style = find_box_style(&el, &|style| style.grid_column.is_some()).expect("the colspan cell has a grid span");
-    assert_eq!(span_style.grid_column.map(|line| line.span), Some(2), "colSpan={{2}} is a two-column span");
+    assert_eq!(span_style.grid_column.as_ref().map(|line| line.span()), Some(2), "colSpan={{2}} is a two-column span");
 }
 
 #[test]

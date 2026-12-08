@@ -12,6 +12,62 @@ fn apply(prop: &str, val: &str) -> Style {
 }
 
 #[test]
+fn grid_areas_and_named_placement_parse_and_merge_per_edge() {
+    use aura_layout::{GridEdge, GridLine};
+    let name = |n: &str| Some(GridEdge::Name(n.to_string()));
+    let row = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect::<Vec<String>>();
+    let sheet = CssStylesheet::parse(
+        r#"
+        .App {
+            display: grid;
+            grid-template-columns: [full-start] min-content [main-start] 1fr [main-end];
+            grid-template-areas: 'offline offline' 'sidebar content' 'sidebar controller';
+        }
+        .Sidebar { grid-area: sidebar; }
+        .wide { grid-column-start: 2; }
+        .wide { grid-column-end: span 2; }
+        .tab { grid-row: content; }
+        .tmpl { grid-template: 'a b' 'a .' / 1fr 1fr; }
+        "#,
+    );
+    let app = sheet.resolve("div", Some("App"), None);
+    assert_eq!(
+        app.grid_template_areas,
+        vec![row(&["offline", "offline"]), row(&["sidebar", "content"]), row(&["sidebar", "controller"])]
+    );
+    assert_eq!(app.grid_template_columns.len(), 2, "a [line name] adds no track");
+    let sidebar = sheet.resolve("div", Some("Sidebar"), None);
+    assert_eq!(sidebar.grid_row, Some(GridLine { start: name("sidebar"), end: name("sidebar") }));
+    assert_eq!(sidebar.grid_column, Some(GridLine { start: name("sidebar"), end: name("sidebar") }));
+    let wide = sheet.resolve("div", Some("wide"), None);
+    assert_eq!(
+        wide.grid_column,
+        Some(GridLine { start: Some(GridEdge::Line(2)), end: Some(GridEdge::Span(2)) }),
+        "the end longhand keeps the start from the other rule"
+    );
+    assert_eq!(
+        sheet.resolve("div", Some("tab"), None).grid_row,
+        Some(GridLine { start: name("content"), end: name("content") })
+    );
+    assert_eq!(
+        sheet.resolve("div", Some("tmpl"), None).grid_template_areas,
+        vec![row(&["a", "b"]), row(&["a", "."])]
+    );
+    let numbered = apply("grid-area", "1 / 2 / span 3 / 4");
+    assert_eq!(numbered.grid_row, Some(GridLine { start: Some(GridEdge::Line(1)), end: Some(GridEdge::Span(3)) }));
+    assert_eq!(numbered.grid_column, Some(GridLine { start: Some(GridEdge::Line(2)), end: Some(GridEdge::Line(4)) }));
+    assert_eq!(apply("grid-area", "header").grid_row, Some(GridLine { start: name("header"), end: name("header") }));
+    assert_eq!(
+        apply("grid-column", "1 / -1").grid_column,
+        Some(GridLine { start: Some(GridEdge::Line(1)), end: Some(GridEdge::Line(-1)) })
+    );
+    assert_eq!(
+        apply("grid-row", "span 2").grid_row,
+        Some(GridLine { start: Some(GridEdge::Span(2)), end: Some(GridEdge::Auto) })
+    );
+}
+
+#[test]
 fn list_style_type_and_its_shorthand_set_the_marker() {
     use aura_layout::ListStyle;
     assert_eq!(apply("list-style-type", "circle").list_style, Some(ListStyle::Circle));

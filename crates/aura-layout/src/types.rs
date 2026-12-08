@@ -330,28 +330,100 @@ impl GridTrack {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// One edge of a grid placement, as `grid-row-start` and its siblings write it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GridEdge {
+    Auto,
+    /// A numbered line, counted from the end when negative.
+    Line(i16),
+    /// `span N` tracks from the other edge.
+    Span(u16),
+    /// A named line, or the name of a `grid-template-areas` area, which stands for that area's start or end line.
+    Name(String),
+}
+
+/// A grid item's placement. An edge is None until a declaration sets it, so a longhand keeps the other edge.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct GridLine {
-    pub start: i16,
-    pub end: i16,
-    pub span: u16,
+    pub start: Option<GridEdge>,
+    pub end: Option<GridEdge>,
 }
 
 impl GridLine {
-    pub(crate) fn to_taffy(self) -> taffy::Line<taffy::GridPlacement> {
-        use taffy::prelude::*;
-        let start = if self.start != 0 {
-            line(self.start)
-        } else {
-            GridPlacement::Auto
-        };
-        let end = if self.span > 0 {
-            span(self.span)
-        } else if self.end != 0 {
-            line(self.end)
-        } else {
-            GridPlacement::Auto
-        };
-        Line { start, end }
+    /// The placement a table cell's colspan or rowspan makes: `span` tracks from its start.
+    pub fn spanning(span: u16) -> Self {
+        Self { start: None, end: Some(GridEdge::Span(span)) }
     }
+
+    /// The tracks the placement covers, one unless an edge spans.
+    pub fn span(&self) -> u16 {
+        [&self.start, &self.end]
+            .iter()
+            .find_map(|edge| match edge {
+                Some(GridEdge::Span(n)) => Some((*n).max(1)),
+                _ => None,
+            })
+            .unwrap_or(1)
+    }
+
+    pub(crate) fn to_taffy(&self) -> taffy::Line<taffy::GridPlacement> {
+        use taffy::prelude::*;
+        // Index 0 is a bare `<name>`: taffy matches the start or end line of an area with that name, as CSS has it,
+        // and otherwise the first line of that name.
+        let place = |edge: &Option<GridEdge>| match edge {
+            None | Some(GridEdge::Auto) => GridPlacement::Auto,
+            Some(GridEdge::Line(n)) => line(*n),
+            Some(GridEdge::Span(n)) => span(*n),
+            Some(GridEdge::Name(name)) => GridPlacement::NamedLine(name.clone(), 0),
+        };
+        match (&self.start, &self.end) {
+            // `span N` on its own is the end edge, as in `grid-row: span 2`.
+            (Some(GridEdge::Span(_)), None | Some(GridEdge::Auto)) => {
+                Line { start: GridPlacement::Auto, end: place(&self.start) }
+            }
+            _ => Line { start: place(&self.start), end: place(&self.end) },
+        }
+    }
+}
+
+/// The areas of `grid-template-areas` rows, as taffy places them. `.` is an empty cell. None when the rows are not
+/// all the same length, or when a name does not cover one rectangle: CSS drops such a template.
+pub(crate) fn grid_areas(rows: &[Vec<String>]) -> Option<taffy::style::GridTemplateAreas<String>> {
+    let columns = rows.first()?.len();
+    if rows.iter().any(|row| row.len() != columns) {
+        return None;
+    }
+    let mut areas: Vec<taffy::style::GridTemplateArea<String>> = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, name) in row.iter().enumerate() {
+            if name == "." {
+                continue;
+            }
+            let (r, c) = (r as u16 + 1, c as u16 + 1);
+            match areas.iter_mut().find(|area| area.name == *name) {
+                Some(area) => {
+                    area.row_start = area.row_start.min(r);
+                    area.row_end = area.row_end.max(r + 1);
+                    area.column_start = area.column_start.min(c);
+                    area.column_end = area.column_end.max(c + 1);
+                }
+                None => areas.push(taffy::style::GridTemplateArea {
+                    name: name.clone(),
+                    row_start: r,
+                    row_end: r + 1,
+                    column_start: c,
+                    column_end: c + 1,
+                }),
+            }
+        }
+    }
+    let rectangles = areas.iter().all(|area| {
+        let cells = rows.iter().flatten().filter(|cell| *cell == &area.name).count();
+        cells == usize::from(area.row_end - area.row_start) * usize::from(area.column_end - area.column_start)
+    });
+    rectangles.then(|| taffy::style::GridTemplateAreas {
+        areas,
+        row_count: rows.len() as u16,
+        column_count: columns as u16,
+    })
 }

@@ -71,10 +71,10 @@ impl RenderState {
         if matches!(tag.as_str(), "td" | "th") {
             if let Some(p) = props.as_ref() {
                 if let Some(span) = table_span(p, "colSpan", "colspan") {
-                    style.grid_column = Some(aura_layout::GridLine { start: 0, end: 0, span });
+                    style.grid_column = Some(aura_layout::GridLine::spanning(span));
                 }
                 if let Some(span) = table_span(p, "rowSpan", "rowspan") {
-                    style.grid_row = Some(aura_layout::GridLine { start: 0, end: 0, span });
+                    style.grid_row = Some(aura_layout::GridLine::spanning(span));
                 }
             }
         }
@@ -82,7 +82,7 @@ impl RenderState {
         if matches!(tag.as_str(), "col" | "colgroup") {
             if let Some(p) = props.as_ref() {
                 if let Some(span) = table_span(p, "span", "span") {
-                    style.grid_column = Some(aura_layout::GridLine { start: 0, end: 0, span });
+                    style.grid_column = Some(aura_layout::GridLine::spanning(span));
                 }
                 if style.width == Val::Auto {
                     if let Some(width) = table_col_width(p) {

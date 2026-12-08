@@ -592,7 +592,7 @@ fn row_height(style: &Style) -> Option<f32> {
 
 /// A `col` or `colgroup` element's span and width. Each spanned column takes the width.
 fn col_spec(style: &Style) -> (usize, Option<f32>) {
-    let span = style.grid_column.map_or(1, |g| usize::from(g.span.max(1)));
+    let span = style.grid_column.as_ref().map_or(1, |g| usize::from(g.span()));
     let width = match style.width {
         Val::Px(px) => Some(px),
         _ => None,
@@ -980,8 +980,8 @@ fn build_table<'a>(
         for cell in row.cells {
             let (cs, rs, own) = match &cell {
                 TableCell::Element(el) => element_style(el).map_or((1, 1, None), |s| {
-                    let span_of = |grid: Option<GridLine>| grid.map_or(1, |g| usize::from(g.span.max(1)));
-                    (span_of(s.grid_column), span_of(s.grid_row), s.vertical_align)
+                    let span_of = |grid: Option<&GridLine>| grid.map_or(1, |g| usize::from(g.span()));
+                    (span_of(s.grid_column.as_ref()), span_of(s.grid_row.as_ref()), s.vertical_align)
                 }),
                 TableCell::Anonymous(_) => (1, 1, None),
             };
@@ -1136,6 +1136,7 @@ mod table_tests {
     use crate::events::InteractionState;
     use crate::paint::{paint_root, CollectCtx, Layers};
     use crate::runner::layout_frame;
+    use aura_layout::{GridEdge, GridTrack};
 
     fn measure(text: &str) -> (f32, f32) {
         (text.chars().count() as f32 * 10.0, 20.0)
@@ -1358,7 +1359,7 @@ mod table_tests {
     fn colspan_cell_spans_the_columns_it_covers() {
         let wide = spanning_cell(
             vec![text("xxxxxxxxxxxxxxxxxxxx")],
-            Some(GridLine { start: 0, end: 0, span: 2 }),
+            Some(GridLine::spanning(2)),
             None,
         );
         let el = table(Style::default(), vec![row(vec![wide]), row(vec![cell(vec![text("a")]), cell(vec![text("b")])])]);
@@ -1371,13 +1372,52 @@ mod table_tests {
 
     #[test]
     fn rowspan_cell_keeps_its_column_in_the_next_row() {
-        let tall = spanning_cell(vec![text("R")], None, Some(GridLine { start: 0, end: 0, span: 2 }));
+        let tall = spanning_cell(vec![text("R")], None, Some(GridLine::spanning(2)));
         let el = table(Style::default(), vec![row(vec![tall, cell(vec![text("a")])]), row(vec![cell(vec![text("b")])])]);
         let (_, _, rects) = laid_out(&el);
         let (tall, a, b) = (rects[0], rects[1], rects[2]);
         assert_eq!(b.0, a.0, "the cell after a rowspan starts in the column after the spanned one");
         assert!(b.1 > a.1, "the cell is in the second row");
         assert_eq!(tall.0, 0.0, "the spanning cell is in the first column");
+    }
+
+    /// The Heroic shape: `grid-template-areas` with a sidebar spanning two rows, and an empty controller at column 2,
+    /// row 3. Without the areas the controller would land in column 1 under the sidebar.
+    #[test]
+    fn grid_template_areas_place_items_by_name() {
+        let name = |n: &str| Some(GridEdge::Name(n.to_string()));
+        let placed = |n: &str, width: Val, height: Val| {
+            let at = Some(GridLine { start: name(n), end: name(n) });
+            Element::div(Style { grid_row: at.clone(), grid_column: at, width, height, ..Default::default() }, None, Vec::new())
+        };
+        let grid = Element::div(
+            Style {
+                display: DisplayMode::Grid,
+                width: Val::Px(400.0),
+                height: Val::Px(400.0),
+                grid_template_columns: vec![GridTrack::Auto, GridTrack::Fr(1.0)],
+                grid_template_rows: vec![GridTrack::Auto, GridTrack::Fr(1.0), GridTrack::Auto],
+                grid_template_areas: vec![
+                    vec!["offline".into(), "offline".into()],
+                    vec!["sidebar".into(), "content".into()],
+                    vec!["sidebar".into(), "controller".into()],
+                ],
+                ..Default::default()
+            },
+            None,
+            vec![
+                placed("offline", Val::Auto, Val::Px(20.0)),
+                placed("sidebar", Val::Px(100.0), Val::Auto),
+                placed("content", Val::Auto, Val::Px(50.0)),
+                placed("controller", Val::Auto, Val::Px(0.0)),
+            ],
+        );
+        let (_, _, rects) = laid_out(&grid);
+        assert_eq!(rects[0], (0.0, 0.0, 400.0, 20.0), "the offline message spans both columns in the first row");
+        assert_eq!(rects[1], (0.0, 20.0, 100.0, 380.0), "the sidebar spans rows two and three, down to the bottom");
+        assert_eq!(rects[2].0, 100.0, "the content is in column two");
+        assert_eq!(rects[2].1, 20.0, "the content is in row two");
+        assert_eq!(rects[3], (100.0, 400.0, 300.0, 0.0), "the empty controller is in column two, row three, with no height");
     }
 
     #[test]

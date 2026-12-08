@@ -40,6 +40,8 @@ pub struct Style {
     pub grid_template_rows: Vec<GridTrack>,
     pub grid_column: Option<GridLine>,
     pub grid_row: Option<GridLine>,
+    /// `grid-template-areas`: each row of cell names, with `.` for an empty cell.
+    pub grid_template_areas: Vec<Vec<String>>,
     pub row_gap: Option<f32>,
     pub column_gap: Option<f32>,
     /// `vertical-align` of a table cell. None is the baseline, which lays out as top.
@@ -127,6 +129,7 @@ impl Default for Style {
             grid_template_rows: Vec::new(),
             grid_column: None,
             grid_row: None,
+            grid_template_areas: Vec::new(),
             row_gap: None,
             column_gap: None,
             vertical_align: None,
@@ -244,8 +247,9 @@ impl Style {
             },
             grid_template_columns: self.grid_template_columns.iter().map(|t| GridTemplateComponent::Single(t.to_taffy())).collect(),
             grid_template_rows: self.grid_template_rows.iter().map(|t| GridTemplateComponent::Single(t.to_taffy())).collect(),
-            grid_column: self.grid_column.map(|l| l.to_taffy()).unwrap_or_default(),
-            grid_row: self.grid_row.map(|l| l.to_taffy()).unwrap_or_default(),
+            grid_template_areas: types::grid_areas(&self.grid_template_areas),
+            grid_column: self.grid_column.as_ref().map(GridLine::to_taffy).unwrap_or_default(),
+            grid_row: self.grid_row.as_ref().map(GridLine::to_taffy).unwrap_or_default(),
             size: Size {
                 width: self.width.to_dimension_vp(vp_w, vp_h),
                 height: self.height.to_dimension_vp(vp_w, vp_h),
@@ -321,7 +325,7 @@ mod tests {
     fn grid_layout_computes_columns_rows_and_spans() {
         let mut tree: TaffyTree<()> = TaffyTree::new();
         let c1 = tree.new_leaf(Style {
-            grid_column: Some(GridLine { start: 1, end: 0, span: 2 }),
+            grid_column: Some(GridLine { start: Some(GridEdge::Line(1)), end: Some(GridEdge::Span(2)) }),
             height: Val::Px(50.0),
             ..Default::default()
         }.to_taffy()).unwrap();

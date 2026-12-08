@@ -53,6 +53,16 @@ pub fn apply_property(style: &mut Style, prop: &str, val: &str) {
     }
 }
 
+/// Sets one edge of a placement, as the longhands do, and keeps the other edge.
+fn set_grid_edge(line: &mut Option<aura_layout::GridLine>, start: bool, edge: aura_layout::GridEdge) {
+    let line = line.get_or_insert_with(Default::default);
+    if start {
+        line.start = Some(edge);
+    } else {
+        line.end = Some(edge);
+    }
+}
+
 fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
     match prop {
         "float" => match val {
@@ -122,11 +132,24 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
                 style.grid_template_rows = tracks;
             }
         }
-        "grid-column" => {
-            style.grid_column = crate::values::parse_grid_line(val);
+        "grid-column" => style.grid_column = crate::values::parse_grid_line(val),
+        "grid-row" => style.grid_row = crate::values::parse_grid_line(val),
+        "grid-column-start" => set_grid_edge(&mut style.grid_column, true, crate::values::parse_grid_edge(val)),
+        "grid-column-end" => set_grid_edge(&mut style.grid_column, false, crate::values::parse_grid_edge(val)),
+        "grid-row-start" => set_grid_edge(&mut style.grid_row, true, crate::values::parse_grid_edge(val)),
+        "grid-row-end" => set_grid_edge(&mut style.grid_row, false, crate::values::parse_grid_edge(val)),
+        "grid-area" => {
+            let (row, column) = crate::values::parse_grid_area(val);
+            style.grid_row = Some(row);
+            style.grid_column = Some(column);
         }
-        "grid-row" => {
-            style.grid_row = crate::values::parse_grid_line(val);
+        "grid-template-areas" => style.grid_template_areas = crate::values::parse_grid_areas(val),
+        // shortcut: the grid-template shorthand sets only its areas here, its track sizes stay with grid-template-columns and -rows.
+        "grid-template" => {
+            let areas = crate::values::parse_grid_areas(val);
+            if !areas.is_empty() {
+                style.grid_template_areas = areas;
+            }
         }
         "row-gap" => {
             if let Some(px) = parse_px(val) {
