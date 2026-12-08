@@ -629,6 +629,9 @@ impl CssStylesheet {
             }
         }
 
+        // The sheet keeps these vectors for its lifetime, so give back the spare room that doubling growth left.
+        rules.shrink_to_fit();
+        decls.shrink_to_fit();
         let mut sheet = Self {
             index: Index::default(),
             rules,

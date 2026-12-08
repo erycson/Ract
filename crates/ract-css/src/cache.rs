@@ -34,6 +34,8 @@ impl CssStylesheet {
                         // The cached answers hold for another viewport only when none of its media queries flips.
                         if !sheet.media_stale(vp) {
                             sheet.viewport = vp;
+                            sheet.rules.shrink_to_fit();
+                            sheet.decls.shrink_to_fit();
                             sheet.index = crate::cascade::Index::build(&sheet.rules, &sheet.decls);
                             return (sheet, true);
                         }
