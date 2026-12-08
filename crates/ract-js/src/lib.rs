@@ -2,6 +2,7 @@
 
 mod audio;
 pub mod bridge;
+mod bridge_arena;
 mod bridge_controls;
 mod bridge_elements;
 mod bridge_media;

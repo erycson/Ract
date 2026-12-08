@@ -208,6 +208,12 @@ impl CssStylesheet {
         if !self.index.state_deps.intersects(state) {
             return None;
         }
+        // Only the element's own candidate rules can name the state for it, so a miss skips the full match.
+        let mut candidates = Vec::new();
+        self.index.element.candidates(el, &mut candidates);
+        if !candidates.iter().any(|&i| self.rules[i as usize].deps.intersects(state)) {
+            return None;
+        }
         let env = MatchEnv { forced_on: Some(el), forced: state };
         let matched = self.matched(el, &env, None);
         if !matched.iter().any(|&i| self.rules[i as usize].deps.intersects(state)) {

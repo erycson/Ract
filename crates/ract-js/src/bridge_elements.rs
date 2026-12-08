@@ -7,9 +7,12 @@ use aura_core::{
     TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
+use ract_css::ElementState;
+
+use crate::bridge_arena::NONE;
 
 use crate::bridge::{layout_nums, propagate_text_style, RenderState};
-use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_bool, val_to_f64, val_to_str};
+use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_str};
 
 impl RenderState {
     pub(crate) fn js_to_element<'js>(
@@ -17,10 +20,7 @@ impl RenderState {
         ctx: &Ctx<'js>,
         val: &Value<'js>,
         inherited_style: &Style,
-        ancestor_classes: &[String],
-        child_idx: usize,
         node_path: &str,
-        previous: Option<(&str, &str, bool)>,
     ) -> Element {
         let Some(obj) = val.as_object() else {
             return Element::Fragment(Vec::new());
@@ -44,15 +44,12 @@ impl RenderState {
             return Element::span(s, text);
         }
 
-        let (mut style, next_ancestors) = self.resolve_node_style(
-            ctx,
-            &tag,
-            props.as_ref(),
-            inherited_style,
-            ancestor_classes,
-            child_idx,
-            previous,
-        );
+        let idx = if tag == "__fragment__" {
+            NONE
+        } else {
+            self.arena.node(node_path, &tag, props.as_ref(), &self.stylesheet.used_attr_keys)
+        };
+        let (mut style, hover_style) = self.resolve_node_style(ctx, &tag, props.as_ref(), inherited_style, idx);
         // shortcut: <sub> and <sup> keep a block box because Style has no baseline shift, and <mark>
         // has no default highlight. <u> and <s> decorate runs inside a paragraph only, since a standalone
         // box paints no text decoration. Upgrade when Style gains vertical-align and box decorations.
@@ -125,7 +122,6 @@ impl RenderState {
             ctx,
             obj,
             &style,
-            &next_ancestors,
             &grid_frs,
             node_path,
         );
@@ -280,10 +276,10 @@ impl RenderState {
                     Element::ScrollView(ScrollViewProps { id, style, children })
                 }
                 "TextInput" | "input" => {
-                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, false, node_path, ancestor_classes)
+                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, false, node_path, idx)
                 }
                 "textarea" => {
-                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, true, node_path, ancestor_classes)
+                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, true, node_path, idx)
                 }
                 "select" => self.build_select_element(obj, props.as_ref(), style, on_change),
                 "Pressable" | "button" | "a" => {
@@ -326,6 +322,10 @@ impl RenderState {
                 }
             },
         };
+        // The hover style is the cascade with the element's own hover state forced on. Only Div and Button carry it.
+        if let Element::Div { hover_style: slot, .. } | Element::Button { hover_style: slot, .. } = &mut element {
+            *slot = hover_style;
+        }
         if let Some(background) = background {
             element = Element::Background(Box::new(element), background);
         }
@@ -355,10 +355,8 @@ impl RenderState {
         tag: &str,
         props: Option<&Object<'js>>,
         inherited_style: &Style,
-        ancestor_classes: &[String],
-        child_idx: usize,
-        previous: Option<(&str, &str, bool)>,
-    ) -> (Style, Vec<String>) {
+        idx: u32,
+    ) -> (Style, Option<Style>) {
         let mut style = self.default_tag_style(tag, inherited_style.color, inherited_style.font_size);
         style.text_align = inherited_style.text_align;
         // The browser's display roles for table parts. Author CSS overrides them in the cascade below.
@@ -386,69 +384,27 @@ impl RenderState {
             style.font_weight = 700;
             style.text_align = aura_layout::Align::Center;
         }
-        let mut next_ancestors = ancestor_classes.to_vec();
-        if tag != "__fragment__" {
-            next_ancestors.push(format!("<{tag}>"));
+        // A fragment has no node of its own, so only elements take part in the cascade.
+        if idx == NONE {
+            return (style, None);
         }
-        let nth_str = child_idx.to_string();
-        if let Some(p) = props {
-            let class_name = get_str(p, "className").or_else(|| get_str(p, "class"));
-            let is_checked = get_bool(p, "checked").unwrap_or(false);
-            let mut dyn_attrs: Vec<(String, String)> = Vec::new();
-            if is_checked {
-                dyn_attrs.push(("checked".to_string(), "true".to_string()));
-            }
-            if child_idx > 0 {
-                dyn_attrs.push(("nth-child".to_string(), nth_str));
-            }
-            let attr_keys: Vec<String> = self.stylesheet.used_attr_keys.iter().cloned().collect();
-            for ak in &attr_keys {
-                if ak == "checked" {
-                    continue;
-                }
-                if let Ok(av) = p.get::<_, Value<'js>>(ak.as_str()) {
-                    if let Some(s) = val_to_str(&av) {
-                        dyn_attrs.push((ak.clone(), s));
-                    } else if av.as_bool() == Some(true) {
-                        dyn_attrs.push((ak.clone(), "true".to_string()));
-                    } else if let Some(n) = val_to_f64(&av) {
-                        dyn_attrs.push((ak.clone(), n.to_string()));
-                    }
-                }
-            }
-            let attrs: Vec<(&str, &str)> =
-                dyn_attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            style = self.stylesheet.resolve_with_sibling(
-                tag,
-                class_name.as_deref(),
-                &attrs,
-                ancestor_classes,
-                previous,
-                Some(style),
-            );
-            if let Some(cn) = class_name {
-                for c in cn.split_whitespace() {
-                    next_ancestors.push(c.to_string());
-                    for (ak, av) in &dyn_attrs {
-                        if ak != "nth-child" && ak != "checked" {
-                            next_ancestors.push(format!(".{c}[{ak}={av}]"));
-                        }
-                    }
-                }
-            }
-            for (ak, av) in &dyn_attrs {
-                if ak != "nth-child" && ak != "checked" {
-                    next_ancestors.push(format!("[{ak}={av}]"));
-                }
-            }
-            if let Ok(style_val) = p.get::<_, Value<'js>>("style") {
-                self.apply_js_style(ctx, &mut style, &style_val);
-            }
-            if get_bool(p, "hidden") == Some(true) {
-                style.display = aura_layout::DisplayMode::None;
+        // shortcut: only this element's own hover state is forced, so `.group:hover .x` does not restyle descendants; upgrade when paint can take hover from an ancestor.
+        let base = style.clone();
+        let hover = self.stylesheet.resolve_state(&self.arena.element(idx), &base, ElementState::HOVER);
+        style = self.stylesheet.resolve_element(&self.arena.element(idx), base);
+        // shortcut: inline boxes take no hover style, because a paragraph's runs need hover_style None, so a hovered link in running text has no hover paint; upgrade when runs carry hover regions.
+        let mut hover = if style.inline { None } else { hover };
+        let inline = props.and_then(|p| p.get::<_, Value<'js>>("style").ok());
+        if let Some(style_val) = inline.as_ref() {
+            self.apply_js_style(ctx, &mut style, style_val);
+            if let Some(hover) = hover.as_mut() {
+                self.apply_js_style(ctx, hover, style_val);
             }
         }
-        (style, next_ancestors)
+        if props.is_some_and(|p| get_bool(p, "hidden") == Some(true)) {
+            style.display = aura_layout::DisplayMode::None;
+        }
+        (style, hover)
     }
 
     fn collect_children<'js>(
@@ -456,7 +412,6 @@ impl RenderState {
         ctx: &Ctx<'js>,
         obj: &Object<'js>,
         inherited_style: &Style,
-        next_ancestors: &[String],
         grid_frs: &[f32],
         parent_path: &str,
     ) -> Vec<Element> {
@@ -469,29 +424,10 @@ impl RenderState {
             return children;
         };
         let len = arr_len(&arr);
-        let mut previous: Option<(String, String, bool)> = None;
         for i in 0..len {
             if let Ok(item) = arr_get(&arr, i) {
                 let child_path = format!("{parent_path}.{i}");
-                let mut child_el = self.js_to_element(
-                    ctx,
-                    &item,
-                    inherited_style,
-                    next_ancestors,
-                    i + 1,
-                    &child_path,
-                    previous.as_ref().map(|(tag, classes, checked)| (tag.as_str(), classes.as_str(), *checked)),
-                );
-                if let Some(node) = item.as_object() {
-                    if let Some(tag) = get_str(node, "type").filter(|tag| !tag.starts_with("__")) {
-                        let props = node.get::<_, Value<'js>>("props").ok().and_then(|value| value.into_object());
-                        let classes = props.as_ref().and_then(|p| get_str(p, "className")
-                            .or_else(|| get_str(p, "class"))).unwrap_or_default();
-                        let checked = props.and_then(|p| p.get::<_, Value<'js>>("checked").ok())
-                            .is_some_and(|value| val_to_bool(&value));
-                        previous = Some((tag, classes, checked));
-                    }
-                }
+                let mut child_el = self.js_to_element(ctx, &item, inherited_style, &child_path);
                 if !grid_frs.is_empty() {
                     let fr = grid_frs.get(i % grid_frs.len()).copied().unwrap_or(1.0);
                     match child_el {

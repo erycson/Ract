@@ -518,4 +518,47 @@ fn resolve_benchmark_on_element_bundle() {
     }
     let per_element = started.elapsed() / (PASSES * tree.nodes.len()) as u32;
     eprintln!("resolve: {per_element:?} per element over {} elements (checksum {checksum})", tree.nodes.len());
+    let started = std::time::Instant::now();
+    let mut hover_variants = 0usize;
+    for _ in 0..PASSES {
+        for i in 0..tree.nodes.len() {
+            let el = tree.at(i);
+            let base = sheet.resolve_element(&el, Style::default());
+            hover_variants += sheet.resolve_state(&el, &base, ElementState::HOVER).is_some() as usize;
+        }
+    }
+    let pair = started.elapsed() / (PASSES * tree.nodes.len()) as u32;
+    eprintln!("resolve + hover: {pair:?} per element (hover variants {hover_variants})");
 }
+
+/// The JS runtime's selector table from ract-dom's tests, over the same markup with the Rust engine. Counts exclude
+/// the root, as querySelectorAll does. runtime.js is unchanged. The one entry where they disagree is
+/// `div:nth-child(2)`: the second div is the second child, so CSS gives 1 where the JS table expects 0.
+#[test]
+fn js_selector_table_agrees_with_the_rust_engine() {
+    let mut tree = Tree::default();
+    let html = tree.add(None, "html", &[], false);
+    let body = tree.add(Some(html), "body", &[], false);
+    let root = tree.add(Some(body), "section", &[("data-n", "root"), ("class", "root")], false);
+    tree.add(Some(root), "div", &[("data-n", "a"), ("class", "a")], false);
+    tree.add(Some(root), "div", &[("data-n", "b"), ("class", "b hit")], false);
+    let span = tree.add(Some(root), "span", &[("data-n", "c"), ("class", "c")], false);
+    tree.add(Some(span), "i", &[("data-n", "i")], false);
+    let cases: &[(&str, usize)] = &[
+        ("section > div", 2), (".a + .b", 1), (".a ~ span", 1), ("div:first-child", 1),
+        ("div:not(.a)", 1), ("[class^=a]", 1), ("[class$=hit]", 1), ("[class*=c]", 1),
+        ("[class~=b]", 1), ("[class=\"a\"]", 1), ("[class='a']", 1), ("[class^=\"a\"]", 1), ("[class^='b']", 1),
+        (".root > *", 3), ("span:last-child", 1), ("div:last-child", 0),
+        ("i:only-child", 1), ("section span i", 1), ("div:hover", 0), ("div:nth-child(2)", 1),
+        ("div, span", 3),
+    ];
+    let mut failures = Vec::new();
+    for (selector, want) in cases {
+        let got = matching(&tree, selector).iter().filter(|name| !matches!(name.as_str(), "root" | "")).count();
+        if got != *want {
+            failures.push(format!("{selector}: got {got}, want {want}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+

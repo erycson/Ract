@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use aura_core::{ClickHandler, Element, Style, TextChangeHandler, TextInputProps};
 use rquickjs::{Ctx, Object, Value};
+use ract_css::ElementState;
 
 use crate::bridge::{propagate_text_style, RenderState};
 use crate::qjs::{arr_get, arr_len, get_bool, get_str, val_to_bool};
@@ -19,7 +20,7 @@ impl RenderState {
         on_key_down: Option<TextChangeHandler>,
         multiline: bool,
         node_path: &str,
-        ancestors: &[String],
+        idx: u32,
     ) -> Element {
         let input_type = props
             .and_then(|p| get_str(p, "type"))
@@ -50,10 +51,9 @@ impl RenderState {
         let auto_focus = props
             .and_then(|p| p.get::<_, Value<'js>>("autoFocus").ok())
             .is_some_and(|value| val_to_bool(&value));
-        let classes = props.and_then(|p| get_str(p, "className"));
-        let tag = if multiline { "textarea" } else { "input" };
-        let placeholder_style = self.stylesheet.resolve_placeholder(tag, ancestors, &style);
-        let mut focused_style = self.stylesheet.resolve_focus(tag, classes.as_deref(), &style);
+        let el = self.arena.element(idx);
+        let placeholder_style = self.stylesheet.resolve_placeholder_style(&el, &style);
+        let mut focused_style = self.stylesheet.resolve_state(&el, &style, ElementState::FOCUS).unwrap_or_else(|| style.clone());
         if let Some(inline) = props.and_then(|p| p.get::<_, Value<'js>>("style").ok()) {
             self.apply_js_style(ctx, &mut focused_style, &inline);
         }

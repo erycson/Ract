@@ -10,6 +10,7 @@ use rquickjs::context::EvalOptions;
 use rquickjs::{Array, Context, Ctx, Function, JsLifetime, Runtime, Value};
 use ract_css::{apply_property, CssStylesheet};
 
+use crate::bridge_arena::{build_value, NONE};
 use crate::bridge_media::{camel_to_kebab, parse_flat_json_str_map};
 use crate::qjs::{format_error, val_to_bool, val_to_f64, val_to_str};
 use crate::web_apis::CssOp;
@@ -27,6 +28,8 @@ pub struct JsEngine {
 /// can lay out while the engine itself is borrowed.
 pub(crate) struct RenderState {
     pub(crate) stylesheet: CssStylesheet,
+    /// This frame's node context for the selector engine, rebuilt every render.
+    pub(crate) arena: crate::bridge_arena::Arena,
     base_css_len: usize,
     rendered_css: String,
     /// Injected sheets in insertion order, applied after the base CSS and before the rendered tail.
@@ -420,6 +423,7 @@ impl RenderState {
     fn new(stylesheet: CssStylesheet, base_css_len: usize) -> Self {
         Self {
             stylesheet,
+            arena: Default::default(),
             base_css_len,
             rendered_css: String::new(),
             sheets: Vec::new(),
@@ -480,7 +484,7 @@ impl RenderState {
             .chain(body_cls.split_whitespace())
             .map(|s| s.to_string())
             .collect();
-        self.stylesheet.update_runtime_state(vars_map, theme_opt, root_classes);
+        self.stylesheet.update_runtime_state(vars_map, theme_opt.clone(), root_classes);
         COMPUTED_PROPS.with(|p| {
             let mut props = p.borrow_mut();
             if *props != self.stylesheet.vars {
@@ -538,16 +542,23 @@ impl RenderState {
             return Ok(Element::Fragment(Vec::new()));
         }
 
-        let html_style = self.stylesheet.resolve(
-            "html",
-            if html_cls.is_empty() { None } else { Some(html_cls.as_str()) },
-            None,
-        );
-        let mut body_style = self.stylesheet.resolve(
-            "body",
-            if body_cls.is_empty() { None } else { Some(body_cls.as_str()) },
-            Some(html_style),
-        );
+        // html and body are nodes of the selector tree like any other, so `html.x`, `body .y` and `[data-theme]` match them.
+        self.arena.clear();
+        let html = self.arena.add("html", "html", NONE, NONE);
+        if !html_cls.is_empty() {
+            self.arena.set_attr(html, "class", html_cls.clone());
+        }
+        if let Some(theme) = theme_opt.as_ref() {
+            self.arena.set_attr(html, "data-theme", theme.clone());
+        }
+        let body = self.arena.add("body", "body", html, NONE);
+        if !body_cls.is_empty() {
+            self.arena.set_attr(body, "class", body_cls.clone());
+        }
+        let mut prev = NONE;
+        build_value(&mut self.arena, &vdom, body, "0", &mut prev, &self.stylesheet.used_attr_keys);
+        let html_style = self.stylesheet.resolve_element(&self.arena.element(html), Style::default());
+        let mut body_style = self.stylesheet.resolve_element(&self.arena.element(body), html_style);
         let base_color = if body_style.color != Style::default().color {
             body_style.color
         } else {
@@ -562,7 +573,7 @@ impl RenderState {
             .and_then(|props| props.get::<_, Value<'js>>("__ract_document_mount").ok())
             .is_some_and(|value| val_to_bool(&value));
         body_style.color = base_color;
-        let mut root_el = self.js_to_element(qctx, &vdom, &body_style, &[], 0, "0", None);
+        let mut root_el = self.js_to_element(qctx, &vdom, &body_style, "0");
         ensure_root_fills_width(&mut root_el);
         if document_mount {
             if body_style.display == aura_core::DisplayMode::Unspecified {
