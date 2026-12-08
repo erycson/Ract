@@ -13,7 +13,6 @@ pub fn apply_property(style: &mut Style, prop: &str, val: &str) {
     }
     match prop {
         "font-family"
-        | "font"
         | "text-decoration-color"
         | "text-underline-offset"
         | "overflow-wrap"
@@ -479,6 +478,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
                 style.border_widths = [0.0; 4];
             }
         }
+        "font" => apply_font_shorthand(style, val),
         "font-size" => {
             if let Some(px) = parse_px(val) {
                 style.font_size = px;
@@ -618,6 +618,55 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
         _ => return false,
     }
     true
+}
+
+/// The `font` shorthand: [style] [variant] [weight] [stretch] size[/line-height] family. Style has no family field, so the
+/// family is dropped. A value with no size is invalid and changes nothing, as in CSS.
+fn apply_font_shorthand(style: &mut Style, val: &str) {
+    // System font keywords name a font this engine does not model, so they leave the style as it is.
+    if matches!(val.trim(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar" | "inherit") {
+        return;
+    }
+    // A slash counts as a token of its own whether or not spaces surround it.
+    let spaced = val.replace('/', " / ");
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    let Some((size_at, size)) = tokens.iter().enumerate().find_map(|(i, t)| font_size_px(t).map(|px| (i, px))) else {
+        return;
+    };
+    let line_height = if tokens.get(size_at + 1) == Some(&"/") { tokens.get(size_at + 2).copied() } else { None };
+
+    // The parts the shorthand resets go back to their initial values before the ones it names are read.
+    style.font_italic = false;
+    style.font_weight = 400;
+    style.line_height = Style::default().line_height;
+    for token in &tokens[..size_at] {
+        match *token {
+            "italic" | "oblique" => style.font_italic = true,
+            // shortcut: the relative weights bolder and lighter are ignored, upgrade when the parent weight reaches the cascade.
+            t if t.parse::<u16>().is_ok() || t == "bold" => apply_property(style, "font-weight", t),
+            _ => {}
+        }
+    }
+    style.font_size = size;
+    if let Some(lh) = line_height {
+        apply_property(style, "line-height", lh);
+    }
+}
+
+/// A font size in px for the sizes the shorthand may name. A bare number is a weight, not a size, so a size needs a unit.
+fn font_size_px(token: &str) -> Option<f32> {
+    match token {
+        "xx-small" => Some(9.0),
+        "x-small" => Some(10.0),
+        "small" => Some(13.0),
+        "medium" => Some(16.0),
+        "large" => Some(18.0),
+        "x-large" => Some(24.0),
+        "xx-large" => Some(32.0),
+        "xxx-large" => Some(48.0),
+        _ if token.ends_with("px") || token.ends_with("rem") || token.ends_with("em") => parse_px(token),
+        _ => None,
+    }
 }
 
 /// A logical pair: one value sets both sides, two values are the start side then the end side.

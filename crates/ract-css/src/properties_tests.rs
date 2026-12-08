@@ -3,6 +3,7 @@
 use aura_layout::{Style, Val};
 
 use crate::properties::apply_property;
+use crate::CssStylesheet;
 
 fn apply(prop: &str, val: &str) -> Style {
     let mut style = Style::default();
@@ -27,6 +28,36 @@ fn logical_sizes_and_insets_map_onto_the_physical_ones() {
     let s = apply("inset-inline", "1px 3px");
     assert_eq!((s.inset.left, s.inset.right), (Val::Px(1.0), Val::Px(3.0)));
     assert_eq!(apply("inset-block-end", "9px").inset.bottom, Val::Px(9.0));
+}
+
+#[test]
+fn font_shorthand_sets_weight_size_and_line_height() {
+    let s = apply("font", "600 14px/20px Inter, sans-serif");
+    assert_eq!((s.font_weight, s.font_size), (600, 14.0));
+    assert!((s.line_height - 20.0 / 14.0).abs() < 1e-4);
+    let s = apply("font", "italic bold 12px / 2 \"Helvetica Neue\", Arial");
+    assert_eq!((s.font_italic, s.font_weight, s.font_size, s.line_height), (true, 700, 12.0, 2.0));
+    // A value with no size is invalid, so it changes nothing.
+    let d = Style::default();
+    let s = apply("font", "600");
+    assert_eq!((s.font_weight, s.font_size), (d.font_weight, d.font_size));
+    // Parts the shorthand omits reset to their initial values.
+    let mut s = apply("font", "italic bold 12px serif");
+    apply_property(&mut s, "font", "13px Arial");
+    assert_eq!((s.font_italic, s.font_weight, s.font_size), (false, 400, 13.0));
+}
+
+#[test]
+fn font_shorthand_reads_a_var_chain_and_ignores_system_keywords() {
+    let sheet = CssStylesheet::parse(
+        ":root { --w: 600; --s: 14px; --lh: 20px; --f: var(--w) var(--s)/var(--lh) Inter, sans-serif }\n\
+         .x { font: var(--f) }\n\
+         .y { font-size: 9px }\n\
+         .y { font: caption }",
+    );
+    let x = sheet.resolve("div", Some("x"), None);
+    assert_eq!((x.font_weight, x.font_size), (600, 14.0));
+    assert_eq!(sheet.resolve("div", Some("y"), None).font_size, 9.0);
 }
 
 #[test]
