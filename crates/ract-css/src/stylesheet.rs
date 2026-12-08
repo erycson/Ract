@@ -371,6 +371,12 @@ fn rel_of(body: &str) -> Option<Box<RelLen>> {
             rel.font = if value == "inherit" { Some(FontRel::Inherit) } else { em_number(value).map(FontRel::Em) };
             continue;
         }
+        if prop == "font" {
+            if let Some(size) = crate::properties::font_shorthand_size(value) {
+                rel.font = em_number(&size).map(FontRel::Em);
+            }
+            continue;
+        }
         let parts: Vec<Option<f32>> = split_ws(value).into_iter().map(em_number).collect();
         let at = |i: usize| parts.get(i).copied().flatten();
         // Each side the declaration names, as (named, em) in top, right, bottom, left order. A side it names with

@@ -538,6 +538,16 @@ mod tests {
     }
 
     #[test]
+    fn a_font_shorthand_resets_the_ua_size_and_weight() {
+        let sheet = CssStylesheet::parse("h1.x { font: 600 1.5rem/1.875rem sans-serif } h2.y { font: 400 1rem serif }");
+        let parent = || Some(Style { font_size: 15.0, ..Style::default() });
+        let h1 = sheet.resolve("h1", Some("x"), parent());
+        assert_eq!((h1.font_size, h1.font_weight), (24.0, 600));
+        let h2 = sheet.resolve("h2", Some("y"), parent());
+        assert_eq!((h2.font_size, h2.font_weight), (16.0, 400));
+    }
+
+    #[test]
     fn ua_rules_apply_only_where_no_author_rule_speaks() {
         let none = CssStylesheet::parse("");
         let h1 = none.resolve("h1", None, None);

@@ -141,6 +141,10 @@ pub fn apply_declarations_with_vars(
         if prop == "font-size" && (resolved.trim() == "inherit" || parse_px(resolved.trim()).is_some()) {
             mask |= BIT_FONT_SIZE;
         }
+        // A font shorthand with a size resets the size, weight and style, so it owns them as a font-size declaration does.
+        if prop == "font" && crate::properties::font_shorthand_size(&resolved).is_some() {
+            mask |= BIT_FONT_SIZE | BIT_FONT_WEIGHT | BIT_FONT_STYLE;
+        }
         if prop == "display" && matches!(resolved.trim(), "flex" | "inline-flex" | "grid") {
             is_flex_display = true;
         }

@@ -643,6 +643,13 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
 
 /// The `font` shorthand: [style] [variant] [weight] [stretch] size[/line-height] family. Style has no family field, so the
 /// family is dropped. A value with no size is invalid and changes nothing, as in CSS.
+/// The size token of a `font` shorthand: the value the shorthand sets the font size from. None when it names none.
+pub(crate) fn font_shorthand_size(val: &str) -> Option<String> {
+    // A slash counts as a token of its own whether or not spaces surround it.
+    let spaced = val.replace('/', " / ");
+    split_ws(&spaced).into_iter().find(|t| font_size_px(t).is_some()).map(str::to_string)
+}
+
 fn apply_font_shorthand(style: &mut Style, val: &str) {
     // System font keywords name a font this engine does not model, so they leave the style as it is.
     if matches!(val.trim(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar" | "inherit") {
