@@ -215,6 +215,7 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
 
     ctx.eval::<(), _>(include_str!("web_apis.js"))
         .map_err(|e| format!("Failed to load web_apis.js: {}", format_error(ctx, e)))?;
+    crate::segmenter::install(ctx)?;
     Ok(())
 }
 

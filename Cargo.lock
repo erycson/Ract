@@ -2674,6 +2674,7 @@ dependencies = [
  "ract-jsx",
  "rquickjs",
  "tiny-skia 0.12.0",
+ "unicode-segmentation",
  "wasmtime",
 ]
 

@@ -9,6 +9,7 @@ pub mod devtools;
 pub mod native_bridge;
 pub mod node_compat;
 mod qjs;
+mod segmenter;
 pub mod web_apis;
 mod wasm;
 mod worker;
@@ -498,5 +499,62 @@ mod tests {
         }
         let resp = handle.join().unwrap();
         assert!(resp.contains("\"ok\":true") && resp.contains("130"), "resp={resp}");
+    }
+
+    #[test]
+    fn intl_segmenter_follows_uax29_boundaries() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine
+            .eval_script(
+                r#"
+                if (typeof Intl.Segmenter !== "function") throw Error("Missing Intl.Segmenter");
+                const input = "a\u{1F44D}\u{1F3FD}é";
+                if (input.length !== 7) throw Error("Bad test input");
+                const graphemes = [...new Intl.Segmenter("en", { granularity: "grapheme" }).segment(input)];
+                if (graphemes.length !== 3 || graphemes.map(s => s.index).join() !== "0,1,5") {
+                    throw Error("Grapheme boundaries mismatch: " + graphemes.map(s => s.index).join());
+                }
+                if (graphemes[1].segment !== "\u{1F44D}\u{1F3FD}" || graphemes[2].segment.length !== 2) {
+                    throw Error("Grapheme contents mismatch");
+                }
+                if (graphemes[2].input !== input || "isWordLike" in graphemes[2]) {
+                    throw Error("Grapheme data shape mismatch");
+                }
+                const wordSegmenter = new Intl.Segmenter("en", { granularity: "word" });
+                const words = [...wordSegmenter.segment("Hello, world!")];
+                if (words.map(s => s.segment).join("|") !== "Hello|,| |world|!") {
+                    throw Error("Word segments mismatch");
+                }
+                if (words.map(s => s.isWordLike).join() !== "true,false,false,true,false") {
+                    throw Error("isWordLike mismatch");
+                }
+                const sentences = [...new Intl.Segmenter("en", { granularity: "sentence" }).segment("One. Two.")];
+                if (sentences.length !== 2) throw Error("Sentence count mismatch: " + sentences.length);
+                const lone = [...new Intl.Segmenter("en").segment("\uD800x")];
+                if (lone.map(s => s.index).join() !== "0,1") throw Error("Lone surrogate segmentation mismatch");
+                const found = wordSegmenter.segment("Hello, world!");
+                if (found.containing(7).segment !== "world" || found.containing(7).index !== 7) {
+                    throw Error("containing(7) mismatch");
+                }
+                if (found.containing().segment !== "Hello" || found.containing(-1) !== undefined ||
+                    found.containing(13) !== undefined) {
+                    throw Error("containing range mismatch");
+                }
+                const en = new Intl.Segmenter("fr-FR");
+                const opts = en.resolvedOptions();
+                if (opts.locale !== "fr-FR" || opts.granularity !== "grapheme") throw Error("resolvedOptions mismatch");
+                if (Object.prototype.toString.call(en) !== "[object Intl.Segmenter]") throw Error("toStringTag mismatch");
+                if (Intl.Segmenter.supportedLocalesOf("en-US")[0] !== "en-US") throw Error("supportedLocalesOf mismatch");
+                let needsNew = false;
+                try { Intl.Segmenter("en"); } catch (e) { needsNew = e instanceof TypeError; }
+                if (!needsNew) throw Error("Segmenter callable without new");
+            "#,
+            )
+            .unwrap();
+
+        let err = engine
+            .eval_script(r#"new Intl.Segmenter("en", { granularity: "line" });"#)
+            .unwrap_err();
+        assert!(err.contains("RangeError"), "err={err}");
     }
 }
