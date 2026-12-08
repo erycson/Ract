@@ -322,7 +322,8 @@ pub(crate) fn collect_commands(
                 height: (rect.height - inset_t - inset_b).max(0.0),
             };
             let mode = if style.white_space_nowrap { WrapMode::NoWrap } else { WrapMode::Normal };
-            let max_width = (mode == WrapMode::Normal).then_some(content.width);
+            // shortcut: paint breaks 2px wider than the box (as push_text does) because Taffy rounds the box up to 1px narrower than measure's width, so text can overhang by up to 2px, upgrade when layout rounding is off or measure receives the rounded box.
+            let max_width = (mode == WrapMode::Normal).then_some(content.width + 2.0);
             let runs = runs.as_slice();
             let paragraph = layout_paragraph(runs, mode, max_width, &mut *ctx.measure_text);
             let align = match style.text_align {
@@ -473,12 +474,20 @@ mod tests {
         tree: &TaffyTree<TextMeasure>,
         interaction: &InteractionState,
     ) -> (Vec<DisplayCommand>, Vec<HitTarget>) {
+        paint_with(root, tree, interaction, &mut fake_measure)
+    }
+
+    fn paint_with(
+        root: &BuiltNode,
+        tree: &TaffyTree<TextMeasure>,
+        interaction: &InteractionState,
+        measure: &mut dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32),
+    ) -> (Vec<DisplayCommand>, Vec<HitTarget>) {
         let mut commands = Vec::new();
         let mut deferred = Vec::new();
         let mut hits = Vec::new();
         let mut scrolls = Vec::new();
         let mut inputs = Vec::new();
-        let mut measure = fake_measure;
         let mut ctx = CollectCtx {
             tree,
             interaction,
@@ -487,7 +496,7 @@ mod tests {
             hits: &mut hits,
             scrolls: &mut scrolls,
             inputs: &mut inputs,
-            measure_text: &mut measure,
+            measure_text: measure,
             hit_counter: 0,
             active_z: 0,
         };
@@ -584,5 +593,56 @@ mod tests {
         assert_eq!(texts, vec![("Hello ".to_string(), 45.0), ("world".to_string(), 105.0)]);
         assert_eq!(hits.len(), 1, "only the link has a click target");
         assert_eq!(hits[0].rect.x, 105.0);
+    }
+
+    /// Every char is 10.2px wide, so line widths are fractional as they are with real fonts.
+    fn fractional_measure(text: &str, _: f32, _: u16, _: f32, _: Option<f32>) -> (f32, f32) {
+        (text.chars().count() as f32 * 10.2, 20.0)
+    }
+
+    #[test]
+    fn paragraph_paints_the_line_count_it_measured_after_taffy_rounds_the_box() {
+        // "aaaa bbbb" measures 91.8px in a 91.9px box at x = 0.5. Taffy rounds the painted
+        // box to 91px, so paint must still fit the single line that measure reserved.
+        let el = Element::Div {
+            style: Style { width: Val::Px(200.0), height: Val::Px(100.0), ..Default::default() },
+            hover_style: None,
+            on_click: None,
+            children: vec![Element::Paragraph {
+                style: Style {
+                    width: Val::Px(91.9),
+                    margin: aura_layout::Edges { left: Val::Px(0.5), ..Default::default() },
+                    ..Default::default()
+                },
+                runs: vec![InlineRun { text: "aaaa bbbb".into(), style: Style::default(), on_click: None }],
+                on_click: None,
+            }],
+        };
+        let mut tree: TaffyTree<TextMeasure> = TaffyTree::new();
+        let root = build_taffy_node(&mut tree, &el, (400.0, 400.0)).pop().unwrap();
+        tree.compute_layout_with_measure(
+            root.taffy_id,
+            Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) },
+            |known, available, _, context, _| {
+                let Some(runs) = context.and_then(|tm| tm.paragraph.clone()) else { return Size::ZERO };
+                let max = known.width.or(match available.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let layout = layout_paragraph(&runs, WrapMode::Normal, max, &mut fractional_measure);
+                Size { width: known.width.unwrap_or(layout.width), height: known.height.unwrap_or(layout.height) }
+            },
+        )
+        .unwrap();
+
+        let (commands, _) = paint_with(&root, &tree, &InteractionState::default(), &mut fractional_measure);
+        let texts: Vec<&str> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DisplayCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["aaaa bbbb"]);
     }
 }
