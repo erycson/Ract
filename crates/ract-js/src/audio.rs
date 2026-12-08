@@ -593,8 +593,6 @@ thread_local! {
 /// engine is dropped, closes that engine's contexts, forgets its queued decodes and frees its
 /// buffers.
 /// shortcut: a decode still running at drop leaves its result in the queue until thread exit.
-/// shortcut: web_apis timers are per thread, so a second engine on one thread cannot run its own
-/// audio pump; run one engine per thread until timers are per engine.
 struct Owner(u32);
 
 unsafe impl<'js> JsLifetime<'js> for Owner {
