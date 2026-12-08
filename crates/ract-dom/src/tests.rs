@@ -1640,6 +1640,8 @@ fn head_links_are_queryable_and_listed_in_style_sheets_after_load() {
         const sheet = [...document.styleSheets].find(s => s.href === link.href);
         if (!sheet || sheet.ownerNode !== link || sheet.disabled !== false) throw Error("no sheet entry after load");
         if (document.querySelector('link[rel="stylesheet"]') !== link) throw Error("querySelector on head");
+        if (document.querySelector("link:first-child") !== link || document.querySelector("link:last-child") !== null)
+            throw Error("head children must see their siblings");
         if (document.querySelectorAll('link[rel="stylesheet"], meta[name="theme-color"]').length !== 2)
             throw Error("selector lists must match each part");
         link.disabled = true;

@@ -1536,7 +1536,10 @@
   function siblingAt(host, delta) {
     const parent = host.parentElement;
     const parentRecord = parent ? hostGeometry.get(parent) : null;
-    const list = parentRecord ? childHosts(parentRecord) : [host];
+    let list = [host];
+    if (parentRecord) list = childHosts(parentRecord);
+    // A plain parent such as document.head keeps its hosts in childNodes.
+    else if (parent && Array.isArray(parent.childNodes)) list = parent.childNodes.filter(item => hostGeometry.has(item));
     const i = list.indexOf(host);
     const j = i + delta;
     return i >= 0 && j >= 0 && j < list.length ? list[j] : null;
