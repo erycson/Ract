@@ -179,16 +179,18 @@ impl JsEngine {
             Some(runs) => Element::Paragraph { style, runs, on_click },
             None => match tag.as_str() {
                 "img" | "Image" => {
+                    let mut loaded = None;
                     if let Some(src) = props.as_ref().and_then(|p| get_str(p, "src")) {
                         if let Some(el) = self.render_data_uri_image(&src, &style) {
                             return el;
                         }
-                        let waiter = props.as_ref().map(|p| (node_path, p));
-                        if let Some(image) = remote_image(ctx, &src, waiter) {
-                            return Element::Image(ImageProps { style: style.clone(), ..image });
-                        }
+                        // The arm's value, not an early return, so background and layout wrapping still apply.
+                        loaded = remote_image(ctx, &src, props.as_ref().map(|p| (node_path, p)));
                     }
-                    Element::div(style, on_click, Vec::new())
+                    match loaded {
+                        Some(image) => Element::Image(ImageProps { style: style.clone(), ..image }),
+                        None => Element::div(style, on_click, Vec::new()),
+                    }
                 }
                 "video" => {
                     if let Some(poster) = props.as_ref().and_then(|p| get_str(p, "poster")) {

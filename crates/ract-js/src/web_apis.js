@@ -815,7 +815,7 @@
   const IMAGE_READY = 1;
   const IMAGE_FAILED = 2;
   // An element not rendered for this long counts as newly mounted, so a cached image still fires its onLoad.
-  // shortcut: "newly mounted" is a 1 s gap since the element last rendered, not a mount event, so a remount inside that gap gets no onLoad; upgrade with a mount hook in runtime.js.
+  // shortcut: this is a gap since the last render, not a mount event. Two failure modes: a remount inside the gap gets no onLoad, and after any quiet period over 1 s the next render re-fires onLoad or onError for every visible cached image. Upgrade with a mount hook in runtime.js or a render counter in bridge.rs.
   const IMAGE_STALE_MS = 1000;
   const IMAGE_PRUNE_MS = 60000;
   const IMAGE_SLOT_CAP = 4096;
@@ -840,8 +840,14 @@
     for (const { slot, ok } of imageNotifications.splice(0)) {
       const handler = ok ? slot.onLoad : slot.onError;
       if (typeof handler !== "function") continue;
+      // A load or error event as a browser gives it. The target is a stand-in carrying the src, not the host node.
+      // shortcut: writes such as e.currentTarget.src = fallback do not change the rendered image; upgrade with a host record for each img.
+      const target = { src: slot.url };
+      const event = new global.Event(ok ? "load" : "error");
+      event.target = target;
+      event.currentTarget = target;
       try {
-        handler({ type: ok ? "load" : "error", target: { src: slot.url } });
+        handler(event);
       } catch (e) {
         global.__ract_console("error", (e && e.stack) ? (String(e) + "\n" + e.stack) : String(e));
       }

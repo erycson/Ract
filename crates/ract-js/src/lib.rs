@@ -3018,7 +3018,7 @@ mod tests {
                         src: "{base}/missing.png",
                         style: {{ width: 16, height: 16 }},
                         onLoad: () => {{ globalThis.__loads++; }},
-                        onError: () => {{ globalThis.__errors++; }},
+                        onError: (e) => {{ e.currentTarget.onerror = null; e.stopPropagation(); globalThis.__errors++; }},
                     }});
                 }});
                 "#
