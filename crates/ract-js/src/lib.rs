@@ -172,9 +172,10 @@ mod tests {
             children.iter().map(text_of).collect()
         };
         let bulleted = items(&children[0]);
-        assert_eq!(bulleted[..2], ["• one", "• two"]);
-        assert_eq!(bulleted[2], "• outer◦ inner", "a nested list draws circles");
-        assert_eq!(items(&children[1]), ["3. three", "9. nine"], "start and value set the numbers");
+        // A marker's gap is padding, so its text has no space after it.
+        assert_eq!(bulleted[..2], ["•one", "•two"]);
+        assert_eq!(bulleted[2], "•outer◦inner", "a nested list draws circles");
+        assert_eq!(items(&children[1]), ["3.three", "9.nine"], "start and value set the numbers");
         assert_eq!(items(&children[2]), ["plain"], "list-style none draws no marker");
         assert_eq!(items(&children[3]), ["boxed"], "an item with its own display draws no marker");
         let list = box_style(&children[0]).expect("ul box");
