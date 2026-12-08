@@ -651,6 +651,318 @@
     };
   }
 
+  if (typeof global.XMLHttpRequest !== "function") {
+    // Event dispatch for XMLHttpRequest and its upload object. This runtime has no global EventTarget.
+    class XMLHttpRequestEventTarget {
+      constructor() {
+        this._listeners = new Map();
+      }
+      addEventListener(type, listener) {
+        if (!listener) return;
+        const key = String(type);
+        if (!this._listeners.has(key)) this._listeners.set(key, new Set());
+        this._listeners.get(key).add(listener);
+      }
+      removeEventListener(type, listener) {
+        this._listeners.get(String(type))?.delete(listener);
+      }
+      dispatchEvent(event) {
+        event.target = this;
+        event.currentTarget = this;
+        // A throwing handler must not stop the request state machine, so report it as a browser does.
+        const run = listener => {
+          try {
+            if (typeof listener === "function") listener.call(this, event);
+            else if (listener && typeof listener.handleEvent === "function") listener.handleEvent(event);
+          } catch (error) {
+            global.console.error(error);
+          }
+        };
+        const handler = this["on" + event.type];
+        if (typeof handler === "function") run(handler);
+        const listeners = this._listeners.get(event.type);
+        if (listeners) {
+          for (const listener of Array.from(listeners)) {
+            if (listeners.has(listener)) run(listener);
+          }
+        }
+        return !event.defaultPrevented;
+      }
+    }
+
+    // shortcut: fetch exposes no request-body progress, so upload listeners never fire; upgrade when native_http_fetch streams request bodies.
+    class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
+
+    const invalidStateError = message => new global.DOMException(message, "InvalidStateError");
+
+    // Basic credentials need base64 of UTF-8 bytes. btoa is not part of this runtime.
+    function base64Utf8(text) {
+      const bytes = new global.TextEncoder().encode(text);
+      const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      let out = "";
+      for (let i = 0; i < bytes.length; i += 3) {
+        const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+        out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63] +
+          (i + 1 < bytes.length ? chars[(n >> 6) & 63] : "=") +
+          (i + 2 < bytes.length ? chars[n & 63] : "=");
+      }
+      return out;
+    }
+
+    class XMLHttpRequest extends XMLHttpRequestEventTarget {
+      constructor() {
+        super();
+        for (const name of ["onreadystatechange", "onloadstart", "onprogress", "onload", "onerror", "onabort", "ontimeout", "onloadend"]) {
+          this[name] = null;
+        }
+        this.timeout = 0;
+        this.withCredentials = false;
+        this._upload = new XMLHttpRequestUpload();
+        this._readyState = 0;
+        this._status = 0;
+        this._statusText = "";
+        this._responseURL = "";
+        this._responseType = "";
+        this._text = "";
+        this._body = null;
+        this._headers = [];
+        this._method = "GET";
+        this._rawUrl = "";
+        this._url = "";
+        this._requestHeaders = new Map();
+        this._mimeOverride = null;
+        this._sending = false;
+        this._active = null;
+        this._controller = null;
+        this._timer = null;
+      }
+
+      get readyState() { return this._readyState; }
+      get status() { return this._status; }
+      get statusText() { return this._statusText; }
+      get responseURL() { return this._responseURL; }
+      get upload() { return this._upload; }
+
+      get responseType() { return this._responseType; }
+      set responseType(value) {
+        if (this._readyState === 3 || this._readyState === 4) {
+          throw invalidStateError("responseType cannot change while the response is loading");
+        }
+        const type = String(value);
+        // shortcut: 'document' responses need an XML parser, which this runtime lacks; upgrade with a parser binding.
+        if (type === "document") {
+          throw new global.DOMException("XMLHttpRequest responseType 'document' is not supported in Ract", "NotSupportedError");
+        }
+        const allowed = ["", "text", "json", "arraybuffer"];
+        if (typeof global.Blob === "function") allowed.push("blob");
+        if (allowed.includes(type)) this._responseType = type;
+      }
+
+      get responseText() {
+        if (this._responseType !== "" && this._responseType !== "text") {
+          throw invalidStateError("responseText is only available when responseType is '' or 'text'");
+        }
+        return this._text;
+      }
+
+      get response() {
+        const type = this._responseType;
+        if (type === "" || type === "text") return this._text;
+        if (this._readyState !== 4 || this._body === null) return null;
+        if (type === "json") {
+          try { return JSON.parse(this._text); } catch (_) { return null; }
+        }
+        if (type === "arraybuffer") return this._body.slice().buffer;
+        // shortcut: the Blob is built from decoded text, so binary bodies are not byte-exact; upgrade when Blob parts keep bytes.
+        return new global.Blob([this._text], { type: this.getResponseHeader("content-type") || "" });
+      }
+
+      overrideMimeType(mime) {
+        if (this._readyState === 3 || this._readyState === 4) {
+          throw invalidStateError("overrideMimeType cannot be called while the response is loading");
+        }
+        // shortcut: the override is stored but not applied, because bodies always decode as UTF-8; upgrade when decoding honours charset.
+        this._mimeOverride = String(mime);
+      }
+
+      open(method, url, async = true, user, password) {
+        const name = String(method);
+        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) {
+          throw new global.DOMException("'" + name + "' is not a valid HTTP method", "SyntaxError");
+        }
+        if (!async) {
+          // shortcut: fetch only runs asynchronously, so blocking requests are refused; upgrade when a native request can block.
+          throw new global.DOMException("synchronous XMLHttpRequest is not supported in Ract", "InvalidAccessError");
+        }
+        const upper = name.toUpperCase();
+        this._method = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(upper) ? upper : name;
+        this._rawUrl = String(url);
+        this._url = new global.URL(this._rawUrl, global.location?.href || "http://localhost/").href;
+        this._release();
+        this._requestHeaders = new Map();
+        if (user != null || password != null) {
+          this._requestHeaders.set("authorization", {
+            name: "Authorization",
+            value: "Basic " + base64Utf8((user ?? "") + ":" + (password ?? "")),
+          });
+        }
+        this._status = 0;
+        this._statusText = "";
+        this._responseURL = "";
+        this._headers = [];
+        this._text = "";
+        this._body = null;
+        this._setReadyState(1);
+      }
+
+      setRequestHeader(name, value) {
+        if (this._readyState !== 1 || this._sending) {
+          throw invalidStateError("setRequestHeader() needs an opened request that has not been sent");
+        }
+        const key = String(name).toLowerCase();
+        const text = String(value);
+        const previous = this._requestHeaders.get(key);
+        this._requestHeaders.set(key, previous
+          ? { name: previous.name, value: previous.value + ", " + text }
+          : { name: String(name), value: text });
+      }
+
+      send(body) {
+        if (this._readyState !== 1 || this._sending) {
+          throw invalidStateError("send() needs an opened request that has not been sent");
+        }
+        if (body != null && (body instanceof global.Blob || body instanceof global.FormData ||
+            body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+          // shortcut: native_http_fetch passes bodies as curl --data-raw text, so binary and multipart bodies are refused; upgrade when it can send bytes.
+          throw new global.DOMException("XMLHttpRequest send() supports string bodies only in Ract", "NotSupportedError");
+        }
+        const method = this._method;
+        const payload = method === "GET" || method === "HEAD" || body == null ? null : String(body);
+        const token = {};
+        this._active = token;
+        this._sending = true;
+        this._fire("loadstart");
+        if (this._active !== token) return; // aborted from a loadstart listener
+        const headers = {};
+        for (const header of this._requestHeaders.values()) headers[header.name] = header.value;
+        const controller = typeof global.AbortController === "function" ? new global.AbortController() : null;
+        this._controller = controller;
+        const timeout = Number(this.timeout) || 0;
+        if (timeout > 0) {
+          this._timer = global.setTimeout(() => {
+            this._timer = null;
+            this._fail(token, "timeout");
+          }, timeout);
+        }
+        // shortcut: fetch ignores the AbortSignal, so an aborted or timed-out curl process keeps running and its result is dropped; upgrade when native_http_fetch accepts cancellation.
+        // The raw URL goes to fetch, not the resolved one: fetch then answers a missing local file with 404 instead of a network request.
+        global.fetch(this._rawUrl, { method, headers, body: payload, signal: controller ? controller.signal : undefined })
+          .then(response => this._onResponse(token, response))
+          .catch(() => this._fail(token, "error"));
+      }
+
+      abort() {
+        if (this._active && this._readyState >= 1 && this._readyState <= 3) {
+          this._fail(this._active, "abort");
+        } else if (this._readyState === 4) {
+          this._readyState = 0;
+          this._status = 0;
+          this._statusText = "";
+          this._responseURL = "";
+          this._headers = [];
+          this._text = "";
+          this._body = null;
+        }
+      }
+
+      getResponseHeader(name) {
+        const key = String(name).toLowerCase();
+        const values = this._headers.filter(([headerName]) => headerName === key).map(([, value]) => value);
+        return values.length ? values.join(", ") : null;
+      }
+
+      getAllResponseHeaders() {
+        return this._headers.map(([key, value]) => key + ": " + value + "\r\n").join("");
+      }
+
+      _onResponse(token, response) {
+        if (this._active !== token) return;
+        this._status = response.status;
+        this._statusText = response.statusText;
+        // shortcut: fetch reports no redirect target, so responseURL is the requested URL; native_http_fetch also returns no headers, so only local responses have any.
+        this._responseURL = this._url;
+        this._headers = [];
+        if (response.headers) {
+          response.headers.forEach((value, key) => this._headers.push([String(key).toLowerCase(), String(value)]));
+        }
+        this._setReadyState(2);
+        if (this._active !== token) return;
+        this._setReadyState(3);
+        if (this._active !== token) return;
+        response.arrayBuffer().then(buffer => {
+          if (this._active !== token) return;
+          const size = buffer.byteLength;
+          this._body = new Uint8Array(buffer);
+          this._text = new global.TextDecoder().decode(this._body);
+          this._fire("progress", size, size, true);
+          if (this._active !== token) return;
+          this._release();
+          this._setReadyState(4);
+          this._fire("load", size, size, true);
+          this._fire("loadend", size, size, true);
+        }).catch(() => this._fail(token, "error"));
+      }
+
+      // Request error steps: a network error, abort or timeout ends the request with status 0.
+      _fail(token, type) {
+        if (this._active !== token) return;
+        this._release();
+        this._status = 0;
+        this._statusText = "";
+        this._responseURL = "";
+        this._headers = [];
+        this._text = "";
+        this._body = null;
+        this._setReadyState(4);
+        this._fire(type);
+        this._fire("loadend");
+      }
+
+      // Forgets the in-flight request without events. Aborting the signal is what fetch would honour.
+      _release() {
+        this._active = null;
+        this._sending = false;
+        if (this._controller) {
+          this._controller.abort();
+          this._controller = null;
+        }
+        if (this._timer !== null) {
+          global.clearTimeout(this._timer);
+          this._timer = null;
+        }
+      }
+
+      _setReadyState(state) {
+        this._readyState = state;
+        this._fire("readystatechange");
+      }
+
+      _fire(type, loaded = 0, total = 0, lengthComputable = false) {
+        const event = new global.Event(type);
+        event.loaded = loaded;
+        event.total = total;
+        event.lengthComputable = lengthComputable;
+        this.dispatchEvent(event);
+      }
+    }
+
+    for (const [name, value] of Object.entries({ UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 })) {
+      Object.defineProperty(XMLHttpRequest, name, { value, enumerable: true });
+      Object.defineProperty(XMLHttpRequest.prototype, name, { value, enumerable: true });
+    }
+    global.XMLHttpRequest = XMLHttpRequest;
+  }
+
   if (typeof global.indexedDB !== "object" || !global.indexedDB) {
     const idbDatabases = new Map();
     function encode(value) {

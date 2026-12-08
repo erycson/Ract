@@ -263,6 +263,139 @@ mod tests {
     }
 
     #[test]
+    fn app_scripts_are_sloppy_with_and_without_bytecode_cache() {
+        let dir = std::env::temp_dir().join(format!("ract_sloppy_qbc_test_{}", std::process::id()));
+        let path = dir.join("app.qbc");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let src = r#"
+            globalThis.__sloppy_this = (function () { return this; })() === globalThis;
+            globalThis.__sloppy_undefined = (function () {
+                try { globalThis.undefined = 1; return true; } catch (e) { return false; }
+            })();
+        "#;
+        let check = "if (globalThis.__sloppy_this !== true || globalThis.__sloppy_undefined !== true) throw Error('App script is strict');";
+
+        let mut miss = JsEngine::new("").unwrap();
+        assert!(!miss.eval_source_cached(src, "app.js", Some(&path)).unwrap());
+        miss.eval_script(check).unwrap();
+
+        let mut hit = JsEngine::new("").unwrap();
+        assert!(hit.eval_source_cached(src, "app.js", Some(&path)).unwrap());
+        hit.eval_script(check).unwrap();
+
+        // A cache written by the previous format (version 1) must be ignored.
+        let mut data = std::fs::read(&path).unwrap();
+        data[4..8].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&path, data).unwrap();
+        let mut stale = JsEngine::new("").unwrap();
+        assert!(!stale.eval_source_cached(src, "app.js", Some(&path)).unwrap());
+        stale.eval_script(check).unwrap();
+
+        let mut plain = JsEngine::new("").unwrap();
+        plain.eval_source(src, "app.js").unwrap();
+        plain.eval_script(check).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xhr_runs_over_fetch_with_ready_states_events_and_response_types() {
+        // fetch serves local files from the working directory (the crate dir under cargo test).
+        // The JSON fixture is pid-named and removed after the run.
+        let json_name = format!("ract_xhr_test_{}.json", std::process::id());
+        let json_path = std::path::Path::new(".").join(&json_name);
+        std::fs::write(&json_path, r#"{"ok":true,"n":7}"#).unwrap();
+        let script = r#"
+            const problems = [];
+            const check = (condition, message) => { if (!condition) problems.push(message); };
+            const run = setup => new Promise(resolve => {
+                const xhr = new XMLHttpRequest();
+                const states = [];
+                const events = [];
+                const record = name => () => events.push(name);
+                xhr.onreadystatechange = () => states.push(xhr.readyState);
+                xhr.onloadstart = record("loadstart");
+                xhr.onprogress = record("progress");
+                xhr.onload = record("load");
+                xhr.onerror = record("error");
+                xhr.onabort = record("abort");
+                xhr.ontimeout = record("timeout");
+                xhr.onloadend = () => {
+                    events.push("loadend");
+                    resolve({ xhr, states, events });
+                };
+                setup(xhr);
+            });
+
+            check("withCredentials" in new XMLHttpRequest(), "withCredentials is missing");
+            check(XMLHttpRequest.DONE === 4 && new XMLHttpRequest().OPENED === 1, "readyState constants are wrong");
+            let syncError = null;
+            try {
+                new XMLHttpRequest().open("GET", "/tests/fixtures/echo-worker.js", false);
+            } catch (error) {
+                syncError = error;
+            }
+            check(syncError !== null && syncError.name === "InvalidAccessError", "synchronous open did not throw InvalidAccessError");
+
+            (async () => {
+                const text = await run(xhr => { xhr.open("GET", "/tests/fixtures/echo-worker.js"); xhr.send(); });
+                check(text.xhr.status === 200, "fixture status was " + text.xhr.status);
+                check(text.xhr.responseText.indexOf("addEventListener") !== -1, "fixture responseText is missing");
+                check(text.states.join(",") === "1,2,3,4", "readyState sequence was " + text.states.join(","));
+                check(text.events.join(",") === "loadstart,progress,load,loadend", "event order was " + text.events.join(","));
+                check(typeof text.xhr.upload.addEventListener === "function", "upload has no addEventListener");
+                check(text.xhr.getResponseHeader("x-missing") === null, "missing response header should be null");
+
+                const missing = await run(xhr => { xhr.open("GET", "/tests/fixtures/does-not-exist.json"); xhr.send(); });
+                check(missing.xhr.status === 404 && missing.events.indexOf("load") !== -1 && missing.events.indexOf("error") === -1,
+                    "missing local file: " + missing.events.join(","));
+
+                const json = await run(xhr => { xhr.responseType = "json"; xhr.open("GET", "__JSON_URL__"); xhr.send(); });
+                check(json.xhr.response !== null && json.xhr.response.ok === true && json.xhr.response.n === 7,
+                    "responseType json did not parse");
+
+                const aborted = await run(xhr => { xhr.open("GET", "/tests/fixtures/echo-worker.js"); xhr.send(); xhr.abort(); });
+                check(aborted.xhr.readyState === 4 && aborted.xhr.status === 0 && aborted.events.join(",") === "loadstart,abort,loadend",
+                    "abort: " + aborted.events.join(","));
+
+                const realFetch = globalThis.fetch;
+                globalThis.fetch = () => new Promise(() => {});
+                const timed = run(xhr => { xhr.timeout = 5; xhr.open("GET", "/never.json"); xhr.send(); });
+                globalThis.fetch = realFetch;
+                const timedOut = await timed;
+                check(timedOut.xhr.status === 0 && timedOut.events.join(",") === "loadstart,timeout,loadend",
+                    "timeout: " + timedOut.events.join(","));
+
+                const failed = await run(xhr => { xhr.open("GET", "http://127.0.0.1:9/"); xhr.send(); });
+                check(failed.xhr.status === 0 && failed.events.join(",") === "loadstart,error,loadend",
+                    "network error: " + failed.events.join(","));
+            })().catch(error => problems.push("threw: " + error)).then(() => { globalThis.__xhr_report = problems; });
+        "#
+        .replace("__JSON_URL__", &format!("/{json_name}"));
+
+        let outcome = (|| -> Result<(), String> {
+            let mut engine = JsEngine::new("")?;
+            engine.eval_script(&script)?;
+            for _ in 0..2000 {
+                engine.tick();
+                if engine
+                    .eval_script("if (globalThis.__xhr_report === undefined) throw Error('pending');")
+                    .is_ok()
+                {
+                    return engine.eval_script(
+                        "if (globalThis.__xhr_report.length) throw Error(globalThis.__xhr_report.join('; '));",
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err("XHR checks timed out".to_string())
+        })();
+        let _ = std::fs::remove_file(&json_path);
+        outcome.unwrap();
+    }
+
+    #[test]
     fn native_command_bridge_supports_sync_async_and_bytes() {
         let mut engine = JsEngine::new("").unwrap();
         engine.register_command("double_num", |arg| match arg {

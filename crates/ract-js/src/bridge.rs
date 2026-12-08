@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use aura_core::{Color, Element, Style};
+use rquickjs::context::EvalOptions;
 use rquickjs::{Array, Context, Ctx, Function, Runtime, Value};
 use ract_css::{apply_property, CssStylesheet};
 
@@ -170,15 +171,27 @@ impl JsEngine {
         crate::qjs::run_jobs(qctx);
     }
 
+    /// App bundles run as classic scripts: sloppy mode unless the code says "use strict".
+    fn eval_app_script(&mut self, script: &str) -> Result<(), String> {
+        self.ctx.with(|qctx| -> Result<(), String> {
+            eval_classic(&qctx, script)
+                .map_err(|e| format!("JS eval error: {}", format_error(&qctx, e)))?;
+            Self::run_jobs_in(&qctx);
+            Ok(())
+        })?;
+        self.rt.run_gc();
+        Ok(())
+    }
+
     pub fn eval_source(&mut self, source: &str, filename: &str) -> Result<(), String> {
         let needs_transpile = filename.ends_with(".tsx")
             || filename.ends_with(".jsx")
             || filename.ends_with(".ts");
         if needs_transpile {
             let js = ract_jsx::transpile(source, filename)?;
-            self.eval_script(&ract_jsx::preserve_nested_arrow_receivers(&js))
+            self.eval_app_script(&ract_jsx::preserve_nested_arrow_receivers(&js))
         } else {
-            self.eval_script(source)
+            self.eval_app_script(source)
         }
     }
 
@@ -199,7 +212,7 @@ impl JsEngine {
         cache_path: Option<&std::path::Path>,
     ) -> Result<bool, String> {
         const MAGIC: &[u8; 4] = b"RQBC";
-        const VERSION: u32 = 1;
+        const VERSION: u32 = 2;
         let src_hash = ract_css::fnv1a64(source.as_bytes());
         let src_len = source.len() as u64;
 
@@ -242,7 +255,7 @@ impl JsEngine {
                     crate::qjs::eval_compiled_jsval(&qctx, val)?;
                 }
                 Err(_) => {
-                    qctx.eval::<(), _>(js_code)
+                    eval_classic(&qctx, js_code)
                         .map_err(|e| format!("JS eval error: {}", format_error(&qctx, e)))?;
                 }
             }
@@ -507,6 +520,13 @@ impl JsEngine {
             );
         }
     }
+}
+
+/// Evaluates a classic script in sloppy mode, like a browser `<script>`. rquickjs defaults to strict.
+fn eval_classic(qctx: &Ctx<'_>, source: &str) -> rquickjs::Result<()> {
+    let mut options = EvalOptions::default();
+    options.strict = false;
+    qctx.eval_with_options::<(), _>(source, options)
 }
 
 fn ensure_root_fills_width(el: &mut Element) {
