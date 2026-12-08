@@ -527,7 +527,8 @@ struct ImageCache {
     /// Keys of sources that failed to decode, so they are not decoded again until their key changes.
     // shortcut: this set is not bounded (one short key per broken source); upgrade by evicting it with the LRU if broken sources pile up.
     failed: HashSet<String>,
-    /// The engine's public directory as of the current frame. The loader's size query reads public files through it.
+    /// The engine's public directory: RACT_PUBLIC_DIR at startup, then as of each frame (begin_frame). The loader's size
+    /// query reads it, so a public file resolves before the first frame too.
     public_dir: Option<std::path::PathBuf>,
 }
 
@@ -548,7 +549,8 @@ impl ImageCache {
             cap,
             flush: false,
             failed: HashSet::new(),
-            public_dir: None,
+            // shortcut: not covered by a test, since one would set the process env that the service worker tests read; upgrade by testing it in its own process.
+            public_dir: std::env::var("RACT_PUBLIC_DIR").ok().map(std::path::PathBuf::from),
         }
     }
 
