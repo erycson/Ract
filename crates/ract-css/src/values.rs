@@ -113,7 +113,7 @@ pub(crate) fn parse_val(val: &str) -> Val {
 }
 
 pub(crate) fn parse_edges(val: &str) -> Edges {
-    let parts: Vec<Val> = val.split_whitespace().map(parse_val).collect();
+    let parts: Vec<Val> = split_ws(val).into_iter().map(parse_val).collect();
     match parts.len() {
         1 => Edges::all(parts[0]),
         2 => Edges::xy(parts[1], parts[0]),
@@ -479,7 +479,7 @@ fn parse_hsl(v: &str) -> Option<Color> {
 }
 
 fn split_color_and_pct(s: &str) -> (&str, Option<f32>) {
-    let parts: Vec<&str> = s.split_whitespace().collect();
+    let parts: Vec<&str> = split_ws(s).into_iter().collect();
     if parts.len() >= 2 {
         let last = *parts.last().unwrap();
         if let Some(pct) = last.strip_suffix('%') {
@@ -501,6 +501,15 @@ pub(crate) fn split_top_level_commas(s: &str) -> Vec<&str> {
 }
 
 pub(crate) fn split_top_level(s: &str, delimiter: char) -> Vec<&str> {
+    split_top_level_by(s, |c| c == delimiter)
+}
+
+/// Splits a value at whitespace outside parentheses, brackets and quotes, so `calc(a + b)` stays one token.
+pub(crate) fn split_ws(s: &str) -> Vec<&str> {
+    split_top_level_by(s, char::is_whitespace).into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+fn split_top_level_by(s: &str, is_delimiter: impl Fn(char) -> bool) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
@@ -525,7 +534,7 @@ pub(crate) fn split_top_level(s: &str, delimiter: char) -> Vec<&str> {
             '"' | '\'' => quote = Some(ch),
             '(' | '[' => depth += 1,
             ')' | ']' => depth = depth.saturating_sub(1),
-            value if value == delimiter && depth == 0 => {
+            value if is_delimiter(value) && depth == 0 => {
                 out.push(&s[start..i]);
                 start = i + ch.len_utf8();
             }
@@ -564,7 +573,7 @@ pub(crate) fn parse_gradient(val: &str) -> Option<BackgroundGradient> {
             }
             let geom = parts[0].trim();
             if let Some((sizes, pos)) = geom.split_once(" at ") {
-                let st: Vec<f32> = sizes.split_whitespace().filter_map(parse_pct).collect();
+                let st: Vec<f32> = split_ws(sizes).into_iter().filter_map(parse_pct).collect();
                 if st.len() >= 2 {
                     rx = st[0];
                     ry = st[1];
@@ -572,13 +581,13 @@ pub(crate) fn parse_gradient(val: &str) -> Option<BackgroundGradient> {
                     rx = st[0];
                     ry = st[0];
                 }
-                let pt: Vec<f32> = pos.split_whitespace().filter_map(parse_pct).collect();
+                let pt: Vec<f32> = split_ws(pos).into_iter().filter_map(parse_pct).collect();
                 if pt.len() >= 2 {
                     cx = pt[0];
                     cy = pt[1];
                 }
             } else if let Some(pos) = geom.strip_prefix("at ") {
-                let pt: Vec<f32> = pos.split_whitespace().filter_map(parse_pct).collect();
+                let pt: Vec<f32> = split_ws(pos).into_iter().filter_map(parse_pct).collect();
                 if pt.len() >= 2 {
                     cx = pt[0];
                     cy = pt[1];

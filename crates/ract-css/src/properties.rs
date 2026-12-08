@@ -3,7 +3,7 @@
 use aura_layout::{Align, DisplayMode, FlexDir, Justify, OverflowMode, Style, TableRole};
 
 use crate::debug_log_missing;
-use crate::values::{
+use crate::values::{split_ws, 
     parse_color, parse_edges, parse_gradient, parse_px, parse_val, split_top_level_commas,
 };
 
@@ -104,7 +104,7 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
             };
         }
         "border-spacing" => {
-            if let Some(px) = val.split_whitespace().next().and_then(parse_px) {
+            if let Some(px) = split_ws(val).into_iter().next().and_then(parse_px) {
                 style.border_spacing = Some(px);
             }
         }
@@ -172,7 +172,7 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
             }
         }
         "flex" => {
-            let parts: Vec<&str> = val.split_whitespace().collect();
+            let parts: Vec<&str> = split_ws(val).into_iter().collect();
             if parts.len() == 1 {
                 if parts[0] == "none" {
                     style.flex_grow = 0.0;
@@ -202,12 +202,12 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
             }
         }
         "flex-grow" => {
-            if let Some(n) = val.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) {
+            if let Some(n) = split_ws(val).into_iter().next().and_then(|s| s.parse::<f32>().ok()) {
                 style.flex_grow = n;
             }
         }
         "flex-shrink" => {
-            if let Some(n) = val.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) {
+            if let Some(n) = split_ws(val).into_iter().next().and_then(|s| s.parse::<f32>().ok()) {
                 style.flex_shrink = n;
             }
         }
@@ -298,7 +298,7 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
             }
         }
         "overflow" => {
-            let mut axes = val.split_whitespace().map(overflow_axis);
+            let mut axes = split_ws(val).into_iter().map(overflow_axis);
             let x = axes.next().unwrap_or(OverflowMode::Visible);
             style.overflow = combine_axes(x, axes.next().unwrap_or(x));
         }
@@ -350,7 +350,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
             }
         }
         "background-size" => {
-            let mut parts = val.split_whitespace();
+            let mut parts = split_ws(val).into_iter();
             if let Some(w) = parts.next().and_then(parse_px) {
                 let h = parts.next().and_then(parse_px).unwrap_or(w);
                 style.background_size = Some((w, h));
@@ -363,7 +363,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
                 "right" | "bottom" => Some(aura_layout::Val::Percent(100.0)),
                 other => Some(parse_val(other)),
             };
-            let mut parts = val.split_whitespace();
+            let mut parts = split_ws(val).into_iter();
             if let Some(x) = parts.next().and_then(position) {
                 let y = parts.next().and_then(position).unwrap_or(aura_layout::Val::Percent(50.0));
                 style.background_position = Some((x, y));
@@ -407,11 +407,11 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
             }
         }
         "border" => {
-            if val.split_whitespace().any(|part| matches!(part, "none" | "hidden")) {
+            if split_ws(val).into_iter().any(|part| matches!(part, "none" | "hidden")) {
                 style.border_width = 0.0;
                 style.border_widths = [0.0; 4];
             } else {
-                for part in val.split_whitespace() {
+                for part in split_ws(val).into_iter() {
                     if let Some(px) = parse_px(part) {
                         style.border_width = px;
                     } else if part.eq_ignore_ascii_case("currentcolor") {
@@ -427,7 +427,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
             if val == "none" {
                 style.border_widths[idx] = 0.0;
             } else {
-                for part in val.split_whitespace() {
+                for part in split_ws(val).into_iter() {
                     if let Some(px) = parse_px(part) {
                         style.border_widths[idx] = px;
                     } else if let Some(c) = parse_color(part) {
@@ -608,7 +608,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
             }
         }
         "transition" | "transition-duration" => {
-            for part in val.split_whitespace() {
+            for part in split_ws(val).into_iter() {
                 if let Some(ms) = part.strip_suffix("ms").and_then(|s| s.parse::<f32>().ok()) {
                     style.transition_ms = ms;
                     break;
@@ -632,7 +632,7 @@ fn apply_font_shorthand(style: &mut Style, val: &str) {
     }
     // A slash counts as a token of its own whether or not spaces surround it.
     let spaced = val.replace('/', " / ");
-    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    let tokens: Vec<&str> = split_ws(&spaced).into_iter().collect();
     let Some((size_at, size)) = tokens.iter().enumerate().find_map(|(i, t)| font_size_px(t).map(|px| (i, px))) else {
         return;
     };
@@ -693,7 +693,7 @@ fn font_size_px(token: &str) -> Option<f32> {
 
 /// A logical pair: one value sets both sides, two values are the start side then the end side.
 fn logical_pair_str(val: &str) -> (&str, &str) {
-    let mut parts = val.split_whitespace();
+    let mut parts = split_ws(val).into_iter();
     let start = parts.next().unwrap_or(val);
     (start, parts.next().unwrap_or(start))
 }
@@ -722,10 +722,10 @@ fn apply_box_shadow(style: &mut Style, val: &str) {
         return;
     }
     for shadow in split_top_level_commas(val) {
-        let is_inset = shadow.split_whitespace().any(|part| part == "inset");
+        let is_inset = split_ws(shadow).into_iter().any(|part| part == "inset");
         let cleaned = if is_inset {
-            shadow
-                .split_whitespace()
+            split_ws(shadow)
+                .into_iter()
                 .filter(|&p| p != "inset")
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -749,7 +749,7 @@ fn apply_box_shadow(style: &mut Style, val: &str) {
         } else {
             (shadow.to_owned(), style.color)
         };
-        let Some(nums) = lengths.split_whitespace().map(parse_px).collect::<Option<Vec<_>>>()
+        let Some(nums) = split_ws(&lengths).into_iter().map(parse_px).collect::<Option<Vec<_>>>()
         else { continue };
         if is_inset {
             if nums.len() == 4

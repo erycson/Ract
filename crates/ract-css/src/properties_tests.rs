@@ -81,3 +81,12 @@ fn logical_borders_reach_the_physical_side() {
     assert_eq!(apply("border-inline-width", "1px 4px").border_widths, [0.0, 4.0, 0.0, 1.0]);
     assert_eq!(apply("border-block", "1px solid #000").border_widths, [1.0, 0.0, 1.0, 0.0]);
 }
+
+#[test]
+fn a_calc_inside_a_four_value_shorthand_stays_one_value() {
+    let s = apply("padding", "24px calc(32px + 24px) 0\n    32px");
+    assert_eq!((s.padding.top, s.padding.left), (Val::Px(24.0), Val::Px(32.0)));
+    assert_ne!(s.padding.right, Val::Px(0.0), "the calc() is the right edge, not split apart");
+    let s = apply("margin", "calc(100% - 64px) auto");
+    assert_eq!(s.margin.left, Val::Auto);
+}
