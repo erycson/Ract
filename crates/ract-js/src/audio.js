@@ -747,8 +747,8 @@
   // The element fetches its source, decodes it with decodeAudioData, and plays it as a buffer
   // source into one GainNode. Its playhead is tracked on the context clock.
   // shortcut: the whole file is fetched and decoded before readyState leaves 0. There is no
-  // streaming decode, so readyState jumps 0 to 4 at once, buffered/seekable/played are absent,
-  // and preload "metadata" also loads the whole file.
+  // streaming decode, so the readyState steps 1 to 4 fire back to back after the decode,
+  // buffered/seekable/played are absent, and preload "metadata" also loads the whole file.
   // shortcut: data: and blob: sources are not fetched by this runtime, so they fail with code 4.
   // shortcut: a negative playbackRate is not reversed by the engine (see audio.rs); playback
   // stops at the start of the buffer.
