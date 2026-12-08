@@ -31,6 +31,10 @@ pub struct Style {
     pub margin: Edges,
     pub overflow: OverflowMode,
     pub inline: bool,
+    /// An inline box that ract-js lays out as a wrapping row of its children. Unlike CSS inline-block, its text can
+    /// still join a paragraph, so the flag tells the two apart; both are display Flex.
+    #[serde(default)]
+    pub inline_row: bool,
     pub position_absolute: bool,
     /// position: fixed. Laid out against the window, see `layout_frame`.
     pub position_fixed: bool,
@@ -121,6 +125,7 @@ impl Default for Style {
             margin: Edges::default(),
             overflow: OverflowMode::Visible,
             inline: false,
+            inline_row: false,
             position_absolute: false,
             position_fixed: false,
             inset: Edges::all(Val::Auto),

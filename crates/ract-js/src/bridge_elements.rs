@@ -160,36 +160,6 @@ impl RenderState {
                 children = vec![outside_marker(text, marker), body];
             }
         }
-        // Block containers whose children are all text-only inline content lay out as one paragraph.
-        let paragraph = if !children.is_empty()
-            && is_block_container(style.display)
-            && paragraph_allowed(&tag, &style, is_ce)
-        {
-            paragraph_runs(&style, &children)
-        } else {
-            None
-        };
-        // Use a wrapping row for block containers whose children all
-        // participate in inline layout. Explicit flex containers keep their direction.
-        // shortcut: atom children (img, button, inputs, boxed or hovered inline elements) keep this atomic row, upgrade when paragraph runs can hold atoms.
-        if paragraph.is_none()
-            && children.len() > 1
-            && is_block_container(style.display)
-            && children.iter().all(is_inline_element)
-        {
-            // A table cell keeps its role, and its flex row comes from flex_direction alone.
-            if matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Block) {
-                style.display = aura_layout::DisplayMode::Flex;
-            }
-            style.flex_direction = aura_layout::FlexDir::Row;
-            style.flex_wrap = !style.white_space_nowrap;
-            style.justify_content = match style.text_align {
-                aura_layout::Align::Center => aura_layout::Justify::Center,
-                aura_layout::Align::End => aura_layout::Justify::End,
-                _ => style.justify_content,
-            };
-        }
-
         let on_click = props.as_ref().and_then(|p| {
             let id = get_num(p, "__onClickId")?;
             let id_usize = id as usize;
@@ -205,6 +175,44 @@ impl RenderState {
                 }
             }) as ClickHandler)
         });
+        // Block containers whose children are all text-only inline content lay out as one paragraph.
+        let paragraph = if !children.is_empty()
+            && is_block_container(style.display)
+            && paragraph_allowed(&tag, &style, is_ce)
+        {
+            paragraph_runs(&style, &children)
+        } else {
+            None
+        };
+        // Inline children beside a block child form anonymous paragraphs, so the block ends the text before it.
+        if paragraph.is_none()
+            && is_block_container(style.display)
+            && paragraph_allowed(&tag, &style, is_ce)
+            && has_block_child(&children)
+        {
+            children = group_inline_children(&style, children, &on_click);
+        }
+        // Use a wrapping row for block containers whose children all
+        // participate in inline layout. Explicit flex containers keep their direction.
+        // shortcut: atom children (img, button, inputs, boxed or hovered inline elements) keep this atomic row, upgrade when paragraph runs can hold atoms.
+        if paragraph.is_none()
+            && children.len() > 1
+            && is_block_container(style.display)
+            && children.iter().all(is_inline_element)
+        {
+            // A table cell keeps its role, and its flex row comes from flex_direction alone.
+            if matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Block) {
+                style.display = aura_layout::DisplayMode::Flex;
+                style.inline_row = style.inline;
+            }
+            style.flex_direction = aura_layout::FlexDir::Row;
+            style.flex_wrap = !style.white_space_nowrap;
+            style.justify_content = match style.text_align {
+                aura_layout::Align::Center => aura_layout::Justify::Center,
+                aura_layout::Align::End => aura_layout::Justify::End,
+                _ => style.justify_content,
+            };
+        }
 
         let text_callback = |name: &str| props.as_ref().and_then(|p| {
             let id = get_num(p, name)?;
@@ -535,17 +543,7 @@ fn outside_marker(text: String, marker: Style) -> Element {
 /// The text of a list item whose marker hangs outside it: its children laid out the way the item lays them out with no
 /// marker, as one box that starts at the item's edge.
 fn item_text(item: &Style, children: Vec<Element>, is_ce: bool) -> Element {
-    let text = Style {
-        color: item.color,
-        font_size: item.font_size,
-        font_weight: item.font_weight,
-        font_italic: item.font_italic,
-        line_height: item.line_height,
-        letter_spacing: item.letter_spacing,
-        text_align: item.text_align,
-        white_space_nowrap: item.white_space_nowrap,
-        ..Style::default()
-    };
+    let text = text_box(item);
     if paragraph_allowed("li", item, is_ce) {
         if let Some(runs) = paragraph_runs(&text, &children) {
             return Element::Paragraph { style: text, runs, on_click: None };
@@ -568,6 +566,21 @@ fn item_text(item: &Style, children: Vec<Element>, is_ce: bool) -> Element {
         return Element::div(row, None, children);
     }
     Element::div(text, None, children)
+}
+
+/// The box of a run of text laid out beside `item`: its text properties, and no box of its own.
+fn text_box(item: &Style) -> Style {
+    Style {
+        color: item.color,
+        font_size: item.font_size,
+        font_weight: item.font_weight,
+        font_italic: item.font_italic,
+        line_height: item.line_height,
+        letter_spacing: item.letter_spacing,
+        text_align: item.text_align,
+        white_space_nowrap: item.white_space_nowrap,
+        ..Style::default()
+    }
 }
 
 /// Boxes whose children are inline content: blocks, and table cells and captions.
@@ -637,13 +650,64 @@ fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>>
     (text_only && !runs.is_empty() && (runs.len() > 1 || linked)).then_some(runs)
 }
 
+/// Whether a block's children include a block box, looking through fragments and measured wrappers. Atoms such as
+/// inputs and buttons are inline-level, as in a browser, so they do not count.
+fn has_block_child(children: &[Element]) -> bool {
+    children.iter().any(|child| match child {
+        Element::Fragment(items) => has_block_child(items),
+        Element::Measured(inner, _) | Element::Background(inner, _) => has_block_child(std::slice::from_ref(&**inner)),
+        Element::Div { style, .. } => !style.inline,
+        Element::Paragraph { .. } => true,
+        Element::Span { style, .. } => matches!(style.display, aura_layout::DisplayMode::Block),
+        _ => false,
+    })
+}
+
+/// Groups a block's inline children into anonymous paragraphs, so a block child ends the text before it, as a browser
+/// lays out text beside a block. Fragments have no box, so they are looked through.
+fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Option<ClickHandler>) -> Vec<Element> {
+    let ctx = InlineCtx { style: style.clone(), on_click: None };
+    let mut out = Vec::new();
+    let mut group = Vec::new();
+    for child in flatten_fragments(children) {
+        if collect_runs(&child, &ctx, &mut Vec::new()) {
+            group.push(child);
+        } else {
+            push_inline_group(style, on_click, std::mem::take(&mut group), &mut out);
+            out.push(child);
+        }
+    }
+    push_inline_group(style, on_click, group, &mut out);
+    out
+}
+
+/// One group of inline children as a paragraph that takes the block's click handler, or as its children when none of
+/// them has text to flow.
+fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, group: Vec<Element>, out: &mut Vec<Element>) {
+    match paragraph_runs(style, &group) {
+        Some(runs) => out.push(Element::Paragraph { style: text_box(style), runs, on_click: on_click.clone() }),
+        None => out.extend(group),
+    }
+}
+
+fn flatten_fragments(children: Vec<Element>) -> Vec<Element> {
+    children
+        .into_iter()
+        .flat_map(|child| match child {
+            Element::Fragment(items) => flatten_fragments(items),
+            other => vec![other],
+        })
+        .collect()
+}
+
 /// The inline leaves of a block's children, with fragments and inline wrappers expanded: neither has a
-/// box of its own, so their children are the block's.
+/// box of its own, so their children are the block's. A measured element is its inner leaf.
 fn inline_leaves(children: &[Element]) -> Vec<&Element> {
     let mut out = Vec::new();
     for child in children {
         match child {
             Element::Fragment(items) => out.extend(inline_leaves(items)),
+            Element::Measured(inner, _) => out.extend(inline_leaves(std::slice::from_ref(&**inner))),
             Element::Div { style, children: inner, .. } if style.inline => out.extend(inline_leaves(inner)),
             other => out.push(other),
         }
@@ -679,8 +743,11 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
             };
             children.iter().all(|child| collect_runs(child, &inner, runs))
         }
-        // A fragment has no box, so its children join the paragraph that holds it.
+        // A fragment has no box, so its children join the paragraph that holds it. A measured inline element keeps its
+        // runs; its layout callback has no box to read here.
+        // shortcut: a link inside a paragraph is not measured, so its onLayout callback never fires, upgrade when runs carry a box.
         Element::Fragment(items) => items.iter().all(|item| collect_runs(item, ctx, runs)),
+        Element::Measured(inner, _) => collect_runs(inner, ctx, runs),
         _ => false,
     }
 }
@@ -724,7 +791,8 @@ fn is_plain_inline(style: &Style) -> bool {
     fn no_edges(e: &Edges) -> bool {
         [e.top, e.right, e.bottom, e.left].iter().all(unset)
     }
-    matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Flex)
+    // An inline-block is Flex from CSS and stays atomic; only the row ract-js builds for an inline box is plain.
+    (matches!(style.display, aura_layout::DisplayMode::Unspecified) || style.inline_row)
         && style.float.is_none()
         && !style.position_absolute
         && no_edges(&style.padding)

@@ -1372,6 +1372,88 @@ fn text_only_inline_content_flows_as_one_paragraph() {
     assert!(layout.lines.iter().all(|line| line.width <= 200.0), "no line overflows the 200px box");
 }
 
+/// The painted text of a block whose inline children are text, a link and text, followed by a block: the text
+/// boxes other than the block's own, as (y, top of the block), at the given width.
+fn inline_line_and_block_at(el: &Element, width: f32) -> (Vec<f32>, f32) {
+    let boxes = aura_core::runner::layout_text_boxes(el, width, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let line: Vec<f32> = boxes.iter().filter(|(text, _)| text.trim() != "Block").map(|(_, rect)| rect.y).collect();
+    let block = boxes.iter().find(|(text, _)| text.trim() == "Block").map(|(_, rect)| rect.y).expect("the block is painted");
+    (line, block)
+}
+
+#[test]
+fn a_link_between_text_spans_shares_one_line_and_wraps_as_one_paragraph() {
+    // Heroic's empty-library line: text, a link and text, with a block after it. The three inline children are one
+    // paragraph, so they share a line when it fits, wrap together when it does not, and the block starts below them.
+    let js = r#"
+        function App() {
+            return React.createElement("div", { style: { fontSize: 16, lineHeight: 1.5 } },
+                React.createElement("span", null, "Log in with your "),
+                React.createElement("a", { onClick: () => {} }, "Epic"),
+                React.createElement("span", null, " account."),
+                React.createElement("div", { style: { marginTop: 10 } }, "Block"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the block") };
+    assert!(matches!(children[0], Element::Paragraph { .. }), "the inline children lay out as one paragraph");
+
+    let (wide_line, _) = inline_line_and_block_at(&el, 600.0);
+    assert_eq!(wide_line.len(), 3, "the text, link and text are painted");
+    assert!(wide_line.iter().all(|y| *y == wide_line[0]), "a line that fits holds every segment: {wide_line:?}");
+
+    let (narrow_line, block_y) = inline_line_and_block_at(&el, 150.0);
+    assert!(narrow_line.iter().any(|y| *y != narrow_line[0]), "the paragraph wraps at 150px: {narrow_line:?}");
+    let last_line = narrow_line.iter().cloned().fold(f32::MIN, f32::max);
+    assert!(block_y >= last_line + 20.0, "the block starts below the paragraph's last line");
+}
+
+#[test]
+fn a_link_run_beside_a_block_fires_its_handler_and_plain_text_does_not() {
+    let js = r#"
+        globalThis.log = [];
+        function App() {
+            return React.createElement("div", null,
+                React.createElement("span", null, "Log in with your "),
+                React.createElement("a", { onClick: () => log.push("link") }, "Epic"),
+                React.createElement("span", null, " account."),
+                React.createElement("div", null, "Block"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the block") };
+    let Element::Paragraph { runs, .. } = &children[0] else { panic!("Expected the inline children as one paragraph") };
+    assert!(runs[0].on_click.is_none() && runs[2].on_click.is_none(), "plain text has no handler");
+    let link = runs[1].on_click.clone().expect("the link run keeps its handler");
+    link();
+    engine.borrow_mut().eval_script(r#"
+        if (log.join() !== "link") throw Error("link handler did not run: " + log.join());
+    "#).unwrap();
+}
+
+#[test]
+fn an_inline_block_link_beside_a_block_stays_an_atom() {
+    // Padding makes the link an inline-block, which is laid out as its own box and does not join the paragraph.
+    let js = r#"
+        function App() {
+            return React.createElement("div", null,
+                React.createElement("span", null, "Log in "),
+                React.createElement("a", { style: { display: "inline-block", padding: 4 }, onClick: () => {} }, "Epic"),
+                React.createElement("span", null, " to continue."),
+                React.createElement("div", null, "Block"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the block") };
+    assert!(matches!(children[1], Element::Button { .. }), "the inline-block link stays its own box between the text");
+}
+
 /// 10px glyphs and 20px lines, wrapped greedily at words, as the renderer wraps a single run.
 fn wrapped_text_size(text: &str, max: Option<f32>) -> (f32, f32) {
     let Some(max) = max else { return (text.chars().count() as f32 * 10.0, 20.0) };
