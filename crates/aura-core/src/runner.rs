@@ -200,7 +200,7 @@ where
                             hit_counter: 0,
                             active_z: 0,
                         };
-                        collect_commands(&mut cctx, &root_node, 0.0, 0.0);
+                        collect_commands(&mut cctx, &root_node, 0.0, 0.0, false);
                         if !deferred.is_empty() {
                             deferred.sort_by_key(|(z, _, _)| *z);
                             for (_, cmds, layer_hits) in deferred {
@@ -278,7 +278,7 @@ pub fn layout_text_boxes_scrolled(
         hit_counter: 0,
         active_z: 0,
     };
-    collect_commands(&mut cctx, &root_node, 0.0, 0.0);
+    collect_commands(&mut cctx, &root_node, 0.0, 0.0, false);
     commands
         .iter()
         .filter_map(|cmd| match cmd {
@@ -322,6 +322,8 @@ pub(crate) fn layout_frame(
             kind: BuiltKind::Quad {
                 style: root_style,
                 hover_style: None,
+                ancestor_hover_style: None,
+                hover_anchor: false,
                 on_click: None,
             },
             children: roots,

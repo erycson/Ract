@@ -56,25 +56,40 @@ pub trait SelectorElement: Sized + Clone {
 }
 
 /// The state a match runs under. A variant forces `forced` on the one element `forced_on`, as a hover or focus
-/// style for it.
+/// style for it, and on the ancestors of `forced_above`, as a hovered ancestor does for its descendants.
 pub(crate) struct MatchEnv<'a, E> {
     pub forced_on: Option<&'a E>,
+    pub forced_above: Option<&'a E>,
     pub forced: ElementState,
 }
 
 impl<E: SelectorElement> MatchEnv<'_, E> {
     pub(crate) fn plain() -> Self {
-        Self { forced_on: None, forced: ElementState::default() }
+        Self { forced_on: None, forced_above: None, forced: ElementState::default() }
     }
 
     fn state_of(&self, el: &E) -> ElementState {
         let mut state = el.state();
-        if let Some(target) = self.forced_on {
-            if target.is_same(el) {
-                state = state | self.forced;
-            }
+        let forced_here = self.forced_on.is_some_and(|target| target.is_same(el)) || self.is_above(el);
+        if forced_here {
+            state = state | self.forced;
         }
         state
+    }
+
+    /// Whether `el` is an ancestor of the `forced_above` element.
+    fn is_above(&self, el: &E) -> bool {
+        let Some(subject) = self.forced_above else {
+            return false;
+        };
+        let mut cursor = subject.parent();
+        while let Some(ancestor) = cursor {
+            if ancestor.is_same(el) {
+                return true;
+            }
+            cursor = ancestor.parent();
+        }
+        false
     }
 }
 
@@ -153,7 +168,7 @@ where
     }
 }
 
-fn compound_matches<E: SelectorElement>(env: &MatchEnv<'_, E>, el: &E, compound: &Compound) -> bool {
+pub(crate) fn compound_matches<E: SelectorElement>(env: &MatchEnv<'_, E>, el: &E, compound: &Compound) -> bool {
     compound.simples.iter().all(|simple| simple_matches(env, el, simple))
 }
 

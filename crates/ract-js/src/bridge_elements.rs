@@ -7,7 +7,7 @@ use aura_core::{
     TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
-use ract_css::ElementState;
+use ract_css::HoverStyles;
 
 use crate::bridge_arena::NONE;
 
@@ -49,7 +49,7 @@ impl RenderState {
         } else {
             self.arena.node(node_path, &tag, props.as_ref(), &self.stylesheet.used_attr_keys)
         };
-        let (mut style, hover_style) = self.resolve_node_style(ctx, &tag, props.as_ref(), inherited_style, idx);
+        let (mut style, hover) = self.resolve_node_style(ctx, &tag, props.as_ref(), inherited_style, idx);
         // shortcut: <sub> and <sup> keep a block box because Style has no baseline shift, and <mark>
         // has no default highlight. <u> and <s> decorate runs inside a paragraph only, since a standalone
         // box paints no text decoration. Upgrade when Style gains vertical-align and box decorations.
@@ -327,11 +327,14 @@ impl RenderState {
         // here, after the adjustments above: an inline box takes none, because a paragraph's runs need hover_style None,
         // and a blockified flex child keeps its hover style.
         // shortcut: an inline box (a link in running text, for one) gets no hover paint, because a paragraph's runs need hover_style None; upgrade when runs carry hover regions.
-        // shortcut: the hover style is cut from the cascade alone, so layout-only adjustments (grid fill, spans) are absent from it; paint reads only paint fields from it, upgrade when paint reads layout fields.
-        if let Element::Div { style: final_style, hover_style: slot, .. }
-        | Element::Button { style: final_style, hover_style: slot, .. } = &mut element
+        // shortcut: the hover styles are cut from the cascade alone, so layout-only adjustments (grid fill, spans) are absent from them; paint reads only paint fields from them, upgrade when paint reads layout fields.
+        if let Element::Div { style: final_style, hover_style: slot, ancestor_hover_style: within_slot, hover_anchor: anchor_slot, .. }
+        | Element::Button { style: final_style, hover_style: slot, ancestor_hover_style: within_slot, hover_anchor: anchor_slot, .. } = &mut element
         {
-            *slot = if final_style.inline { None } else { hover_style };
+            let inline = final_style.inline;
+            *slot = if inline { None } else { hover.hovered };
+            *within_slot = if inline { None } else { hover.within };
+            *anchor_slot = !inline && hover.anchor;
         }
         if let Some(background) = background {
             element = Element::Background(Box::new(element), background);
@@ -363,7 +366,7 @@ impl RenderState {
         props: Option<&Object<'js>>,
         inherited_style: &Style,
         idx: u32,
-    ) -> (Style, Option<Style>) {
+    ) -> (Style, HoverStyles) {
         let mut style = self.default_tag_style(tag, inherited_style.color, inherited_style.font_size);
         style.text_align = inherited_style.text_align;
         // The browser's display roles for table parts. Author CSS overrides them in the cascade below.
@@ -393,18 +396,21 @@ impl RenderState {
         }
         // A fragment has no node of its own, so only elements take part in the cascade.
         if idx == NONE {
-            return (style, None);
+            return (style, HoverStyles::default());
         }
-        // shortcut: only this element's own hover state is forced, so `.group:hover .x` does not restyle descendants; upgrade when paint can take hover from an ancestor.
+        // The hover styles force the element's ancestors as a hovered ancestor does, so `.group:hover .x` restyles `.x`.
+        // shortcut: a sibling hover (`.a:hover + .b`) is not forced, because paint carries hover down the tree only; upgrade by forcing previous siblings too.
         let base = style.clone();
-        let hover = self.stylesheet.resolve_state(&self.arena.element(idx), &base, ElementState::HOVER);
+        let mut hover = self.stylesheet.resolve_hover(&self.arena.element(idx), &base);
         style = self.stylesheet.resolve_element(&self.arena.element(idx), base);
-        let mut hover = hover;
         let inline = props.and_then(|p| p.get::<_, Value<'js>>("style").ok());
         if let Some(style_val) = inline.as_ref() {
             self.apply_js_style(ctx, &mut style, style_val);
-            if let Some(hover) = hover.as_mut() {
-                self.apply_js_style(ctx, hover, style_val);
+            if let Some(hovered) = hover.hovered.as_mut() {
+                self.apply_js_style(ctx, hovered, style_val);
+            }
+            if let Some(within) = hover.within.as_mut() {
+                self.apply_js_style(ctx, within, style_val);
             }
         }
         if props.is_some_and(|p| get_bool(p, "hidden") == Some(true)) {
@@ -553,8 +559,8 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
             push_run(runs, inherit_text(style, &ctx.style), text, ctx.on_click.clone());
             true
         }
-        Element::Div { style, hover_style: None, on_click, children }
-        | Element::Button { style, hover_style: None, on_click, children } => {
+        Element::Div { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click, children }
+        | Element::Button { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click, children } => {
             if !style.inline || !is_plain_inline(style) {
                 return false;
             }

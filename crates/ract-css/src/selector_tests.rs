@@ -504,6 +504,31 @@ fn hover_variant_forces_the_state_on_one_element_only() {
 }
 
 #[test]
+fn within_hover_variant_applies_only_while_an_ancestor_is_hovered() {
+    let tree = page();
+    // The card is the anchor. box0 takes the card rule from above, but its own `:hover` needs box0 itself.
+    let sheet = CssStylesheet::parse(".card:hover .box { gap: 6px; } .box:hover { flex-grow: 2; }");
+    let box0 = tree.at(named(&tree, "box0"));
+    let base = sheet.resolve_element(&box0, Style::default());
+    let hover = sheet.resolve_hover(&box0, &base);
+    let within = hover.within.expect("the card rule reaches box0 from above");
+    assert_eq!((within.gap, within.flex_grow), (6.0, 0.0), "only the card is hovered, so .box:hover stays out");
+    let hovered = hover.hovered.expect("box0 names its own hover");
+    assert_eq!((hovered.gap, hovered.flex_grow), (6.0, 2.0), "box0 hovered takes both rules");
+    assert!(!hover.anchor, "box0 is no card");
+
+    let card = tree.at(named(&tree, "sec"));
+    let card_hover = sheet.resolve_hover(&card, &sheet.resolve_element(&card, Style::default()));
+    assert!(card_hover.anchor, "the card matches the anchor .card:hover");
+    assert!(card_hover.hovered.is_none() && card_hover.within.is_none(), "no rule styles the card itself");
+
+    // A sheet with no ancestor rule keeps the within variant and the anchor out, and still has the own hover.
+    let plain = CssStylesheet::parse(".box:hover { flex-grow: 2; }").resolve_hover(&box0, &base);
+    assert!(plain.within.is_none() && !plain.anchor);
+    assert!(plain.hovered.is_some());
+}
+
+#[test]
 fn unknown_and_never_matching_selectors_do_not_style_anything() {
     let tree = page();
     let sheet = CssStylesheet::parse("p:unknown { gap: 7px; } a:visited { gap: 7px; } p::selection { gap: 7px; }");

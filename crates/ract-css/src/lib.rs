@@ -23,6 +23,7 @@ mod stylesheet;
 mod values;
 
 pub use cache::fnv1a64;
+pub use cascade::HoverStyles;
 pub use properties::apply_property;
 pub use resolve::{apply_declarations, apply_declarations_with_vars};
 pub use selector::matches_media_query;

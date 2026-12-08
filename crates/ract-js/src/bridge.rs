@@ -789,13 +789,13 @@ pub(crate) fn propagate_text_style(parent_style: &Style, children: Vec<Element>)
                 }
                 Element::Span { style, text }
             }
-            Element::Div { mut style, hover_style, on_click, children } => {
+            Element::Div { mut style, hover_style, ancestor_hover_style, hover_anchor, on_click, children } => {
                 if parent_style.white_space_nowrap {
                     style.white_space_nowrap = true;
                     style.flex_shrink = 0.0;
                 }
                 let kids = propagate_text_style(parent_style, children);
-                Element::Div { style, hover_style, on_click, children: kids }
+                Element::Div { style, hover_style, ancestor_hover_style, hover_anchor, on_click, children: kids }
             }
             other => other,
         })

@@ -66,6 +66,10 @@ pub enum Element {
     Div {
         style: Style,
         hover_style: Option<Style>,
+        /// The style while an ancestor is hovered, on an element that a `:hover` rule reaches from above.
+        ancestor_hover_style: Option<Style>,
+        /// Whether a `:hover` rule names this element as an ancestor, so a hover over its box reaches its descendants.
+        hover_anchor: bool,
         on_click: Option<ClickHandler>,
         children: Vec<Element>,
     },
@@ -82,6 +86,8 @@ pub enum Element {
     Button {
         style: Style,
         hover_style: Option<Style>,
+        ancestor_hover_style: Option<Style>,
+        hover_anchor: bool,
         on_click: Option<ClickHandler>,
         children: Vec<Element>,
     },
@@ -98,6 +104,8 @@ impl Element {
         Self::Div {
             style,
             hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: false,
             on_click,
             children,
         }
@@ -114,6 +122,8 @@ impl Element {
         Self::Button {
             style,
             hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: false,
             on_click,
             children,
         }

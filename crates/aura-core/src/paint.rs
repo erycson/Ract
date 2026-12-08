@@ -25,11 +25,14 @@ pub(crate) struct CollectCtx<'a> {
     pub active_z: i32,
 }
 
+/// Paints `node` and its children. `under_hover` is set when an ancestor is a hover anchor and the pointer is over it, so
+/// this node takes its ancestor-hover style.
 pub(crate) fn collect_commands(
     ctx: &mut CollectCtx<'_>,
     node: &BuiltNode,
     parent_x: f32,
     parent_y: f32,
+    under_hover: bool,
 ) {
     let layout = ctx.tree.layout(node.taffy_id).unwrap();
     let rect = ComputedRect {
@@ -50,6 +53,8 @@ pub(crate) fn collect_commands(
         BuiltKind::Quad {
             style,
             hover_style,
+            ancestor_hover_style,
+            hover_anchor,
             on_click,
         } => {
             let idx = ctx.hit_counter;
@@ -59,11 +64,15 @@ pub(crate) fn collect_commands(
                 ctx.interaction.begin_hover_pass();
             }
             let is_hovered = ctx.interaction.is_hovered(idx);
-            let effective_style = if is_hovered {
-                hover_style.as_ref().unwrap_or(style).clone()
+            // A hovered element takes its own hover style. Under a hovered anchor it takes the ancestor-hover style.
+            let variant = if is_hovered && hover_style.is_some() {
+                hover_style.as_ref()
+            } else if under_hover {
+                ancestor_hover_style.as_ref()
             } else {
-                style.clone()
+                None
             };
+            let effective_style = variant.unwrap_or(style).clone();
 
             if effective_style.opacity <= 0.001 {
                 return;
@@ -91,7 +100,7 @@ pub(crate) fn collect_commands(
                 if let Some(cb) = on_click {
                     ctx.hits.push(HitTarget { index: idx, rect, on_click: Rc::clone(cb) });
                 }
-                if hover_style.is_some() {
+                if hover_style.is_some() || *hover_anchor {
                     ctx.interaction.add_hover_region(idx, rect);
                 }
             }
@@ -133,8 +142,9 @@ pub(crate) fn collect_commands(
                 }
                 ctx.commands.push(DisplayCommand::Quad { rect: after_rect, style: after_style });
             }
+            let child_under_hover = under_hover || (is_hovered && *hover_anchor);
             for child in &node.children {
-                collect_commands(ctx, child, rect.x, rect.y);
+                collect_commands(ctx, child, rect.x, rect.y, child_under_hover);
             }
             if clipped {
                 ctx.commands.push(DisplayCommand::PopClip);
@@ -167,7 +177,7 @@ pub(crate) fn collect_commands(
             });
             ctx.commands.push(DisplayCommand::PushClip(rect));
             for child in &node.children {
-                collect_commands(ctx, child, rect.x, rect.y - scroll_y);
+                collect_commands(ctx, child, rect.x, rect.y - scroll_y, under_hover);
             }
             ctx.commands.push(DisplayCommand::PopClip);
 
@@ -509,7 +519,7 @@ mod tests {
             hit_counter: 0,
             active_z: 0,
         };
-        collect_commands(&mut ctx, root, 0.0, 0.0);
+        collect_commands(&mut ctx, root, 0.0, 0.0, false);
         (commands, hits)
     }
 
@@ -565,6 +575,8 @@ mod tests {
         let container = Element::Div {
             style: Style { width: Val::Px(200.0), height: Val::Px(200.0), ..Default::default() },
             hover_style: Some(Style { background_color: Color::rgba(200, 0, 0, 1.0), ..Default::default() }),
+            ancestor_hover_style: None,
+            hover_anchor: false,
             on_click: None,
             children: vec![child],
         };
@@ -592,6 +604,62 @@ mod tests {
         assert!(interaction.update_hover(300.0, 300.0, &hits));
         let (commands, _) = paint(&root, &tree, &interaction);
         assert_eq!(container_background(&commands), Style::default().background_color);
+    }
+
+    #[test]
+    fn ancestor_hover_style_applies_under_a_hovered_anchor_only() {
+        // outer > [row (an anchor) > btn, block]. Hovering the row reaches btn, but hovering the block beside it does not.
+        let red = Color::rgba(200, 0, 0, 1.0);
+        let boxed = |w: f32, h: f32| Style {
+            width: Val::Px(w),
+            height: Val::Px(h),
+            display: aura_layout::DisplayMode::Block,
+            ..Default::default()
+        };
+        let btn = Element::Div {
+            style: boxed(40.0, 40.0),
+            hover_style: None,
+            ancestor_hover_style: Some(Style { background_color: red, ..Default::default() }),
+            hover_anchor: false,
+            on_click: None,
+            children: Vec::new(),
+        };
+        // Padding, not a margin on btn: a top margin would collapse through the row and move it down.
+        let row = Element::Div {
+            style: Style {
+                padding: aura_layout::Edges { top: Val::Px(60.0), left: Val::Px(60.0), ..Default::default() },
+                ..boxed(100.0, 100.0)
+            },
+            hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: true,
+            on_click: None,
+            children: vec![btn],
+        };
+        let block = Element::div(boxed(100.0, 100.0), None, Vec::new());
+        let outer = Element::div(boxed(200.0, 200.0), None, vec![row, block]);
+        let (tree, root) = crate::runner::layout_frame(&outer, 400.0, 400.0, &mut fake_measure).unwrap();
+
+        // The button is the quad at (60, 60). Its colour is the ancestor-hover red only while an anchor reaches it.
+        let btn_colour = |commands: &[DisplayCommand]| {
+            commands.iter().find_map(|cmd| match cmd {
+                DisplayCommand::Quad { rect, style } if rect.x == 60.0 && rect.y == 60.0 => Some(style.background_color),
+                _ => None,
+            })
+        };
+        let mut interaction = InteractionState::default();
+        let (_, hits) = paint(&root, &tree, &interaction);
+        interaction.update_hover(10.0, 10.0, &hits);
+        let (commands, _) = paint(&root, &tree, &interaction);
+        assert_eq!(btn_colour(&commands), Some(red), "the pointer over the row reaches btn");
+
+        interaction.update_hover(70.0, 70.0, &hits);
+        let (commands, _) = paint(&root, &tree, &interaction);
+        assert_eq!(btn_colour(&commands), Some(red), "the pointer over btn itself keeps the row's reach");
+
+        interaction.update_hover(10.0, 150.0, &hits);
+        let (commands, _) = paint(&root, &tree, &interaction);
+        assert_ne!(btn_colour(&commands), Some(red), "the block beside the row does not hover it");
     }
 
     #[test]
@@ -652,6 +720,8 @@ mod tests {
         let el = Element::Div {
             style: Style { width: Val::Px(200.0), height: Val::Px(100.0), ..Default::default() },
             hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: false,
             on_click: None,
             children: vec![Element::Paragraph {
                 style: Style {
@@ -713,6 +783,8 @@ mod tests {
         Element::Div {
             style: Style { width: Val::Px(200.0), ..Default::default() },
             hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: false,
             on_click: None,
             children: vec![Element::span(span, LONG)],
         }
@@ -723,6 +795,8 @@ mod tests {
         let el = Element::Div {
             style: Style { width: Val::Px(200.0), ..Default::default() },
             hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: false,
             on_click: None,
             children: vec![Element::span(Style::default(), LONG), Element::span(Style::default(), "Second line.")],
         };
@@ -757,8 +831,10 @@ mod tests {
         let el = Element::Div {
             style: column,
             hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: false,
             on_click: None,
-            children: vec![Element::Div { style: boxed, hover_style: None, on_click: None, children: vec![paragraph] }],
+            children: vec![Element::div(boxed, None, vec![paragraph])],
         };
         let (tree, root) = crate::runner::layout_frame(&el, 800.0, 800.0, &mut wrapping_measure).unwrap();
         let child = tree.layout(root.children[0].taffy_id).unwrap();
@@ -795,7 +871,7 @@ mod tests {
             hit_counter: 0,
             active_z: 0,
         };
-        collect_commands(&mut ctx, &root, 0.0, 0.0);
+        collect_commands(&mut ctx, &root, 0.0, 0.0, false);
         assert_eq!(scrolls.len(), 1);
         assert_eq!(scrolls[0].content_height, 72.0, "50px child, 10px end padding, 12px tail");
     }
@@ -1044,6 +1120,8 @@ mod tests {
         let el = Element::Div {
             style: Style { width: Val::Px(200.0), ..Default::default() },
             hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: false,
             on_click: None,
             children: vec![input],
         };

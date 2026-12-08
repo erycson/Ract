@@ -14,6 +14,8 @@ pub(crate) enum BuiltKind {
     Quad {
         style: Style,
         hover_style: Option<Style>,
+        ancestor_hover_style: Option<Style>,
+        hover_anchor: bool,
         on_click: Option<ClickHandler>,
     },
     Text {
@@ -93,12 +95,16 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
         Element::Div {
             style,
             hover_style,
+            ancestor_hover_style,
+            hover_anchor,
             on_click,
             children,
         }
         | Element::Button {
             style,
             hover_style,
+            ancestor_hover_style,
+            hover_anchor,
             on_click,
             children,
         } => {
@@ -106,7 +112,8 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                 return Vec::new();
             }
             if style.display == DisplayMode::Table {
-                return vec![build_table(tree, style, hover_style, on_click, children, vp)];
+                let hover = HoverFields { hover_style, ancestor_hover_style, hover_anchor: *hover_anchor };
+                return vec![build_table(tree, style, hover, on_click, children, vp)];
             }
             if style.display == DisplayMode::Contents {
                 // No box of its own: the children lay out as siblings, as a fragment's do.
@@ -176,6 +183,8 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                 kind: BuiltKind::Quad {
                     style: style.clone(),
                     hover_style: hover_style.clone(),
+                    ancestor_hover_style: ancestor_hover_style.clone(),
+                    hover_anchor: *hover_anchor,
                     on_click: on_click.clone(),
                 },
                 children: built_children,
@@ -702,15 +711,25 @@ fn split_paragraph_cell(tree: &mut CalcTree<TextMeasure>, node: BuiltNode) -> Bu
         taffy_id: box_id,
         on_layout,
         background,
-        kind: BuiltKind::Quad { style, hover_style: None, on_click },
+        kind: BuiltKind::Quad { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click },
         children: vec![text_node],
     }
+}
+
+/// The hover parts of a `Div` or `Button`, which the table builders carry over to the box they make.
+#[derive(Clone, Copy)]
+struct HoverFields<'a> {
+    hover_style: &'a Option<Style>,
+    ancestor_hover_style: &'a Option<Style>,
+    hover_anchor: bool,
 }
 
 /// A table part's box: its style, hover style, click handler and background image, looking through wrappers.
 struct PartBox<'a> {
     style: &'a Style,
     hover_style: Option<&'a Style>,
+    ancestor_hover_style: Option<&'a Style>,
+    hover_anchor: bool,
     on_click: Option<&'a ClickHandler>,
     background: Option<&'a ImageProps>,
     on_layout: Option<&'a LayoutHandler>,
@@ -718,9 +737,16 @@ struct PartBox<'a> {
 
 fn part_box(el: &Element) -> Option<PartBox<'_>> {
     match el {
-        Element::Div { style, hover_style, on_click, .. } | Element::Button { style, hover_style, on_click, .. } => {
-            Some(PartBox { style, hover_style: hover_style.as_ref(), on_click: on_click.as_ref(), background: None, on_layout: None })
-        }
+        Element::Div { style, hover_style, ancestor_hover_style, hover_anchor, on_click, .. }
+        | Element::Button { style, hover_style, ancestor_hover_style, hover_anchor, on_click, .. } => Some(PartBox {
+            style,
+            hover_style: hover_style.as_ref(),
+            ancestor_hover_style: ancestor_hover_style.as_ref(),
+            hover_anchor: *hover_anchor,
+            on_click: on_click.as_ref(),
+            background: None,
+            on_layout: None,
+        }),
         Element::Background(inner, image) => part_box(inner).map(|part| PartBox { background: Some(image), ..part }),
         Element::Measured(inner, handler) => part_box(inner).map(|part| PartBox { on_layout: Some(handler), ..part }),
         _ => None,
@@ -739,6 +765,7 @@ fn paints_box(style: &Style) -> bool {
 
 /// A table row's or row group's box: a grid item that spans its rows and every column, so it paints behind the cells
 /// and takes the click. None when the box has nothing to paint.
+// shortcut: the cells are grid items beside this box, not its children, so `tr:hover td` does not reach them; upgrade when cells nest in their row box.
 fn part_box_node(
     tree: &mut CalcTree<TextMeasure>,
     el: &Element,
@@ -761,6 +788,8 @@ fn part_box_node(
         kind: BuiltKind::Quad {
             style: part.style.clone(),
             hover_style: part.hover_style.cloned(),
+            ancestor_hover_style: part.ancestor_hover_style.cloned(),
+            hover_anchor: part.hover_anchor,
             on_click: part.on_click.cloned(),
         },
         children: Vec::new(),
@@ -822,7 +851,13 @@ fn shrink_table(tree: &mut CalcTree<TextMeasure>, style: &Style, table: BuiltNod
         taffy_id,
         on_layout: None,
         background: None,
-        kind: BuiltKind::Quad { style: Style { float: style.float, ..Style::default() }, hover_style: None, on_click: None },
+        kind: BuiltKind::Quad {
+            style: Style { float: style.float, ..Style::default() },
+            hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: false,
+            on_click: None,
+        },
         children: vec![table],
     }
 }
@@ -832,7 +867,7 @@ fn shrink_table(tree: &mut CalcTree<TextMeasure>, style: &Style, table: BuiltNod
 fn block_table(
     tree: &mut CalcTree<TextMeasure>,
     style: &Style,
-    hover_style: &Option<Style>,
+    hover: HoverFields,
     on_click: &Option<ClickHandler>,
     children: &[Element],
     vp: (f32, f32),
@@ -849,7 +884,9 @@ fn block_table(
         background: None,
         kind: BuiltKind::Quad {
             style: style.clone(),
-            hover_style: hover_style.clone(),
+            hover_style: hover.hover_style.clone(),
+            ancestor_hover_style: hover.ancestor_hover_style.clone(),
+            hover_anchor: hover.hover_anchor,
             on_click: on_click.clone(),
         },
         children: kids,
@@ -862,7 +899,7 @@ fn block_table(
 fn build_table<'a>(
     tree: &mut CalcTree<TextMeasure>,
     style: &Style,
-    hover_style: &Option<Style>,
+    hover: HoverFields,
     on_click: &Option<ClickHandler>,
     children: &'a [Element],
     vp: (f32, f32),
@@ -871,7 +908,7 @@ fn build_table<'a>(
     collect_table_parts(children, 1, None, None, &mut parts);
     parts.rows.sort_by_key(|row| row.section);
     if !parts.rows.iter().any(|row| row.cells.iter().any(|cell| matches!(cell, TableCell::Element(_)))) {
-        let block = block_table(tree, style, hover_style, on_click, children, vp);
+        let block = block_table(tree, style, hover, on_click, children, vp);
         return shrink_table(tree, style, block);
     }
     let row_count = parts.rows.len();
@@ -1005,6 +1042,8 @@ fn build_table<'a>(
                         ..Default::default()
                     },
                     hover_style: None,
+                    ancestor_hover_style: None,
+                    hover_anchor: false,
                     on_click: None,
                     children: items.into_iter().cloned().collect(),
                 };
@@ -1033,7 +1072,9 @@ fn build_table<'a>(
         background: None,
         kind: BuiltKind::Quad {
             style: style.clone(),
-            hover_style: hover_style.clone(),
+            hover_style: hover.hover_style.clone(),
+            ancestor_hover_style: hover.ancestor_hover_style.clone(),
+            hover_anchor: hover.hover_anchor,
             on_click: on_click.clone(),
         },
         children: kids,
@@ -1128,7 +1169,7 @@ mod table_tests {
             hit_counter: 0,
             active_z: 0,
         };
-        collect_commands(&mut cctx, &root, 0.0, 0.0);
+        collect_commands(&mut cctx, &root, 0.0, 0.0, false);
         match hits.iter().rev().find(|h| h.rect.contains(x, y)) {
             Some(hit) => {
                 hit.click();

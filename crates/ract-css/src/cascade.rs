@@ -14,8 +14,8 @@ use aura_layout::{Color, PseudoBox, Style};
 use serde::{Deserialize, Serialize};
 
 use crate::resolve::{apply_declarations_with_vars, merge_rule, resolve_css_vars};
-use crate::selector_match::{matches_complex, ElementState, MatchEnv, SelectorElement};
-use crate::selector_parse::{Complex, PseudoKind, Simple};
+use crate::selector_match::{compound_matches, matches_complex, ElementState, MatchEnv, SelectorElement};
+use crate::selector_parse::{Complex, Compound, Pseudo, PseudoKind, Simple};
 use crate::{CssRule, CssStylesheet, BIT_COLOR_INHERIT};
 
 /// The parts of an `::after` rule that restyle a box already made: `:checked::after` moves it or recolours it.
@@ -72,9 +72,9 @@ pub(crate) struct Buckets {
 }
 
 impl Buckets {
-    fn insert(&mut self, index: u32, complex: &Complex) {
-        let simples = &complex.subject.simples;
-        let find = |want: fn(&Simple) -> Option<&String>| simples.iter().find_map(want);
+    /// Files `index` under the key of `simples`, the subject's simple selectors.
+    fn insert(&mut self, index: u32, simples: &[Simple]) {
+        let find =|want: fn(&Simple) -> Option<&String>| simples.iter().find_map(want);
         if let Some(id) = find(|s| match s {
             Simple::Id(v) => Some(v),
             _ => None,
@@ -139,6 +139,23 @@ pub(crate) struct Index {
     locals: Buckets,
     /// The state pseudo-classes any rule names. When none of them is in a variant, the variant is skipped.
     state_deps: ElementState,
+    /// Element rules with a `:hover` on an ancestor, by subject key. An element takes its within-hover style from these.
+    ancestor_rules: Buckets,
+    /// The compounds that name `:hover` on an ancestor, the anchors. Empty when no rule reaches an element from above.
+    anchors: Vec<Compound>,
+    /// The anchors by key, so an element finds its candidate anchors without a scan.
+    anchor_buckets: Buckets,
+}
+
+/// The hover styles of one element, for the paint pass.
+#[derive(Debug, Clone, Default)]
+pub struct HoverStyles {
+    /// `base` with the element and its ancestors hovered, when a `:hover` rule names the element itself.
+    pub hovered: Option<Style>,
+    /// `base` with only an ancestor hovered, when a `:hover` rule names an ancestor and the element matches it.
+    pub within: Option<Style>,
+    /// Whether the element matches a `:hover` compound as an ancestor, so its descendants take `within` while it is hovered.
+    pub anchor: bool,
 }
 
 impl Index {
@@ -154,10 +171,26 @@ impl Index {
                 Some(PseudoKind::Placeholder) => &mut self.placeholder,
                 Some(PseudoKind::Other) => continue,
             };
-            bucket.insert(index, &rule.selector);
-            if rule.selector.pseudo.is_none() && rule.has_locals(decls) {
-                self.locals.insert(index, &rule.selector);
+            bucket.insert(index, &rule.selector.subject.simples);
+            if rule.selector.pseudo.is_none() {
+                if rule.has_locals(decls) {
+                    self.locals.insert(index, &rule.selector.subject.simples);
+                }
+                self.file_ancestor_hover(index, &rule.selector);
             }
+        }
+    }
+
+    /// Files the anchors of `complex` and, when it has any, the rule itself under its subject.
+    fn file_ancestor_hover(&mut self, index: u32, complex: &Complex) {
+        let before = self.anchors.len();
+        collect_anchors(complex, &mut self.anchors);
+        if self.anchors.len() == before {
+            return;
+        }
+        self.ancestor_rules.insert(index, &complex.subject.simples);
+        for i in before..self.anchors.len() {
+            self.anchor_buckets.insert(i as u32, &self.anchors[i].simples);
         }
     }
 
@@ -212,12 +245,70 @@ impl CssStylesheet {
         if !candidates.iter().any(|&i| self.rules[i as usize].deps.intersects(state)) {
             return None;
         }
-        let env = MatchEnv { forced_on: Some(el), forced: state };
+        let env = MatchEnv { forced_on: Some(el), forced_above: None, forced: state };
         let matched = self.matched(el, &env, None);
         if !matched.iter().any(|&i| self.rules[i as usize].deps.intersects(state)) {
             return None;
         }
         Some(self.apply(el, base.clone(), &matched))
+    }
+
+    /// The hover styles of `el` over `base`, the style before any rule applies. Each part is None or false when no
+    /// `:hover` rule can reach it, and a sheet with no descendant hover rule matches nothing extra.
+    pub fn resolve_hover<E: SelectorElement>(&self, el: &E, base: &Style) -> HoverStyles {
+        HoverStyles {
+            hovered: self.resolve_hovered(el, base),
+            within: self.resolve_within(el, base),
+            anchor: self.is_anchor(el),
+        }
+    }
+
+    /// `base` with `el` and its ancestors hovered. None unless a `:hover` rule names `el` itself: the gate looks at
+    /// `el` alone, so an element that only a hovered ancestor reaches keeps `hovered` None and takes `within`.
+    fn resolve_hovered<E: SelectorElement>(&self, el: &E, base: &Style) -> Option<Style> {
+        if !self.index.state_deps.intersects(ElementState::HOVER) {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        self.index.element.candidates(el, &mut candidates);
+        if !candidates.iter().any(|&i| self.rules[i as usize].deps.intersects(ElementState::HOVER)) {
+            return None;
+        }
+        let own = MatchEnv { forced_on: Some(el), forced_above: None, forced: ElementState::HOVER };
+        if !self.matched(el, &own, None).iter().any(|&i| self.rules[i as usize].deps.intersects(ElementState::HOVER)) {
+            return None;
+        }
+        let env = MatchEnv { forced_on: Some(el), forced_above: Some(el), forced: ElementState::HOVER };
+        Some(self.apply(el, base.clone(), &self.matched(el, &env, None)))
+    }
+
+    /// `base` with the ancestors of `el` hovered and `el` not, so `.a:hover .b` reaches `.b` but `.b:hover` does not.
+    /// None when no ancestor rule matches `el`. A sheet with no ancestor rule skips the match altogether.
+    // shortcut: every ancestor is forced, not only the ones whose box holds the pointer, so a hovered anchor applies rules
+    // that name a second anchor under it even when that one is not hovered; upgrade by forcing only the hovered ancestors.
+    fn resolve_within<E: SelectorElement>(&self, el: &E, base: &Style) -> Option<Style> {
+        if self.index.ancestor_rules.is_empty() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        self.index.ancestor_rules.candidates(el, &mut candidates);
+        let env = MatchEnv { forced_on: None, forced_above: Some(el), forced: ElementState::HOVER };
+        candidates.retain(|&i| matches_complex(&env, el, &self.rules[i as usize].selector));
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(self.apply(el, base.clone(), &self.matched(el, &env, None)))
+    }
+
+    /// Whether `el` matches an anchor compound with itself hovered. Only the anchors filed under its own key are tried.
+    fn is_anchor<E: SelectorElement>(&self, el: &E) -> bool {
+        if self.index.anchors.is_empty() {
+            return false;
+        }
+        let mut candidates = Vec::new();
+        self.index.anchor_buckets.candidates(el, &mut candidates);
+        let env = MatchEnv { forced_on: Some(el), forced_above: None, forced: ElementState::HOVER };
+        candidates.iter().any(|&i| compound_matches(&env, el, &self.index.anchors[i as usize]))
     }
 
     fn cascade<E: SelectorElement>(
@@ -388,5 +479,27 @@ impl CssStylesheet {
         let rule = &self.rules[i as usize];
         let layer = if rule.layer == 0 { 0 } else { u32::MAX - rule.layer };
         (layer, rule.selector.specificity, rule.order)
+    }
+}
+
+/// Collects the compounds that name `:hover` to the left of the subject of `complex`. They sit on ancestors of the
+/// element it matches. Nested `:is()`, `:where()` and `:not()` lists count too. `:has()` looks down, so it does not.
+// shortcut: a sibling combinator (`.a:hover + .b`, `.a:hover ~ .b`) is not an ancestor, so its anchor and match never
+// see the hover; upgrade by forcing the hover on previous siblings too.
+fn collect_anchors(complex: &Complex, out: &mut Vec<Compound>) {
+    for (_, compound) in &complex.rest {
+        if compound.simples.iter().any(|simple| matches!(simple, Simple::Pseudo(Pseudo::Hover))) {
+            out.push(compound.clone());
+        }
+    }
+    let compounds = std::iter::once(&complex.subject).chain(complex.rest.iter().map(|(_, compound)| compound));
+    for compound in compounds {
+        for simple in &compound.simples {
+            if let Simple::Pseudo(Pseudo::Is(list) | Pseudo::Where(list) | Pseudo::Not(list)) = simple {
+                for nested in list {
+                    collect_anchors(nested, out);
+                }
+            }
+        }
     }
 }

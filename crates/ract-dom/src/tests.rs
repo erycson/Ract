@@ -189,6 +189,27 @@ fn adjacent_selectors_apply_to_the_next_element_and_see_checked_state() {
 }
 
 #[test]
+fn descendant_hover_reaches_a_button_through_its_hovered_row() {
+    let engine = create_react_engine(
+        ".row:hover .btn { background-color: #ff0000 } .btn:hover { color: #0000ff }",
+        r#"const h = React.createElement;
+        ReactDOM.createRoot(document.getElementById("root")).render(h("div", {className: "row"},
+            h("button", {className: "btn"}, "Go")));"#,
+    ).unwrap();
+    let Element::Div { hover_anchor, children, .. } = engine.borrow_mut().render_element(&engine).unwrap() else {
+        panic!("Expected the row");
+    };
+    assert!(hover_anchor, "the row is the anchor of .row:hover");
+    let Element::Button { hover_style, ancestor_hover_style, .. } = &children[0] else { panic!("Expected the button") };
+    let red = aura_core::Color::hex("#ff0000");
+    let blue = aura_core::Color::hex("#0000ff");
+    let within = ancestor_hover_style.as_ref().expect("the row reaches the button");
+    assert_eq!(within.background_color, red);
+    assert_ne!(within.color, blue, "the button is not hovered, so .btn:hover stays out");
+    assert_eq!(hover_style.as_ref().map(|s| s.color), Some(blue), "the button's own hover names it alone");
+}
+
+#[test]
 fn inline_children_share_a_row_without_overriding_explicit_flex() {
     let engine = create_react_engine(
         ".menu { text-align: center } .menu li { display: inline } .flex { display: flex; flex-direction: column }",
