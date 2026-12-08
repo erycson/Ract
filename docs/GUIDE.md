@@ -161,7 +161,7 @@ O Ract inclui um servidor HTTP local leve (zero dependências externas) para ins
 
 ## 3.5. CSS Avançado, Canvas 2D e Multiplataforma
 
-- **CSS:** Flexbox, CSS Grid, Tailwind v3 (seletores escapados como `.bg-\[\#1c2128\]`, `.py-2\.5`, `rgb(r g b / var(--..., 1))`), combinadores `>`, `+`, `~`, pseudo-classes `:first-child`, `:last-child`, `:disabled`, `:not(...)`, `transform` (`translate`, `scale`, `rotate`), `transition` e `@keyframes`.
+- **CSS:** Flexbox, CSS Grid, Tailwind v3 (seletores escapados como `.bg-\[\#1c2128\]`, `.py-2\.5`, `rgb(r g b / var(--..., 1))`), seletores completos (combinadores, `:is`/`:where`/`:not`/`:has`, `:nth-child(An+B)`, atributos, especificidade, `@layer`), propriedades lógicas, media queries no viewport real, `transform` (`translate`, `scale`, `rotate`), `transition` e `@keyframes`.
 - **Canvas 2D:** `document.createElement("canvas").getContext("2d")` rasterizado via `tiny-skia` (`fillRect`, `strokeRect`, `clearRect`, paths/arcs, `save`/`restore`/transforms, `getImageData`, `toDataURL("image/png")`).
 - **Multiplataforma:** no Windows usa `aura-pal-win32` (zero `winit`, WinAPI GDI ou `wgpu` DX12); no Linux e macOS usa `aura-pal-desktop` (`winit`) + `wgpu` (Vulkan/Metal).
 

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Real CSS selector engine** in `ract-css`: selector AST with specificity, `:is` / `:where` /
+  `:not` / `:has`, `:nth-child(An+B)` and siblings, all attribute operators and combinators,
+  `@layer` ordering and an `!important` pass, matched over a per-frame node arena.
+  `querySelectorAll` / `querySelector` / `matches` / `closest` use the same engine.
+- Media queries are evaluated at the real viewport and re-evaluated on resize; unknown features
+  (`prefers-reduced-motion`, `hover: none`, `print`, ...) do not match.
+- CSS logical properties (`padding-block`/`-inline`, `margin-block`/`-inline`, `inline-size`,
+  `block-size`, their min/max forms, `inset-inline`/`-block`, `border-inline`/`-block`), the `font`
+  shorthand (also through `var()`), and `overflow-x` / `overflow-y`.
 - **Opt-in Electron renderer compatibility** (`RACT_ELECTRON_COMPAT=1` or
   `JsEngine::enable_electron_compat()`), so an app's own Electron preload runs unchanged:
   `Ract.require("electron")` provides `ipcRenderer` (`invoke`, `send`, `sendSync`, `on`, `once`,
@@ -80,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   / `go`, `location.assign` / `replace` and setters, `popstate` and `hashchange` events.
 
 ### Fixed
+- `background-color` no longer clears a background gradient; only `background` resets it.
+- An unclosed quote in stray stylesheet text ends at its line instead of swallowing later rules.
+- Single-line inputs never wrap their value or placeholder.
 - App bundles now run as classic sloppy-mode scripts, like a browser `<script>`. They ran strict on
   the uncached path, so feature probes such as `window.undefined = 1` threw. The bytecode cache
   version is bumped.
@@ -107,9 +119,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   crashed).
 
 ### Known limitations
-- Selector matching in `ract-css` is key-based: `:is` / `:where` / `:has`, `~`, attribute operators
-  and `:nth-child(An+B)` are not fully supported, and rules merge in a fixed order instead of by
-  specificity. A real selector engine is in progress.
+- Hover styles apply to the hovered element only: `.row:hover .btn` (descendant hover) does not
+  restyle the descendant.
+- `:hover` / `:focus` in JS selector queries always report false.
 - No WebRTC.
 - Programmatic scrolling (`scrollTo`, `scrollTop` writes) is not wired to native scroll views yet.
 - `<video>` sources are not played; only the poster is shown.
