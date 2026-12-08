@@ -1,17 +1,23 @@
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
-use rquickjs::{Context, Ctx, Function, Result as QjsResult, Runtime, Value};
-use crate::qjs::{format_error, throw_err};
+use crate::qjs::{eval_sloppy, format_error, throw_err};
+use rquickjs::qjs;
+use rquickjs::{Array, ArrayBuffer, Context, Ctx, Function, Result as QjsResult, Runtime, Value};
 
 struct Worker {
-    input: Sender<String>,
-    output: Receiver<Result<String, String>>,
+    input: Sender<WorkerMessage>,
+    output: Receiver<Result<WorkerMessage, String>>,
+    native: bool,
 }
 
 #[derive(Default)]
@@ -23,12 +29,110 @@ struct Workers {
 struct WorkerScope {
     root: PathBuf,
     script: PathBuf,
-    output: Sender<Result<String, String>>,
+    output: Sender<Result<WorkerMessage, String>>,
 }
 
 thread_local! {
     static SCOPE: RefCell<Option<WorkerScope>> = const { RefCell::new(None) };
     static WORKERS: RefCell<Workers> = RefCell::new(Workers::default());
+}
+
+/// A postMessage payload. `json` is the descriptor tree written by worker.js, `blobs` are copied
+/// ArrayBuffer bytes, and `shared` are references to SharedArrayBuffer memory.
+struct WorkerMessage {
+    json: String,
+    blobs: Vec<Vec<u8>>,
+    shared: Vec<SharedRef>,
+}
+
+impl WorkerMessage {
+    fn text(json: String) -> Self {
+        Self { json, blobs: Vec::new(), shared: Vec::new() }
+    }
+}
+
+// SharedArrayBuffer memory uses the protocol of quickjs-libc (js_sab_alloc/free/dup): a header with
+// an atomic refcount, then the data. The header also records the size so the block can be freed.
+const SAB_HEADER: usize = 16;
+const SAB_ALIGN: usize = 16;
+
+#[repr(C)]
+struct SabHeader {
+    refs: AtomicUsize,
+    len: usize,
+}
+
+const _: () = assert!(std::mem::size_of::<SabHeader>() <= SAB_HEADER);
+
+unsafe fn sab_header(ptr: *mut c_void) -> *mut SabHeader {
+    unsafe { ptr.cast::<u8>().sub(SAB_HEADER).cast::<SabHeader>() }
+}
+
+unsafe extern "C" fn sab_alloc(_opaque: *mut c_void, size: qjs::size_t) -> *mut c_void {
+    let size = size as usize;
+    let Ok(layout) = Layout::from_size_align(SAB_HEADER + size, SAB_ALIGN) else {
+        return null_mut();
+    };
+    let base = unsafe { alloc_zeroed(layout) };
+    if base.is_null() {
+        return null_mut();
+    }
+    unsafe {
+        base.cast::<SabHeader>().write(SabHeader { refs: AtomicUsize::new(1), len: size });
+        base.add(SAB_HEADER).cast::<c_void>()
+    }
+}
+
+unsafe extern "C" fn sab_dup(_opaque: *mut c_void, ptr: *mut c_void) {
+    unsafe {
+        let _ = (*sab_header(ptr)).refs.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C" fn sab_free(_opaque: *mut c_void, ptr: *mut c_void) {
+    unsafe {
+        let header = sab_header(ptr);
+        if (*header).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let layout = Layout::from_size_align_unchecked(SAB_HEADER + (*header).len, SAB_ALIGN);
+            dealloc(header.cast::<u8>(), layout);
+        }
+    }
+}
+
+/// Installs the SharedArrayBuffer allocator on the runtime of `ctx`. Call before any SharedArrayBuffer
+/// exists in that runtime, since QuickJS releases every shared buffer through these hooks.
+pub(crate) fn enable_shared_memory(ctx: &Ctx<'_>) {
+    let funcs = qjs::JSSharedArrayBufferFunctions {
+        sab_alloc: Some(sab_alloc),
+        sab_free: Some(sab_free),
+        sab_dup: Some(sab_dup),
+        sab_opaque: null_mut(),
+    };
+    unsafe {
+        qjs::JS_SetSharedArrayBufferFunctions(qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), &funcs);
+    }
+}
+
+/// One reference to SharedArrayBuffer memory held by a message in flight. Dropping it releases the reference.
+struct SharedRef {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the memory is refcounted, and the raw pointer is only read through QuickJS views or Atomics.
+unsafe impl Send for SharedRef {}
+
+impl SharedRef {
+    fn share(ptr: *mut u8, len: usize) -> Self {
+        unsafe { sab_dup(null_mut(), ptr.cast::<c_void>()) };
+        Self { ptr, len }
+    }
+}
+
+impl Drop for SharedRef {
+    fn drop(&mut self) {
+        unsafe { sab_free(null_mut(), self.ptr.cast::<c_void>()) };
+    }
 }
 
 fn script_error(ctx: &Ctx<'_>, message: impl AsRef<str>) -> rquickjs::Error {
@@ -71,12 +175,79 @@ fn call_global<'js>(ctx: &Ctx<'js>, name: &str, args: impl rquickjs::function::I
     func.call(args)
 }
 
+fn array_values<'js>(array: &Array<'js>) -> QjsResult<Vec<Value<'js>>> {
+    (0..array.len()).map(|index| array.get::<Value<'js>>(index)).collect()
+}
+
+/// Copies the bytes of an ArrayBuffer or SharedArrayBuffer. A detached buffer fails with the pending exception.
+fn buffer_bytes(ctx: &Ctx<'_>, value: &Value<'_>) -> QjsResult<(*mut u8, usize)> {
+    let mut len: qjs::size_t = 0;
+    let ptr = unsafe { qjs::JS_GetArrayBuffer(ctx.as_raw().as_ptr(), &mut len, value.as_raw()) };
+    if ptr.is_null() {
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok((ptr, len as usize))
+}
+
+/// Builds a message from a sender's JS arguments. Every byte is copied and every shared reference is
+/// taken before any transferred buffer is detached, so a failure leaves the sender's buffers intact.
+// shortcut: transfer copies the bytes and then detaches the sender's buffer instead of moving the memory, upgrade when large transfers show up in profiles
+fn outgoing<'js>(
+    ctx: &Ctx<'js>,
+    json: String,
+    blobs: Array<'js>,
+    shared: Array<'js>,
+    transfer: Array<'js>,
+) -> QjsResult<WorkerMessage> {
+    let mut message = WorkerMessage::text(json);
+    for value in array_values(&blobs)? {
+        let (ptr, len) = buffer_bytes(ctx, &value)?;
+        message.blobs.push(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec());
+    }
+    for value in array_values(&shared)? {
+        let (ptr, len) = buffer_bytes(ctx, &value)?;
+        message.shared.push(SharedRef::share(ptr, len));
+    }
+    for value in array_values(&transfer)? {
+        unsafe { qjs::JS_DetachArrayBuffer(ctx.as_raw().as_ptr(), value.as_raw()) };
+    }
+    Ok(message)
+}
+
+/// Creates the JS arguments for a received message inside `ctx`. Each shared reference becomes a new
+/// SharedArrayBuffer that holds its own reference, and the message's reference is released on drop.
+fn incoming<'js>(ctx: &Ctx<'js>, message: WorkerMessage) -> QjsResult<(String, Array<'js>, Array<'js>)> {
+    let blobs = Array::new(ctx.clone())?;
+    for (index, bytes) in message.blobs.into_iter().enumerate() {
+        blobs.set(index, ArrayBuffer::new(ctx.clone(), bytes)?)?;
+    }
+    let shared = Array::new(ctx.clone())?;
+    for (index, reference) in message.shared.iter().enumerate() {
+        let raw = unsafe {
+            qjs::JS_NewArrayBuffer(
+                ctx.as_raw().as_ptr(),
+                reference.ptr,
+                reference.len as qjs::size_t,
+                0,
+                None,
+                null_mut(),
+                true,
+            )
+        };
+        if unsafe { qjs::JS_IsException(raw) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        shared.set(index, unsafe { Value::from_raw(ctx.clone(), raw) })?;
+    }
+    Ok((message.json, blobs, shared))
+}
+
 fn worker_main(
     root: PathBuf,
     script: PathBuf,
     url: String,
-    input: Receiver<String>,
-    output: Sender<Result<String, String>>,
+    input: Receiver<WorkerMessage>,
+    output: Sender<Result<WorkerMessage, String>>,
 ) {
     let result = (|| -> Result<(), String> {
         SCOPE.with(|state| {
@@ -90,6 +261,9 @@ fn worker_main(
         rt.set_max_stack_size(8 * 1024 * 1024);
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         ctx.with(|qctx| -> Result<(), String> {
+            // Workers may block in Atomics.wait; the main thread may not (as in browsers).
+            enable_shared_memory(&qctx);
+            unsafe { qjs::JS_SetCanBlock(qjs::JS_GetRuntime(qctx.as_raw().as_ptr()), true) };
             let debug = std::env::var_os("RACT_DEBUG").is_some();
             if debug {
                 qctx.eval::<(), _>("globalThis.__ract_debug = true;")
@@ -99,8 +273,7 @@ fn worker_main(
             call_global(&qctx, "__ract_enter_worker", (url,))
                 .map_err(|e| format_error(&qctx, e))?;
             let bytes = std::fs::read(&script).map_err(|e| e.to_string())?;
-            qctx.eval::<(), _>(bytes)
-                .map_err(|e| format_error(&qctx, e))?;
+            eval_sloppy(&qctx, bytes).map_err(|e| format_error(&qctx, e))?;
             if debug {
                 eprintln!("[RACT_DEBUG][WORKER_READY] {}", script.display());
             }
@@ -110,7 +283,9 @@ fn worker_main(
                 poll(&qctx);
                 match input.recv_timeout(Duration::from_millis(10)) {
                     Ok(message) => {
-                        call_global(&qctx, "__ract_worker_receive", (message,))
+                        let (json, blobs, shared) =
+                            incoming(&qctx, message).map_err(|e| format_error(&qctx, e))?;
+                        call_global(&qctx, "__ract_worker_receive", (json, blobs, shared))
                             .map_err(|e| format_error(&qctx, e))?;
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -126,8 +301,8 @@ fn worker_main(
 
 fn native_worker_main(
     entry: PathBuf,
-    input: Receiver<String>,
-    output: Sender<Result<String, String>>,
+    input: Receiver<WorkerMessage>,
+    output: Sender<Result<WorkerMessage, String>>,
 ) {
     let result = (|| -> std::io::Result<()> {
         let mut command = Command::new("node");
@@ -146,16 +321,17 @@ fn native_worker_main(
         let response = output.clone();
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                match line {
-                    Ok(line) if response.send(Ok(line.clone())).is_ok() => {}
-                    _ => break,
+                let Ok(line) = line else { break };
+                if response.send(Ok(WorkerMessage::text(line))).is_err() {
+                    break;
                 }
             }
         });
         loop {
             match input.recv_timeout(Duration::from_millis(25)) {
                 Ok(message) => {
-                    if writeln!(stdin, "{message}").is_err() {
+                    // Native hosts speak JSON lines only; worker.js never sends them blobs or shared memory.
+                    if writeln!(stdin, "{}", message.json).is_err() {
                         break;
                     }
                 }
@@ -204,6 +380,7 @@ fn spawn<'js>(ctx: Ctx<'js>, path: String, url: String) -> QjsResult<u32> {
     } else {
         None
     };
+    let native = host.is_some();
     let (send, input) = mpsc::channel();
     let (output, receive) = mpsc::channel();
     std::thread::Builder::new()
@@ -223,6 +400,7 @@ fn spawn<'js>(ctx: Ctx<'js>, path: String, url: String) -> QjsResult<u32> {
             Worker {
                 input: send,
                 output: receive,
+                native,
             },
         );
         id
@@ -230,26 +408,54 @@ fn spawn<'js>(ctx: Ctx<'js>, path: String, url: String) -> QjsResult<u32> {
     Ok(id)
 }
 
-fn send(id: u32, message: String) {
+fn is_native(id: u32) -> bool {
+    WORKERS.with(|w| {
+        w.borrow()
+            .active
+            .borrow()
+            .get(&id)
+            .is_some_and(|worker| worker.native)
+    })
+}
+
+fn send<'js>(
+    ctx: Ctx<'js>,
+    id: u32,
+    json: String,
+    blobs: Array<'js>,
+    shared: Array<'js>,
+    transfer: Array<'js>,
+) -> QjsResult<()> {
+    let message = outgoing(&ctx, json, blobs, shared, transfer)?;
     WORKERS.with(|w| {
         if let Some(worker) = w.borrow().active.borrow().get(&id) {
             let _ = worker.input.send(message);
         }
     });
+    Ok(())
 }
 
+// shortcut: a worker blocked in Atomics.wait ignores terminate() until it is notified, its thread leaks until then; upgrade when QuickJS exposes an interrupt for Atomics.wait
 fn terminate(id: u32) {
     WORKERS.with(|w| {
         w.borrow().active.borrow_mut().remove(&id);
     });
 }
 
-fn reply(message: String) {
+fn reply<'js>(
+    ctx: Ctx<'js>,
+    json: String,
+    blobs: Array<'js>,
+    shared: Array<'js>,
+    transfer: Array<'js>,
+) -> QjsResult<()> {
+    let message = outgoing(&ctx, json, blobs, shared, transfer)?;
     SCOPE.with(|scope| {
         if let Some(scope) = scope.borrow().as_ref() {
             let _ = scope.output.send(Ok(message));
         }
     });
+    Ok(())
 }
 
 fn import_script<'js>(ctx: Ctx<'js>, request: String) -> QjsResult<()> {
@@ -270,7 +476,7 @@ fn import_script<'js>(ctx: Ctx<'js>, request: String) -> QjsResult<()> {
     if debug {
         eprintln!("[RACT_DEBUG][WORKER_IMPORT] {}", path.display());
     }
-    ctx.eval::<(), _>(bytes)?;
+    eval_sloppy(&ctx, bytes)?;
     if debug {
         eprintln!("[RACT_DEBUG][WORKER_IMPORT_READY] {}", path.display());
     }
@@ -284,6 +490,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         globals.set(name, func).map_err(|e| format_error(ctx, e))
     };
     reg("__ract_worker_start", Function::new(ctx.clone(), spawn))?;
+    reg("__ract_worker_native", Function::new(ctx.clone(), is_native))?;
     reg("__ract_worker_send", Function::new(ctx.clone(), send))?;
     reg("__ract_worker_terminate", Function::new(ctx.clone(), terminate))?;
     reg("__ract_worker_reply", Function::new(ctx.clone(), reply))?;
@@ -306,9 +513,12 @@ pub(crate) fn poll(ctx: &Ctx<'_>) -> bool {
     for (id, message) in messages {
         let (message, is_error) = match message {
             Ok(message) => (message, false),
-            Err(message) => (message, true),
+            Err(text) => (WorkerMessage::text(text), true),
         };
-        if let Err(error) = call_global(ctx, "__ract_worker_dispatch", (id, message, is_error)) {
+        let result = incoming(ctx, message).and_then(|(json, blobs, shared)| {
+            call_global(ctx, "__ract_worker_dispatch", (id, json, blobs, shared, is_error))
+        });
+        if let Err(error) = result {
             eprintln!("Ract Worker callback error: {}", format_error(ctx, error));
         }
     }

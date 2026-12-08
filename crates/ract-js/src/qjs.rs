@@ -1,5 +1,12 @@
 use rquickjs::{Ctx, Exception, Object, Result as QjsResult, Value};
 
+/// Evaluates a classic script in sloppy mode, like a browser worker script. rquickjs defaults to strict.
+pub(crate) fn eval_sloppy(ctx: &Ctx<'_>, source: Vec<u8>) -> QjsResult<()> {
+    let mut options = rquickjs::context::EvalOptions::default();
+    options.strict = false;
+    ctx.eval_with_options::<(), _>(source, options)
+}
+
 pub(crate) fn format_error(ctx: &Ctx<'_>, err: rquickjs::Error) -> String {
     if matches!(err, rquickjs::Error::Exception) {
         let exc = ctx.catch();

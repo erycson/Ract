@@ -179,6 +179,170 @@ mod tests {
         }
         panic!("Worker reply timed out");
     }
+
+    /// Ticks the engine until the worker script sets `globalThis.__done`, panicking on a worker error.
+    fn pump_worker_until_done(engine: &mut JsEngine) {
+        for _ in 0..1000 {
+            engine.tick();
+            let (done, error) = engine.ctx.with(|qctx| {
+                let globals = qctx.globals();
+                (
+                    globals.get::<_, bool>("__done").unwrap_or(false),
+                    globals.get::<_, Option<String>>("__error").unwrap_or(None),
+                )
+            });
+            if let Some(error) = error {
+                panic!("Worker failed: {error}");
+            }
+            if done {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("Worker test timed out");
+    }
+
+    #[test]
+    fn worker_structured_clone_round_trips_rich_values() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.__done = false;
+            const worker = new Worker("/tests/fixtures/clone-worker.js");
+            worker.onerror = event => { globalThis.__error = event.message; };
+            worker.onmessage = event => { globalThis.__reply = event.data; globalThis.__done = true; worker.terminate(); };
+            const cyc = { label: "loop" };
+            cyc.self = cyc;
+            const base = Uint8Array.of(1, 2, 3, 255);
+            worker.postMessage({
+                d: new Date(5), r: /x/gi, m: new Map([[1, { a: 2 }]]), s: new Set([3]),
+                u8: base, sub: new Uint8Array(base.buffer, 1, 2), view: new DataView(base.buffer, 2, 2),
+                p: [undefined, NaN, -0, 10n], cyc, e: new RangeError("bad"),
+                boxed: [new Number(7), new String("s"), new Boolean(false)], holes: [1, , 3],
+                ab: Uint8Array.of(5).buffer,
+            });
+        "#).unwrap();
+        pump_worker_until_done(&mut engine);
+        engine.eval_script(r#"
+            const got = globalThis.__reply;
+            const fail = what => { throw new Error("Structured clone lost: " + what); };
+            if (!(got.d instanceof Date) || got.d.getTime() !== 5) fail("Date");
+            if (!(got.r instanceof RegExp) || got.r.source !== "x" || got.r.flags !== "gi") fail("RegExp");
+            if (!(got.m instanceof Map) || got.m.get(1).a !== 2) fail("Map");
+            if (!(got.s instanceof Set) || !got.s.has(3)) fail("Set");
+            if (!(got.u8 instanceof Uint8Array) || got.u8.join(",") !== "1,2,3,255") fail("Uint8Array");
+            if (got.sub.byteOffset !== 1 || got.sub.length !== 2 || got.sub.buffer !== got.u8.buffer) fail("typed array view");
+            if (!(got.view instanceof DataView) || got.view.byteOffset !== 2 || got.view.byteLength !== 2 || got.view.buffer !== got.u8.buffer) fail("DataView view");
+            if (got.p.length !== 4 || got.p[0] !== undefined || !Number.isNaN(got.p[1]) || !Object.is(got.p[2], -0) || got.p[3] !== 10n) fail("primitives");
+            if (got.cyc.self !== got.cyc || got.cyc.label !== "loop") fail("cycle");
+            if (!(got.e instanceof RangeError) || got.e.message !== "bad") fail("Error");
+            if (!(got.boxed[0] instanceof Number) || got.boxed[0].valueOf() !== 7 || !(got.boxed[1] instanceof String) || got.boxed[1].valueOf() !== "s" || got.boxed[2].valueOf() !== false) fail("wrappers");
+            if (got.holes.length !== 3 || 1 in got.holes || got.holes[2] !== 3) fail("array holes");
+            if (!(got.ab instanceof ArrayBuffer) || new Uint8Array(got.ab)[0] !== 5) fail("ArrayBuffer copy");
+        "#).unwrap();
+    }
+
+    #[test]
+    fn worker_transfer_list_detaches_sender_buffer() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.__done = false;
+            const worker = new Worker("/tests/fixtures/clone-worker.js");
+            worker.onerror = event => { globalThis.__error = event.message; };
+            worker.onmessage = event => { globalThis.__reply = event.data; globalThis.__done = true; worker.terminate(); };
+            const buf = Uint8Array.of(7, 8, 9).buffer;
+            worker.postMessage({ buf }, [buf]);
+            globalThis.__detached = buf.byteLength;
+            const kept = new ArrayBuffer(4);
+            try { worker.postMessage({ kept }, [kept, kept]); globalThis.__dup = "sent"; }
+            catch (error) { globalThis.__dup = error.name; }
+            try { worker.postMessage({}, [new Uint8Array(1)]); globalThis.__view = "sent"; }
+            catch (error) { globalThis.__view = error.name; }
+            globalThis.__keptLength = kept.byteLength;
+        "#).unwrap();
+        pump_worker_until_done(&mut engine);
+        engine.eval_script(r#"
+            if (globalThis.__detached !== 0) throw new Error("Transferred buffer was not detached");
+            if (globalThis.__dup !== "DataCloneError" || globalThis.__keptLength !== 4) throw new Error("Duplicate transfer was not rejected");
+            if (globalThis.__view !== "DataCloneError") throw new Error("Non-transferable entry was not rejected");
+            if (new Uint8Array(globalThis.__reply.buf).join(",") !== "7,8,9") throw new Error("Worker did not receive the transferred bytes");
+        "#).unwrap();
+    }
+
+    #[test]
+    fn worker_shared_array_buffer_shares_memory_and_wakes_atomics_wait() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.__done = false;
+            const sab = new SharedArrayBuffer(8);
+            const cells = new Int32Array(sab);
+            const worker = new Worker("/tests/fixtures/clone-worker.js");
+            worker.onerror = event => { globalThis.__error = event.message; };
+            worker.onmessage = event => {
+                const op = event.data.op;
+                if (op === "stored") {
+                    globalThis.__stored = Atomics.load(cells, 0);
+                    worker.postMessage({ op: "wait", sab });
+                } else if (op === "waiting") {
+                    // Leave the worker time to reach Atomics.wait before waking it.
+                    setTimeout(() => {
+                        Atomics.store(cells, 1, 1);
+                        globalThis.__notified = Atomics.notify(cells, 1);
+                    }, 100);
+                } else if (op === "woke") {
+                    globalThis.__woke = event.data.result;
+                    globalThis.__done = true;
+                    worker.terminate();
+                }
+            };
+            worker.postMessage({ op: "store", sab });
+            let threw = false;
+            try { Atomics.wait(cells, 0, 0, 0); } catch (error) { threw = error instanceof TypeError; }
+            globalThis.__mainWaitThrew = threw;
+        "#).unwrap();
+        pump_worker_until_done(&mut engine);
+        engine.eval_script(r#"
+            if (typeof SharedArrayBuffer !== "function" || globalThis.crossOriginIsolated !== true) throw new Error("SharedArrayBuffer is not enabled");
+            if (globalThis.__stored !== 42) throw new Error("Worker store was not visible on the main thread");
+            if (globalThis.__notified !== 1) throw new Error("Atomics.notify did not wake the blocked worker");
+            if (globalThis.__woke !== "ok") throw new Error("Atomics.wait returned " + globalThis.__woke);
+            if (!globalThis.__mainWaitThrew) throw new Error("Atomics.wait must throw on the main thread");
+        "#).unwrap();
+    }
+
+    #[test]
+    fn worker_rejects_functions_and_symbols_with_data_clone_error() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.__done = true;
+            const worker = new Worker("/tests/fixtures/clone-worker.js");
+            const names = [];
+            for (const bad of [() => {}, { run() {} }, Symbol("s")]) {
+                try { worker.postMessage(bad); names.push("sent"); } catch (error) { names.push(error.name); }
+            }
+            worker.terminate();
+            globalThis.__names = names.join(",");
+        "#).unwrap();
+        pump_worker_until_done(&mut engine);
+        engine.eval_script(r#"
+            if (globalThis.__names !== "DataCloneError,DataCloneError,DataCloneError") throw new Error("Unexpected clone result: " + globalThis.__names);
+        "#).unwrap();
+    }
+
+    #[test]
+    fn worker_scripts_run_in_sloppy_mode() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.__done = false;
+            const worker = new Worker("/tests/fixtures/clone-worker.js");
+            worker.onerror = event => { globalThis.__error = event.message; };
+            worker.onmessage = event => { globalThis.__sloppy = event.data.value; globalThis.__done = true; worker.terminate(); };
+            worker.postMessage({ op: "sloppy" });
+        "#).unwrap();
+        pump_worker_until_done(&mut engine);
+        engine.eval_script(r#"
+            if (globalThis.__sloppy !== true) throw new Error("Worker script ran in strict mode");
+        "#).unwrap();
+    }
     #[test]
     fn indexed_db_enumerates_inline_keys_and_cursor_values() {
         let mut engine = JsEngine::new("").unwrap();

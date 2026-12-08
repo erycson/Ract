@@ -42,6 +42,8 @@ impl JsEngine {
         let devtools = crate::devtools::DevToolsState::new();
         let ctx = Context::full(&rt).map_err(|e| format!("Failed to create QuickJS context: {e}"))?;
         ctx.with(|qctx| -> Result<(), String> {
+            // Before any script runs, so every SharedArrayBuffer in this runtime uses the shared allocator.
+            crate::worker::enable_shared_memory(&qctx);
             if std::env::var_os("RACT_DEBUG").is_some() {
                 let _ = qctx.eval::<(), _>("globalThis.__ract_debug = true;");
             }
