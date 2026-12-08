@@ -418,6 +418,7 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     reg("__ract_cache_find", Function::new(ctx.clone(), crate::service_worker::cache_find))?;
     reg("__ract_cache_keys", Function::new(ctx.clone(), crate::service_worker::cache_keys))?;
     reg("__ract_cache_remove", Function::new(ctx.clone(), crate::service_worker::cache_remove))?;
+    crate::bridge_media::install(ctx)?;
 
     ctx.eval::<(), _>(include_str!("web_apis.js"))
         .map_err(|e| format!("Failed to load web_apis.js: {}", format_error(ctx, e)))?;

@@ -4,12 +4,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use aura_core::{
-    ClickHandler, Color, Edges, Element, InlineRun, OverflowMode, ScrollViewProps, Style,
+    ClickHandler, Color, Edges, Element, ImageProps, InlineRun, OverflowMode, ScrollViewProps, Style,
     TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
 
 use crate::bridge::{propagate_text_style, JsEngine};
+use crate::bridge_media::remote_image;
 use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_bool, val_to_f64, val_to_str};
 
 impl JsEngine {
@@ -173,7 +174,7 @@ impl JsEngine {
         let on_key_down = text_callback("__onKeyDownId");
 
         let background = style.background_image.as_deref()
-            .and_then(|src| self.background_image(src, &style));
+            .and_then(|src| self.background_image(ctx, src, &style));
         let mut element = match paragraph {
             Some(runs) => Element::Paragraph { style, runs, on_click },
             None => match tag.as_str() {
@@ -181,6 +182,10 @@ impl JsEngine {
                     if let Some(src) = props.as_ref().and_then(|p| get_str(p, "src")) {
                         if let Some(el) = self.render_data_uri_image(&src, &style) {
                             return el;
+                        }
+                        let waiter = props.as_ref().map(|p| (node_path, p));
+                        if let Some(image) = remote_image(ctx, &src, waiter) {
+                            return Element::Image(ImageProps { style: style.clone(), ..image });
                         }
                     }
                     Element::div(style, on_click, Vec::new())

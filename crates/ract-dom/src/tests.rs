@@ -1343,6 +1343,60 @@ fn inline_span_wraps_unless_css_says_nowrap() {
 }
 
 #[test]
+fn react_img_onload_and_onerror_fire_through_the_loader() {
+    // 127.0.0.1 server: `/ok.svg` is a small SVG, anything else is a 404.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for accepted in listener.incoming() {
+            let Ok(mut stream) = accepted else { continue };
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let path = String::from_utf8_lossy(&raw).split_whitespace().nth(1).unwrap_or("/").to_string();
+                let reply = if path == "/ok.svg" {
+                    let body = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            });
+        }
+    });
+    let js = format!(r#"
+        globalThis.__events = [];
+        function App() {{
+            return React.createElement("div", null,
+                React.createElement("img", {{ src: "{base}/ok.svg", onLoad: () => __events.push("load") }}),
+                React.createElement("img", {{ src: "{base}/missing.svg", onError: () => __events.push("error") }}));
+        }}
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#);
+    let engine = create_react_engine("", &js).unwrap();
+    // Loads start on render, so each pass renders and then ticks until both handlers have fired.
+    for _ in 0..800 {
+        engine.borrow_mut().render_element(&engine).unwrap();
+        engine.borrow_mut().tick();
+        if engine.borrow_mut().eval_script(r#"if (__events.length !== 2) throw Error("waiting")"#).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    engine
+        .borrow_mut()
+        .eval_script(r#"if (!__events.includes("load") || !__events.includes("error") || __events.length !== 2) throw Error("events: " + __events.join(","));"#)
+        .unwrap();
+}
+
+#[test]
 fn dom_properties_reflect_into_the_native_tree() {
     let js = r#"
         function App() {

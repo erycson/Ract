@@ -276,14 +276,17 @@
       this.toString = function () { return this.href; };
     };
   }
-  if (!global.URL.createObjectURL) {
-    global.URL.createObjectURL = function (file) {
-      return file && file.__dataUrl ? file.__dataUrl : "";
-    };
-  }
-  if (!global.URL.revokeObjectURL) {
-    global.URL.revokeObjectURL = function () {};
-  }
+  // Blob URLs stay mapped to their blob until revoked. fetch("blob:...") reads them back (see the fetch shim below).
+  const blobUrls = new Map();
+  global.URL.createObjectURL = function (file) {
+    if (file && file.__dataUrl) return file.__dataUrl;
+    const url = "blob:" + global.crypto.randomUUID();
+    blobUrls.set(url, file);
+    return url;
+  };
+  global.URL.revokeObjectURL = function (url) {
+    blobUrls.delete(String(url));
+  };
 
   if (typeof global.Image !== "function") {
     global.Image = function Image() {
@@ -787,12 +790,154 @@
     // service_worker.js sets __ract_sw_route while a service worker controls this page. It returns null
     // when no controller applies, else a promise of the worker's Response, or undefined to fall through.
     global.__ract_network_fetch = networkFetch;
-    // shortcut: only fetch and XHR reach the worker, so a worker never sees <img>, CSS url() or audio and video loads, and remote image and CSS sources do not load at all; upgrade by loading those through global.fetch in bridge_elements.rs and bridge_media.rs
+    // Blob URLs answer from their blob without a service worker or the network, as browsers do.
+    const fetchBlobUrl = function (url) {
+      const blob = blobUrls.get(url);
+      if (!(blob instanceof global.Blob)) return Promise.reject(new TypeError("Failed to fetch"));
+      const response = new global.Response(blob, { status: 200, statusText: "OK" });
+      response.url = url;
+      return Promise.resolve(response);
+    };
+    // shortcut: only fetch and XHR reach the worker, so a worker never sees audio or video loads; <img> and CSS url() loads fetch in the page through the image loader below.
     global.fetch = function fetch(input, init) {
+      const target = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      if (target.startsWith("blob:")) return fetchBlobUrl(target);
       const routed = global.__ract_sw_route ? global.__ract_sw_route(input, init) : null;
       if (!routed) return networkFetch(input, init);
       return routed.then(response => response || networkFetch(input, init));
     };
+  }
+
+  // Remote <img> and CSS url() loads. Each URL is fetched once. Its bytes go to native (bridge_media.rs), which
+  // decodes them on a worker thread, and a pump settles the URL. Handlers fire from a timer, never during render.
+  // shortcut: naturalWidth, naturalHeight and complete are not set on <img> props, since no per-element image object carries the decoded size; upgrade by passing the size through __ract_image_wait.
+  const IMAGE_PENDING = 0;
+  const IMAGE_READY = 1;
+  const IMAGE_FAILED = 2;
+  // An element not rendered for this long counts as newly mounted, so a cached image still fires its onLoad.
+  // shortcut: "newly mounted" is a 1 s gap since the element last rendered, not a mount event, so a remount inside that gap gets no onLoad; upgrade with a mount hook in runtime.js.
+  const IMAGE_STALE_MS = 1000;
+  const IMAGE_PRUNE_MS = 60000;
+  const IMAGE_SLOT_CAP = 4096;
+  const imageSlots = new Map(); // url -> Map(path -> slot)
+  let imageSlotCount = 0;
+  let imagePrunedAt = -Infinity;
+  const imageInFlight = new Set();
+  let imagePumpArmed = false;
+  let imagePumpDelay = 16;
+  const imageNotifications = [];
+  let imageNotifyArmed = false;
+
+  function notifyImageSlot(slot, ok) {
+    imageNotifications.push({ slot, ok });
+    if (imageNotifyArmed) return;
+    imageNotifyArmed = true;
+    global.setTimeout(flushImageNotifications, 0);
+  }
+
+  function flushImageNotifications() {
+    imageNotifyArmed = false;
+    for (const { slot, ok } of imageNotifications.splice(0)) {
+      const handler = ok ? slot.onLoad : slot.onError;
+      if (typeof handler !== "function") continue;
+      try {
+        handler({ type: ok ? "load" : "error", target: { src: slot.url } });
+      } catch (e) {
+        global.__ract_console("error", (e && e.stack) ? (String(e) + "\n" + e.stack) : String(e));
+      }
+    }
+  }
+
+  function pruneImageSlots(now) {
+    for (const [url, byPath] of imageSlots) {
+      for (const [path, slot] of byPath) {
+        if (slot.fired !== IMAGE_PENDING && now - slot.seen > IMAGE_PRUNE_MS) {
+          byPath.delete(path);
+          imageSlotCount--;
+        }
+      }
+      if (byPath.size === 0) imageSlots.delete(url);
+    }
+  }
+
+  // Called from render for each remote <img>, with its element path and props. Keeps the latest handlers.
+  global.__ract_image_wait = function (url, path, props, state) {
+    const now = global.__ract_now_ms();
+    if (imageSlotCount >= IMAGE_SLOT_CAP && now - imagePrunedAt > 1000) {
+      imagePrunedAt = now;
+      pruneImageSlots(now);
+    }
+    let byPath = imageSlots.get(url);
+    if (!byPath) {
+      byPath = new Map();
+      imageSlots.set(url, byPath);
+    }
+    let slot = byPath.get(path);
+    if (!slot) {
+      slot = { url, onLoad: null, onError: null, seen: now, fired: -1 };
+      byPath.set(path, slot);
+      imageSlotCount++;
+    }
+    slot.onLoad = typeof props.onLoad === "function" ? props.onLoad : null;
+    slot.onError = typeof props.onError === "function" ? props.onError : null;
+    const stale = now - slot.seen > IMAGE_STALE_MS;
+    slot.seen = now;
+    if (state === IMAGE_PENDING) {
+      slot.fired = IMAGE_PENDING; // the settle notifies this slot
+      return;
+    }
+    if (slot.fired === state && !stale) return;
+    slot.fired = state;
+    notifyImageSlot(slot, state === IMAGE_READY);
+  };
+
+  // Native calls this once the URL's bytes are decoded or its fetch failed.
+  global.__ract_image_settled = function (url, ok) {
+    imageInFlight.delete(url);
+    const byPath = imageSlots.get(url);
+    if (!byPath) return;
+    for (const slot of byPath.values()) {
+      if (slot.fired !== IMAGE_PENDING) continue;
+      slot.fired = ok ? IMAGE_READY : IMAGE_FAILED;
+      notifyImageSlot(slot, ok);
+    }
+  };
+
+  global.__ract_image_start = function (url) {
+    imageInFlight.add(url);
+    if (!imagePumpArmed) {
+      imagePumpArmed = true;
+      global.setTimeout(pumpImages, imagePumpDelay);
+    }
+    let request;
+    try {
+      request = global.fetch(url);
+    } catch (error) {
+      request = Promise.reject(error);
+    }
+    request.then(function (response) {
+      if (!response.ok) throw new TypeError("HTTP " + response.status);
+      const type = response.headers.get("content-type") || "";
+      return response.arrayBuffer().then(function (buffer) {
+        global.__ract_image_bytes(url, type, new Uint8Array(buffer));
+      });
+    }).catch(function () {
+      global.__ract_image_failed(url);
+    });
+  };
+
+  // Settles finished decodes. It runs every 16 ms while loads are in flight, and backs off to 250 ms while none
+  // settle, so a stalled request does not keep the frame busy.
+  // shortcut: every pass marks the frame dirty, so a load in progress renders about 60 times a second; upgrade with a per-frame drain in JsEngine::tick.
+  function pumpImages() {
+    const settled = global.__ract_image_drain();
+    if (imageInFlight.size === 0) {
+      imagePumpArmed = false;
+      imagePumpDelay = 16;
+      return;
+    }
+    imagePumpDelay = settled > 0 ? 16 : Math.min(imagePumpDelay * 2, 250);
+    global.setTimeout(pumpImages, imagePumpDelay);
   }
 
   if (typeof global.XMLHttpRequest !== "function") {

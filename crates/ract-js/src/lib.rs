@@ -2874,4 +2874,299 @@ mod tests {
         "##;
         run_audio_js_for(&js, check, 1200);
     }
+
+    /// A 2x2 PNG, the bitmap the remote image tests load.
+    fn test_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255]));
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    }
+
+    /// 127.0.0.1 server for the image tests: `/a.png` and `/b.png` are PNGs, anything else is a 404. Every
+    /// request path is appended to `log`, so a test can count its fetches.
+    fn start_image_fixture(log: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let png = test_png();
+        std::thread::spawn(move || {
+            for accepted in listener.incoming() {
+                let Ok(mut stream) = accepted else { continue };
+                let log = std::sync::Arc::clone(&log);
+                let png = png.clone();
+                std::thread::spawn(move || {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let path = String::from_utf8_lossy(&raw).split_whitespace().nth(1).unwrap_or("/").to_string();
+                    log.lock().unwrap().push(path.clone());
+                    match path.as_str() {
+                        "/a.png" | "/b.png" => {
+                            write_fetch_reply(&mut stream, "200 OK", &[("Content-Type", "image/png".to_string())], &png)
+                        }
+                        _ => write_fetch_reply(&mut stream, "404 Not Found", &[], b"nope"),
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    fn fetches_of(log: &std::sync::Mutex<Vec<String>>, path: &str) -> usize {
+        log.lock().unwrap().iter().filter(|p| p.as_str() == path).count()
+    }
+
+    /// The first decoded image in a render tree: an `<img>`, or a CSS background wrapping its element.
+    fn find_image(el: &Element) -> Option<aura_core::ImageProps> {
+        match el {
+            Element::Image(img) | Element::Background(_, img) => Some(img.clone()),
+            Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => {
+                children.iter().find_map(find_image)
+            }
+            _ => None,
+        }
+    }
+
+    /// Renders and ticks until `done` accepts the tree. Fails the test after a bounded wait.
+    fn render_until(engine: &Rc<RefCell<JsEngine>>, what: &str, mut done: impl FnMut(&Element) -> bool) {
+        for _ in 0..800 {
+            let el = engine.borrow_mut().render_element(engine).unwrap();
+            if done(&el) {
+                return;
+            }
+            engine.borrow_mut().tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// Ticks until the JS condition holds. Fails the test after a bounded wait. `render` also re-renders each pass,
+    /// for conditions that only a render can reach, such as an element mounting again.
+    fn tick_until_js_with(engine: &Rc<RefCell<JsEngine>>, cond: &str, render: bool) {
+        let check = format!("if (!({cond})) throw Error('waiting')");
+        for _ in 0..800 {
+            if render {
+                engine.borrow_mut().render_element(engine).unwrap();
+            }
+            engine.borrow_mut().tick();
+            if engine.borrow_mut().eval_script(&check).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("timed out waiting for `{cond}`");
+    }
+
+    fn tick_until_js(engine: &Rc<RefCell<JsEngine>>, cond: &str) {
+        tick_until_js_with(engine, cond, false);
+    }
+
+    #[test]
+    fn remote_img_loads_fires_onload_and_fetches_each_url_once() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(&format!(
+                r#"
+                globalThis.__loads = 0;
+                __ract_set_root(function Pic() {{
+                    return Ract.createElement("img", {{
+                        src: "{base}/a.png",
+                        style: {{ width: 16, height: 16 }},
+                        onLoad: () => {{ globalThis.__loads++; }},
+                    }});
+                }});
+                "#
+            ))
+            .unwrap();
+        render_until(&engine, "the decoded image", |el| find_image(el).is_some());
+        tick_until_js(&engine, "globalThis.__loads === 1");
+        // Renders after the load reuse the cached bitmap and must not fetch again.
+        for _ in 0..20 {
+            engine.borrow_mut().render_element(&engine).unwrap();
+            engine.borrow_mut().tick();
+        }
+        engine.borrow_mut().eval_script("if (globalThis.__loads !== 1) throw Error('onLoad ran ' + globalThis.__loads)").unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let image = find_image(&el).unwrap();
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.rgba.len(), 2 * 2 * 4);
+        assert_eq!(fetches_of(&log, "/a.png"), 1);
+    }
+
+    #[test]
+    fn remote_img_404_fires_onerror_and_stays_empty_without_refetching() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(&format!(
+                r#"
+                globalThis.__errors = 0;
+                globalThis.__loads = 0;
+                __ract_set_root(function Pic() {{
+                    return Ract.createElement("img", {{
+                        src: "{base}/missing.png",
+                        style: {{ width: 16, height: 16 }},
+                        onLoad: () => {{ globalThis.__loads++; }},
+                        onError: () => {{ globalThis.__errors++; }},
+                    }});
+                }});
+                "#
+            ))
+            .unwrap();
+        // The load starts on the first render, so the wait has to render too.
+        tick_until_js_with(&engine, "globalThis.__errors === 1", true);
+        for _ in 0..20 {
+            let el = engine.borrow_mut().render_element(&engine).unwrap();
+            assert!(find_image(&el).is_none(), "a failed image must stay empty");
+            engine.borrow_mut().tick();
+        }
+        engine
+            .borrow_mut()
+            .eval_script("if (globalThis.__errors !== 1 || globalThis.__loads !== 0) throw Error('handlers ' + globalThis.__errors + ' ' + globalThis.__loads)")
+            .unwrap();
+        assert_eq!(fetches_of(&log, "/missing.png"), 1, "a failed URL is cached, not refetched");
+    }
+
+    #[test]
+    fn blob_url_round_trips_through_fetch_and_revoke_unmaps_it() {
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(
+                r#"
+                globalThis.__blob = "pending";
+                (async () => {
+                    const url = URL.createObjectURL(new Blob([new Uint8Array([1, 2, 3, 250])], { type: "application/octet-stream" }));
+                    if (!url.startsWith("blob:")) throw Error("not a blob url: " + url);
+                    const response = await fetch(url);
+                    const bytes = Array.from(new Uint8Array(await response.arrayBuffer())).join(",");
+                    if (bytes !== "1,2,3,250") throw Error("bytes were " + bytes);
+                    if (response.headers.get("content-type") !== "application/octet-stream") throw Error("content-type lost");
+                    URL.revokeObjectURL(url);
+                    let rejected = false;
+                    try { await fetch(url); } catch (e) { rejected = true; }
+                    if (!rejected) throw Error("a revoked blob url still fetched");
+                    globalThis.__blob = "ok";
+                })().catch(e => { globalThis.__blob = String(e); });
+                "#,
+            )
+            .unwrap();
+        tick_until_js(&engine, "globalThis.__blob !== 'pending'");
+        engine.borrow_mut().eval_script("if (globalThis.__blob !== 'ok') throw Error(globalThis.__blob)").unwrap();
+    }
+
+    #[test]
+    fn image_cache_evicts_the_least_recently_used_bitmap_and_reloads_it() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(&format!(
+                r#"
+                globalThis.__src = "{base}/a.png";
+                __ract_set_root(function Pic() {{
+                    return Ract.createElement("img", {{ src: globalThis.__src, style: {{ width: 16, height: 16 }} }});
+                }});
+                "#
+            ))
+            .unwrap();
+        // A 2x2 RGBA bitmap is 16 bytes, so this cap holds exactly one of them.
+        engine.borrow().ctx.with(|q| crate::bridge_media::set_image_cache_cap(&q, 16));
+        let cached = |engine: &Rc<RefCell<JsEngine>>| engine.borrow().ctx.with(|q| crate::bridge_media::image_cache_urls(&q));
+
+        render_until(&engine, "a.png", |el| find_image(el).is_some());
+        assert_eq!(cached(&engine), vec![format!("{base}/a.png")]);
+
+        engine.borrow_mut().eval_script(r#"globalThis.__src = globalThis.__src.replace("a.png", "b.png");"#).unwrap();
+        render_until(&engine, "b.png", |el| find_image(el).is_some());
+        assert_eq!(cached(&engine), vec![format!("{base}/b.png")], "b.png should evict a.png under the cap");
+
+        engine.borrow_mut().eval_script(r#"globalThis.__src = globalThis.__src.replace("b.png", "a.png");"#).unwrap();
+        render_until(&engine, "a.png again", |el| find_image(el).is_some());
+        assert_eq!(fetches_of(&log, "/a.png"), 2, "an evicted image reloads on next use");
+        assert_eq!(fetches_of(&log, "/b.png"), 1);
+    }
+
+    #[test]
+    fn remote_css_background_image_loads_through_the_shared_cache() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let css = format!(r#".bg {{ width: 16px; height: 16px; background-image: url("{base}/a.png"); }}"#);
+        let engine = Rc::new(RefCell::new(JsEngine::new(&css).unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(r#"__ract_set_root(function Box() { return Ract.createElement("div", { className: "bg" }); });"#)
+            .unwrap();
+        render_until(&engine, "the CSS background", |el| find_image(el).is_some());
+        for _ in 0..10 {
+            engine.borrow_mut().render_element(&engine).unwrap();
+            engine.borrow_mut().tick();
+        }
+        assert_eq!(fetches_of(&log, "/a.png"), 1);
+    }
+
+    #[test]
+    fn blob_url_img_decodes_its_blob_into_the_cache() {
+        let png = test_png().iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(&format!(
+                r#"
+                globalThis.__src = URL.createObjectURL(new Blob([new Uint8Array([{png}])], {{ type: "image/png" }}));
+                __ract_set_root(function Pic() {{
+                    return Ract.createElement("img", {{ src: globalThis.__src, style: {{ width: 16, height: 16 }} }});
+                }});
+                "#
+            ))
+            .unwrap();
+        render_until(&engine, "the blob image", |el| find_image(el).is_some());
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let image = find_image(&el).unwrap();
+        assert_eq!((image.width, image.height), (2, 2));
+    }
+
+    #[test]
+    fn cached_img_fires_onload_again_when_it_remounts_after_a_pause() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(&format!(
+                r#"
+                globalThis.__show = true;
+                globalThis.__loads = 0;
+                __ract_set_root(function Pic() {{
+                    if (!globalThis.__show) return Ract.createElement("span", null, "gone");
+                    return Ract.createElement("img", {{
+                        src: "{base}/a.png",
+                        style: {{ width: 16, height: 16 }},
+                        onLoad: () => {{ globalThis.__loads++; }},
+                    }});
+                }});
+                "#
+            ))
+            .unwrap();
+        tick_until_js_with(&engine, "globalThis.__loads === 1", true);
+        engine.borrow_mut().eval_script("globalThis.__show = false;").unwrap();
+        engine.borrow_mut().render_element(&engine).unwrap();
+        // Longer than the stale window, so the next mount counts as new.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        engine.borrow_mut().eval_script("globalThis.__show = true;").unwrap();
+        tick_until_js_with(&engine, "globalThis.__loads === 2", true);
+        assert_eq!(fetches_of(&log, "/a.png"), 1, "the remount is served from the cache");
+    }
 }
