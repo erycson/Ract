@@ -18,10 +18,14 @@ impl RenderState {
     /// draws at the bitmap size itself (paint_background), so an SVG keeps its intrinsic size.
     pub(crate) fn background_image(&self, ctx: &Ctx<'_>, src: &str, style: &Style, mount: u32) -> Option<ImageProps> {
         // A public file first, as an <img> does: it decodes once, and nothing is fetched for it.
+        let local = self.public_dir.as_deref().and_then(|base| public_file(src, base)).is_some();
         let mut image = if src.starts_with("data:") {
             data_image(ctx, src, None)?
+        } else if local {
+            // A public file that fails to decode stays empty; it is never fetched.
+            public_file_image(ctx, src, None, self.public_dir.as_deref())?
         } else {
-            public_file_image(ctx, src, None, self.public_dir.as_deref()).or_else(|| remote_image(ctx, src, None, mount))?
+            remote_image(ctx, src, None, mount)?
         };
         image.style = style.clone();
         Some(image)
