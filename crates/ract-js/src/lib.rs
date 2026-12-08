@@ -635,12 +635,15 @@ mod tests {
                         .to_string();
                     let mut length = 0usize;
                     let mut content_type = String::new();
+                    let mut seen_a = String::new();
                     for line in lines {
                         if let Some((name, value)) = line.split_once(':') {
                             if name.eq_ignore_ascii_case("content-length") {
                                 length = value.trim().parse().unwrap_or(0);
                             } else if name.eq_ignore_ascii_case("content-type") {
                                 content_type = value.trim().to_string();
+                            } else if name.eq_ignore_ascii_case("x-a") {
+                                seen_a = value.trim().to_string();
                             }
                         }
                     }
@@ -658,7 +661,12 @@ mod tests {
                             &[("X-Test", "a".to_string()), ("Content-Type", "application/octet-stream".to_string())],
                             &[0, 1, 2, 255, 254],
                         ),
-                        "/echo" => write_fetch_reply(&mut stream, "200 OK", &[("X-Echo-Content-Type", content_type)], &body),
+                        "/echo" => write_fetch_reply(
+                            &mut stream,
+                            "200 OK",
+                            &[("X-Echo-Content-Type", content_type), ("X-Seen-A", seen_a)],
+                            &body,
+                        ),
                         "/redirect" => write_fetch_reply(&mut stream, "302 Found", &[("Location", format!("{origin}/bin"))], b""),
                         "/missing" => write_fetch_reply(&mut stream, "404 Not Found", &[], b"nope"),
                         "/slow" => {
@@ -675,8 +683,9 @@ mod tests {
 
     #[test]
     fn fetch_and_xhr_move_exact_bytes_over_http() {
-        // Connections the script opens: /bin, two /echo, /redirect plus its /bin hop, /missing, /slow, XHR /bin twice.
-        let base = start_fetch_fixture(9);
+        // Connections the script opens: /bin, four /echo (bytes, string, Request, Request with init override),
+        // /redirect plus its /bin hop, /missing, /slow, XHR /bin, XHR /bin as a blob.
+        let base = start_fetch_fixture(11);
         let closed_port = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap().port()
@@ -723,6 +732,15 @@ mod tests {
                 check(typed.headers.get("x-echo-content-type") === "text/plain;charset=UTF-8",
                     "string body content-type was " + typed.headers.get("x-echo-content-type"));
                 check(await typed.text() === "héllo", "string body was not echoed");
+
+                // A Request supplies its headers and body; an init member, when given, wins over it.
+                const requested = await fetch(new Request(base + "/echo", { method: "POST", headers: { "x-a": "1" }, body: "hi" }));
+                check(requested.headers.get("x-seen-a") === "1", "Request header x-a was not sent: " + requested.headers.get("x-seen-a"));
+                check(requested.headers.get("x-echo-content-type") === "text/plain;charset=UTF-8", "Request body content-type was not kept");
+                check(await requested.text() === "hi", "Request body was not echoed");
+                const overridden = await fetch(new Request(base + "/echo", { method: "POST", headers: { "x-a": "1" }, body: "hi" }), { headers: { "x-a": "3" } });
+                check(overridden.headers.get("x-seen-a") === "3", "init headers did not win: " + overridden.headers.get("x-seen-a"));
+                check(await overridden.text() === "hi", "Request body was lost when init overrode headers");
 
                 const moved = await fetch(base + "/redirect");
                 check(moved.redirected === true && moved.url.endsWith("/bin"), "redirect: redirected=" + moved.redirected + " url=" + moved.url);
@@ -792,6 +810,35 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("fetch checks timed out");
+    }
+
+    /// Real TLS round trip through the ring provider. It needs network access, so it runs only with `--ignored`.
+    #[test]
+    #[ignore = "needs network access to https://example.com; run with --ignored"]
+    fn fetch_https_example_com_over_ring_tls() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.__https_report = null;
+            fetch("https://example.com/").then(
+                response => response.text().then(text => {
+                    globalThis.__https_report = { status: response.status, ok: response.ok, bytes: text.length };
+                }),
+                error => { globalThis.__https_report = { error: String(error) }; }
+            );
+        "#).unwrap();
+        for _ in 0..6000 {
+            engine.tick();
+            if engine
+                .eval_script("if (!globalThis.__https_report) throw Error('pending');")
+                .is_ok()
+            {
+                return engine
+                    .eval_script("const r = globalThis.__https_report; if (r.error !== undefined || r.status !== 200 || r.ok !== true || r.bytes === 0) throw Error(JSON.stringify(r));")
+                    .unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("HTTPS fetch timed out");
     }
 
     #[test]

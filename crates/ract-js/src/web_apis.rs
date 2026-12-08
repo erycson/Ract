@@ -519,8 +519,14 @@ fn fetch_reply_object<'js>(ctx: &Ctx<'js>, result: Result<HttpReply, String>) ->
 fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
+        // The ring provider is passed explicitly: ureq would otherwise need aws-lc-rs for its default.
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .build();
         ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
+                .tls_config(tls)
                 .timeout_connect(Some(Duration::from_secs(30)))
                 .timeout_global(None)
                 .timeout_recv_response(None)

@@ -632,11 +632,18 @@
   if (typeof global.Request !== "function") {
     global.Request = function Request(input, init) {
       const opts = init || {};
+      const base = input instanceof global.Request ? input : null;
       this.url = typeof input === "string" ? input : (input && input.url ? input.url : "");
-      this.method = (opts.method || (input && input.method) || "GET").toUpperCase();
-      this.headers = new global.Headers(opts.headers || (input && input.headers));
+      this.method = String(opts.method || (input && input.method) || "GET").toUpperCase();
+      // init headers replace the input's header list, as the Fetch spec says.
+      this.headers = new global.Headers(opts.headers !== undefined ? opts.headers : (input && input.headers));
       this.signal = opts.signal || (input && input.signal) || new global.AbortSignal();
-      this.body = opts.body || null;
+      this.body = opts.body !== undefined ? opts.body : (base ? base.body : null);
+      if (this.body != null && (this.method === "GET" || this.method === "HEAD")) {
+        throw new TypeError("Request with GET/HEAD method cannot have body.");
+      }
+      const encoded = bodyInit(this.body);
+      if (encoded.type && !this.headers.has("content-type")) this.headers.set("content-type", encoded.type);
     };
   }
   // In-flight fetches by request id. fetch and ractOAuth both register here.
@@ -723,9 +730,10 @@
       entry.resolve(resp);
     };
     global.fetch = function fetch(input, init) {
-      // shortcut: a Request passed as input contributes only its url and method; its headers, body and signal are ignored. Upgrade when fetch reads a Request in full.
       const url = typeof input === "string" ? input : (input && input.url ? input.url : String(input || ""));
       const opts = init || {};
+      // A Request supplies headers, body and signal; each init member, when present, wins over it.
+      const request = input instanceof global.Request ? input : null;
       const method = String(opts.method || (input && input.method) || "GET").toUpperCase();
       const page = global.location?.href || "http://localhost/";
       const resolved = new global.URL(url, page);
@@ -743,13 +751,14 @@
         }
       }
       if (/^https?:\/\//i.test(url) && typeof global.__ract_http_fetch === "function") {
-        const signal = opts.signal;
+        const body = opts.body !== undefined ? opts.body : (request ? request.body : null);
+        const signal = opts.signal !== undefined ? opts.signal : (request ? request.signal : null);
         if (signal && signal.aborted) return Promise.reject(abortError());
-        if (opts.body != null && (method === "GET" || method === "HEAD")) {
+        if (body != null && (method === "GET" || method === "HEAD")) {
           return Promise.reject(new TypeError("Request with GET/HEAD method cannot have body."));
         }
-        const encoded = bodyInit(opts.body);
-        const headers = new global.Headers(opts.headers);
+        const encoded = bodyInit(body);
+        const headers = new global.Headers(opts.headers !== undefined ? opts.headers : (request ? request.headers : undefined));
         if (encoded.type && !headers.has("content-type")) headers.set("content-type", encoded.type);
         // Native takes the headers as one flat [name, value, name, value, ...] array.
         const flat = [];
