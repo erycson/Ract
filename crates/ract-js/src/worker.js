@@ -392,4 +392,18 @@
   global.__ract_worker_receive = function (payload, blobs, shared) {
     global.dispatchEvent({ type: "message", data: decodeMessage(payload, blobs, shared) });
   };
+
+  // The same structured clone as postMessage, in-process: buffers are copied, transferred ones move.
+  global.structuredClone = function structuredClone(value, options) {
+    if (arguments.length === 0) throw new TypeError("structuredClone requires a value");
+    const encoded = encodeMessage(value, options);
+    const moved = new Set(encoded.transfer);
+    const blobs = encoded.blobs.map(buffer => {
+      if (!moved.has(buffer)) return buffer.slice(0);
+      if (typeof buffer.transfer === "function") return buffer.transfer();
+      // shortcut: without ArrayBuffer.prototype.transfer a transferred buffer is copied and left attached, upgrade when QuickJS ships transfer.
+      return buffer.slice(0);
+    });
+    return decodeMessage(encoded.json, blobs, encoded.shared);
+  };
 })(globalThis);

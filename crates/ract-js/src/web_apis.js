@@ -163,12 +163,6 @@
     global.DOMException.prototype = Error.prototype;
   }
 
-  if (typeof global.structuredClone !== "function") {
-    global.structuredClone = function (val) {
-      return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
-    };
-  }
-
   if (typeof global.queueMicrotask !== "function") {
     global.queueMicrotask = function (fn) {
       Promise.resolve().then(fn);

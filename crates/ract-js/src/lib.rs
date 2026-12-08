@@ -1081,6 +1081,28 @@ mod tests {
     }
 
     #[test]
+    fn structured_clone_keeps_rich_types_and_copies_buffers() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine
+            .eval_script(
+                r#"
+                const src = { d: new Date(5), m: new Map([[1, { a: 2 }]]), s: new Set([3]), u8: Uint8Array.of(1, 2, 255) };
+                src.self = src;
+                const out = structuredClone(src);
+                if (!(out.d instanceof Date) || out.d.getTime() !== 5) throw Error("Date lost");
+                if (!(out.m instanceof Map) || out.m.get(1).a !== 2 || !(out.s instanceof Set) || !out.s.has(3)) throw Error("Map/Set lost");
+                if (out.self !== out || out.u8.join() !== "1,2,255") throw Error("cycle or bytes lost");
+                out.u8[0] = 9;
+                if (src.u8[0] !== 1) throw Error("buffer was shared instead of copied");
+                let threw = false;
+                try { structuredClone(() => 1); } catch (e) { threw = e.name === "DataCloneError"; }
+                if (!threw) throw Error("function was cloned");
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn intl_segmenter_follows_uax29_boundaries() {
         let mut engine = JsEngine::new("").unwrap();
         engine
