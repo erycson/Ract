@@ -778,7 +778,7 @@
       response.url = url;
       return Promise.resolve(response);
     };
-    // shortcut: only fetch and XHR reach the worker, so a worker never sees audio or video loads; <img> and CSS url() loads fetch in the page through the image loader below.
+    // shortcut: only fetch and XHR reach the worker. A <video> source is never loaded, only its poster; <img>, CSS url(), video posters and new Audio() loads all fetch in the page, so the worker sees them.
     global.fetch = function fetch(input, init) {
       const target = typeof input === "string" ? input : (input && input.url ? input.url : "");
       if (target.startsWith("blob:")) return fetchBlobUrl(target);
