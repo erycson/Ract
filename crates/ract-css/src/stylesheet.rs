@@ -1,6 +1,7 @@
 //! CSS stylesheet parser: splits the sheet into blocks (layers, media, keyframes, font faces, rules), and builds the
 //! rule store from them.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use aura_layout::PseudoBox;
@@ -9,7 +10,7 @@ use crate::cascade::{AfterPartial, Index, Rule};
 use crate::resolve::{apply_declarations_with_vars, extract_vars_and_var_decls, parse_pseudo_box, resolve_css_vars};
 use crate::selector::{find_matching_brace, matches_media_query, strip_css_comments, unescape_css_selector};
 use crate::selector_parse::{parse_selector_list, state_deps, Complex, Pseudo, PseudoKind, Simple};
-use crate::values::split_top_level;
+use crate::values::{split_top_level, split_top_level_commas, split_ws};
 use crate::{debug_log_missing, fnv1a64, CssRule, CssStylesheet, FontFaceRule, DEFAULT_VIEWPORT};
 
 /// Attribute names that pseudo-classes read, so the bridge supplies them with each element.
@@ -32,7 +33,8 @@ pub(crate) const STATE_ATTRS: [&str; 14] = [
 
 /// A top-level piece of a sheet, after `@layer`, `@media` and comments are resolved.
 enum Item<'a> {
-    Rule { selector: &'a str, body: &'a str, layer: u32 },
+    /// A style rule. Its text is borrowed from the sheet, except for the rules a nested block was expanded into.
+    Rule { selector: Cow<'a, str>, body: Cow<'a, str>, layer: u32 },
     Keyframes { name: &'a str, body: &'a str },
     FontFace(&'a str),
 }
@@ -154,9 +156,159 @@ fn split_blocks<'a>(
         } else if prelude.starts_with('@') {
             debug_log_missing("SKIPPED_AT_RULE", prelude.split('{').next().unwrap_or(prelude).trim());
         } else if !prelude.is_empty() {
-            out.push(Item::Rule { selector: prelude, body, layer });
+            push_style_rule(prelude, body, layer, names, vp, seen, out);
         }
     }
+}
+
+/// Adds a style rule. A body with nested blocks is expanded into flat rules; any other body is kept as it is.
+fn push_style_rule<'a>(
+    selector: &'a str,
+    body: &'a str,
+    layer: u32,
+    names: &mut LayerNames,
+    vp: (f32, f32),
+    seen: &mut Vec<String>,
+    out: &mut Vec<Item<'a>>,
+) {
+    if body.contains('{') {
+        flatten_nested(selector, body, layer, names, vp, seen, out);
+    } else {
+        out.push(Item::Rule { selector: Cow::Borrowed(selector), body: Cow::Borrowed(body), layer });
+    }
+}
+
+/// Expands the body of a style rule into flat rules, in source order. Each run of declarations becomes a rule on
+/// `selector`, and each nested rule becomes a rule on its own selector, resolved against `selector`.
+fn flatten_nested<'a>(
+    selector: &str,
+    body: &str,
+    layer: u32,
+    names: &mut LayerNames,
+    vp: (f32, f32),
+    seen: &mut Vec<String>,
+    out: &mut Vec<Item<'a>>,
+) {
+    let mut run_start = 0usize;
+    let mut pos = 0usize;
+    while let Some(end) = find_prelude_end(body, pos) {
+        if body.as_bytes()[end] == b';' {
+            pos = end + 1;
+            continue;
+        }
+        let Some(close) = find_matching_brace(body, end) else {
+            break;
+        };
+        push_declarations(selector, &body[run_start..pos], layer, out);
+        let prelude = body[pos..end].trim();
+        nested_block(selector, prelude, &body[end + 1..close], layer, names, vp, seen, out);
+        pos = close + 1;
+        run_start = pos;
+    }
+    push_declarations(selector, &body[run_start..], layer, out);
+}
+
+/// A declaration run of a rule, as a rule of its own. A run with no declarations adds nothing.
+fn push_declarations<'a>(selector: &str, run: &str, layer: u32, out: &mut Vec<Item<'a>>) {
+    if run.trim_matches(|c: char| c.is_whitespace() || c == ';').is_empty() {
+        return;
+    }
+    out.push(Item::Rule { selector: Cow::Owned(selector.to_string()), body: Cow::Owned(run.to_string()), layer });
+}
+
+/// A block nested in a style rule: a rule on a resolved selector, or an at-rule whose contents apply to `selector`.
+#[allow(clippy::too_many_arguments)]
+fn nested_block<'a>(
+    selector: &str,
+    prelude: &str,
+    inner: &str,
+    layer: u32,
+    names: &mut LayerNames,
+    vp: (f32, f32),
+    seen: &mut Vec<String>,
+    out: &mut Vec<Item<'a>>,
+) {
+    if let Some(query) = at_rule_arg(prelude, "@media") {
+        if !seen.iter().any(|q| q == query) {
+            seen.push(query.to_string());
+        }
+        if matches_media_query(query, vp) {
+            flatten_nested(selector, inner, layer, names, vp, seen, out);
+        }
+    } else if let Some(name) = at_rule_arg(prelude, "@layer") {
+        let rank = if name.is_empty() { names.anonymous() } else { names.rank(name) };
+        flatten_nested(selector, inner, rank, names, vp, seen, out);
+    } else if prelude.starts_with('@') {
+        // @supports and @container are not evaluated, so their contents do not apply, as at the top level.
+        debug_log_missing("SKIPPED_AT_RULE", prelude);
+    } else {
+        let resolved = resolve_nested(selector, prelude);
+        flatten_nested(&resolved, inner, layer, names, vp, seen, out);
+    }
+}
+
+/// The selector of a nested rule. `&` stands for the parent; a selector without `&` is a descendant of it, and a
+/// leading combinator is relative to it. A parent list is wrapped in `:is()`, and so is a multi-part parent under a
+/// `&` that does not lead its selector, so that the parent stays one unit there.
+fn resolve_nested(parent: &str, prelude: &str) -> String {
+    let parent_is_list = split_top_level_commas(parent).len() > 1;
+    let parent_is_multi =
+        split_ws(parent).len() > 1 || ['>', '+', '~'].iter().any(|&c| split_top_level(parent, c).len() > 1);
+    let resolved: Vec<String> = split_top_level_commas(prelude)
+        .into_iter()
+        .map(|item| {
+            let item = item.trim();
+            let leading = item.starts_with('&') || !item.contains('&');
+            let frag = if parent_is_list || (parent_is_multi && !leading) {
+                format!(":is({parent})")
+            } else {
+                parent.to_string()
+            };
+            let (text, replaced) = replace_amp(item, &frag);
+            if replaced {
+                text
+            } else {
+                format!("{frag} {item}")
+            }
+        })
+        .collect();
+    resolved.join(", ")
+}
+
+/// Replaces each `&` outside quotes and attribute selectors with `with`. Returns the text and whether one was found.
+fn replace_amp(item: &str, with: &str) -> (String, bool) {
+    let mut out = String::with_capacity(item.len());
+    let mut replaced = false;
+    let mut quote = None;
+    let mut brackets = 0usize;
+    let mut escaped = false;
+    for c in item.chars() {
+        if std::mem::take(&mut escaped) {
+            out.push(c);
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+        } else if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '[' => brackets += 1,
+                ']' => brackets = brackets.saturating_sub(1),
+                '&' if brackets == 0 => {
+                    out.push_str(with);
+                    replaced = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    (out, replaced)
 }
 
 /// A declaration that ends in `!important`, without the suffix, or None.
@@ -440,9 +592,11 @@ impl CssStylesheet {
             let Item::Rule { selector, body, .. } = item else {
                 continue;
             };
+            let selector: &str = selector;
+            let body: &str = body;
             let is_dark_sel = selector.contains("data-theme=dark")
                 || selector.contains("data-theme=\"dark\"")
-                || *selector == ".dark";
+                || selector == ".dark";
             if is_dark_sel && !is_dark {
                 continue;
             }
@@ -509,6 +663,8 @@ impl CssStylesheet {
         for item in items {
             match item {
                 Item::Rule { selector, body, layer } => {
+                    let selector: &str = &selector;
+                    let body: &str = &body;
                     let is_dark_sel = selector.contains("data-theme=dark")
                         || selector.contains("data-theme=\"dark\"")
                         || selector == ".dark";

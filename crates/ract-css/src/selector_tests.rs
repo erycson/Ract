@@ -1,6 +1,6 @@
 //! Selector and cascade tests over a small in-memory tree that implements `SelectorElement`.
 
-use aura_layout::Style;
+use aura_layout::{Align, DisplayMode, Style};
 
 use crate::selector_match::{matches_complex, ElementState, MatchEnv, SelectorElement};
 use crate::selector_parse::{pack, parse_anb, parse_selector_list, unpack, Comb, Pseudo, PseudoKind, Simple};
@@ -685,4 +685,101 @@ fn an_unclosed_quote_in_stray_text_ends_at_its_line() {
     let mut tree = Tree::default();
     let d = tree.add(None, "div", &[("class", "d")], false);
     assert_eq!(sheet.resolve_element(&tree.at(d), Style::default()).gap, 7.0, "the rule after the stray text still applies");
+}
+
+/// The gap of every element of the page, in document order, under `css`.
+fn gaps_under(css: &str) -> Vec<f32> {
+    let tree = page();
+    let sheet = CssStylesheet::parse(css);
+    (0..tree.nodes.len()).map(|i| sheet.resolve_element(&tree.at(i), Style::default()).gap).collect()
+}
+
+/// A nested sheet styles the page exactly as its flattened spelling does, and the rule it tests is not vacuous.
+fn assert_nests_as(nested: &str, flat: &str) {
+    let gaps = gaps_under(nested);
+    assert_eq!(gaps, gaps_under(flat), "{nested} should style like {flat}");
+    assert!(gaps.iter().any(|g| *g != 0.0), "{flat} should style some element of the page");
+}
+
+#[test]
+fn a_nested_rule_without_an_ampersand_is_a_descendant() {
+    assert_nests_as(".content { .title { gap: 4px } }", ".content .title { gap: 4px }");
+    assert_nests_as(".content { .card .title { gap: 4px } }", ".content .card .title { gap: 4px }");
+}
+
+#[test]
+fn an_ampersand_suffix_joins_the_parent_compound() {
+    assert_nests_as(".item { &.special { gap: 7px } }", ".item.special { gap: 7px }");
+    assert_nests_as(".item { &:first-child { gap: 7px } }", ".item:first-child { gap: 7px }");
+}
+
+#[test]
+fn an_ampersand_in_the_middle_or_at_the_end_is_replaced_in_place() {
+    assert_nests_as(".card { .content & .title { gap: 4px } }", ".content .card .title { gap: 4px }");
+    assert_nests_as(".title { .card & { gap: 2px } }", ".card .title { gap: 2px }");
+}
+
+#[test]
+fn a_leading_combinator_is_relative_to_the_parent() {
+    assert_nests_as(".card { > .title { gap: 3px } }", ".card > .title { gap: 3px }");
+    assert_nests_as(".lead { + p { gap: 5px } }", ".lead + p { gap: 5px }");
+    assert_nests_as(".lead { ~ p { gap: 5px } }", ".lead ~ p { gap: 5px }");
+}
+
+#[test]
+fn nesting_works_to_any_depth() {
+    assert_nests_as(".content { .card { .title { gap: 4px } } }", ".content .card .title { gap: 4px }");
+    assert_nests_as(".content { .card { & > .title { gap: 4px } } }", ".content .card > .title { gap: 4px }");
+}
+
+#[test]
+fn a_parent_list_is_wrapped_in_is_and_takes_its_most_specific_part() {
+    // `:is(.card, #top) .title` has the specificity of its most specific part, `#top .title` (1,1,0). So it beats the
+    // flat `.card .title:first-child` (0,3,0), which would win if the nested rule kept only the `.card` part (0,2,0).
+    let tree = page();
+    let sheet = CssStylesheet::parse(".card, #top { .title { gap: 9px } } .card .title:first-child { gap: 2px }");
+    assert_eq!(sheet.resolve_element(&tree.at(named(&tree, "h1")), Style::default()).gap, 9.0);
+    assert_nests_as(".card, .content { .title { gap: 4px } }", ":is(.card, .content) .title { gap: 4px }");
+}
+
+#[test]
+fn declarations_stay_with_their_rule_and_keep_source_order() {
+    // The nested rule's declarations do not reach `.card`, and `.card` keeps the declarations around it.
+    let tree = page();
+    let sheet = CssStylesheet::parse(".card { .title { gap: 4px } }");
+    assert_eq!(sheet.resolve_element(&tree.at(named(&tree, "sec")), Style::default()).gap, 0.0);
+    assert_eq!(sheet.resolve_element(&tree.at(named(&tree, "h1")), Style::default()).gap, 4.0);
+    assert_nests_as(".card { .title { gap: 4px } gap: 1px; }", ".card .title { gap: 4px } .card { gap: 1px; }");
+    assert_nests_as(".card { .title { gap: 4px } gap: 1px }", ".card .title { gap: 4px } .card { gap: 1px }");
+    assert_eq!(gap_of(&CssStylesheet::parse(".card { gap: 3px; & { gap: 2px } }"), &tree, "sec"), 2.0);
+    assert_eq!(gap_of(&CssStylesheet::parse(".card { & { gap: 2px } gap: 3px; }"), &tree, "sec"), 3.0);
+}
+
+#[test]
+fn heroic_sidebar_nesting_leaves_the_sidebar_alone() {
+    // The rules of Heroic's sidebar: the align-self and the inner sizes belong to `.currentDownload`, not `.Sidebar`.
+    let css = "
+.Sidebar {
+  .currentDownload {
+    font-size: 14px;
+    align-self: end;
+    .full-size { display: flex; }
+    &:hover .gameTitle { color: #ff0000; }
+  }
+}
+#root:has(.HelpContent.open) {
+  & a { pointer-events: none; }
+  .HelpContent a { pointer-events: all; }
+}";
+    let mut tree = Tree::default();
+    let root = tree.add(None, "div", &[("data-n", "root"), ("id", "root")], false);
+    let sidebar = tree.add(Some(root), "aside", &[("data-n", "sidebar"), ("class", "Sidebar")], false);
+    let current = tree.add(Some(sidebar), "div", &[("data-n", "current"), ("class", "currentDownload")], false);
+    let full = tree.add(Some(current), "div", &[("data-n", "full"), ("class", "full-size")], false);
+    let sheet = CssStylesheet::parse(css);
+    assert_eq!(sheet.resolve_element(&tree.at(sidebar), Style::default()).align_self, None);
+    let current_style = sheet.resolve_element(&tree.at(current), Style::default());
+    assert_eq!(current_style.align_self, Some(Align::End));
+    assert_eq!(current_style.font_size, 14.0);
+    assert_eq!(sheet.resolve_element(&tree.at(full), Style::default()).display, DisplayMode::Flex);
 }
