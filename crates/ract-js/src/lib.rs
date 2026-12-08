@@ -1319,6 +1319,8 @@ mod tests {
             r##"
             if (typeof AudioContext !== "function") throw Error("AudioContext missing");
             if (globalThis.webkitAudioContext !== AudioContext) throw Error("webkitAudioContext alias missing");
+            // ract-dom's shim sets window = globalThis, so Element's window.AudioContext resolves here.
+            if (typeof window !== "undefined" && (window.AudioContext !== AudioContext || window.webkitAudioContext !== AudioContext)) throw Error("window does not expose AudioContext");
             const ctx = new AudioContext();
             if (ctx.state !== "running" && ctx.state !== "suspended") throw Error("bad state " + ctx.state);
             if (!(ctx.sampleRate > 0) || !(ctx.destination instanceof AudioNode)) throw Error("bad context shape");
@@ -1610,6 +1612,89 @@ mod tests {
             }
             "##,
         );
+    }
+
+    #[test]
+    fn audio_value_setter_overrides_earlier_scheduled_events() {
+        run_audio_js(
+            r##"
+            const ctx = new OfflineAudioContext(1, 256, 48000);
+            const buffer = ctx.createBuffer(1, 256, 48000);
+            buffer.getChannelData(0).fill(1.0);
+            const src = ctx.createBufferSource();
+            src.buffer = buffer;
+            const gain = ctx.createGain();
+            gain.gain.setValueAtTime(0, 0);
+            gain.gain.value = 1;
+            src.connect(gain).connect(ctx.destination);
+            src.start(0);
+            ctx.startRendering().then((out) => {
+                globalThis.__value_out = out.getChannelData(0);
+            });
+            "##,
+            r##"
+            const d = globalThis.__value_out;
+            if (!d) throw Error("PENDING");
+            if (Math.abs(d[0] - 1) > 1e-6 || Math.abs(d[255] - 1) > 1e-6) {
+                throw Error("value setter ignored: " + d[0] + ", " + d[255]);
+            }
+            "##,
+        );
+    }
+
+    /// True once `check` passes; false while it still reports PENDING.
+    fn audio_settled(engine: &mut JsEngine, check: &str) -> bool {
+        match engine.eval_script(check) {
+            Ok(()) => true,
+            Err(err) if err.contains("PENDING") => false,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    #[test]
+    fn audio_engines_on_one_thread_keep_their_own_decode_results() {
+        // Reads the raw native queue, so no timers run. Both engines share this thread's queue;
+        // the first must never receive the second's result, and the second must receive its own.
+        let mut first = JsEngine::new("").unwrap();
+        let mut second = JsEngine::new("").unwrap();
+        second
+            .eval_script(
+                r##"
+                globalThis.__second_events = 0;
+                new OfflineAudioContext(1, 128, 44100)
+                    .decodeAudioData(new Uint8Array(64).fill(7).buffer)
+                    .catch(() => {});
+                "##,
+            )
+            .unwrap();
+        for _ in 0..800 {
+            first
+                .eval_script(
+                    r##"if (__ract_audio_drain().length !== 0) throw Error("received another engine's event");"##,
+                )
+                .unwrap();
+            second
+                .eval_script("globalThis.__second_events += __ract_audio_drain().length;")
+                .unwrap();
+            if audio_settled(&mut second, r##"if (globalThis.__second_events === 0) throw Error("PENDING");"##) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("second engine never received its decode result");
+    }
+
+    #[test]
+    fn audio_dropping_an_engine_closes_its_realtime_contexts() {
+        assert_eq!(crate::audio::live_contexts_for_test(), 0);
+        {
+            let mut engine = JsEngine::new("").unwrap();
+            engine
+                .eval_script("globalThis.__open = [new AudioContext(), new AudioContext()];")
+                .unwrap();
+            assert_eq!(crate::audio::live_contexts_for_test(), 2);
+        }
+        assert_eq!(crate::audio::live_contexts_for_test(), 0);
     }
 
     #[test]

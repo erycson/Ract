@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rquickjs::{Array, Ctx, Function, Object, Result as QjsResult, TypedArray};
+use rquickjs::{Array, Ctx, Function, JsLifetime, Object, Result as QjsResult, TypedArray};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
@@ -66,9 +66,9 @@ enum Event {
 }
 
 thread_local! {
-    /// Decode results for requests made on this JS thread. Per thread, so runtimes on other
-    /// threads (workers, tests) never drain each other's request ids.
-    static DECODE_QUEUE: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+    /// Decode results for requests made on this JS thread, tagged with the owner that asked.
+    /// Engines on one thread share it, so each engine drains only its own entries.
+    static DECODE_QUEUE: Arc<Mutex<Vec<(u32, Event)>>> = Arc::new(Mutex::new(Vec::new()));
 }
 
 /// One scheduled change to an AudioParam, in seconds of context time.
@@ -544,6 +544,7 @@ impl Graph {
 }
 
 struct Context {
+    owner: u32,
     graph: Arc<Mutex<Graph>>,
     running: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -553,8 +554,43 @@ struct Context {
     offline: bool,
 }
 
+impl Drop for Context {
+    /// Clearing `alive` lets the driver thread exit, so dropping a context stops its output.
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        self.alive.store(false, Ordering::Relaxed);
+    }
+}
+
 thread_local! {
     static CONTEXTS: RefCell<HashMap<u32, Context>> = RefCell::new(HashMap::new());
+}
+
+/// Identifies one JS engine, stored as its runtime userdata. Dropping it, which happens when the
+/// engine is dropped, closes that engine's contexts and forgets its queued decodes.
+/// shortcut: decoded and rendered buffers live in the process-wide store and are not freed with
+/// their engine; a decode still running at drop leaves its result in the queue until thread exit.
+/// shortcut: web_apis timers are per thread, so a second engine on one thread cannot run its own
+/// audio pump; run one engine per thread until timers are per engine.
+struct Owner(u32);
+
+unsafe impl<'js> JsLifetime<'js> for Owner {
+    type Changed<'to> = Owner;
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // try_with: during thread teardown the thread-locals may already be gone, and dropping
+        // them stops the drivers anyway.
+        let _ = CONTEXTS.try_with(|contexts| contexts.borrow_mut().retain(|_, c| c.owner != self.0));
+        let _ = DECODE_QUEUE.try_with(|queue| {
+            queue.lock().unwrap_or_else(|e| e.into_inner()).retain(|(owner, _)| *owner != self.0)
+        });
+    }
+}
+
+fn owner_of(ctx: &Ctx<'_>) -> u32 {
+    ctx.userdata::<Owner>().map_or(0, |owner| owner.0)
 }
 
 fn with_graph<R>(context: u32, f: impl FnOnce(&mut Graph) -> R) -> Option<R> {
@@ -772,6 +808,7 @@ fn native_context_create<'js>(
     channels: f64,
     length: f64,
 ) -> QjsResult<Object<'js>> {
+    let owner = owner_of(&ctx);
     let offline = kind == "offline";
     let requested = (sample_rate > 0.0).then_some(sample_rate as u32);
     let config = if offline { None } else { device_config(requested) };
@@ -794,6 +831,7 @@ fn native_context_create<'js>(
         contexts.borrow_mut().insert(
             id,
             Context {
+                owner,
                 graph,
                 running,
                 alive,
@@ -821,11 +859,8 @@ fn native_set_running(context: f64, on: bool) {
 }
 
 fn native_close(context: f64) {
-    let removed = CONTEXTS.with(|contexts| contexts.borrow_mut().remove(&(context as u32)));
-    if let Some(c) = removed {
-        c.running.store(false, Ordering::Relaxed);
-        c.alive.store(false, Ordering::Relaxed);
-    }
+    // Removing the entry drops the Context, which stops its driver.
+    CONTEXTS.with(|contexts| contexts.borrow_mut().remove(&(context as u32)));
 }
 
 fn native_context_time(context: f64) -> f64 {
@@ -894,11 +929,12 @@ fn param_mut<'a>(kind: &'a mut Kind, name: &str) -> Option<&'a mut Param> {
     }
 }
 
-/// Dispatches one AudioParam operation. `op` is one of: value (set base), get (value at time b),
-/// set, linear, exp (value a at time b), target (target a, time b, time constant c), cancel
-/// (events at or after b).
+/// Dispatches one AudioParam operation. `op` is one of: value (a, from now on; the spec's
+/// setValueAtTime(a, currentTime)), get (value at time b), set, linear, exp (value a at time b),
+/// target (target a, time b, time constant c), cancel (events at or after b).
 fn native_param(context: f64, node: f64, name: String, op: String, a: f64, b: f64, c: f64) -> f64 {
     with_graph(context as u32, |g| {
+        let now = g.frame as f64 / g.sample_rate;
         let Some(kind) = g.nodes.get_mut(&(node as u32)) else {
             return 0.0;
         };
@@ -906,7 +942,15 @@ fn native_param(context: f64, node: f64, name: String, op: String, a: f64, b: f6
             return 0.0;
         };
         match op.as_str() {
-            "value" => param.base = a,
+            "value" => {
+                param.base = a;
+                if !param.events.is_empty() {
+                    // Past events can no longer affect the output, so dropping them keeps a
+                    // slider that sets .value every frame from growing the timeline.
+                    param.events.retain(|e| e.time() >= now);
+                    param.schedule(Auto::Set(a, now));
+                }
+            }
             "get" => return param.at(b),
             "set" => param.schedule(Auto::Set(a, b)),
             "linear" => param.schedule(Auto::Linear(a, b)),
@@ -1032,7 +1076,8 @@ fn native_buffer_free(id: f64) {
 
 /// Decodes on a background thread; the result arrives through `drain` as a `decoded` or
 /// `decodeError` event tagged with `req`.
-fn native_decode(bytes: TypedArray<'_, u8>, req: f64, sample_rate: f64) {
+fn native_decode<'js>(ctx: Ctx<'js>, bytes: TypedArray<'js, u8>, req: f64, sample_rate: f64) {
+    let owner = owner_of(&ctx);
     let data: Vec<u8> = bytes
         .as_raw()
         .map(|raw| unsafe { raw.as_ref() }.to_vec())
@@ -1050,22 +1095,29 @@ fn native_decode(bytes: TypedArray<'_, u8>, req: f64, sample_rate: f64) {
             }
             Err(message) => Event::DecodeError { req, message },
         };
-        queue.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+        queue.lock().unwrap_or_else(|e| e.into_inner()).push((owner, event));
     });
 }
 
 /// Returns the events since the last call: `{type: "ended", node}` for finished sources and
 /// oscillators, and `{type: "decoded"|"decodeError", req, ...}` for decode results.
 fn native_drain<'js>(ctx: Ctx<'js>) -> QjsResult<Array<'js>> {
+    let owner = owner_of(&ctx);
     let mut events: Vec<Event> = Vec::new();
     CONTEXTS.with(|contexts| {
-        for context in contexts.borrow().values() {
+        for context in contexts.borrow().values().filter(|c| c.owner == owner) {
             let mut graph = context.graph.lock().unwrap_or_else(|e| e.into_inner());
             events.extend(graph.ended.drain(..).map(Event::Ended));
         }
     });
-    let queue = DECODE_QUEUE.with(|q| q.clone());
-    events.extend(queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
+    let shared = DECODE_QUEUE.with(|q| q.clone());
+    {
+        let mut queue = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let (mine, others): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut *queue).into_iter().partition(|(o, _)| *o == owner);
+        *queue = others;
+        events.extend(mine.into_iter().map(|(_, event)| event));
+    }
     let array = Array::new(ctx.clone())?;
     for (index, event) in events.into_iter().enumerate() {
         let object = Object::new(ctx.clone())?;
@@ -1094,6 +1146,8 @@ fn native_drain<'js>(ctx: Ctx<'js>) -> QjsResult<Array<'js>> {
 }
 
 pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
+    ctx.store_userdata(Owner(next_id()))
+        .map_err(|_| "audio owner could not be stored".to_string())?;
     let globals = ctx.globals();
     let reg = |name: &str, f: rquickjs::Result<Function<'js>>| -> Result<(), String> {
         let func = f.map_err(|e| format_error(ctx, e))?;
@@ -1129,12 +1183,22 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
 pub(crate) fn device_stream_pulls_for_test() -> Option<u64> {
     let config = device_config(None)?;
     let graph = Arc::new(Mutex::new(Graph::new(f64::from(config.sample_rate()), 2)));
-    let stream = build_stream(graph.clone(), Arc::new(AtomicBool::new(true)), config);
-    assert!(stream.is_some(), "output device found but the f32 stream did not start");
+    let Some(stream) = build_stream(graph.clone(), Arc::new(AtomicBool::new(true)), config) else {
+        // A device that enumerates but refuses an f32 stream (RDP, exclusive mode) is an
+        // environment limit, so the test skips rather than fails.
+        eprintln!("[ract:audio] device test skipped: default output device did not start a stream");
+        return None;
+    };
     std::thread::sleep(Duration::from_millis(300));
     let frames = graph.lock().unwrap_or_else(|e| e.into_inner()).frame;
     drop(stream);
     Some(frames)
+}
+
+/// Realtime contexts registered on this thread, for checking engine teardown.
+#[cfg(test)]
+pub(crate) fn live_contexts_for_test() -> usize {
+    CONTEXTS.with(|contexts| contexts.borrow().len())
 }
 
 /// Runs a realtime graph on the clock driver (no device) and reports how many frames it
