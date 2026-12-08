@@ -1136,6 +1136,103 @@ fn text_only_inline_content_flows_as_one_paragraph() {
     assert!(layout.lines.iter().all(|line| line.width <= 200.0), "no line overflows the 200px box");
 }
 
+/// 10px glyphs and 20px lines, wrapped greedily at words, as the renderer wraps a single run.
+fn wrapped_text_size(text: &str, max: Option<f32>) -> (f32, f32) {
+    let Some(max) = max else { return (text.chars().count() as f32 * 10.0, 20.0) };
+    let (mut lines, mut line) = (1, 0usize);
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if line > 0 && (line + 1 + len) as f32 * 10.0 > max {
+            lines += 1;
+            line = len;
+        } else {
+            line = if line == 0 { len } else { line + 1 + len };
+        }
+    }
+    (max, lines as f32 * 20.0)
+}
+
+#[test]
+fn flex_column_span_wraps_and_the_next_span_starts_below_it() {
+    let js = r#"
+        function App() {
+            const text = { fontSize: 16, lineHeight: 1.5 };
+            return React.createElement("div", { style: { display: "flex", flexDirection: "column", width: 200 } },
+                React.createElement("span", { style: text },
+                    "A sync server keeps your budgets safe and lets you use the app on several devices at once."),
+                React.createElement("span", { style: { ...text, marginTop: 10 } },
+                    "If you already run a server you can ",
+                    React.createElement("a", null, "learn how to set one up"),
+                    " and connect it whenever you are ready."));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the flex column") };
+    assert!(matches!(children[0], Element::Span { .. }), "a text-only span is one flex item");
+    assert!(matches!(children[1], Element::Paragraph { .. }), "a span with inline children lays out as a paragraph");
+
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let box_of = |prefix: &str| {
+        boxes.iter().find(|(text, _)| text.starts_with(prefix)).map(|(_, rect)| *rect).expect("the text is painted")
+    };
+    let first = box_of("A sync server");
+    let second = box_of("If you already");
+    assert!(first.height > 20.0, "the first span wraps to several lines in its 200px item");
+    assert!(
+        second.y >= first.y + first.height,
+        "the second span must start below the first span's last line ({} < {})",
+        second.y,
+        first.y + first.height
+    );
+}
+
+#[test]
+fn span_with_display_inline_flex_in_a_flex_column_behaves_as_flex() {
+    let js = r#"
+        function App() {
+            return React.createElement("div", { style: { display: "flex", flexDirection: "column", width: 200 } },
+                React.createElement("span", { style: { display: "inline-flex" } },
+                    React.createElement("b", null, "one"),
+                    React.createElement("i", null, "two")));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the flex column") };
+    let Element::Div { style, children: kids, .. } = unwrap_measured(&children[0]) else {
+        panic!("An inline-flex span with two children is a flex box")
+    };
+    assert_eq!(style.display, aura_core::DisplayMode::Flex, "inline-flex keeps flex layout");
+    assert!(!style.inline, "a flex item is blockified, so it is no longer inline");
+    assert_eq!(kids.len(), 2, "both children stay in the flex box");
+}
+
+#[test]
+fn a_link_in_a_paragraph_leaves_one_space_on_each_side() {
+    let js = r#"
+        globalThis.log = [];
+        function App() {
+            return React.createElement("div", { style: { width: 600 } },
+                React.createElement("p", null,
+                    "Otherwise you can ",
+                    React.createElement("a", { onClick: () => log.push("link") }, "learn how to set one up"),
+                    " and connect it"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 600.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let x_of = |text: &str| boxes.iter().find(|(painted, _)| painted == text).map(|(_, rect)| rect.x).expect("the segment is painted");
+    // 10px glyphs: "Otherwise you can " is 180px wide, the link 230px, and the space before "and" 10px.
+    let link = x_of("learn how to set one up");
+    assert_eq!(link, 180.0);
+    assert_eq!(x_of(" and connect it"), link + 230.0, "the text after the link starts with exactly one space");
+}
+
 #[test]
 fn dom_properties_reflect_into_the_native_tree() {
     let js = r#"

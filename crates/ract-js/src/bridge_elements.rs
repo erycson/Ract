@@ -70,6 +70,18 @@ impl JsEngine {
             "mark" => style.inline = true,
             _ => {}
         }
+        // Children of a flex or grid box are blockified (css-display-3): inline, inline-block and
+        // inline-flex become block-level items. The inline flag decides wrapping and paragraph
+        // eligibility, so it is cleared before this node builds its own children and element.
+        // shortcut: ract-css maps inline-block and other unknown display values to DisplayMode::Flex, so they blockify their children as flex boxes, upgrade when DisplayMode has those values.
+        let blockified = matches!(inherited_style.display, aura_layout::DisplayMode::Flex | aura_layout::DisplayMode::Grid);
+        if blockified {
+            style.inline = false;
+            if tag == "__fragment__" {
+                // A fragment has no box, so its children are blockified by the box that holds it.
+                style.display = aura_layout::DisplayMode::Flex;
+            }
+        }
         let grid_frs = style.grid_cols_fr.clone();
         if tag == "svg" {
             return self.render_svg_element(ctx, obj, props.as_ref(), style);
@@ -461,7 +473,7 @@ fn paragraph_allowed(tag: &str, style: &Style, is_ce: bool) -> bool {
 }
 
 /// The runs of a block whose children are all text-only inline content. None when an atom is present,
-/// or when the content is one run, which keeps the existing single-text path.
+/// or when the block holds a single text node, which keeps the existing single-text path.
 fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>> {
     // A block's own background paints its box, so its runs start without one.
     let ctx = InlineCtx {
@@ -470,7 +482,9 @@ fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>>
     };
     let mut runs = Vec::new();
     let text_only = children.iter().all(|child| collect_runs(child, &ctx, &mut runs));
-    (text_only && runs.len() > 1).then_some(runs)
+    // Text around a link stays one paragraph even when the link has no handler and its runs merge.
+    let linked = children.len() > 1 && children.iter().any(|child| matches!(child, Element::Button { .. }));
+    (text_only && !runs.is_empty() && (runs.len() > 1 || linked)).then_some(runs)
 }
 
 /// Text and click handler inherited from the nearest inline ancestor.

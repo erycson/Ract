@@ -144,6 +144,10 @@ fn split(runs: &[InlineRun], mode: WrapMode) -> Vec<Piece> {
     pieces
 }
 
+// shortcut: measure_text rounds each width up to whole pixels and a line sums its piece widths, so a
+// segment's laid-out width can run past the glyphs painted for it and a run boundary can look wider than
+// one space. Upgrade by measuring each segment once, or by measure_text returning unrounded widths.
+
 /// Width and height of a space run. A lone trailing space can measure as zero, so the width comes
 /// from the difference between a word with the spaces inside and the bare word.
 fn measure_spaces(text: &str, style: &aura_layout::Style, measure: &mut Measure<'_>) -> (f32, f32) {
@@ -333,6 +337,21 @@ mod tests {
         let runs = vec![run("well-known x")];
         let layout = layout_paragraph(&runs, WrapMode::Normal, Some(60.0), &mut fake);
         assert_eq!(line_texts(&layout), vec!["well-", "known", "x"]);
+    }
+
+    #[test]
+    fn one_space_gap_when_both_runs_touch_the_boundary() {
+        // "you can " ends in a space, " and" starts with one; each boundary keeps exactly one space.
+        let runs = vec![run("you can "), link("learn"), run(" and")];
+        let layout = layout_paragraph(&runs, WrapMode::Normal, None, &mut fake);
+        let placed: Vec<(String, f32)> = layout.lines[0]
+            .segments
+            .iter()
+            .map(|s| (s.text.clone(), s.x))
+            .collect();
+        assert_eq!(placed, vec![("you can ".to_string(), 0.0), ("learn".to_string(), 80.0), (" and".to_string(), 130.0)]);
+        // "and" starts one 10px space after "learn" ends at 130.
+        assert_eq!(layout.width, 170.0);
     }
 
     #[test]

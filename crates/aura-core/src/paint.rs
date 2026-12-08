@@ -394,6 +394,14 @@ pub(crate) fn collect_commands(
                 return;
             }
             let display_text = if style.text_uppercase { text.to_uppercase() } else { text.clone() };
+            // A nowrap run keeps the one line its measure reserved, even in a box Taffy made narrower.
+            // The renderer wraps any text at its rect width, so the rect widens to the measured line.
+            let text_rect = if style.white_space_nowrap {
+                let (line, _) = (ctx.measure_text)(&display_text, style.font_size, style.font_weight, style.line_height, None);
+                ComputedRect { width: text_rect.width.max(line + 1.0), ..text_rect }
+            } else {
+                text_rect
+            };
             ctx.commands.push(DisplayCommand::Text {
                 rect: text_rect,
                 rotation: (style.rotate_deg, rect.x + rect.width * 0.5, rect.y + rect.height * 0.5),
@@ -644,5 +652,61 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec!["aaaa bbbb"]);
+    }
+
+    /// 10px glyphs and 20px lines that wrap at `max`, as the renderer does for a span.
+    fn wrapping_measure(text: &str, _: f32, _: u16, _: f32, max: Option<f32>) -> (f32, f32) {
+        let Some(max) = max else { return (text.chars().count() as f32 * 10.0, 20.0) };
+        let (mut lines, mut cur) = (1, 0usize);
+        for word in text.split(' ') {
+            let w = word.chars().count();
+            if cur > 0 && (cur + 1 + w) as f32 * 10.0 > max { lines += 1; cur = w; } else { cur = if cur == 0 { w } else { cur + 1 + w }; }
+        }
+        (max.min(text.chars().count() as f32 * 10.0), lines as f32 * 20.0)
+    }
+
+    const LONG: &str = "A sync server keeps your budgets safe and lets you use the app on several devices at once.";
+
+    /// A 200px column holding one span: `nowrap` decides whether the span may wrap.
+    fn column_with_span(span: Style) -> Element {
+        Element::Div {
+            style: Style { width: Val::Px(200.0), ..Default::default() },
+            hover_style: None,
+            on_click: None,
+            children: vec![Element::span(span, LONG)],
+        }
+    }
+
+    #[test]
+    fn flex_item_text_measures_the_width_taffy_gives_it() {
+        let el = Element::Div {
+            style: Style { width: Val::Px(200.0), ..Default::default() },
+            hover_style: None,
+            on_click: None,
+            children: vec![Element::span(Style::default(), LONG), Element::span(Style::default(), "Second line.")],
+        };
+        let (tree, root) = crate::runner::layout_frame(&el, 400.0, 400.0, &mut wrapping_measure).unwrap();
+        let first = tree.layout(root.children[0].taffy_id).unwrap();
+        let second = tree.layout(root.children[1].taffy_id).unwrap();
+        assert_eq!(first.size.height, 100.0, "five 20px lines in the 200px item");
+        assert!(second.location.y >= first.location.y + first.size.height, "the next item starts below the wrapped text");
+    }
+
+    #[test]
+    fn nowrap_text_paints_the_one_line_it_measured() {
+        let el = column_with_span(Style { white_space_nowrap: true, flex_shrink: 0.0, inline: true, ..Default::default() });
+        let (tree, root) = crate::runner::layout_frame(&el, 400.0, 400.0, &mut wrapping_measure).unwrap();
+        assert_eq!(tree.layout(root.children[0].taffy_id).unwrap().size.height, 20.0, "nowrap measures one line");
+
+        let (commands, _) = paint_with(&root, &tree, &InteractionState::default(), &mut wrapping_measure);
+        let painted = commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DisplayCommand::Text { rect, .. } => Some(rect.width),
+                _ => None,
+            })
+            .expect("the span paints its text");
+        let (line, _) = wrapping_measure(LONG, 0.0, 400, 0.0, None);
+        assert!(painted >= line, "the run paints the line it measured, not a wrap in its narrower box");
     }
 }

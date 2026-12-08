@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use aura_layout::{Color, Style, Val};
+use aura_layout::{Color, ComputedRect, Style, Val};
 use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
 use aura_render::{DisplayCommand, Renderer};
 use taffy::prelude::*;
@@ -11,7 +11,7 @@ use taffy::prelude::*;
 use crate::element::Element;
 use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
 use crate::hooks::HookContext;
-use crate::inline::{layout_paragraph, WrapMode};
+use crate::inline::{layout_paragraph, Measure, WrapMode};
 use crate::layout_tree::{build_taffy_node, BuiltKind, BuiltNode, TextMeasure};
 use crate::paint::{collect_commands, find_hit_by_label, CollectCtx};
 
@@ -172,106 +172,15 @@ where
                     cx.flush_effects();
 
                     let vp = (win_size.0 as f32 / scale, win_size.1 as f32 / scale);
-                    let mut taffy: TaffyTree<TextMeasure> = TaffyTree::new();
-                    let mut roots = build_taffy_node(&mut taffy, &root_el, vp);
                     let mut commands = Vec::new();
                     hits.clear();
                     scrolls.clear();
                     inputs.clear();
 
-                    let root_node = if roots.len() == 1 {
-                        roots.pop()
-                    } else if !roots.is_empty() {
-                        let child_ids: Vec<NodeId> = roots.iter().map(|c| c.taffy_id).collect();
-                        let root_style = Style {
-                            width: Val::Percent(100.0),
-                            height: Val::Percent(100.0),
-                            ..Default::default()
-                        };
-                        let taffy_id = taffy.new_with_children(root_style.to_taffy(), &child_ids).unwrap();
-                        Some(BuiltNode {
-                            taffy_id,
-                            on_layout: None,
-                            background: None,
-                            kind: BuiltKind::Quad {
-                                style: root_style,
-                                hover_style: None,
-                                on_click: None,
-                            },
-                            children: roots,
-                        })
-                    } else {
-                        None
+                    let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, mw: Option<f32>| {
+                        renderer.measure_text(t, fs, fw, lh, mw)
                     };
-
-                    if let Some(root_node) = root_node {
-                        let logical_w = win_size.0 as f32 / scale;
-                        let logical_h = win_size.1 as f32 / scale;
-                        let mut root_taffy_style = taffy.style(root_node.taffy_id).unwrap().clone();
-                        if matches!(root_taffy_style.size.width, Dimension::Auto) {
-                            root_taffy_style.size.width = Dimension::Length(logical_w);
-                        }
-                        if matches!(root_taffy_style.size.height, Dimension::Auto) {
-                            root_taffy_style.size.height = Dimension::Length(logical_h);
-                        }
-                        let _ = taffy.set_style(root_node.taffy_id, root_taffy_style);
-                        let _ = taffy.compute_layout_with_measure(
-                            root_node.taffy_id,
-                            Size {
-                                width: AvailableSpace::Definite(logical_w),
-                                height: AvailableSpace::Definite(logical_h),
-                            },
-                            |known_dimensions, available_space, _node_id, node_context, _style| {
-                                if let Some(tm) = node_context {
-                                    if let Some(runs) = &tm.paragraph {
-                                        // Min-content breaks at every opportunity; max-content never breaks.
-                                        let (max_w, definite) = match (known_dimensions.width, available_space.width) {
-                                            (Some(w), _) | (None, AvailableSpace::Definite(w)) => (Some(w), true),
-                                            (None, AvailableSpace::MinContent) => (Some(0.0), false),
-                                            (None, AvailableSpace::MaxContent) => (None, false),
-                                        };
-                                        let mode = if tm.white_space_nowrap { WrapMode::NoWrap } else { WrapMode::Normal };
-                                        let layout = layout_paragraph(runs, mode, max_w, &mut |t, fs, fw, lh, mw| {
-                                            renderer.measure_text(t, fs, fw, lh, mw)
-                                        });
-                                        // A definite width that the text wraps into is the box width, else the widest line.
-                                        let wrapped = definite && layout.lines.len() > 1;
-                                        let width = if wrapped { max_w.unwrap_or(layout.width) } else { layout.width };
-                                        return Size {
-                                            width: known_dimensions.width.unwrap_or(width),
-                                            height: known_dimensions.height.unwrap_or(layout.height),
-                                        };
-                                    }
-                                    let max_w = if tm.white_space_nowrap {
-                                        None
-                                    } else {
-                                        match known_dimensions.width {
-                                            Some(w) => Some(w),
-                                            None => match available_space.width {
-                                                AvailableSpace::Definite(w) => Some(w),
-                                                _ => None,
-                                            },
-                                        }
-                                    };
-                                    let (w, h) = renderer.measure_text(
-                                        &tm.text,
-                                        tm.font_size,
-                                        tm.font_weight,
-                                        tm.line_height,
-                                        max_w,
-                                    );
-                                    Size {
-                                        width: known_dimensions.width.unwrap_or(w),
-                                        height: known_dimensions.height.unwrap_or(h),
-                                    }
-                                } else {
-                                    Size::ZERO
-                                }
-                            },
-                        );
-                        let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, mw: Option<f32>| {
-                            renderer.measure_text(t, fs, fw, lh, mw)
-                        };
+                    if let Some((taffy, root_node)) = layout_frame(&root_el, vp.0, vp.1, &mut measure_fn) {
                         let mut deferred = Vec::new();
                         let mut cctx = CollectCtx {
                             tree: &taffy,
@@ -331,6 +240,133 @@ where
             }
         })
     })
+}
+
+/// Lays out `root` in a `width` x `height` window and returns each painted text run with its box.
+/// Text is measured by `measure_text`, the same measure the window uses through the renderer.
+pub fn layout_text_boxes(root: &Element, width: f32, height: f32, measure_text: &mut Measure<'_>) -> Vec<(String, ComputedRect)> {
+    let Some((taffy, root_node)) = layout_frame(root, width, height, measure_text) else { return Vec::new() };
+    let interaction = InteractionState::default();
+    let (mut commands, mut deferred, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut cctx = CollectCtx {
+        tree: &taffy,
+        interaction: &interaction,
+        commands: &mut commands,
+        deferred: &mut deferred,
+        hits: &mut hits,
+        scrolls: &mut scrolls,
+        inputs: &mut inputs,
+        measure_text,
+        hit_counter: 0,
+        active_z: 0,
+    };
+    collect_commands(&mut cctx, &root_node, 0.0, 0.0);
+    commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DisplayCommand::Text { rect, text, .. } => Some((text.clone(), *rect)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Builds the Taffy tree of `root_el` in a `width` x `height` window and computes its layout.
+/// None when the root has nothing to lay out.
+pub(crate) fn layout_frame(
+    root_el: &Element,
+    width: f32,
+    height: f32,
+    measure_text: &mut Measure<'_>,
+) -> Option<(TaffyTree<TextMeasure>, BuiltNode)> {
+    let mut taffy: TaffyTree<TextMeasure> = TaffyTree::new();
+    let mut roots = build_taffy_node(&mut taffy, root_el, (width, height));
+    let root_node = if roots.len() == 1 {
+        roots.pop()
+    } else if !roots.is_empty() {
+        let child_ids: Vec<NodeId> = roots.iter().map(|c| c.taffy_id).collect();
+        let root_style = Style {
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..Default::default()
+        };
+        let taffy_id = taffy.new_with_children(root_style.to_taffy(), &child_ids).unwrap();
+        Some(BuiltNode {
+            taffy_id,
+            on_layout: None,
+            background: None,
+            kind: BuiltKind::Quad {
+                style: root_style,
+                hover_style: None,
+                on_click: None,
+            },
+            children: roots,
+        })
+    } else {
+        None
+    }?;
+    let mut root_taffy_style = taffy.style(root_node.taffy_id).unwrap().clone();
+    if matches!(root_taffy_style.size.width, Dimension::Auto) {
+        root_taffy_style.size.width = Dimension::Length(width);
+    }
+    if matches!(root_taffy_style.size.height, Dimension::Auto) {
+        root_taffy_style.size.height = Dimension::Length(height);
+    }
+    let _ = taffy.set_style(root_node.taffy_id, root_taffy_style);
+    let _ = taffy.compute_layout_with_measure(
+        root_node.taffy_id,
+        Size {
+            width: AvailableSpace::Definite(width),
+            height: AvailableSpace::Definite(height),
+        },
+        |known_dimensions, available_space, _node_id, node_context, _style| match node_context {
+            Some(tm) => measure_text_leaf(tm, known_dimensions, available_space, &mut *measure_text),
+            None => Size::ZERO,
+        },
+    );
+    Some((taffy, root_node))
+}
+
+/// Taffy's measure for a text leaf. A paragraph lays out its runs. A single run wraps at the width
+/// Taffy gives it, and never wraps when it is nowrap.
+fn measure_text_leaf(
+    tm: &TextMeasure,
+    known: Size<Option<f32>>,
+    available: Size<AvailableSpace>,
+    measure_text: &mut Measure<'_>,
+) -> Size<f32> {
+    if let Some(runs) = &tm.paragraph {
+        // Min-content breaks at every opportunity; max-content never breaks.
+        let (max_w, definite) = match (known.width, available.width) {
+            (Some(w), _) | (None, AvailableSpace::Definite(w)) => (Some(w), true),
+            (None, AvailableSpace::MinContent) => (Some(0.0), false),
+            (None, AvailableSpace::MaxContent) => (None, false),
+        };
+        let mode = if tm.white_space_nowrap { WrapMode::NoWrap } else { WrapMode::Normal };
+        let layout = layout_paragraph(runs, mode, max_w, measure_text);
+        // A definite width that the text wraps into is the box width, else the widest line.
+        let wrapped = definite && layout.lines.len() > 1;
+        let width = if wrapped { max_w.unwrap_or(layout.width) } else { layout.width };
+        return Size {
+            width: known.width.unwrap_or(width),
+            height: known.height.unwrap_or(layout.height),
+        };
+    }
+    let max_w = if tm.white_space_nowrap {
+        None
+    } else {
+        match known.width {
+            Some(w) => Some(w),
+            None => match available.width {
+                AvailableSpace::Definite(w) => Some(w),
+                _ => None,
+            },
+        }
+    };
+    let (w, h) = measure_text(&tm.text, tm.font_size, tm.font_weight, tm.line_height, max_w);
+    Size {
+        width: known.width.unwrap_or(w),
+        height: known.height.unwrap_or(h),
+    }
 }
 
 fn render_or_screenshot(
