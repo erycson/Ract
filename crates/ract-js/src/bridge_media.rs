@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
@@ -14,41 +14,12 @@ use crate::bridge::JsEngine;
 use crate::qjs::{arr_get, arr_len, format_error, get_str, throw_err, throw_type, val_to_f64, val_to_str};
 
 impl JsEngine {
-    /// `mount` is the element's mount id (0 for none), which `remote_image` asks to load a missing image.
-    pub(crate) fn background_image(&mut self, ctx: &Ctx<'_>, src: &str, style: &Style, mount: u32) -> Option<ImageProps> {
-        if !src.starts_with("data:") {
-            // A background draws at the bitmap size itself (paint_background), so an SVG keeps its intrinsic size.
-            let mut image = remote_image(ctx, src, None, mount)?;
-            image.style = style.clone();
-            return Some(image);
-        }
-        if !self.background_images.contains_key(src) {
-            let bitmap = Self::decode_background_image(src);
-            self.background_images.insert(src.to_owned(), bitmap);
-        }
-        let mut image = self.background_images.get(src)?.as_ref()?.clone();
+    /// `mount` is the element's mount id (0 for none), which `remote_image` asks to load a missing image. A background
+    /// draws at the bitmap size itself (paint_background), so an SVG keeps its intrinsic size.
+    pub(crate) fn background_image(&self, ctx: &Ctx<'_>, src: &str, style: &Style, mount: u32) -> Option<ImageProps> {
+        let mut image = if src.starts_with("data:") { data_image(ctx, src, None)? } else { remote_image(ctx, src, None, mount)? };
         image.style = style.clone();
         Some(image)
-    }
-
-    fn decode_background_image(src: &str) -> Option<ImageProps> {
-        let (width, height, rgba) = if let Some(rest) = src.strip_prefix("data:image/svg+xml") {
-            let (metadata, payload) = rest.split_once(',')?;
-            let xml = if metadata.ends_with(";base64") {
-                String::from_utf8(decode_base64(payload)?).ok()?
-            } else {
-                percent_decode_utf8(payload)
-            };
-            aura_core::rasterize_svg_intrinsic(&xml)?
-        } else if src.starts_with("data:image/") {
-            let (_, payload) = src.split_once(";base64,")?;
-            decode_image_bytes(&decode_base64(payload)?)?
-        } else {
-            return None;
-        };
-        let mut hasher = DefaultHasher::new();
-        src.hash(&mut hasher);
-        Some(ImageProps { key: hasher.finish(), rgba: Arc::new(rgba), width, height, style: Style::default(), on_click: None })
     }
 
     /// The element for an `<img>` or a video poster: a `data:` image from the LRU, a public file, or a remote one from
@@ -62,9 +33,9 @@ impl JsEngine {
         mount: u32,
     ) -> Option<Element> {
         let image = if src.starts_with("data:") {
-            data_image(ctx, src, data_target(style))
+            data_image(ctx, src, Some(data_target(style)))
         } else {
-            public_file_image(src, style).or_else(|| remote_image(ctx, src, drawn_size(style), mount))
+            public_file_image(ctx, src, style, self.public_dir.as_deref()).or_else(|| remote_image(ctx, src, drawn_size(style), mount))
         }?;
         Some(Element::Image(ImageProps { style: style.clone(), on_click, ..image }))
     }
@@ -553,6 +524,9 @@ struct ImageCache {
     cap: usize,
     /// Set by web_apis.js when it has loader events to deliver. `tick_images` delivers them.
     flush: bool,
+    /// Keys of sources that failed to decode, so they are not decoded again until their key changes.
+    // shortcut: this set is not bounded (one short key per broken source); upgrade by evicting it with the LRU if broken sources pile up.
+    failed: HashSet<String>,
 }
 
 impl ImageCache {
@@ -571,12 +545,22 @@ impl ImageCache {
             total: 0,
             cap,
             flush: false,
+            failed: HashSet::new(),
         }
     }
 
     fn next_stamp(&mut self) -> u64 {
         self.stamp += 1;
         self.stamp
+    }
+
+    /// Whether `url` failed to decode, so it is not decoded again until its key changes.
+    fn is_failed(&self, url: &str) -> bool {
+        self.failed.contains(cache_key(url).as_ref())
+    }
+
+    fn fail(&mut self, url: &str) {
+        self.failed.insert(cache_key(url).into_owned());
     }
 
     /// The cached bitmap for `url`, marked as drawn in this frame. An SVG with a `target` size is rasterized at it,
@@ -657,7 +641,9 @@ impl ImageCache {
     }
 }
 
-/// The cache key for a URL. A data: URI can be megabytes, so it is keyed by a hash of it and its length.
+/// The cache key for a URL. A data: URI can be megabytes, so it is keyed by a hash of it and its length. The hash is
+/// recomputed per lookup: a 1 MB URI hashes in 0.13 ms (median, optimized build, DefaultHasher). A memo keyed by string
+/// pointer would be unsafe (freed memory is reused) and would not hit anyway, since each render builds the string from JS.
 fn cache_key(url: &str) -> std::borrow::Cow<'_, str> {
     if !url.starts_with("data:") {
         return std::borrow::Cow::Borrowed(url);
@@ -669,14 +655,19 @@ fn cache_key(url: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 thread_local! {
-    /// Data: URI decodes on this thread. A test reads it to check that a cached image is not decoded again.
-    pub(crate) static DATA_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Decodes on this thread (data: URIs and public files). A test reads it to check that a cached image is not decoded again.
+    pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_decode() {
+    DECODES.with(|count| count.set(count.get() + 1));
 }
 
 /// Decodes a `data:` image. An SVG keeps its source, so the cache can rasterize it again at the size it is drawn at.
 fn decode_data_uri(src: &str) -> Option<Decoded> {
     #[cfg(test)]
-    DATA_DECODES.with(|count| count.set(count.get() + 1));
+    note_decode();
     if let Some(rest) = src.strip_prefix("data:image/svg+xml") {
         let svg = match rest.split_once("base64,") {
             Some((_, b64)) => String::from_utf8(decode_base64(b64)?).ok()?,
@@ -751,9 +742,8 @@ fn native_image_size<'js>(ctx: Ctx<'js>, url: String) -> Option<Vec<u32>> {
     if !url.starts_with("data:") {
         return None;
     }
-    let decoded = decode_data_uri(&url)?;
-    let (width, height) = with_images(&ctx, |c| c.settle(url, Some(decoded)))?;
-    Some(vec![width, height])
+    let image = load_cached(&ctx, &url, None, || decode_data_uri(&url))?;
+    Some(vec![image.width, image.height])
 }
 
 /// `__ract_image_request_flush()`: web_apis.js has loader events to deliver, so the next tick delivers them.
@@ -840,43 +830,71 @@ fn data_target(style: &Style) -> (u32, u32) {
 }
 
 /// A `data:` image from the LRU, keyed by a hash of its URI. The first render or commit that needs it decodes it, and
-/// later renders draw the cached bitmap.
-fn data_image(ctx: &Ctx<'_>, src: &str, target: (u32, u32)) -> Option<ImageProps> {
-    let target = Some(target);
-    if let Some(image) = with_images(ctx, |c| c.get(src, target)) {
-        return Some(image);
-    }
-    let decoded = decode_data_uri(src)?;
-    with_images(ctx, |c| c.settle(src.to_owned(), Some(decoded)))?;
-    with_images(ctx, |c| c.get(src, target))
+/// later renders draw the cached bitmap. `target` is the size an SVG rasterizes at; None keeps its intrinsic size.
+fn data_image(ctx: &Ctx<'_>, src: &str, target: Option<(u32, u32)>) -> Option<ImageProps> {
+    load_cached(ctx, src, target, || decode_data_uri(src))
 }
 
-/// A relative `src` read from RACT_PUBLIC_DIR, or None. It is read on every render, as before, so an edited file shows.
-// shortcut: a public file is read and decoded on every render; upgrade by caching it in the LRU and checking its mtime.
-fn public_file_image(src: &str, style: &Style) -> Option<ImageProps> {
+/// The cached bitmap for `key_src`, decoded by `decode` on a miss. A source that fails to decode is remembered under its
+/// key and not tried again until the key changes: a data: URI never changes, and a file's key holds its mtime.
+fn load_cached(
+    ctx: &Ctx<'_>,
+    key_src: &str,
+    target: Option<(u32, u32)>,
+    decode: impl FnOnce() -> Option<Decoded>,
+) -> Option<ImageProps> {
+    if let Some(image) = with_images(ctx, |c| c.get(key_src, target)) {
+        return Some(image);
+    }
+    if with_images(ctx, |c| c.is_failed(key_src)) {
+        return None;
+    }
+    match decode() {
+        Some(decoded) => {
+            with_images(ctx, |c| c.settle(key_src.to_owned(), Some(decoded)))?;
+            with_images(ctx, |c| c.get(key_src, target))
+        }
+        None => {
+            with_images(ctx, |c| c.fail(key_src));
+            None
+        }
+    }
+}
+
+/// A relative `src` read from the public directory of this engine, or None. Its key holds the path, mtime and size, so an edited file shows
+/// on the next render, and a render that hits the cache costs one stat.
+// shortcut: the mtime check is one stat per public image per frame; upgrade to a check at most once a second if a profile shows it.
+fn public_file_image(ctx: &Ctx<'_>, src: &str, style: &Style, base: Option<&std::path::Path>) -> Option<ImageProps> {
     if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
         return None;
     }
     let rel = src.split('?').next().unwrap_or("").trim_start_matches('/');
-    let base = std::env::var("RACT_PUBLIC_DIR").ok()?;
-    let base_path = std::path::Path::new(&base);
+    let base_path = base?;
     let candidates = [
         base_path.join(rel),
         base_path.join("public").join(rel),
         base_path.join("dist").join(rel),
         base_path.join("dist-ract").join(rel),
     ];
-    let bytes = candidates.iter().find_map(|p| std::fs::read(p).ok())?;
-    let (target_w, target_h) = data_target(style);
-    let (width, height, rgba) = if rel.ends_with(".svg") {
-        let svg_xml = String::from_utf8(bytes).ok()?;
-        rasterize_svg(&svg_xml, target_w, target_h)?
-    } else {
-        decode_image_bytes(&bytes)?
-    };
-    let mut hasher = DefaultHasher::new();
-    src.hash(&mut hasher);
-    Some(ImageProps { key: hasher.finish(), rgba: Arc::new(rgba), width, height, style: style.clone(), on_click: None })
+    let (path, meta) = candidates.iter().find_map(|p| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| (p, m)))?;
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    // The path as joined, not canonical: base and rel are fixed for the process, and canonicalizing opens the file each frame.
+    let key = format!("file:{}:{}:{}", path.display(), mtime, meta.len());
+    let svg = rel.ends_with(".svg");
+    load_cached(ctx, &key, Some(data_target(style)), || decode_public_file(&std::fs::read(path).ok()?, svg))
+}
+
+/// Decodes a public file's bytes. An SVG keeps its source, so the cache rasterizes it at the size it is drawn at.
+fn decode_public_file(bytes: &[u8], svg: bool) -> Option<Decoded> {
+    #[cfg(test)]
+    note_decode();
+    if svg {
+        let xml = String::from_utf8(bytes.to_vec()).ok()?;
+        let (width, height, rgba) = aura_core::rasterize_svg_intrinsic(&xml)?;
+        return Some(Decoded { width, height, rgba, svg: Some(xml) });
+    }
+    let (width, height, rgba) = decode_image_bytes(bytes)?;
+    Some(Decoded { width, height, rgba, svg: None })
 }
 
 /// Calls a global hook from web_apis.js. A runtime without the loader has no hooks, so a missing one is skipped.

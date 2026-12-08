@@ -3429,13 +3429,97 @@ mod tests {
             )
             .unwrap();
         // Other tests may share this thread, so the count is read before the first render, not assumed to start at 0.
-        let before = crate::bridge_media::DATA_DECODES.with(|count| count.get());
+        let before = crate::bridge_media::DECODES.with(|count| count.get());
         for _ in 0..5 {
             let el = engine.borrow_mut().render_element(&engine).unwrap();
             assert!(find_image(&el).is_some(), "the data image draws on every render");
             engine.borrow_mut().tick();
         }
-        assert_eq!(crate::bridge_media::DATA_DECODES.with(|count| count.get()) - before, 1);
+        assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
+    }
+
+    /// A unique directory for a test's public files. A test points its engine at it through `public_dir`, not the process
+    /// environment, so tests that run in parallel do not see each other's directory.
+    fn public_test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ract_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn public_img_decodes_once_and_shows_its_edits() {
+        let dir = public_test_dir("public_img");
+        std::fs::write(dir.join("pic.png"), test_png()).unwrap();
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().public_dir = Some(dir.clone());
+        engine
+            .borrow_mut()
+            .eval_script(r#"globalThis.__src = "/pic.png"; __ract_set_root(function Pic() { return Ract.createElement("img", { src: globalThis.__src, style: { width: 16, height: 16 } }); });"#)
+            .unwrap();
+        let before = crate::bridge_media::DECODES.with(|count| count.get());
+        for _ in 0..5 {
+            let el = engine.borrow_mut().render_element(&engine).unwrap();
+            let image = find_image(&el).expect("the public image draws on every render");
+            assert_eq!((image.width, image.height), (2, 2));
+            engine.borrow_mut().tick();
+        }
+        assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
+        // An edit that keeps the file's length and changes only its fill, with a later mtime, must show on the next
+        // render. Only the mtime in the key tells the two versions apart.
+        let tint = dir.join("tint.svg");
+        let red = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#c81e1e"/></svg>"##;
+        let green = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#1ec81e"/></svg>"##;
+        let tint_before = crate::bridge_media::DECODES.with(|count| count.get());
+        std::fs::write(&tint, red).unwrap();
+        engine.borrow_mut().eval_script(r#"globalThis.__src = "/tint.svg";"#).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let first = find_image(&el).expect("the tinted image draws");
+        assert_eq!(&first.rgba[..3], &[200, 30, 30]);
+        std::fs::write(&tint, green).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tint)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let second = find_image(&el).expect("the edited image draws");
+        assert_eq!(&second.rgba[..3], &[30, 200, 30], "a same-length edit shows, because its mtime is in the key");
+        assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - tint_before, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn css_background_data_uri_decodes_once_across_renders() {
+        let css = r#".bg { width: 16px; height: 16px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2'%3E%3Crect width='2' height='2' fill='%23c81e1e'/%3E%3C/svg%3E"); }"#;
+        let engine = Rc::new(RefCell::new(JsEngine::new(css).unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(r#"__ract_set_root(function Box() { return Ract.createElement("div", { className: "bg" }); });"#)
+            .unwrap();
+        let before = crate::bridge_media::DECODES.with(|count| count.get());
+        for _ in 0..5 {
+            let el = engine.borrow_mut().render_element(&engine).unwrap();
+            assert!(find_image(&el).is_some(), "the background draws on every render");
+            engine.borrow_mut().tick();
+        }
+        assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
+    }
+
+    #[test]
+    fn broken_data_uri_decodes_once_across_renders() {
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(r##"__ract_set_root(function Pic() { return Ract.createElement("img", { src: "data:image/png;base64,!!not base64", style: { width: 16, height: 16 } }); });"##)
+            .unwrap();
+        let before = crate::bridge_media::DECODES.with(|count| count.get());
+        for _ in 0..5 {
+            let el = engine.borrow_mut().render_element(&engine).unwrap();
+            assert!(find_image(&el).is_none(), "a broken data: image draws nothing");
+            engine.borrow_mut().tick();
+        }
+        assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
     }
 
     #[test]

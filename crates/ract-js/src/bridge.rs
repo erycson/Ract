@@ -24,7 +24,8 @@ pub struct JsEngine {
     sheets: Vec<(u32, String)>,
     /// Full stylesheet rebuilds so far. Add-only frames merge in place and do not count.
     pub css_full_rebuilds: usize,
-    pub(crate) background_images: HashMap<String, Option<aura_core::ImageProps>>,
+    /// The directory `<img>` srcs resolve against: RACT_PUBLIC_DIR at startup. A test points an engine at its own directory.
+    pub(crate) public_dir: Option<std::path::PathBuf>,
     devtools: std::sync::Arc<crate::devtools::DevToolsState>,
 }
 
@@ -91,7 +92,7 @@ impl JsEngine {
                 rendered_css: String::new(),
                 sheets: Vec::new(),
                 css_full_rebuilds: 0,
-                background_images: HashMap::new(),
+                public_dir: std::env::var("RACT_PUBLIC_DIR").ok().map(std::path::PathBuf::from),
                 devtools,
             },
             css_hit,
