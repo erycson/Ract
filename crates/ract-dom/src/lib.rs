@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use aura_core::{events::ScrollOffsets, runner::run_app_with_viewport, Element, TextMeasurer, WindowConfig};
+use aura_core::{events::ScrollOffsets, runner::run_app_with_viewport, Element, Style, TextMeasurer, WindowConfig};
 pub use ract_js::{JsEngine, NativeValue};
 
 pub fn create_react_engine(css_source: &str, js_source: &str) -> Result<Rc<RefCell<JsEngine>>, String> {
@@ -386,6 +386,13 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
                     eprintln!("Ract DOM render error: {err}");
                     Element::Fragment(Vec::new())
                 });
+            if let Some(path) = std::env::var_os("RACT_DUMP_STYLES") {
+                let mut dump = String::new();
+                dump_element_tree(&el, 0, &mut dump);
+                if let Err(err) = std::fs::write(&path, dump) {
+                    eprintln!("RACT_DUMP_STYLES: cannot write {}: {err}", path.to_string_lossy());
+                }
+            }
             cached_element = Some(el.clone());
             cached_generation = generation;
             el
@@ -395,8 +402,138 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
     )
 }
 
+/// Writes one line per element, indented by depth: the variant, the text of a text leaf, then each Style field that
+/// differs from `Style::default()`, in Debug form. Used by the RACT_DUMP_STYLES debug output.
+fn dump_element_tree(el: &Element, depth: usize, out: &mut String) {
+    let pad = "  ".repeat(depth);
+    match el {
+        Element::Div { style, hover_style, children, .. } | Element::Button { style, hover_style, children, .. } => {
+            let name = if matches!(el, Element::Div { .. }) { "Div" } else { "Button" };
+            out.push_str(&format!("{pad}{name}{}\n", style_diff_suffix(style)));
+            if let Some(hover) = hover_style {
+                out.push_str(&format!("{pad}  hover{}\n", style_diff_suffix(hover)));
+            }
+            for child in children {
+                dump_element_tree(child, depth + 1, out);
+            }
+        }
+        Element::Span { style, text } => {
+            out.push_str(&format!("{pad}Span text={text:?}{}\n", style_diff_suffix(style)));
+        }
+        Element::Paragraph { style, runs, .. } => {
+            out.push_str(&format!("{pad}Paragraph{}\n", style_diff_suffix(style)));
+            for run in runs {
+                out.push_str(&format!("{pad}  Run text={:?}{}\n", run.text, style_diff_suffix(&run.style)));
+            }
+        }
+        Element::ScrollView(props) => {
+            out.push_str(&format!("{pad}ScrollView id={:?}{}\n", props.id, style_diff_suffix(&props.style)));
+            for child in &props.children {
+                dump_element_tree(child, depth + 1, out);
+            }
+        }
+        Element::TextInput(props) => {
+            out.push_str(&format!("{pad}TextInput text={:?}{}\n", props.value, style_diff_suffix(&props.style)));
+            out.push_str(&format!("{pad}  focused{}\n", style_diff_suffix(&props.focused_style)));
+            out.push_str(&format!("{pad}  placeholder{}\n", style_diff_suffix(&props.placeholder_style)));
+        }
+        Element::Image(image) => {
+            out.push_str(&format!("{pad}Image {}x{}{}\n", image.width, image.height, style_diff_suffix(&image.style)));
+        }
+        Element::Fragment(children) => {
+            out.push_str(&format!("{pad}Fragment\n"));
+            for child in children {
+                dump_element_tree(child, depth + 1, out);
+            }
+        }
+        Element::Measured(inner, _) => {
+            out.push_str(&format!("{pad}Measured\n"));
+            dump_element_tree(inner, depth + 1, out);
+        }
+        Element::Background(inner, image) => {
+            out.push_str(&format!("{pad}Background {}x{}\n", image.width, image.height));
+            dump_element_tree(inner, depth + 1, out);
+        }
+    }
+}
+
+/// The differing fields of a Style, as ` name=value` pairs in declaration order, or nothing for a default Style.
+fn style_diff_suffix(style: &Style) -> String {
+    if *style == Style::default() {
+        return String::new();
+    }
+    let default = format!("{:?}", Style::default());
+    let current = format!("{style:?}");
+    let default_fields = debug_struct_fields(&default);
+    let mut out = String::new();
+    for (index, (name, value)) in debug_struct_fields(&current).into_iter().enumerate() {
+        if default_fields.get(index).map(|(_, v)| v.as_str()) != Some(value.as_str()) {
+            out.push_str(&format!(" {name}={value}"));
+        }
+    }
+    out
+}
+
+/// Splits derived Debug output `Name { a: x, b: y }` into `(a, x)`, `(b, y)`. Commas inside nested braces,
+/// brackets, parentheses or string literals do not split.
+fn debug_struct_fields(debug: &str) -> Vec<(String, String)> {
+    let Some(open) = debug.find(" { ") else { return Vec::new() };
+    let body = debug[open + 3..].strip_suffix(" }").unwrap_or(&debug[open + 3..]);
+    let mut parts = Vec::new();
+    let (mut depth, mut in_str, mut escaped, mut start) = (0usize, false, false, 0usize);
+    for (index, ch) in body.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&body[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&body[start..]);
+    parts
+        .into_iter()
+        .filter_map(|part| {
+            let (name, value) = part.trim().split_once(": ")?;
+            Some((name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod tests_location;
+
+#[cfg(test)]
+mod dump_tests {
+    use super::*;
+    use aura_core::Color;
+
+    #[test]
+    fn dump_lists_only_fields_that_differ_from_default() {
+        assert_eq!(style_diff_suffix(&Style::default()), "");
+        let style = Style { background_color: Color::rgba(1, 2, 3, 1.0), ..Style::default() };
+        let line = style_diff_suffix(&style);
+        assert!(line.starts_with(" background_color="), "{line}");
+        assert!(!line.contains("opacity"), "{line}");
+        let mut out = String::new();
+        dump_element_tree(&Element::div(style, None, vec![Element::span(Style::default(), "a, b")]), 0, &mut out);
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(out.lines().nth(1).unwrap().starts_with("  Span text=\"a, b\""), "{out}");
+    }
+}
