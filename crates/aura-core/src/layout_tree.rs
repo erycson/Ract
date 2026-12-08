@@ -1,11 +1,12 @@
 //! Builds the Taffy layout tree from declarative `Element` nodes.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use aura_layout::{DisplayMode, Style, Val};
 use taffy::prelude::*;
 
-use crate::element::{ClickHandler, Element, ImageProps, LayoutHandler, TextChangeHandler};
+use crate::element::{ClickHandler, Element, ImageProps, InlineRun, LayoutHandler, TextChangeHandler};
 
 pub(crate) enum BuiltKind {
     Quad {
@@ -16,6 +17,11 @@ pub(crate) enum BuiltKind {
     Text {
         text: String,
         style: Style,
+    },
+    Paragraph {
+        style: Style,
+        runs: Rc<Vec<InlineRun>>,
+        on_click: Option<ClickHandler>,
     },
     Scroll {
         id: String,
@@ -56,6 +62,8 @@ pub(crate) struct TextMeasure {
     pub font_weight: u16,
     pub line_height: f32,
     pub white_space_nowrap: bool,
+    /// Set for a paragraph leaf, which measures its runs instead of `text`.
+    pub paragraph: Option<Rc<Vec<InlineRun>>>,
 }
 
 pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, vp: (f32, f32)) -> Vec<BuiltNode> {
@@ -124,8 +132,8 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
                 for child in &built_children {
                     let child_style = match &child.kind {
                         BuiltKind::Quad { style, .. } | BuiltKind::Text { style, .. }
-                        | BuiltKind::Scroll { style, .. } | BuiltKind::TextInput { style, .. }
-                        | BuiltKind::Image { style, .. } => style,
+                        | BuiltKind::Paragraph { style, .. } | BuiltKind::Scroll { style, .. }
+                        | BuiltKind::TextInput { style, .. } | BuiltKind::Image { style, .. } => style,
                     };
                     if child_style.position_absolute {
                         positioned.push(child.taffy_id);
@@ -247,6 +255,43 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
                 children: Vec::new(),
             }]
         }
+        Element::Paragraph { style, runs, on_click } => {
+            if style.display == DisplayMode::None {
+                return Vec::new();
+            }
+            let mut taffy_style = style.to_taffy_with_viewport(vp.0, vp.1);
+            if style.white_space_nowrap {
+                taffy_style.flex_shrink = 0.0;
+            } else {
+                taffy_style.flex_shrink = 1.0;
+                taffy_style.min_size.width = Dimension::Length(0.0);
+            }
+            let runs = Rc::new(runs.clone());
+            let taffy_id = tree
+                .new_leaf_with_context(
+                    taffy_style,
+                    TextMeasure {
+                        text: String::new(),
+                        font_size: style.font_size,
+                        font_weight: style.font_weight,
+                        line_height: style.line_height,
+                        white_space_nowrap: style.white_space_nowrap,
+                        paragraph: Some(Rc::clone(&runs)),
+                    },
+                )
+                .unwrap();
+            vec![BuiltNode {
+                taffy_id,
+                on_layout: None,
+                background: None,
+                kind: BuiltKind::Paragraph {
+                    style: style.clone(),
+                    runs,
+                    on_click: on_click.clone(),
+                },
+                children: Vec::new(),
+            }]
+        }
         Element::Span { style, text } => {
             let mut taffy_style = style.to_taffy_with_viewport(vp.0, vp.1);
             if style.white_space_nowrap {
@@ -266,6 +311,7 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
                         font_weight: style.font_weight,
                         line_height: style.line_height,
                         white_space_nowrap: style.white_space_nowrap,
+                        paragraph: None,
                     },
                 )
             }.unwrap();

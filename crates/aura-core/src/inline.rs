@@ -1,0 +1,354 @@
+//! Line breaking for text-only paragraphs. `layout_paragraph` is shared by measure and paint,
+//! so the size a paragraph reports always matches the segments it paints.
+//!
+//! shortcut: break opportunities are spaces and hyphens inside one run only (no UAX #14), so
+//! scripts without spaces do not break, upgrade with unicode-linebreak once Cargo.toml may change.
+
+use crate::element::InlineRun;
+
+/// Returns (width, line height) of `text` in one font. `max_width` bounds a wrap, as in the renderer.
+pub type Measure<'a> = dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32) + 'a;
+
+/// The white-space modes a paragraph lays out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapMode {
+    /// `white-space: normal`: spaces collapse across runs, lines break at spaces and after hyphens.
+    Normal,
+    /// `white-space: nowrap`: spaces collapse, nothing breaks.
+    NoWrap,
+    // shortcut: Style cannot carry pre or pre-wrap (ract-css maps white-space to nowrap only), so
+    // only the breaker tests reach these, upgrade when Style gets a white-space mode.
+    /// `white-space: pre`: spaces and newlines are kept, nothing breaks.
+    Pre,
+    /// `white-space: pre-wrap`: spaces and newlines are kept, lines break at spaces.
+    PreWrap,
+}
+
+/// A piece of text drawn at once. `x` and `y` are relative to the paragraph line (`y` from its top).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    pub run: usize,
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// One line of a paragraph. `width` excludes a collapsed space that ends the line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParagraphLayout {
+    /// Widest line.
+    pub width: f32,
+    /// Sum of the line heights.
+    pub height: f32,
+    pub lines: Vec<Line>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Word,
+    Space,
+    Break,
+}
+
+/// A breakable piece of one run. `breaks_before` is false when the piece continues the word before it.
+struct Piece {
+    kind: Kind,
+    run: usize,
+    text: String,
+    breaks_before: bool,
+}
+
+struct Placed {
+    run: usize,
+    text: String,
+    x: f32,
+    width: f32,
+    height: f32,
+}
+
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')
+}
+
+/// Cuts the runs into pieces. Collapsing modes drop spaces at a line start and repeats across runs.
+fn split(runs: &[InlineRun], mode: WrapMode) -> Vec<Piece> {
+    let collapse = matches!(mode, WrapMode::Normal | WrapMode::NoWrap);
+    let mut pieces = Vec::new();
+    let mut last_space = true;
+    let mut joins = false;
+    for (run, item) in runs.iter().enumerate() {
+        let chars: Vec<char> = item.text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\n' && !collapse {
+                pieces.push(Piece { kind: Kind::Break, run, text: String::new(), breaks_before: false });
+                last_space = true;
+                joins = false;
+                i += 1;
+                continue;
+            }
+            if is_space(c) {
+                let start = i;
+                while i < chars.len() && is_space(chars[i]) && (collapse || chars[i] != '\n') {
+                    i += 1;
+                }
+                if collapse {
+                    if !last_space {
+                        pieces.push(Piece { kind: Kind::Space, run, text: " ".to_string(), breaks_before: true });
+                    }
+                } else {
+                    let text: String = chars[start..i].iter().collect();
+                    pieces.push(Piece { kind: Kind::Space, run, text, breaks_before: true });
+                }
+                last_space = true;
+                joins = false;
+                continue;
+            }
+            let start = i;
+            while i < chars.len() && !is_space(chars[i]) {
+                i += 1;
+            }
+            // A hyphen between two letters or digits is a break opportunity after it.
+            let mut seg = start;
+            let mut joined = joins;
+            for j in start..i {
+                let hyphen = chars[j] == '-'
+                    && j > start
+                    && j + 1 < i
+                    && chars[j - 1].is_alphanumeric()
+                    && chars[j + 1].is_alphanumeric();
+                if hyphen {
+                    let text: String = chars[seg..=j].iter().collect();
+                    pieces.push(Piece { kind: Kind::Word, run, text, breaks_before: !joined });
+                    seg = j + 1;
+                    joined = false;
+                }
+            }
+            let text: String = chars[seg..i].iter().collect();
+            pieces.push(Piece { kind: Kind::Word, run, text, breaks_before: !joined });
+            joins = true;
+            last_space = false;
+        }
+    }
+    pieces
+}
+
+/// Width and height of a space run. A lone trailing space can measure as zero, so the width comes
+/// from the difference between a word with the spaces inside and the bare word.
+fn measure_spaces(text: &str, style: &aura_layout::Style, measure: &mut Measure<'_>) -> (f32, f32) {
+    let (fs, fw, lh) = (style.font_size, style.font_weight, style.line_height);
+    let (bare, height) = measure("aa", fs, fw, lh, None);
+    let (spaced, _) = measure(&format!("a{text}a"), fs, fw, lh, None);
+    ((spaced - bare).max(0.0), height)
+}
+
+/// Lays out the runs in `max_width` (None never breaks). Measure and paint both call this.
+pub fn layout_paragraph(
+    runs: &[InlineRun],
+    mode: WrapMode,
+    max_width: Option<f32>,
+    measure: &mut Measure<'_>,
+) -> ParagraphLayout {
+    let breaks = match mode {
+        WrapMode::Normal | WrapMode::PreWrap => max_width,
+        WrapMode::NoWrap | WrapMode::Pre => None,
+    };
+    let collapse = matches!(mode, WrapMode::Normal | WrapMode::NoWrap);
+    let mut lines: Vec<(Vec<Placed>, f32)> = Vec::new();
+    let mut cur: Vec<Placed> = Vec::new();
+    let mut cur_w = 0.0f32;
+    let mut pending: Option<Placed> = None;
+    for piece in split(runs, mode) {
+        let run = piece.run;
+        let style = &runs[run].style;
+        let (fs, fw, lh) = (style.font_size, style.font_weight, style.line_height);
+        match piece.kind {
+            Kind::Break => {
+                let (_, height) = measure("", fs, fw, lh, None);
+                cur.push(Placed { run, text: String::new(), x: cur_w, width: 0.0, height });
+                lines.push((std::mem::take(&mut cur), cur_w));
+                cur_w = 0.0;
+                pending = None;
+            }
+            Kind::Space => {
+                let (width, height) = measure_spaces(&piece.text, style, measure);
+                let placed = Placed { run, text: piece.text, x: cur_w, width, height };
+                if !collapse {
+                    cur_w += placed.width;
+                    cur.push(placed);
+                } else if !cur.is_empty() {
+                    pending = Some(placed);
+                }
+            }
+            Kind::Word => {
+                let (width, height) = measure(&piece.text, fs, fw, lh, None);
+                let gap = pending.as_ref().map_or(0.0, |p| p.width);
+                if piece.breaks_before && !cur.is_empty() {
+                    if let Some(max) = breaks {
+                        if cur_w + gap + width > max + 0.01 {
+                            lines.push((std::mem::take(&mut cur), cur_w));
+                            cur_w = 0.0;
+                            pending = None;
+                        }
+                    }
+                }
+                if let Some(mut space) = pending.take() {
+                    space.x = cur_w;
+                    cur_w += space.width;
+                    cur.push(space);
+                }
+                cur.push(Placed { run, text: piece.text, x: cur_w, width, height });
+                cur_w += width;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push((cur, cur_w));
+    }
+
+    let mut y = 0.0f32;
+    let mut out = Vec::with_capacity(lines.len());
+    for (placed, width) in lines {
+        let height = placed.iter().fold(0.0f32, |h, p| h.max(p.height));
+        let mut segments: Vec<Segment> = Vec::new();
+        for p in placed {
+            if p.text.is_empty() {
+                continue;
+            }
+            if let Some(last) = segments.last_mut() {
+                if last.run == p.run && (last.x + last.width - p.x).abs() < 0.01 {
+                    last.text.push_str(&p.text);
+                    last.width += p.width;
+                    last.height = last.height.max(p.height);
+                    continue;
+                }
+            }
+            segments.push(Segment { run: p.run, text: p.text, x: p.x, y: 0.0, width: p.width, height: p.height });
+        }
+        // Pieces sit on the line's bottom edge, a stand-in for a shared baseline.
+        // shortcut: bottom alignment, not baseline alignment, because measure_text reports no baseline; upgrade when it does.
+        for segment in &mut segments {
+            segment.y = height - segment.height;
+        }
+        out.push(Line { y, width, height, segments });
+        y += height;
+    }
+    let width = out.iter().fold(0.0f32, |w, line| w.max(line.width));
+    ParagraphLayout { width, height: y, lines: out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    /// Every char is 10px wide and each line is 20px tall.
+    fn fake(text: &str, _fs: f32, _fw: u16, _lh: f32, _max: Option<f32>) -> (f32, f32) {
+        (text.chars().count() as f32 * 10.0, 20.0)
+    }
+
+    fn run(text: &str) -> InlineRun {
+        InlineRun { text: text.to_string(), style: aura_layout::Style::default(), on_click: None }
+    }
+
+    fn link(text: &str) -> InlineRun {
+        InlineRun { on_click: Some(Rc::new(|| {})), ..run(text) }
+    }
+
+    fn line_texts(layout: &ParagraphLayout) -> Vec<String> {
+        layout.lines.iter().map(|line| line.segments.iter().map(|s| s.text.as_str()).collect()).collect()
+    }
+
+    fn sample() -> Vec<InlineRun> {
+        vec![run("Hello "), link("world"), run(" foo bar")]
+    }
+
+    #[test]
+    fn breaks_across_runs_into_two_lines() {
+        let layout = layout_paragraph(&sample(), WrapMode::Normal, Some(110.0), &mut fake);
+        assert_eq!(line_texts(&layout), vec!["Hello world", "foo bar"]);
+        assert_eq!(layout.width, 110.0);
+        assert_eq!(layout.height, 40.0);
+    }
+
+    #[test]
+    fn link_fragment_stays_on_the_first_line_at_its_offset() {
+        let layout = layout_paragraph(&sample(), WrapMode::Normal, Some(110.0), &mut fake);
+        let link = layout.lines[0].segments.iter().find(|s| s.run == 1).expect("the link is on line one");
+        assert_eq!(link.x, 60.0);
+        assert_eq!(link.text, "world");
+    }
+
+    #[test]
+    fn whitespace_collapses_across_run_boundaries() {
+        let runs = vec![run("a  "), run("   b")];
+        let layout = layout_paragraph(&runs, WrapMode::Normal, None, &mut fake);
+        assert_eq!(line_texts(&layout), vec!["a b"]);
+        assert_eq!(layout.width, 30.0);
+    }
+
+    #[test]
+    fn nowrap_keeps_one_line() {
+        let layout = layout_paragraph(&sample(), WrapMode::NoWrap, Some(110.0), &mut fake);
+        assert_eq!(line_texts(&layout), vec!["Hello world foo bar"]);
+        assert_eq!(layout.lines.len(), 1);
+    }
+
+    #[test]
+    fn pre_keeps_newlines_and_spaces() {
+        let runs = vec![run("a  b\nc")];
+        let layout = layout_paragraph(&runs, WrapMode::Pre, None, &mut fake);
+        assert_eq!(line_texts(&layout), vec!["a  b", "c"]);
+        assert_eq!(layout.height, 40.0);
+    }
+
+    #[test]
+    fn pre_wrap_breaks_at_spaces_and_keeps_them() {
+        let runs = vec![run("aa bb  cc")];
+        let layout = layout_paragraph(&runs, WrapMode::PreWrap, Some(60.0), &mut fake);
+        assert_eq!(line_texts(&layout), vec!["aa bb  ", "cc"]);
+    }
+
+    #[test]
+    fn a_wide_word_overflows_its_line() {
+        let runs = vec![run("abcdefghijkl")];
+        let layout = layout_paragraph(&runs, WrapMode::Normal, Some(50.0), &mut fake);
+        assert_eq!(line_texts(&layout), vec!["abcdefghijkl"]);
+        assert_eq!(layout.width, 120.0);
+    }
+
+    #[test]
+    fn breaks_after_a_hyphen() {
+        let runs = vec![run("well-known x")];
+        let layout = layout_paragraph(&runs, WrapMode::Normal, Some(60.0), &mut fake);
+        assert_eq!(line_texts(&layout), vec!["well-", "known", "x"]);
+    }
+
+    #[test]
+    fn pieces_sit_on_the_bottom_of_a_taller_line() {
+        let small = InlineRun {
+            style: aura_layout::Style { font_size: 10.0, ..Default::default() },
+            ..run("a")
+        };
+        let large = InlineRun {
+            style: aura_layout::Style { font_size: 20.0, ..Default::default() },
+            ..run("b")
+        };
+        let mut measure = |t: &str, fs: f32, _: u16, _: f32, _: Option<f32>| (t.chars().count() as f32 * 10.0, fs);
+        let layout = layout_paragraph(&[small, large], WrapMode::Normal, None, &mut measure);
+        assert_eq!(layout.height, 20.0);
+        assert_eq!(layout.lines[0].segments[0].y, 10.0);
+        assert_eq!(layout.lines[0].segments[1].y, 0.0);
+    }
+}

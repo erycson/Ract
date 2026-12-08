@@ -829,22 +829,15 @@ fn inner_html_replaces_only_imperative_children() {
     let engine = create_react_engine("", js).unwrap();
     let _ = engine.borrow_mut().render_element(&engine).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
-    assert_eq!(children.len(), 3, "React child, then <i> and <b>; the comment is dropped");
-    assert!(matches!(&children[0], Element::Span { text, .. } if text == "react"));
-    assert!(matches!(&children[1], Element::Span { text, .. } if text == "first"));
+    assert_eq!(element_text(unwrap_measured(&el)), "reactfirst&", "React text, then <i> and <b>; the comment is dropped");
     engine.borrow_mut().eval_script(r#"
         list.current.innerHTML = "<i>second</i>";
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
-    assert_eq!(children.len(), 2, "a second innerHTML replaces the imperative children only");
-    assert!(matches!(&children[1], Element::Span { text, .. } if text == "second"));
+    assert_eq!(element_text(unwrap_measured(&el)), "reactsecond", "a second innerHTML replaces the imperative children only");
     engine.borrow_mut().eval_script(r#"list.current.textContent = "plain";"#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
-    assert!(matches!(&children[0], Element::Span { text, .. } if text == "react"));
-    assert!(matches!(&children[1], Element::Span { text, .. } if text == "plain"));
+    assert_eq!(element_text(unwrap_measured(&el)), "reactplain");
 }
 
 #[test]
@@ -996,6 +989,7 @@ fn contains_button(el: &Element) -> bool {
 fn element_text(el: &Element) -> String {
     match el {
         Element::Span { text, .. } => text.clone(),
+        Element::Paragraph { runs, .. } => runs.iter().map(|run| run.text.as_str()).collect(),
         Element::Div { children, .. } | Element::Fragment(children) => children.iter().map(element_text).collect(),
         Element::Measured(inner, _) => element_text(inner),
         _ => String::new(),
@@ -1092,15 +1086,54 @@ fn clickable_text_elements_keep_their_handler_and_stay_inline() {
     "#;
     let engine = create_react_engine("", js).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let Element::Div { style, children, .. } = &el else { panic!("A clickable paragraph must not collapse to a span") };
-    assert_eq!(style.flex_direction, aura_core::FlexDir::Row, "inline text children share a row");
-    let Element::Div { on_click: Some(click), .. } = &children[1] else {
+    let Element::Paragraph { runs, .. } = &el else { panic!("Inline text with a clickable span must lay out as one paragraph") };
+    assert_eq!(runs.len(), 2, "the span is its own run in the paragraph");
+    let Some(click) = &runs[1].on_click else {
         panic!("The clickable span must keep its handler")
     };
     click();
     engine.borrow_mut().eval_script(r#"
         if (log.join() !== "span") throw Error("handler did not run: " + log.join());
     "#).unwrap();
+}
+
+#[test]
+fn text_only_inline_content_flows_as_one_paragraph() {
+    let js = r#"
+        globalThis.log = [];
+        function App() {
+            return React.createElement("p", null,
+                "If you run a server, enter its URL below. Otherwise you can ",
+                React.createElement("a", { onClick: () => log.push("link") }, "learn how to set one up"),
+                " and connect it.");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Paragraph { runs, .. } = &el else { panic!("Text around a link must lay out as one paragraph") };
+    let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+    assert_eq!(
+        text,
+        "If you run a server, enter its URL below. Otherwise you can learn how to set one up and connect it."
+    );
+    assert!(runs[0].on_click.is_none() && runs[2].on_click.is_none(), "plain text keeps no handler");
+    let link = runs[1].on_click.clone().expect("the link run keeps its handler");
+    link();
+    engine.borrow_mut().eval_script(r#"
+        if (log.join() !== "link") throw Error("link handler did not run: " + log.join());
+    "#).unwrap();
+
+    // Wrapped at 200px with 10px glyphs and 20px lines, the paragraph is exactly as tall as its lines.
+    let layout = aura_core::inline::layout_paragraph(
+        runs,
+        aura_core::inline::WrapMode::Normal,
+        Some(200.0),
+        &mut |t: &str, _: f32, _: u16, _: f32, _: Option<f32>| (t.chars().count() as f32 * 10.0, 20.0),
+    );
+    assert!(layout.lines.len() > 1, "the sentence wraps");
+    assert_eq!(layout.height, layout.lines.len() as f32 * 20.0);
+    assert!(layout.lines.iter().all(|line| line.width <= 200.0), "no line overflows the 200px box");
 }
 
 #[test]

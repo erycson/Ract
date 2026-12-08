@@ -3,12 +3,13 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use aura_layout::{Color, ComputedRect, OverflowMode, Style, Val};
+use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val};
 use aura_render::DisplayCommand;
 use taffy::prelude::*;
 
 use crate::element::LayoutBox;
 use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
+use crate::inline::{layout_paragraph, WrapMode};
 use crate::layout_tree::{BuiltKind, BuiltNode, TextMeasure};
 
 pub(crate) struct CollectCtx<'a> {
@@ -301,6 +302,75 @@ pub(crate) fn collect_commands(
                 opacity: style.opacity,
             });
         }
+        BuiltKind::Paragraph { style, runs, on_click } => {
+            if style.background_color.a > 0.01 || style.border_width > 0.0 || style.box_shadow.is_some() {
+                ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
+            }
+            paint_background(ctx.commands, rect, node);
+            // The container takes no quad index, so the hover pass bookkeeping in the Quad arm is unchanged.
+            if let Some(cb) = on_click {
+                ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: Rc::clone(cb) });
+            }
+            let inset_l = layout.padding.left + layout.border.left;
+            let inset_r = layout.padding.right + layout.border.right;
+            let inset_t = layout.padding.top + layout.border.top;
+            let inset_b = layout.padding.bottom + layout.border.bottom;
+            let content = ComputedRect {
+                x: rect.x + inset_l,
+                y: rect.y + inset_t,
+                width: (rect.width - inset_l - inset_r).max(0.0),
+                height: (rect.height - inset_t - inset_b).max(0.0),
+            };
+            let mode = if style.white_space_nowrap { WrapMode::NoWrap } else { WrapMode::Normal };
+            let max_width = (mode == WrapMode::Normal).then_some(content.width);
+            let runs = runs.as_slice();
+            let paragraph = layout_paragraph(runs, mode, max_width, &mut *ctx.measure_text);
+            let align = match style.text_align {
+                Align::Center => 0.5,
+                Align::End => 1.0,
+                _ => 0.0,
+            };
+            let rotation = (style.rotate_deg, rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+            for line in &paragraph.lines {
+                let offset = (content.width - line.width).max(0.0) * align;
+                for segment in &line.segments {
+                    let run = &runs[segment.run];
+                    let text_style = &run.style;
+                    if text_style.font_size <= 0.0 {
+                        continue;
+                    }
+                    let seg_rect = ComputedRect {
+                        x: content.x + offset + segment.x,
+                        y: content.y + line.y + segment.y,
+                        width: segment.width,
+                        height: segment.height,
+                    };
+                    if text_style.background_color.a > 0.01 {
+                        ctx.commands.push(DisplayCommand::Quad {
+                            rect: seg_rect,
+                            style: Style { background_color: text_style.background_color, ..Default::default() },
+                        });
+                    }
+                    ctx.commands.push(DisplayCommand::Text {
+                        // One spare pixel: push_text wraps at the rect width, and measure and paint can round apart.
+                        rect: ComputedRect { width: seg_rect.width + 1.0, ..seg_rect },
+                        rotation,
+                        text: segment.text.clone(),
+                        font_size: text_style.font_size,
+                        font_weight: text_style.font_weight,
+                        italic: text_style.font_italic,
+                        underline: text_style.text_underline,
+                        strikeout: text_style.text_line_through,
+                        line_height: text_style.line_height,
+                        align: Align::Start,
+                        color: text_style.color,
+                    });
+                    if let Some(cb) = &run.on_click {
+                        ctx.hits.push(HitTarget { index: ctx.hit_counter, rect: seg_rect, on_click: Rc::clone(cb) });
+                    }
+                }
+            }
+        }
         BuiltKind::Text { text, style } => {
             if style.background_color.a > 0.01
                 || style.border_width > 0.0
@@ -390,8 +460,13 @@ pub(crate) fn find_hit_by_label<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element::Element;
+    use crate::element::{Element, InlineRun};
     use crate::layout_tree::build_taffy_node;
+
+    /// Every char is 10px wide and each line is 20px tall.
+    fn fake_measure(text: &str, _: f32, _: u16, _: f32, _: Option<f32>) -> (f32, f32) {
+        (text.chars().count() as f32 * 10.0, 20.0)
+    }
 
     fn paint(
         root: &BuiltNode,
@@ -403,7 +478,7 @@ mod tests {
         let mut hits = Vec::new();
         let mut scrolls = Vec::new();
         let mut inputs = Vec::new();
-        let mut measure = |_: &str, _: f32, _: u16, _: f32, _: Option<f32>| (0.0f32, 0.0f32);
+        let mut measure = fake_measure;
         let mut ctx = CollectCtx {
             tree,
             interaction,
@@ -467,5 +542,47 @@ mod tests {
         assert!(interaction.update_hover(300.0, 300.0, &hits));
         let (commands, _) = paint(&root, &tree, &interaction);
         assert_eq!(container_background(&commands), Style::default().background_color);
+    }
+
+    #[test]
+    fn paragraph_centres_its_line_and_each_link_fragment_keeps_its_click_target() {
+        let el = Element::Paragraph {
+            style: Style { width: Val::Px(200.0), text_align: Align::Center, ..Default::default() },
+            runs: vec![
+                InlineRun { text: "Hello ".into(), style: Style::default(), on_click: None },
+                InlineRun { text: "world".into(), style: Style::default(), on_click: Some(Rc::new(|| {})) },
+            ],
+            on_click: None,
+        };
+        let mut tree: TaffyTree<TextMeasure> = TaffyTree::new();
+        let root = build_taffy_node(&mut tree, &el, (400.0, 400.0)).pop().unwrap();
+        tree.compute_layout_with_measure(
+            root.taffy_id,
+            Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) },
+            |known, available, _, context, _| {
+                let Some(runs) = context.and_then(|tm| tm.paragraph.clone()) else { return Size::ZERO };
+                let max = known.width.or(match available.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let layout = layout_paragraph(&runs, WrapMode::Normal, max, &mut fake_measure);
+                Size { width: known.width.unwrap_or(layout.width), height: known.height.unwrap_or(layout.height) }
+            },
+        )
+        .unwrap();
+
+        let interaction = InteractionState::default();
+        let (commands, hits) = paint(&root, &tree, &interaction);
+        let texts: Vec<(String, f32)> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DisplayCommand::Text { rect, text, .. } => Some((text.clone(), rect.x)),
+                _ => None,
+            })
+            .collect();
+        // The line is 110px wide, so it starts at (200 - 110) / 2 = 45.
+        assert_eq!(texts, vec![("Hello ".to_string(), 45.0), ("world".to_string(), 105.0)]);
+        assert_eq!(hits.len(), 1, "only the link has a click target");
+        assert_eq!(hits[0].rect.x, 105.0);
     }
 }

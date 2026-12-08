@@ -48,6 +48,16 @@ pub struct ImageProps {
     pub style: Style,
 }
 
+/// One styled piece of an `Element::Paragraph`.
+#[derive(Clone)]
+pub struct InlineRun {
+    pub text: String,
+    /// Resolved text style: font, color, decorations, background and line height.
+    pub style: Style,
+    /// Handler of the nearest inline ancestor that has one.
+    pub on_click: Option<ClickHandler>,
+}
+
 #[derive(Clone)]
 pub enum Element {
     Div {
@@ -59,6 +69,12 @@ pub enum Element {
     Span {
         style: Style,
         text: String,
+    },
+    /// Text-only block content laid out as one paragraph (see `inline`).
+    Paragraph {
+        style: Style,
+        runs: Vec<InlineRun>,
+        on_click: Option<ClickHandler>,
     },
     Button {
         style: Style,

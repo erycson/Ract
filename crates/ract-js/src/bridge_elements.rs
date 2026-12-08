@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use aura_core::{
-    ClickHandler, Element, OverflowMode, ScrollViewProps, Style, TextChangeHandler,
+    ClickHandler, Color, Edges, Element, InlineRun, OverflowMode, ScrollViewProps, Style,
+    TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
 
@@ -54,6 +55,21 @@ impl JsEngine {
             child_idx,
             previous,
         );
+        // shortcut: <sub> and <sup> keep a block box because Style has no baseline shift, and <mark>
+        // has no default highlight. <u> and <s> decorate runs inside a paragraph only, since a standalone
+        // box paints no text decoration. Upgrade when Style gains vertical-align and box decorations.
+        match tag.as_str() {
+            "u" => {
+                style.inline = true;
+                style.text_underline = true;
+            }
+            "s" => {
+                style.inline = true;
+                style.text_line_through = true;
+            }
+            "mark" => style.inline = true,
+            _ => {}
+        }
         let grid_frs = style.grid_cols_fr.clone();
         if tag == "svg" {
             return self.render_svg_element(ctx, obj, props.as_ref(), style);
@@ -83,9 +99,28 @@ impl JsEngine {
         if tag == "__fragment__" {
             return Element::Fragment(children);
         }
+        let is_ce = props
+            .as_ref()
+            .and_then(|p| p.get::<_, Value<'js>>("contentEditable").ok())
+            .map(|v| {
+                v.as_bool() == Some(true)
+                    || val_to_str(&v).map(|s| s != "false").unwrap_or(false)
+            })
+            .unwrap_or(false);
+        // Block containers whose children are all text-only inline content lay out as one paragraph.
+        let paragraph = if !children.is_empty()
+            && matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Block)
+            && paragraph_allowed(&tag, &style, is_ce)
+        {
+            paragraph_runs(&style, &children)
+        } else {
+            None
+        };
         // Use a wrapping row for block containers whose children all
         // participate in inline layout. Explicit flex containers keep their direction.
-        if children.len() > 1
+        // shortcut: atom children (img, button, inputs, boxed or hovered inline elements) keep this atomic row, upgrade when paragraph runs can hold atoms.
+        if paragraph.is_none()
+            && children.len() > 1
             && matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Block)
             && children.iter().all(is_inline_element)
         {
@@ -127,126 +162,121 @@ impl JsEngine {
 
         let background = style.background_image.as_deref()
             .and_then(|src| self.background_image(src, &style));
-        let mut element = match tag.as_str() {
-            "img" | "Image" => {
-                if let Some(src) = props.as_ref().and_then(|p| get_str(p, "src")) {
-                    if let Some(el) = self.render_data_uri_image(&src, &style) {
-                        return el;
+        let mut element = match paragraph {
+            Some(runs) => Element::Paragraph { style, runs, on_click },
+            None => match tag.as_str() {
+                "img" | "Image" => {
+                    if let Some(src) = props.as_ref().and_then(|p| get_str(p, "src")) {
+                        if let Some(el) = self.render_data_uri_image(&src, &style) {
+                            return el;
+                        }
+                    }
+                    Element::div(style, on_click, Vec::new())
+                }
+                "video" => {
+                    if let Some(poster) = props.as_ref().and_then(|p| get_str(p, "poster")) {
+                        if let Some(el) = self.render_data_uri_image(&poster, &style) {
+                            return el;
+                        }
+                    }
+                    Element::div(style, on_click, children)
+                }
+                "audio" => {
+                    let has_controls = props
+                        .as_ref()
+                        .and_then(|p| get_bool(p, "controls"))
+                        .unwrap_or(false);
+                    if has_controls {
+                        Element::button(style.clone(), on_click, vec![Element::span(style, "▶ Audio".to_string())])
+                    } else {
+                        Element::Fragment(Vec::new())
                     }
                 }
-                Element::div(style, on_click, Vec::new())
-            }
-            "video" => {
-                if let Some(poster) = props.as_ref().and_then(|p| get_str(p, "poster")) {
-                    if let Some(el) = self.render_data_uri_image(&poster, &style) {
-                        return el;
-                    }
-                }
-                Element::div(style, on_click, children)
-            }
-            "audio" => {
-                let has_controls = props
-                    .as_ref()
-                    .and_then(|p| get_bool(p, "controls"))
-                    .unwrap_or(false);
-                if has_controls {
-                    Element::button(style.clone(), on_click, vec![Element::span(style, "▶ Audio".to_string())])
-                } else {
-                    Element::Fragment(Vec::new())
-                }
-            }
-            "iframe" => {
-                let srcdoc = props.as_ref().and_then(|p| get_str(p, "srcdoc"));
-                let src = props.as_ref().and_then(|p| get_str(p, "src"));
-                let mut frame_kids = children;
-                if let Some(html) = srcdoc {
-                    let text = html.split('<').filter_map(|s| s.split('>').nth(1)).collect::<Vec<_>>().join(" ");
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        frame_kids.push(Element::span(style.clone(), trimmed.to_string()));
-                    }
-                } else if let Some(url) = src {
-                    if !url.starts_with("http://") && !url.starts_with("https://") {
-                        let rel = url.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
-                        if !rel.is_empty() && !rel.contains("..") {
-                            if let Ok(base) = std::env::var("RACT_PUBLIC_DIR") {
-                                if let Ok(html) = std::fs::read_to_string(std::path::Path::new(&base).join(rel)) {
-                                    let text = html.split('<').filter_map(|s| s.split('>').nth(1)).collect::<Vec<_>>().join(" ");
-                                    let trimmed = text.trim();
-                                    if !trimmed.is_empty() {
-                                        frame_kids.push(Element::span(style.clone(), trimmed.to_string()));
+                "iframe" => {
+                    let srcdoc = props.as_ref().and_then(|p| get_str(p, "srcdoc"));
+                    let src = props.as_ref().and_then(|p| get_str(p, "src"));
+                    let mut frame_kids = children;
+                    if let Some(html) = srcdoc {
+                        let text = html.split('<').filter_map(|s| s.split('>').nth(1)).collect::<Vec<_>>().join(" ");
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            frame_kids.push(Element::span(style.clone(), trimmed.to_string()));
+                        }
+                    } else if let Some(url) = src {
+                        if !url.starts_with("http://") && !url.starts_with("https://") {
+                            let rel = url.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
+                            if !rel.is_empty() && !rel.contains("..") {
+                                if let Ok(base) = std::env::var("RACT_PUBLIC_DIR") {
+                                    if let Ok(html) = std::fs::read_to_string(std::path::Path::new(&base).join(rel)) {
+                                        let text = html.split('<').filter_map(|s| s.split('>').nth(1)).collect::<Vec<_>>().join(" ");
+                                        let trimmed = text.trim();
+                                        if !trimmed.is_empty() {
+                                            frame_kids.push(Element::span(style.clone(), trimmed.to_string()));
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                Element::ScrollView(ScrollViewProps {
-                    id: "iframe".to_string(),
-                    style,
-                    children: frame_kids,
-                })
-            }
-            "ScrollView" => {
-                let id = props
-                    .as_ref()
-                    .and_then(|p| get_str(p, "id"))
-                    .unwrap_or_else(|| "scroll-root".to_string());
-                Element::ScrollView(ScrollViewProps { id, style, children })
-            }
-            "TextInput" | "input" => {
-                self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, false, node_path, ancestor_classes)
-            }
-            "textarea" => {
-                self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, true, node_path, ancestor_classes)
-            }
-            "select" => self.build_select_element(obj, props.as_ref(), style, on_change),
-            "Pressable" | "button" | "a" => {
-                let kids = propagate_text_style(&style, children);
-                Element::button(style, on_click, kids)
-            }
-            "Text" | "span" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "label"
-            | "strong" | "b" | "em" | "i" | "small" | "code" | "kbd" => {
-                let is_box_span = children.is_empty()
-                    && (style.background_color.a > 0.0
-                        || style.border_width > 0.0
-                        || !matches!(style.width, aura_core::Val::Auto)
-                        || !matches!(style.height, aura_core::Val::Auto));
-                if has_before || is_box_span {
-                    Element::div(style, on_click, children)
-                } else {
-                    self.build_text_element(&tag, props.as_ref(), style, children, on_click)
-                }
-            }
-            _ => {
-                let is_ce = props
-                    .as_ref()
-                    .and_then(|p| p.get::<_, Value<'js>>("contentEditable").ok())
-                    .map(|v| {
-                        v.as_bool() == Some(true)
-                            || val_to_str(&v).map(|s| s != "false").unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                if is_ce {
-                    return self.build_content_editable_element(
-                        ctx,
-                        props.as_ref(),
+                    Element::ScrollView(ScrollViewProps {
+                        id: "iframe".to_string(),
                         style,
-                        on_change,
-                        node_path,
-                    );
+                        children: frame_kids,
+                    })
                 }
-                let kids = propagate_text_style(&style, children);
-                if style.overflow == OverflowMode::Scroll {
+                "ScrollView" => {
                     let id = props
                         .as_ref()
-                        .and_then(|p| get_str(p, "className"))
-                        .unwrap_or_else(|| tag.clone());
-                    Element::ScrollView(ScrollViewProps { id, style, children: kids })
-                } else {
-                    Element::div(style, on_click, kids)
+                        .and_then(|p| get_str(p, "id"))
+                        .unwrap_or_else(|| "scroll-root".to_string());
+                    Element::ScrollView(ScrollViewProps { id, style, children })
                 }
-            }
+                "TextInput" | "input" => {
+                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, false, node_path, ancestor_classes)
+                }
+                "textarea" => {
+                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, true, node_path, ancestor_classes)
+                }
+                "select" => self.build_select_element(obj, props.as_ref(), style, on_change),
+                "Pressable" | "button" | "a" => {
+                    let kids = propagate_text_style(&style, children);
+                    Element::button(style, on_click, kids)
+                }
+                "Text" | "span" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "label"
+                | "strong" | "b" | "em" | "i" | "small" | "code" | "kbd" => {
+                    let is_box_span = children.is_empty()
+                        && (style.background_color.a > 0.0
+                            || style.border_width > 0.0
+                            || !matches!(style.width, aura_core::Val::Auto)
+                            || !matches!(style.height, aura_core::Val::Auto));
+                    if has_before || is_box_span {
+                        Element::div(style, on_click, children)
+                    } else {
+                        self.build_text_element(&tag, props.as_ref(), style, children, on_click)
+                    }
+                }
+                _ => {
+                    if is_ce {
+                        return self.build_content_editable_element(
+                            ctx,
+                            props.as_ref(),
+                            style,
+                            on_change,
+                            node_path,
+                        );
+                    }
+                    let kids = propagate_text_style(&style, children);
+                    if style.overflow == OverflowMode::Scroll {
+                        let id = props
+                            .as_ref()
+                            .and_then(|p| get_str(p, "className"))
+                            .unwrap_or_else(|| tag.clone());
+                        Element::ScrollView(ScrollViewProps { id, style, children: kids })
+                    } else {
+                        Element::div(style, on_click, kids)
+                    }
+                }
+            },
         };
         if let Some(background) = background {
             element = Element::Background(Box::new(element), background);
@@ -408,6 +438,155 @@ impl JsEngine {
             }
         }
         children
+    }
+}
+
+/// Block containers that lay their text-only content out as one paragraph.
+fn paragraph_allowed(tag: &str, style: &Style, is_ce: bool) -> bool {
+    // shortcut: containers with transforms, clipping, opacity or an ::after box keep the atomic row, upgrade when Paragraph paints them.
+    // shortcut: <a> stays a Button for its hover and click handling, <pre> keeps whitespace Style cannot carry, upgrade with both.
+    !is_ce
+        && !style.inline
+        && !style.position_absolute
+        && style.overflow == OverflowMode::Visible
+        && style.opacity >= 1.0
+        && style.z_index == 0
+        && !style.visibility_hidden
+        && style.after_box.is_none()
+        && !matches!(
+            tag,
+            "a" | "pre" | "img" | "Image" | "video" | "audio" | "iframe" | "ScrollView" | "TextInput"
+                | "input" | "textarea" | "select" | "Pressable" | "button" | "svg"
+        )
+}
+
+/// The runs of a block whose children are all text-only inline content. None when an atom is present,
+/// or when the content is one run, which keeps the existing single-text path.
+fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>> {
+    // A block's own background paints its box, so its runs start without one.
+    let ctx = InlineCtx {
+        style: Style { background_color: Color::TRANSPARENT, ..style.clone() },
+        on_click: None,
+    };
+    let mut runs = Vec::new();
+    let text_only = children.iter().all(|child| collect_runs(child, &ctx, &mut runs));
+    (text_only && runs.len() > 1).then_some(runs)
+}
+
+/// Text and click handler inherited from the nearest inline ancestor.
+struct InlineCtx {
+    style: Style,
+    on_click: Option<ClickHandler>,
+}
+
+/// Appends the runs of one inline node. Returns false at the first atom: an image, input, a boxed
+/// or hovered element, or any element that is not inline.
+fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> bool {
+    match el {
+        Element::Span { style, text } => {
+            if !is_plain_inline(style) {
+                return false;
+            }
+            push_run(runs, inherit_text(style, &ctx.style), text, ctx.on_click.clone());
+            true
+        }
+        Element::Div { style, hover_style: None, on_click, children }
+        | Element::Button { style, hover_style: None, on_click, children } => {
+            if !style.inline || !is_plain_inline(style) {
+                return false;
+            }
+            let inner = InlineCtx {
+                style: inherit_text(style, &ctx.style),
+                on_click: on_click.clone().or_else(|| ctx.on_click.clone()),
+            };
+            children.iter().all(|child| collect_runs(child, &inner, runs))
+        }
+        _ => false,
+    }
+}
+
+/// Text properties a run takes from its inline ancestors. Text nodes carry only color, size and
+/// alignment, so weight, decoration, line height and background come from the ancestor here.
+fn inherit_text(own: &Style, parent: &Style) -> Style {
+    let defaults = Style::default();
+    let mut style = own.clone();
+    if style.color == defaults.color {
+        style.color = parent.color;
+    }
+    if (style.font_size - defaults.font_size).abs() < 0.01 {
+        style.font_size = parent.font_size;
+    }
+    if style.font_weight == defaults.font_weight {
+        style.font_weight = parent.font_weight;
+    }
+    if style.line_height == defaults.line_height {
+        style.line_height = parent.line_height;
+    }
+    style.font_italic |= parent.font_italic;
+    style.text_underline |= parent.text_underline;
+    style.text_line_through |= parent.text_line_through;
+    style.text_uppercase |= parent.text_uppercase;
+    // The nearest background paints behind the run.
+    if style.background_color.a <= 0.01 {
+        style.background_color = parent.background_color;
+    }
+    style
+}
+
+/// An inline box with no padding, border, size, transform or effect, so its text can join a paragraph.
+fn is_plain_inline(style: &Style) -> bool {
+    fn unset(v: &Val) -> bool {
+        matches!(v, Val::Auto) || matches!(v, Val::Px(px) if *px == 0.0)
+    }
+    fn no_edges(e: &Edges) -> bool {
+        [e.top, e.right, e.bottom, e.left].iter().all(unset)
+    }
+    matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Flex)
+        && style.float.is_none()
+        && !style.position_absolute
+        && no_edges(&style.padding)
+        && no_edges(&style.margin)
+        && style.border_width == 0.0
+        && style.border_widths == [0.0; 4]
+        && [style.width, style.height, style.min_width, style.max_width, style.min_height, style.max_height]
+            .iter()
+            .all(|v| matches!(v, Val::Auto))
+        && style.background_image.is_none()
+        && style.gradients.is_empty()
+        && style.box_shadow.is_none()
+        && style.additional_shadows.is_empty()
+        && style.after_box.is_none()
+        && style.opacity >= 1.0
+        && style.z_index == 0
+        && !style.visibility_hidden
+        && !style.text_overflow_ellipsis
+        && style.rotate_deg == 0.0
+        && style.translate_x == 0.0
+        && style.translate_y == 0.0
+        && style.scale_x == 1.0
+        && style.scale_y == 1.0
+}
+
+/// Appends a run, merging it into the previous one when both have the same style and handler.
+fn push_run(runs: &mut Vec<InlineRun>, style: Style, text: &str, on_click: Option<ClickHandler>) {
+    if text.is_empty() {
+        return;
+    }
+    let text = if style.text_uppercase { text.to_uppercase() } else { text.to_string() };
+    if let Some(last) = runs.last_mut() {
+        if last.style == style && same_handler(&last.on_click, &on_click) {
+            last.text.push_str(&text);
+            return;
+        }
+    }
+    runs.push(InlineRun { text, style, on_click });
+}
+
+fn same_handler(a: &Option<ClickHandler>, b: &Option<ClickHandler>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        _ => false,
     }
 }
 

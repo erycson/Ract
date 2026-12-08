@@ -11,6 +11,7 @@ use taffy::prelude::*;
 use crate::element::Element;
 use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
 use crate::hooks::HookContext;
+use crate::inline::{layout_paragraph, WrapMode};
 use crate::layout_tree::{build_taffy_node, BuiltKind, BuiltNode, TextMeasure};
 use crate::paint::{collect_commands, find_hit_by_label, CollectCtx};
 
@@ -222,6 +223,25 @@ where
                             },
                             |known_dimensions, available_space, _node_id, node_context, _style| {
                                 if let Some(tm) = node_context {
+                                    if let Some(runs) = &tm.paragraph {
+                                        // Min-content breaks at every opportunity; max-content never breaks.
+                                        let (max_w, definite) = match (known_dimensions.width, available_space.width) {
+                                            (Some(w), _) | (None, AvailableSpace::Definite(w)) => (Some(w), true),
+                                            (None, AvailableSpace::MinContent) => (Some(0.0), false),
+                                            (None, AvailableSpace::MaxContent) => (None, false),
+                                        };
+                                        let mode = if tm.white_space_nowrap { WrapMode::NoWrap } else { WrapMode::Normal };
+                                        let layout = layout_paragraph(runs, mode, max_w, &mut |t, fs, fw, lh, mw| {
+                                            renderer.measure_text(t, fs, fw, lh, mw)
+                                        });
+                                        // A definite width that the text wraps into is the box width, else the widest line.
+                                        let wrapped = definite && layout.lines.len() > 1;
+                                        let width = if wrapped { max_w.unwrap_or(layout.width) } else { layout.width };
+                                        return Size {
+                                            width: known_dimensions.width.unwrap_or(width),
+                                            height: known_dimensions.height.unwrap_or(layout.height),
+                                        };
+                                    }
                                     let max_w = if tm.white_space_nowrap {
                                         None
                                     } else {
