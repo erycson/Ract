@@ -412,6 +412,7 @@ impl RenderState {
         let mut hover = self.stylesheet.resolve_hover(&self.arena.element(idx), &base);
         style = self.stylesheet.resolve_element(&self.arena.element(idx), base);
         let inline = props.and_then(|p| p.get::<_, Value<'js>>("style").ok());
+        // shortcut: an inline font-size lands after the cascade, so an em margin keeps the size it resolved against (Actual's h1 gets 21.44px where a browser gives 0.67 x 40 = 26.8px); upgrade by resolving the inline size before the margins.
         if let Some(style_val) = inline.as_ref() {
             self.apply_js_style(ctx, &mut style, style_val);
             if let Some(hovered) = hover.hovered.as_mut() {
