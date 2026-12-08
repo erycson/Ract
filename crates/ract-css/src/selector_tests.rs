@@ -783,3 +783,60 @@ fn heroic_sidebar_nesting_leaves_the_sidebar_alone() {
     assert_eq!(current_style.font_size, 14.0);
     assert_eq!(sheet.resolve_element(&tree.at(full), Style::default()).display, DisplayMode::Flex);
 }
+
+#[test]
+fn a_nested_media_query_follows_the_viewport() {
+    let tree = page();
+    let mut sheet = CssStylesheet::parse(".card { @media (min-width: 1000px) { gap: 5px } }");
+    assert_eq!(gap_of(&sheet, &tree, "sec"), 5.0, "the page is 1280px wide");
+    sheet.set_viewport((500.0, 800.0));
+    assert_eq!(gap_of(&sheet, &tree, "sec"), 0.0, "at 500px the query no longer matches");
+    sheet.set_viewport((1280.0, 800.0));
+    assert_eq!(gap_of(&sheet, &tree, "sec"), 5.0);
+    assert_nests_as(
+        ".card { @media (min-width: 1000px) { gap: 5px } }",
+        "@media (min-width: 1000px) { .card { gap: 5px } }",
+    );
+}
+
+#[test]
+fn a_nested_rule_inside_a_nested_media_query_takes_both_conditions() {
+    let tree = page();
+    let css = ".content { @media (max-width: 500px) { .title { gap: 3px } } }";
+    assert_eq!(gap_of(&CssStylesheet::parse(css), &tree, "h1"), 0.0, "the page is wider than 500px");
+    let mut narrow = CssStylesheet::parse(css);
+    narrow.set_viewport((500.0, 800.0));
+    assert_eq!(gap_of(&narrow, &tree, "h1"), 3.0);
+}
+
+#[test]
+fn a_nested_layer_ranks_its_declarations_like_a_layer_block() {
+    let tree = page();
+    let layered = CssStylesheet::parse(".card { @layer base { gap: 5px } } .card { gap: 1px }");
+    assert_eq!(gap_of(&layered, &tree, "sec"), 1.0, "unlayered beats a layer");
+    assert_nests_as(".card { @layer base { gap: 5px } }", "@layer base { .card { gap: 5px } }");
+}
+
+#[test]
+fn nested_supports_and_container_rules_do_not_apply_as_at_the_top_level() {
+    let tree = page();
+    let sheet = CssStylesheet::parse(
+        ".card { @container (min-width: 10px) { gap: 5px } @supports (display: grid) { gap: 6px } gap: 2px }",
+    );
+    assert_eq!(gap_of(&sheet, &tree, "sec"), 2.0, "only the declaration outside the unknown at-rules applies");
+    let top = CssStylesheet::parse("@container (min-width: 10px) { .card { gap: 5px } }");
+    assert_eq!(gap_of(&top, &tree, "sec"), 0.0);
+}
+
+#[test]
+fn keyframe_steps_and_font_faces_are_not_nested_rules() {
+    let tree = page();
+    let sheet = CssStylesheet::parse(
+        "@keyframes grow { from { gap: 1px } to { gap: 9px } } \
+         @font-face { font-family: Brand; src: url(brand.woff2); } .card { gap: 2px }",
+    );
+    assert_eq!(gap_of(&sheet, &tree, "sec"), 2.0, "the from and to steps do not style the page");
+    assert_eq!(sheet.keyframes["grow"].style.gap, 9.0);
+    assert_eq!(sheet.font_faces.len(), 1);
+    assert_eq!(sheet.font_faces[0].family, "Brand");
+}
