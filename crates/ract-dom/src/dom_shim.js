@@ -748,48 +748,172 @@
       },
     };
   }
-  if (!global.history) {
-    function updateLoc(url) {
-      if (!url) return;
-      try {
-        const u = new global.URL(String(url), global.location.href || "http://localhost/");
-        global.location.pathname = u.pathname;
-        global.location.search = u.search;
-        global.location.hash = u.hash;
-        global.location.href = u.href;
-      } catch (_) {}
+  // Location and History. The window has no page to load, so a navigation changes the URL in place. The
+  // session stack keeps one parsed URL and one state per entry. Fragment changes and traversals fire their
+  // events from queued tasks, as the browser does; pushState and replaceState fire nothing.
+  if (!global.location || !global.history) {
+    const entries = [{ url: new global.URL("http://localhost/"), state: null }];
+    let index = 0;
+    let scrollRestoration = "auto";
+    const current = () => entries[index].url;
+    const base = url => url.origin + url.pathname + url.search;
+    const queueTask = fn => global.setTimeout(fn, 0);
+
+    if (!global.PopStateEvent) {
+      global.PopStateEvent = class PopStateEvent extends global.Event {
+        constructor(type, init) { super(type, init); this.state = (init && init.state) ?? null; }
+      };
     }
-    global.history = {
-      length: 1,
-      state: null,
-      pushState: function (state, _title, url) {
+    if (!global.HashChangeEvent) {
+      global.HashChangeEvent = class HashChangeEvent extends global.Event {
+        constructor(type, init) {
+          super(type, init);
+          this.oldURL = String((init && init.oldURL) || "");
+          this.newURL = String((init && init.newURL) || "");
+        }
+      };
+    }
+
+    // The events for a change from one URL to another. A change of fragment alone also fires hashchange, after popstate.
+    function dispatchNavigation(from, to, state) {
+      global.dispatchEvent(new global.PopStateEvent("popstate", { state }));
+      if (base(from) === base(to) && from.hash !== to.hash) {
+        global.dispatchEvent(new global.HashChangeEvent("hashchange", { oldURL: from.href, newURL: to.href }));
+      }
+    }
+
+    // pushState and replaceState resolve their URL against the current one. Another origin is refused.
+    function updateLoc(url, method) {
+      if (url == null) return current();
+      const next = new global.URL(String(url), current().href);
+      if (next.origin !== current().origin) {
+        throw new global.DOMException("Failed to execute '" + method + "' on 'History': the URL must be same-origin.", "SecurityError");
+      }
+      return next;
+    }
+
+    // The current URL with some parts replaced. The part setters navigate to the result.
+    function rebuild(changes) {
+      const u = current();
+      const p = Object.assign({ protocol: u.protocol, host: u.host, pathname: u.pathname, search: u.search, hash: u.hash }, changes);
+      return new global.URL(p.protocol + "//" + p.host + p.pathname + p.search + p.hash);
+    }
+
+    // A navigation pushes an entry (or replaces the current one) and fires its events in a queued task.
+    function navigate(next, replaceEntry) {
+      const from = current();
+      if (next.origin !== from.origin) {
+        // shortcut: only an http(s) URL leaves the app, opened in the system browser; file: and blob: URLs are dropped, upgrade when an app needs them in place
+        if (/^https?:$/.test(next.protocol) && typeof global.__ract_open_external === "function") global.__ract_open_external(next.href);
+        return;
+      }
+      if (next.href === from.href) return;
+      if (replaceEntry) {
+        entries[index] = { url: next, state: null };
+      } else {
+        entries.splice(index + 1);
+        entries.push({ url: next, state: null });
+        index = entries.length - 1;
+      }
+      // shortcut: a same-origin navigation loads no page; it changes the URL and fires popstate like a same-document change, upgrade with a real document load if an app needs the new page to run
+      queueTask(() => dispatchNavigation(from, next, null));
+    }
+
+    // back, forward and go move the index inside a queued task, as the browser does.
+    // shortcut: go() and go(0) do nothing, where a browser reloads the page; upgrade together with Location.reload
+    function traverse(delta) {
+      if (!delta) return;
+      queueTask(() => {
+        const target = index + delta;
+        if (target < 0 || target >= entries.length) return;
+        const from = current();
+        index = target;
+        dispatchNavigation(from, current(), entries[index].state);
+      });
+    }
+
+    class Location {
+      constructor() { throw new TypeError("Illegal constructor"); }
+      get href() { return current().href; }
+      set href(value) { this.assign(value); }
+      get origin() { return current().origin; }
+      get protocol() { return current().protocol; }
+      set protocol(value) { navigate(rebuild({ protocol: String(value).replace(/:.*$/, "") + ":" })); }
+      get host() { return current().host; }
+      set host(value) { navigate(rebuild({ host: String(value) })); }
+      get hostname() { return current().hostname; }
+      set hostname(value) { navigate(rebuild({ host: String(value) + (current().port ? ":" + current().port : "") })); }
+      get port() { return current().port; }
+      set port(value) { navigate(rebuild({ host: current().hostname + (String(value) ? ":" + String(value) : "") })); }
+      get pathname() { return current().pathname; }
+      set pathname(value) {
+        // shortcut: only ? and # are percent-encoded in a set pathname; a browser encodes the other unsafe characters too
+        const path = String(value);
+        navigate(rebuild({ pathname: (path[0] === "/" ? path : "/" + path).replace(/[?#]/g, c => (c === "?" ? "%3F" : "%23")) }));
+      }
+      get search() { return current().search; }
+      set search(value) { const text = String(value); navigate(rebuild({ search: text === "" || text[0] === "?" ? text : "?" + text })); }
+      get hash() { return current().hash; }
+      set hash(value) { const text = String(value); navigate(rebuild({ hash: text === "" || text[0] === "#" ? text : "#" + text })); }
+      get ancestorOrigins() { return []; }
+      assign(url) { navigate(new global.URL(String(url), current().href)); }
+      replace(url) { navigate(new global.URL(String(url), current().href), true); }
+      reload() {
+        // shortcut: reload fires nothing and the app keeps running; a real reload needs a native that tears down and re-runs the app script, and none exists in the crates yet
+      }
+      toString() { return this.href; }
+      valueOf() { return this.href; }
+    }
+
+    class History {
+      constructor() { throw new TypeError("Illegal constructor"); }
+      get length() { return entries.length; }
+      get state() { return entries[index].state; }
+      get scrollRestoration() { return scrollRestoration; }
+      set scrollRestoration(value) {
+        const text = String(value);
+        if (text !== "auto" && text !== "manual") throw new TypeError("Failed to set 'scrollRestoration' on 'History': the value must be 'auto' or 'manual'.");
+        scrollRestoration = text;
+      }
+      pushState(state, _title, url) {
         if (global.__ract_debug && typeof console !== "undefined") console.log("[RACT_DEBUG][HISTORY] pushState", url);
-        this.state = state;
-        this.length += 1;
-        updateLoc(url);
-      },
-      replaceState: function (state, _title, url) {
+        const next = updateLoc(url, "pushState");
+        // shortcut: state is kept by reference, not structured-cloned, so a later edit to the object shows in history.state; upgrade when an app mutates its state
+        entries.splice(index + 1);
+        entries.push({ url: next, state });
+        index = entries.length - 1;
+      }
+      replaceState(state, _title, url) {
         if (global.__ract_debug && typeof console !== "undefined") console.log("[RACT_DEBUG][HISTORY] replaceState", url);
-        this.state = state;
-        updateLoc(url);
-      },
-      back: function () {},
-      forward: function () {},
-      go: function () {},
-    };
-  }
-  if (!global.location) {
-    global.location = {
-      hash: "",
-      pathname: "/",
-      href: "http://localhost/",
-      search: "",
-      origin: "http://localhost",
-      protocol: "http:",
-      host: "localhost",
-      hostname: "localhost",
-      port: "",
-    };
+        entries[index] = { url: updateLoc(url, "replaceState"), state };
+      }
+      back() { traverse(-1); }
+      forward() { traverse(1); }
+      go(delta) { traverse(Math.trunc(Number(delta)) || 0); }
+    }
+
+    // onpopstate and onhashchange. The first time a handler is set it becomes one listener, so it runs in the
+    // order the listeners were added, as a browser does.
+    for (const type of ["popstate", "hashchange"]) {
+      let handler = null;
+      let attached = false;
+      Object.defineProperty(global, "on" + type, {
+        configurable: true,
+        get() { return handler; },
+        set(value) {
+          handler = typeof value === "function" ? value : null;
+          if (handler && !attached) {
+            attached = true;
+            global.addEventListener(type, event => { if (handler) handler.call(global, event); });
+          }
+        },
+      });
+    }
+
+    global.Location = Location;
+    global.History = History;
+    global.location = Object.create(Location.prototype);
+    global.history = Object.create(History.prototype);
   }
   if (!global.addEventListener) {
     const listeners = new Map();

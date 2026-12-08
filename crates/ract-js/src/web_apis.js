@@ -251,12 +251,18 @@
       let raw = String(input || "");
       if (base && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
         const b = String(base);
-        const m = b.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\/?#]*)(.*)$/);
+        const m = b.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\/?#]*)([^?#]*)([^#]*)/);
         const origin = m ? m[1] : "http://localhost";
-        if (raw.startsWith("/")) {
+        const bPath = m && m[2] ? m[2] : "/";
+        const bQuery = m ? m[3] : "";
+        if (raw === "" || raw.startsWith("#")) {
+          // A fragment-only reference keeps the base path and query.
+          raw = origin + bPath + bQuery + raw;
+        } else if (raw.startsWith("?")) {
+          raw = origin + bPath + raw;
+        } else if (raw.startsWith("/")) {
           raw = origin + raw;
         } else {
-          const bPath = m ? (m[2].split("?")[0].split("#")[0]) : "/";
           const dir = bPath.slice(0, bPath.lastIndexOf("/") + 1);
           raw = origin + dir + raw;
         }
