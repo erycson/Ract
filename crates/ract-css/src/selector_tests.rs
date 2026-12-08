@@ -652,3 +652,12 @@ fn compiled_selector_names_the_attributes_its_match_reads() {
         assert!(names.contains(name), "{name} is read by the match");
     }
 }
+
+#[test]
+fn an_unclosed_quote_in_stray_text_ends_at_its_line() {
+    // Stray prose with an apostrophe between two rules: its damage stays on its line, and the rule after it still applies.
+    let sheet = CssStylesheet::parse(".a { gap: 1px }\n} it's stray\n.c { gap: 9px }\n.d { gap: 7px; content: 'x' }");
+    let mut tree = Tree::default();
+    let d = tree.add(None, "div", &[("class", "d")], false);
+    assert_eq!(sheet.resolve_element(&tree.at(d), Style::default()).gap, 7.0, "the rule after the stray text still applies");
+}

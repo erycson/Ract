@@ -86,7 +86,8 @@ fn find_prelude_end(css: &str, start: usize) -> Option<usize> {
                     i += 2;
                     continue;
                 }
-                if b == q {
+                // A CSS string cannot span lines, so an unclosed quote ends at the newline.
+                if b == q || b == b'\n' {
                     quote = None;
                 }
             }
