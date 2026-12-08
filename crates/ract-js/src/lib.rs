@@ -696,6 +696,10 @@ mod tests {
                 check(formType.indexOf("multipart/form-data; boundary=") === 0, "FormData content-type was " + formType);
                 const formText = await formResponse.text();
                 check(formText.indexOf('name="f"; filename="a.bin"') !== -1, "FormData part headers were lost");
+                const named = new FormData();
+                named.append("file", new Blob([new Uint8Array([1])], { type: "image/png" }), "photo.png");
+                const namedText = await new Response(named).text();
+                check(namedText.indexOf('name="file"; filename="photo.png"') !== -1, "FormData filename argument was dropped");
                 const once = new Response("x");
                 await once.text();
                 let secondRead = null;

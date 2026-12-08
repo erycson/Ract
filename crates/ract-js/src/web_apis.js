@@ -437,10 +437,14 @@
   }
   if (typeof global.FormData !== "function") {
     global.FormData = function FormData() { this._entries = []; };
-    global.FormData.prototype.append = function (k, v) { this._entries.push([String(k), v]); };
-    global.FormData.prototype.set = function (k, v) {
+    // A Blob given with a filename is stored as a File carrying that name, as browsers do.
+    global.FormData.prototype.append = function (k, v, filename) {
+      if (filename !== undefined && v instanceof global.Blob) v = new global.File([v], String(filename), { type: v.type });
+      this._entries.push([String(k), v]);
+    };
+    global.FormData.prototype.set = function (k, v, filename) {
       this.delete(k);
-      this.append(k, v);
+      this.append(k, v, filename);
     };
     global.FormData.prototype.delete = function (k) {
       const sk = String(k);
@@ -733,7 +737,7 @@
         if (localBody != null) {
           const headers = {};
           if (resolved.pathname.endsWith(".wasm")) headers["content-type"] = "application/wasm";
-          const response = new global.Response(method === "HEAD" ? null : localBody, { status: 200, headers });
+          const response = new global.Response(method === "HEAD" ? null : localBody, { status: 200, statusText: "OK", headers });
           response.url = resolved.href;
           return Promise.resolve(response);
         }
