@@ -71,7 +71,7 @@ fn create_engine_with_setup(
     let css_cache = css_cache_path(css_source);
     let (mut engine, css_hit) = JsEngine::new_with_css_cache(css_source, css_cache.as_deref())?;
     // The runner's CSS is applied already, so a link naming the same bytes must not inject it again.
-    ract_js::web_apis::set_base_css_hash(ract_js::fnv1a64(css_source.as_bytes()));
+    engine.ctx.with(|qctx| ract_js::web_apis::set_base_css_hash(&qctx, ract_js::fnv1a64(css_source.as_bytes())));
     engine.eval_script(include_str!("dom_shim.js"))?;
     set_viewport(&mut engine, f64::from(config.width), f64::from(config.height), 1.0)?;
     setup(&mut engine)?;

@@ -157,6 +157,75 @@ mod tests {
     }
 
     #[test]
+    fn timers_fire_only_in_the_engine_that_set_them() {
+        // Both engines register the same callback ids. Each must run only its own timeout, so its
+        // `hit` stays at 1 whichever engine is ticked.
+        let setup = r#"
+            globalThis.hit = 0;
+            globalThis.ticks = 0;
+            setTimeout(() => { globalThis.hit = (globalThis.hit || 0) + 1; }, 0);
+            setInterval(() => { globalThis.ticks = (globalThis.ticks || 0) + 1; }, 0);
+        "#;
+        let mut first = JsEngine::new("").unwrap();
+        let mut second = JsEngine::new("").unwrap();
+        first.eval_script(setup).unwrap();
+        second.eval_script(setup).unwrap();
+        let counts = |engine: &mut JsEngine| {
+            engine.ctx.with(|qctx| {
+                let globals = qctx.globals();
+                (globals.get::<_, i32>("hit").unwrap(), globals.get::<_, i32>("ticks").unwrap())
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            first.tick();
+            second.tick();
+            let (first_hit, first_ticks) = counts(&mut first);
+            let (second_hit, second_ticks) = counts(&mut second);
+            assert_eq!((first_hit, second_hit), (1, 1), "a timeout ran in the other engine");
+            if first_ticks >= 1 && second_ticks >= 1 {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "intervals never fired");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn timers_of_a_dropped_engine_never_run_in_the_next_one() {
+        // Both engines run the same setup, so their callback ids overlap. A stale interval of the
+        // dropped engine would run the next engine's `__leaked` assignment.
+        {
+            let mut dropped = JsEngine::new("").unwrap();
+            dropped
+                .eval_script(r#"
+                    for (let i = 0; i < 50; i++) {
+                        setInterval(() => { globalThis.__from_a = true; }, 16);
+                    }
+                "#)
+                .unwrap();
+        }
+        let mut next = JsEngine::new("").unwrap();
+        next.eval_script(r#"
+            for (let i = 0; i < 50; i++) {
+                setTimeout(() => { globalThis.__leaked = true; }, 1e9);
+            }
+            setTimeout(() => { globalThis.__own = true; }, 0);
+        "#)
+        .unwrap();
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            next.tick();
+        }
+        next.eval_script(r#"
+            if (globalThis.__own !== true) throw new Error("own timer did not run");
+            if (typeof globalThis.__from_a !== "undefined") throw new Error("dropped engine's callback ran");
+            if (typeof globalThis.__leaked !== "undefined") throw new Error("dropped engine's timer reached a callback");
+        "#)
+        .unwrap();
+    }
+
+    #[test]
     fn classic_worker_exchanges_messages_in_isolated_scope() {
         let mut engine = JsEngine::new("").unwrap();
         engine.eval_script(r#"

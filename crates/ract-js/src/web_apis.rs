@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rquickjs::{Ctx, Function, Object, Result as QjsResult, TypedArray, Value};
+use rquickjs::{Ctx, Function, JsLifetime, Object, Result as QjsResult, TypedArray, Value};
 use crate::qjs::{format_error, throw_err, throw_range, throw_type};
 
 struct TimerEntry {
@@ -40,7 +40,6 @@ pub enum CssOp {
 
 struct WebApiState {
     start_time: Instant,
-    storage: HashMap<String, String>,
     timers: Vec<TimerEntry>,
     next_timer_id: u64,
     pending_fetches: Arc<Mutex<Vec<FetchReply>>>,
@@ -55,7 +54,6 @@ impl Default for WebApiState {
     fn default() -> Self {
         Self {
             start_time: Instant::now(),
-            storage: HashMap::new(),
             timers: Vec::new(),
             next_timer_id: 1,
             pending_fetches: Arc::new(Mutex::new(Vec::new())),
@@ -67,8 +65,25 @@ impl Default for WebApiState {
     }
 }
 
+/// One engine's web state, stored as its runtime userdata. Dropping the engine drops it, so none of
+/// its timers, queued replies or CSS ops can reach another engine on the same thread.
+struct WebState(RefCell<WebApiState>);
+
+unsafe impl<'js> JsLifetime<'js> for WebState {
+    type Changed<'to> = WebState;
+}
+
 thread_local! {
-    static WEB_STATE: RefCell<WebApiState> = RefCell::new(WebApiState::default());
+    /// localStorage is per thread, not per engine: a new engine on the same thread still sees the values an
+    /// earlier one wrote, as a browser keeps an origin's storage across page loads. Kept as it was.
+    static LOCAL_STORAGE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+/// Runs `f` on the calling engine's state. `install` stores that state before any native that uses it is registered.
+fn with_state<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut WebApiState) -> R) -> R {
+    let state = ctx.userdata::<WebState>().expect("web_apis::install stores the state before any native runs");
+    let mut st = state.0.borrow_mut();
+    f(&mut st)
 }
 
 fn native_random_bytes<'js>(ctx: Ctx<'js>, len: u32) -> QjsResult<Value<'js>> {
@@ -165,12 +180,12 @@ fn native_read_local_asset<'js>(ctx: Ctx<'js>, raw_url: String) -> QjsResult<Val
     Ok(Value::new_null(ctx))
 }
 
-fn native_now_ms() -> f64 {
-    WEB_STATE.with(|s| s.borrow().start_time.elapsed().as_secs_f64() * 1000.0)
+fn native_now_ms<'js>(ctx: Ctx<'js>) -> f64 {
+    with_state(&ctx, |st| st.start_time.elapsed().as_secs_f64() * 1000.0)
 }
 
 fn native_storage_get<'js>(ctx: Ctx<'js>, key: String) -> QjsResult<Value<'js>> {
-    let val = WEB_STATE.with(|s| s.borrow().storage.get(&key).cloned());
+    let val = LOCAL_STORAGE.with(|s| s.borrow().get(&key).cloned());
     Ok(match val {
         Some(v) => rquickjs::String::from_str(ctx, &v)?.into(),
         None => Value::new_null(ctx),
@@ -178,21 +193,20 @@ fn native_storage_get<'js>(ctx: Ctx<'js>, key: String) -> QjsResult<Value<'js>> 
 }
 
 fn native_storage_set(key: String, val: String) {
-    WEB_STATE.with(|s| s.borrow_mut().storage.insert(key, val));
+    LOCAL_STORAGE.with(|s| s.borrow_mut().insert(key, val));
 }
 
 fn native_storage_remove(key: String) {
-    WEB_STATE.with(|s| s.borrow_mut().storage.remove(&key));
+    LOCAL_STORAGE.with(|s| s.borrow_mut().remove(&key));
 }
 
 fn native_storage_clear() {
-    WEB_STATE.with(|s| s.borrow_mut().storage.clear());
+    LOCAL_STORAGE.with(|s| s.borrow_mut().clear());
 }
 
-fn native_set_timer(cb_id: usize, delay_ms: f64, repeat: bool) -> f64 {
+fn native_set_timer<'js>(ctx: Ctx<'js>, cb_id: usize, delay_ms: f64, repeat: bool) -> f64 {
     let delay_ms = delay_ms.max(0.0) as u64;
-    let id = WEB_STATE.with(|s| {
-        let mut st = s.borrow_mut();
+    let id = with_state(&ctx, |st| {
         let id = st.next_timer_id;
         st.next_timer_id += 1;
         let dur = Duration::from_millis(delay_ms);
@@ -207,12 +221,14 @@ fn native_set_timer(cb_id: usize, delay_ms: f64, repeat: bool) -> f64 {
     id as f64
 }
 
-fn native_clear_timer(id: f64) {
+fn native_clear_timer<'js>(ctx: Ctx<'js>, id: f64) {
     let id = id as u64;
-    WEB_STATE.with(|s| s.borrow_mut().timers.retain(|t| t.id != id));
+    with_state(&ctx, |st| st.timers.retain(|t| t.id != id));
 }
 
 pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
+    ctx.store_userdata(WebState(RefCell::new(WebApiState::default())))
+        .map_err(|_| "web state could not be stored".to_string())?;
     let globals = ctx.globals();
     let reg = |name: &str, f: rquickjs::Result<Function<'js>>| -> Result<(), String> {
         let func = f.map_err(|e| format_error(ctx, e))?;
@@ -257,8 +273,7 @@ pub fn tick_timers(ctx: &Ctx<'_>) -> bool {
     let mut fired_any = false;
     for _round in 0..8 {
         let now = Instant::now();
-        let due_cbs: Vec<usize> = WEB_STATE.with(|s| {
-            let mut st = s.borrow_mut();
+        let due_cbs: Vec<usize> = with_state(ctx, |st| {
             let mut due = Vec::new();
             let mut remaining = Vec::with_capacity(st.timers.len());
             for mut t in st.timers.drain(..) {
@@ -288,8 +303,7 @@ pub fn tick_timers(ctx: &Ctx<'_>) -> bool {
         }
     }
 
-    let completed_fetches: Vec<FetchReply> = WEB_STATE.with(|s| {
-        let mut st = s.borrow_mut();
+    let completed_fetches: Vec<FetchReply> = with_state(ctx, |st| {
         let done = std::mem::take(&mut *st.pending_fetches.lock().unwrap());
         let cancels = &mut st.fetch_cancels;
         // Replies of aborted fetches are dropped; OAuth replies have no cancel flag and always pass.
@@ -615,7 +629,7 @@ fn native_http_fetch<'js>(
     let headers: Vec<(String, String)> = headers.chunks_exact(2).map(|pair| (pair[0].clone(), pair[1].clone())).collect();
     let id = cb_id as usize;
 
-    let queue = WEB_STATE.with(|s| s.borrow().pending_fetches.clone());
+    let queue = with_state(&ctx, |st| st.pending_fetches.clone());
     if !url.starts_with("http://") && !url.starts_with("https://") || url.starts_with("http://localhost/") {
         let rel = url
             .strip_prefix("http://localhost/")
@@ -658,8 +672,8 @@ fn native_http_fetch<'js>(
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
-    WEB_STATE.with(|s| {
-        s.borrow_mut().fetch_cancels.insert(id, Arc::clone(&cancel));
+    with_state(&ctx, |st| {
+        st.fetch_cancels.insert(id, Arc::clone(&cancel));
     });
     std::thread::spawn(move || {
         let result = perform_http_request(&url, &method, &headers, request_body, &cancel);
@@ -674,10 +688,10 @@ fn native_http_fetch<'js>(
 }
 
 /// `__ract_http_abort(id)`: marks a running fetch cancelled, so its reply is dropped when it finishes.
-fn native_http_abort(id: i32) {
+fn native_http_abort<'js>(ctx: Ctx<'js>, id: i32) {
     // shortcut: a worker blocked connecting or waiting for response headers cannot be interrupted, so its socket stays open until the server answers; upgrade with a client whose blocking calls can be cancelled.
-    WEB_STATE.with(|s| {
-        if let Some(flag) = s.borrow().fetch_cancels.get(&(id as usize)) {
+    with_state(&ctx, |st| {
+        if let Some(flag) = st.fetch_cancels.get(&(id as usize)) {
             flag.store(true, Ordering::SeqCst);
         }
     });
@@ -692,8 +706,7 @@ fn native_inject_css<'js>(ctx: Ctx<'js>, css: String) -> u32 {
 }
 
 fn queue_css_add(ctx: &Ctx<'_>, css: String) -> u32 {
-    let id = WEB_STATE.with(|s| {
-        let mut st = s.borrow_mut();
+    let id = with_state(ctx, |st| {
         let id = st.css_next_id;
         st.css_next_id += 1;
         st.css_ops.push(CssOp::Add(id, css));
@@ -706,8 +719,7 @@ fn queue_css_add(ctx: &Ctx<'_>, css: String) -> u32 {
 /// Removes a sheet from `__ract_inject_css` or `__ract_eval_local_css`. Id 0 is the runner's own CSS and stays.
 fn native_remove_css<'js>(ctx: Ctx<'js>, id: u32) {
     if id != 0 {
-        WEB_STATE.with(|s| {
-            let mut st = s.borrow_mut();
+        with_state(&ctx, |st| {
             // An add still waiting for the next render is cancelled instead of queuing a removal.
             match st.css_ops.iter().position(|op| matches!(op, CssOp::Add(added, _) if *added == id)) {
                 Some(at) => {
@@ -739,7 +751,7 @@ fn native_eval_local_css<'js>(ctx: Ctx<'js>, href: String) -> i32 {
     let Some(bytes) = read_local_file(relative) else {
         return -1;
     };
-    if WEB_STATE.with(|s| s.borrow().base_css_hash) == Some(ract_css::fnv1a64(&bytes)) {
+    if with_state(&ctx, |st| st.base_css_hash) == Some(ract_css::fnv1a64(&bytes)) {
         // shortcut: the runner's own CSS is applied at creation, so a link to the same bytes can be neither disabled nor removed (theme switching between it and another sheet keeps the base rules), upgrade when the base sheet is a removable layer.
         return 0;
     }
@@ -774,13 +786,13 @@ fn mark_css_dirty(ctx: &Ctx<'_>) {
 }
 
 /// Takes the sheet changes queued since the last render, in call order.
-pub fn take_css_ops() -> Vec<CssOp> {
-    WEB_STATE.with(|s| std::mem::take(&mut s.borrow_mut().css_ops))
+pub fn take_css_ops(ctx: &Ctx<'_>) -> Vec<CssOp> {
+    with_state(ctx, |st| std::mem::take(&mut st.css_ops))
 }
 
 /// Records the hash of the CSS the engine was created with, so a link to the same bytes is not injected twice.
-pub fn set_base_css_hash(hash: u64) {
-    WEB_STATE.with(|s| s.borrow_mut().base_css_hash = Some(hash));
+pub fn set_base_css_hash(ctx: &Ctx<'_>, hash: u64) {
+    with_state(ctx, |st| st.base_css_hash = Some(hash));
 }
 
 fn open_url_in_system_browser(url: &str) -> bool {
@@ -805,8 +817,8 @@ fn native_open_external(url: String) -> bool {
     open_url_in_system_browser(&url)
 }
 
-fn native_oauth_loopback(auth_url_template: String, timeout_ms: i32, cb_id: i32) {
-    let queue = WEB_STATE.with(|s| s.borrow().pending_fetches.clone());
+fn native_oauth_loopback<'js>(ctx: Ctx<'js>, auth_url_template: String, timeout_ms: i32, cb_id: i32) {
+    let queue = with_state(&ctx, |st| st.pending_fetches.clone());
     let cb_id = cb_id as usize;
     std::thread::spawn(move || {
         use std::io::{Read, Write};

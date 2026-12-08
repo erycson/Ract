@@ -339,7 +339,7 @@ impl JsEngine {
         // Sheets keep insertion order, with the rendered <style> text last. Any change rebuilds from the base CSS,
         // because the merged rule maps cannot drop one sheet's rules in place.
         // shortcut: each change reparses base, sheets and tail in full, once per frame that changes CSS; upgrade when sheets merge without a reparse.
-        let css_ops = crate::web_apis::take_css_ops();
+        let css_ops = crate::web_apis::take_css_ops(qctx);
         let rendered_css = qctx
             .globals()
             .get::<_, Value<'js>>("__ract_rendered_styles")
