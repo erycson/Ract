@@ -38,9 +38,9 @@ pub(crate) struct Rule {
     /// Indices into the sheet's declaration blocks. Selectors in one list share a block.
     pub normal: Option<u32>,
     pub important: Option<u32>,
-    /// A full `::after` box, which replaces the element's box.
-    pub after_box: Option<PseudoBox>,
-    pub after_partial: Option<AfterPartial>,
+    /// A full `::after` box, which replaces the element's box. Boxed, because most rules have none.
+    pub after_box: Option<Box<PseudoBox>>,
+    pub after_partial: Option<Box<AfterPartial>>,
 }
 
 impl Rule {
@@ -361,8 +361,8 @@ impl CssStylesheet {
         let mut current = current;
         for i in matched {
             let rule = &self.rules[i as usize];
-            if let Some(full) = rule.after_box {
-                current = Some(full);
+            if let Some(full) = &rule.after_box {
+                current = Some(**full);
             } else if let (Some(partial), Some(boxed)) = (&rule.after_partial, current.as_mut()) {
                 if let Some(translate_x) = partial.translate_x {
                     boxed.translate_x = translate_x;

@@ -557,8 +557,10 @@ impl CssStylesheet {
                         let deps = state_deps(&complex);
                         let (after_box, after_partial) = if pseudo == Some(PseudoKind::After) {
                             match parse_pseudo_box(body, &vars) {
-                                Some(pbox) if subject_is_checked(&complex) => (None, Some(after_partial_of(pbox))),
-                                Some(pbox) => (Some(pbox), None),
+                                Some(pbox) if subject_is_checked(&complex) => {
+                                    (None, Some(Box::new(after_partial_of(pbox))))
+                                }
+                                Some(pbox) => (Some(Box::new(pbox)), None),
                                 None => (None, None),
                             }
                         } else {
