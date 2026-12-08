@@ -17,7 +17,7 @@ Ract é um runtime desktop em **Rust** que executa aplicações Web (**React, HT
 ## 2. Como Compilar
 
 ### Backend WinAPI GDI (menor consumo de RAM)
-Ideal para apps utilitários e consumo mínimo de memória (~86–197 MB em apps reais):
+Ideal para apps utilitários e consumo mínimo de memória (~81–194 MB em apps reais):
 ```powershell
 $env:RUSTFLAGS = '-C link-arg=/STACK:16777216'
 cargo build --manifest-path ..\apps\ract-runner\Cargo.toml --release --no-default-features --features backend-win32-gdi --target-dir .\target-gdi
@@ -208,12 +208,12 @@ O Ract inclui um servidor HTTP local leve (zero dependências externas) para ins
 
 | App | Original (Electron / Browser típ.) | Ract WinAPI GDI (`WS` / `Priv`) | Ract GPU `wgpu` DX12 (`WS` / `Priv`) | Economia (GDI) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Heroic Games Launcher** | ~300–450 MB | **85,6 MB** / 74,0 MB | 163,0 MB / 203,8 MB | **~71–81% menor** |
-| **Element Web** | ~400–800 MB | **119,6 MB** / 99,7 MB | 190,1 MB / 232,5 MB | **~70–85% menor** |
-| **Bruno** | ~300–450 MB | **196,8 MB** / 190,1 MB | 245,4 MB / 287,9 MB | **~34–56% menor** |
-| **Actual Budget** | ~300–500 MB | **194,6 MB** / 175,4 MB | 289,2 MB / 327,1 MB | **~35–61% menor** |
+| **Heroic Games Launcher** | ~300–450 MB | **85,7 MB** / 73,8 MB | 163,0 MB / 203,8 MB | **~71–81% menor** |
+| **Element Web** | ~400–800 MB | **81,1 MB** / 70,5 MB | 190,1 MB / 232,5 MB | **~80–90% menor** |
+| **Bruno** | ~300–450 MB | **192,5 MB** / 185,6 MB | 245,4 MB / 287,9 MB | **~36–57% menor** |
+| **Actual Budget** | ~300–500 MB | **193,6 MB** / 182,5 MB | 289,2 MB / 327,1 MB | **~35–61% menor** |
 
-Heroic e Bruno (GDI) foram medidos de novo em 07/12/2026 rodando o preload Electron original de cada app via `RACT_ELECTRON_COMPAT=1`, então agora renderizam a UI real em vez de uma versão com stubs; os números subiram porque mais do app roda. A coluna `wgpu` e as linhas do Element Web e do Actual são da medição anterior.
+Todos os números GDI foram medidos de novo em 07/12/2026 (caches quentes, segunda execução). Heroic e Bruno rodam o preload Electron original de cada app via `RACT_ELECTRON_COMPAT=1` e renderizam a UI real. O Element Web agora inicia pelo entry real (`bundle.js`; as medições anteriores carregavam um chunk do webpack) e para na tela "navegador não suportado", porque o Ract ainda não tem layout síncrono (teste de `display: table`) nem Web Audio. O Actual para na tela de carregamento, porque mensagens de worker ainda não compartilham `SharedArrayBuffer`. A coluna `wgpu` é da medição anterior.
 
 ---
 

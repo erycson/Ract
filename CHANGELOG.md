@@ -31,8 +31,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lastElementChild`, `childElementCount`, `next/previousSibling`, `next/previousElementSibling`,
   `getPropertyPriority()`, element `scrollTo` / `scrollBy` / `scrollIntoView` (no-ops, see below)
   and `document.documentElement.getBoundingClientRect()`.
+- Real `crypto.subtle` on RustCrypto: `digest` (SHA-1/256/384/512), `importKey` / `exportKey`
+  (`raw`, `jwk`), `generateKey`, HMAC `sign` / `verify`, AES-CTR / AES-CBC / AES-GCM
+  `encrypt` / `decrypt`, PBKDF2 and HKDF `deriveBits` / `deriveKey`. RSA, EC, Ed25519/X25519,
+  AES-KW and `wrapKey` reject with `NotSupportedError`.
+- `Intl.Segmenter` (grapheme, word, sentence) on Unicode UAX #29, with UTF-16 indices.
+- `XMLHttpRequest` built on the native `fetch` (async only; ready states, events, timeouts,
+  `abort`, `json` / `arraybuffer` / `blob` responses).
+- CSS property names answer `in` on `element.style` and read `""` when unset; SVG roots get
+  `createSVGRect` / `createSVGPoint` / `createSVGMatrix`; `<iframe>.sandbox` is a live token list;
+  `<link rel=stylesheet>` elements in `<head>` are queryable and listed in `document.styleSheets`.
 
 ### Fixed
+- App bundles now run as classic sloppy-mode scripts, like a browser `<script>`. They ran strict on
+  the uncached path, so feature probes such as `window.undefined = 1` threw. The bytecode cache
+  version is bumped.
+- Element Web's benchmark loaded a webpack chunk instead of the `bundle.js` entry, so the app never
+  booted; it now starts and the numbers were re-measured.
 - `ref` no longer leaks into component props (React 18 rules): `forwardRef` receives it as the second
   argument, it is exposed as `element.ref`, and `cloneElement` keeps or replaces it. A leaked ref
   used to override refs set by `cloneElement` (MUI transitions never saw their node).
@@ -52,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Workers copy messages, so `SharedArrayBuffer` stays hidden; Actual's legacy (absurd-sql) storage
   reports it missing, as in a non-isolated browser.
 - CSS `!important` priority is not modelled.
+- No synchronous layout: `offsetLeft` / `getBoundingClientRect` on a node inserted in the same tick
+  read zeros until the next frame (Modernizr's `display: table` probe fails), and `display: table`
+  is not laid out as a table.
+- No Web Audio (`AudioContext`) and no service workers.
+- Native `fetch` shells out to `curl`: request bodies are text only, network responses carry no
+  headers, and `AbortSignal` does not cancel the request.
+- `<link rel=stylesheet>` added at runtime is not loaded, and CSS cannot be removed once injected.
 
 ## [0.2.2] - 2026-12-07
 

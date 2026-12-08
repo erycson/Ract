@@ -6,3 +6,5 @@
 Thumbs.db
 
 target-cmp/
+.claude/
+target-wt/
