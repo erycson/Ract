@@ -139,6 +139,55 @@ fn a_style_written_by_an_effect_survives_a_later_frame_that_writes_again() {
     assert_eq!(style.gap, 9.0, "A style written by an effect must survive the frame after the one that wrote the DOM again");
 }
 #[test]
+fn a_css_animation_repaints_without_rendering_react_again() {
+    let engine = create_react_engine(
+        "@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } } .spin { animation: spin 1s linear infinite; }",
+        r#"
+        let renders = 0;
+        function App() {
+            renders++;
+            return React.createElement("div", { className: "spin" }, "x");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    for _ in 0..3 {
+        assert!(!engine.borrow_mut().tick(), "A CSS animation asked React for another frame");
+    }
+    engine.borrow_mut().eval_script(r#"
+        if (renders !== 1) throw Error("Expected one render, got " + renders);
+    "#).unwrap();
+}
+
+#[test]
+fn an_imperatively_appended_child_is_not_repeated_by_a_later_frame() {
+    let engine = create_react_engine("", r#"
+        const box = React.createRef();
+        let rerender;
+        function App() {
+            const [version, setVersion] = React.useState(0);
+            rerender = () => setVersion(version + 1);
+            React.useLayoutEffect(() => {
+                if (version === 1) box.current.appendChild(document.createElement("span"));
+                if (version === 2) box.current.style.gap = "9px";
+            });
+            return React.createElement("div", { ref: box }, "x");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script("rerender()").unwrap();
+    assert!(engine.borrow_mut().tick());
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the box") };
+    let after_append = children.len();
+    engine.borrow_mut().eval_script("rerender()").unwrap();
+    assert!(engine.borrow_mut().tick());
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the box") };
+    assert_eq!(children.len(), after_append, "A later frame that commits twice must not repeat an appended child");
+}
+#[test]
 fn state_set_by_an_effect_still_requests_another_frame() {
     let engine = create_react_engine("", r#"
         let renders = 0;
