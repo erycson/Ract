@@ -12,6 +12,7 @@ use ract_css::{apply_property, CssStylesheet};
 
 use crate::bridge_media::{camel_to_kebab, parse_flat_json_str_map};
 use crate::qjs::{format_error, val_to_bool, val_to_f64, val_to_str};
+use crate::web_apis::CssOp;
 
 pub struct JsEngine {
     pub ctx: Context,
@@ -19,6 +20,8 @@ pub struct JsEngine {
     pub stylesheet: CssStylesheet,
     base_css_len: usize,
     rendered_css: String,
+    /// Injected sheets in insertion order, applied after the base CSS and before the rendered tail.
+    sheets: Vec<(u32, String)>,
     pub(crate) background_images: HashMap<String, Option<aura_core::ImageProps>>,
     devtools: std::sync::Arc<crate::devtools::DevToolsState>,
 }
@@ -82,6 +85,7 @@ impl JsEngine {
                 stylesheet,
                 base_css_len,
                 rendered_css: String::new(),
+                sheets: Vec::new(),
                 background_images: HashMap::new(),
                 devtools,
             },
@@ -329,36 +333,37 @@ impl JsEngine {
             .eval("__ract_render_frame()")
             .map_err(|e| format!("JS render error: {}", format_error(qctx, e)))?;
 
-        if vdom.is_null() || vdom.is_undefined() {
-            return Ok(Element::Fragment(Vec::new()));
-        }
-
-        let extra_css = crate::web_apis::take_pending_css();
+        // Sheets keep insertion order, with the rendered <style> text last. Any change rebuilds from the base CSS,
+        // because the merged rule maps cannot drop one sheet's rules in place.
+        // shortcut: each change reparses base, sheets and tail in full, once per frame that changes CSS; upgrade when sheets merge without a reparse.
+        let css_ops = crate::web_apis::take_css_ops();
         let rendered_css = qctx
             .globals()
             .get::<_, Value<'js>>("__ract_rendered_styles")
             .ok()
             .and_then(|v| val_to_str(&v))
             .unwrap_or_default();
-        if !extra_css.is_empty() {
-            if std::env::var_os("RACT_DEBUG").is_some() {
-                let sample: String = extra_css.chars().take(300).collect();
-                eprintln!("[RACT_DEBUG][INJECT_CSS] len={} sample={sample:?}", extra_css.len());
+        if !css_ops.is_empty() || rendered_css != self.rendered_css {
+            for op in css_ops {
+                match op {
+                    CssOp::Add(id, css) => self.sheets.push((id, css)),
+                    CssOp::Remove(id) => self.sheets.retain(|(sheet, _)| *sheet != id),
+                }
             }
-            if rendered_css == self.rendered_css {
-                self.stylesheet.append_css(&extra_css);
-                self.base_css_len = self.stylesheet.raw_css_len();
-            } else {
-                let prev_tail_len = self.rendered_css.len() + usize::from(!self.rendered_css.is_empty());
-                let cur_len = self.stylesheet.raw_css_len();
-                let base_only = cur_len.saturating_sub(prev_tail_len).min(self.base_css_len);
-                self.stylesheet.replace_tail(base_only, &extra_css);
-                self.base_css_len = self.stylesheet.raw_css_len();
-            }
-        }
-        if rendered_css != self.rendered_css {
-            self.stylesheet.replace_tail(self.base_css_len, &rendered_css);
             self.rendered_css = rendered_css;
+            // shortcut: a sheet re-applied after removal joins the end of the cascade, not its DOM position; upgrade when sheets order by DOM position.
+            // shortcut: @font-face in an injected sheet is parsed but never loaded, because run_engine_loop registers fonts once at startup; upgrade when fonts load per sheet.
+            let layers: Vec<&str> = self
+                .sheets
+                .iter()
+                .map(|(_, css)| css.as_str())
+                .chain(std::iter::once(self.rendered_css.as_str()))
+                .collect();
+            self.stylesheet.replace_layers(self.base_css_len, &layers);
+        }
+
+        if vdom.is_null() || vdom.is_undefined() {
+            return Ok(Element::Fragment(Vec::new()));
         }
 
         let html_style = self.stylesheet.resolve(

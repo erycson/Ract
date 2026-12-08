@@ -90,8 +90,6 @@ pub struct CssStylesheet {
     runtime_vars: HashMap<String, String>,
     runtime_theme: Option<String>,
     runtime_root_classes: Vec<String>,
-    #[serde(skip)]
-    injected_hashes: HashSet<u64>,
 }
 
 #[cfg(test)]

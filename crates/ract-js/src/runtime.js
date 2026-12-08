@@ -1448,8 +1448,7 @@
     global.__ract_dirty = true;
   }
 
-  // A link's disabled flag is mirrored onto its document.styleSheets entry (added by the DOM shim).
-  // shortcut: toggling disabled does not remove the sheet's rules; Ract cannot un-inject CSS yet. Upgrade when it can.
+  // A link's disabled flag is mirrored onto its document.styleSheets entry, whose setter applies or removes the sheet (DOM shim).
   function mirrorSheetDisabled(record) {
     const sheets = global.document?.styleSheets;
     if (!sheets) return;
@@ -1642,6 +1641,7 @@
       observers: null, attributes: null, attrBase: null, classOverride: undefined,
       classBase: undefined, styleOverride: undefined, styleBase: null, classList: null, style: null, dataset: null,
       imp: NO_ITEMS, clickFn: null, wantsBounds: false, inputKey: null, uncontrolled: false,
+      sheet: undefined, sheetCss: "",
     };
   }
 
@@ -1716,9 +1716,9 @@
       nodeType: 3,
       nodeName: "#text",
       get data() { return value; },
-      set data(next) { value = String(next ?? ""); global.__ract_dirty = true; },
+      set data(next) { value = String(next ?? ""); styleTextChanged(node); global.__ract_dirty = true; },
       get nodeValue() { return value; },
-      set nodeValue(next) { value = String(next ?? ""); global.__ract_dirty = true; },
+      set nodeValue(next) { value = String(next ?? ""); styleTextChanged(node); global.__ract_dirty = true; },
       get textContent() { return value; },
     };
     return node;
@@ -1733,6 +1733,7 @@
       const i = record ? record.imp.indexOf(child) : -1;
       if (i >= 0) record.imp.splice(i, 1);
       impOwner.delete(child);
+      syncStyleSheet(record);
     }
     if (hostGeometry.has(child)) child.parentElement = null;
   }
@@ -1771,9 +1772,8 @@
       // A host added under a connected parent is connected at once, so portals into it render this frame.
       child.isConnected = parent.isConnected === true;
     }
-    if (!isHost && record.tag === "style" && typeof global.__ract_inject_css === "function") {
-      global.__ract_inject_css(String(child.data));
-    }
+    if (isHost) syncStyleSheets(child);
+    syncStyleSheet(record);
     global.__ract_dirty = true;
     return child;
   }
@@ -1789,7 +1789,9 @@
     if (hostGeometry.has(child)) {
       child.parentElement = null;
       child.isConnected = false;
+      dropStyleSheets(child);
     }
+    syncStyleSheet(record);
     global.__ract_dirty = true;
     return child;
   }
@@ -1800,6 +1802,7 @@
       if (hostGeometry.has(item)) {
         item.parentElement = null;
         item.isConnected = false;
+        dropStyleSheets(item);
       }
     }
     record.imp = NO_ITEMS;
@@ -1815,13 +1818,63 @@
     return out;
   }
 
+  // A <style> host applies its text as one sheet, held in record.sheet. Each change to that text, and removal
+  // of the host, drops the old sheet first, so repeated writes never stack duplicate rules.
+  function syncStyleSheet(record) {
+    if (!record || record.tag !== "style") return;
+    const css = textOf(record);
+    if (record.sheet !== undefined && css === record.sheetCss) return;
+    dropStyleSheet(record);
+    if (css.trim() === "" || typeof global.__ract_inject_css !== "function") return;
+    record.sheet = global.__ract_inject_css(css);
+    record.sheetCss = css;
+  }
+
+  function dropStyleSheet(record) {
+    if (record.sheet === undefined) return;
+    if (typeof global.__ract_remove_css === "function") global.__ract_remove_css(record.sheet);
+    record.sheet = undefined;
+    record.sheetCss = "";
+  }
+
+  // A host that leaves the tree takes the sheets of itself and of every host below it.
+  function dropStyleSheets(item) {
+    const record = hostGeometry.get(item);
+    if (!record) return;
+    dropStyleSheet(record);
+    for (const child of record.imp) dropStyleSheets(child);
+  }
+
+  function syncStyleSheets(item) {
+    const record = hostGeometry.get(item);
+    if (!record) return;
+    syncStyleSheet(record);
+    for (const child of record.imp) syncStyleSheets(child);
+  }
+
+  // Text written into a node that a <style> owns changes that style's sheet.
+  function styleTextChanged(node) {
+    const owner = impOwner.get(node);
+    syncStyleSheet(owner && hostGeometry.get(owner));
+  }
+
+  // The DOM shim calls these when a <style> joins or leaves document.head.
+  global.__ract_style_sheets_attach = function (host) {
+    syncStyleSheets(host);
+    global.__ract_dirty = true;
+  };
+  global.__ract_style_sheets_detach = function (host) {
+    dropStyleSheets(host);
+  };
+
   function setImpText(record, text) {
     detachAll(record);
-    if (text === "") return;
-    if (record.tag === "style" && typeof global.__ract_inject_css === "function") global.__ract_inject_css(text);
-    const node = makeTextNode(text);
-    impOwner.set(node, record.host);
-    ownImp(record).push(node);
+    if (text !== "") {
+      const node = makeTextNode(text);
+      impOwner.set(node, record.host);
+      ownImp(record).push(node);
+    }
+    syncStyleSheet(record);
     global.__ract_dirty = true;
   }
 
@@ -1954,7 +2007,7 @@
           const node = makeTextNode(raw);
           impOwner.set(node, host);
           ownImp(record).push(node);
-          if (tag === "style" && typeof global.__ract_inject_css === "function") global.__ract_inject_css(raw);
+          if (tag === "style") syncStyleSheet(record);
         }
         const gt = close < 0 ? -1 : src.indexOf(">", close);
         i = gt < 0 ? src.length : gt + 1;
@@ -1967,7 +2020,6 @@
 
   function setImpHtml(record, html) {
     detachAll(record);
-    if (record.tag === "style" && html && typeof global.__ract_inject_css === "function") global.__ract_inject_css(html);
     let items = [];
     try {
       items = parseHtml(html);
@@ -1980,6 +2032,7 @@
       if (hostGeometry.has(item)) item.parentElement = record.host;
     }
     record.imp = items;
+    syncStyleSheet(record);
     global.__ract_dirty = true;
   }
 
@@ -2387,6 +2440,7 @@
       record.host.isConnected = false;
       setHostRef(record.ref, null);
       dropListeners(record.host);
+      dropStyleSheets(record.host);
     }
     hostNodes = next;
     invalidateChildIndex();

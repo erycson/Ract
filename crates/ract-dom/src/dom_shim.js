@@ -324,6 +324,40 @@
       constructor() { throw new TypeError("Illegal constructor"); }
     }
     global.Document = Document;
+    // A head <link rel=stylesheet> applies its file as one sheet, keyed here by the link element.
+    const linkSheets = new WeakMap();
+    function applyLinkSheet(el, href) {
+      const id = typeof global.__ract_eval_local_css === "function" ? global.__ract_eval_local_css(href) : -1;
+      if (id < 0) return false;
+      linkSheets.set(el, id);
+      return true;
+    }
+    function removeLinkSheet(el) {
+      const id = linkSheets.get(el);
+      if (id === undefined) return;
+      linkSheets.delete(el);
+      if (typeof global.__ract_remove_css === "function") global.__ract_remove_css(id);
+    }
+    // The entry's disabled setter is what the runtime calls when link.disabled changes (see mirrorSheetDisabled).
+    function linkSheetEntry(el, href, disabled) {
+      let off = disabled;
+      const entry = { href: el.href, ownerNode: el, cssRules: [], media: [] };
+      Object.defineProperty(entry, "disabled", {
+        enumerable: true,
+        get() { return off; },
+        set(value) {
+          const next = value === true;
+          if (next === off) return;
+          off = next;
+          if (off) {
+            removeLinkSheet(el);
+            return;
+          }
+          if (!applyLinkSheet(el, href) && typeof el.onerror === "function") el.onerror({ type: "error", target: el });
+        },
+      });
+      return entry;
+    }
     global.document = {
       __proto__: Document.prototype,
       nodeType: 9,
@@ -342,18 +376,24 @@
             if (el.tagName === "LINK" && el.rel === "stylesheet" && attrOf(el, "href")) {
               const raw = attrOf(el, "href");
               Promise.resolve().then(function () {
-                if (typeof global.__ract_eval_local_css === "function") global.__ract_eval_local_css(raw);
                 const doc = global.document;
-                // A link removed before it loads gets no sheet entry.
-                if (doc.head.childNodes.indexOf(el) !== -1) {
-                  // shortcut: cssRules stays empty and the entry only mirrors the load, because no host defines
-                  // __ract_eval_local_css so link CSS is never applied. Upgrade when the host parses it into cssRules.
-                  doc.styleSheets.push({
-                    href: el.href, ownerNode: el, disabled: el.disabled === true, cssRules: [], media: [],
-                  });
+                // A link removed before it loads is never read, so its file cannot reach the cascade.
+                if (doc.head.childNodes.indexOf(el) === -1) {
+                  if (typeof el.onload === "function") el.onload({ type: "load", target: el });
+                  return;
                 }
+                // A disabled link loads without being applied, so its file is read only when enabled.
+                const disabled = el.disabled === true;
+                if (!disabled && !applyLinkSheet(el, raw)) {
+                  if (typeof el.onerror === "function") el.onerror({ type: "error", target: el });
+                  return;
+                }
+                doc.styleSheets.push(linkSheetEntry(el, raw, disabled));
                 if (typeof el.onload === "function") el.onload({ type: "load", target: el });
               });
+            }
+            if (el.tagName === "STYLE" && typeof global.__ract_style_sheets_attach === "function") {
+              global.__ract_style_sheets_attach(el);
             }
             if (el.tagName === "SCRIPT" && el.src) {
               if (global.__ract_debug && typeof console !== "undefined") console.log("[RACT_DEBUG][SCRIPT_LOAD]", el.src);
@@ -383,6 +423,10 @@
           if (this.childNodes.indexOf(el) === -1) return el;
           this.childNodes = this.childNodes.filter(function (c) { return c !== el; });
           el.parentNode = null;
+          removeLinkSheet(el);
+          if (el.tagName === "STYLE" && typeof global.__ract_style_sheets_detach === "function") {
+            global.__ract_style_sheets_detach(el);
+          }
           const sheets = global.document.styleSheets;
           for (let i = sheets.length - 1; i >= 0; i--) {
             if (sheets[i].ownerNode === el) sheets.splice(i, 1);
@@ -510,11 +554,15 @@
           insertRule: function (rule, idx) {
             const pos = idx || 0;
             const txt = String(rule || "");
-            this.cssRules.splice(pos, 0, { cssText: txt });
-            if (typeof global.__ract_inject_css === "function" && txt) global.__ract_inject_css(txt);
+            // shortcut: each rule is applied as its own sheet, last in cascade order, so idx only sets its place in cssRules; upgrade when rules inject in idx order.
+            const id = typeof global.__ract_inject_css === "function" && txt ? global.__ract_inject_css(txt) : 0;
+            this.cssRules.splice(pos, 0, { cssText: txt, _sheetId: id });
             return pos;
           },
-          deleteRule: function (idx) { this.cssRules.splice(idx, 1); },
+          deleteRule: function (idx) {
+            const gone = this.cssRules.splice(idx, 1)[0];
+            if (gone && gone._sheetId && typeof global.__ract_remove_css === "function") global.__ract_remove_css(gone._sheetId);
+          },
         };
         if (el.tagName === "IFRAME") {
           const sandbox = makeAttrTokenList(el, "sandbox");

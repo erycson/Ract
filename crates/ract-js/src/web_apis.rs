@@ -18,13 +18,21 @@ struct TimerEntry {
 
 type FetchResult = (usize, Result<(u16, String), String>);
 
+/// A stylesheet change queued by JS, applied by the engine at its next render.
+pub enum CssOp {
+    Add(u32, String),
+    Remove(u32),
+}
+
 struct WebApiState {
     start_time: Instant,
     storage: HashMap<String, String>,
     timers: Vec<TimerEntry>,
     next_timer_id: u64,
     pending_fetches: Arc<Mutex<Vec<FetchResult>>>,
-    pending_css: String,
+    css_ops: Vec<CssOp>,
+    css_next_id: u32,
+    base_css_hash: Option<u64>,
 }
 
 impl Default for WebApiState {
@@ -35,7 +43,9 @@ impl Default for WebApiState {
             timers: Vec::new(),
             next_timer_id: 1,
             pending_fetches: Arc::new(Mutex::new(Vec::new())),
-            pending_css: String::new(),
+            css_ops: Vec::new(),
+            css_next_id: 1,
+            base_css_hash: None,
         }
     }
 }
@@ -208,6 +218,8 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     reg("__ract_pick_image_file", Function::new(ctx.clone(), native_pick_image_file))?;
     reg("__ract_http_fetch", Function::new(ctx.clone(), native_http_fetch))?;
     reg("__ract_inject_css", Function::new(ctx.clone(), native_inject_css))?;
+    reg("__ract_remove_css", Function::new(ctx.clone(), native_remove_css))?;
+    reg("__ract_eval_local_css", Function::new(ctx.clone(), native_eval_local_css))?;
     reg("__ract_eval_local_script", Function::new(ctx.clone(), native_eval_local_script))?;
     reg("__ract_open_external", Function::new(ctx.clone(), native_open_external))?;
     reg("__ract_oauth_loopback", Function::new(ctx.clone(), native_oauth_loopback))?;
@@ -555,18 +567,104 @@ fn native_http_fetch<'js>(
     });
 }
 
-fn native_inject_css(css: String) {
-    if !css.trim().is_empty() {
-        WEB_STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.pending_css.push('\n');
-            st.pending_css.push_str(&css);
-        });
+/// Queues a sheet and returns its id. Empty CSS injects nothing and returns 0, which removal ignores.
+fn native_inject_css<'js>(ctx: Ctx<'js>, css: String) -> u32 {
+    if css.trim().is_empty() {
+        return 0;
     }
+    queue_css_add(&ctx, css)
 }
 
-pub fn take_pending_css() -> String {
-    WEB_STATE.with(|s| std::mem::take(&mut s.borrow_mut().pending_css))
+fn queue_css_add(ctx: &Ctx<'_>, css: String) -> u32 {
+    let id = WEB_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let id = st.css_next_id;
+        st.css_next_id += 1;
+        st.css_ops.push(CssOp::Add(id, css));
+        id
+    });
+    mark_css_dirty(ctx);
+    id
+}
+
+/// Removes a sheet from `__ract_inject_css` or `__ract_eval_local_css`. Id 0 is the runner's own CSS and stays.
+fn native_remove_css<'js>(ctx: Ctx<'js>, id: u32) {
+    if id != 0 {
+        WEB_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            // An add still waiting for the next render is cancelled instead of queuing a removal.
+            match st.css_ops.iter().position(|op| matches!(op, CssOp::Add(added, _) if *added == id)) {
+                Some(at) => {
+                    st.css_ops.remove(at);
+                }
+                None => st.css_ops.push(CssOp::Remove(id)),
+            }
+        });
+    }
+    mark_css_dirty(&ctx);
+}
+
+/// Injects the file a head `<link rel=stylesheet>` names. Returns its sheet id, 0 when the bytes equal the
+/// runner's own CSS (already applied), or -1 when the file cannot be read.
+fn native_eval_local_css<'js>(ctx: Ctx<'js>, href: String) -> i32 {
+    let path = href.strip_prefix("http://localhost/").unwrap_or(&href);
+    if path.contains("://") || path.starts_with("data:") {
+        return -1;
+    }
+    let rel = path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
+    let relative = std::path::Path::new(rel);
+    if rel.is_empty()
+        || relative.components().any(|component| {
+            !matches!(component, std::path::Component::Normal(_) | std::path::Component::CurDir)
+        })
+    {
+        return -1;
+    }
+    let Some(bytes) = read_local_file(relative) else {
+        return -1;
+    };
+    if WEB_STATE.with(|s| s.borrow().base_css_hash) == Some(ract_css::fnv1a64(&bytes)) {
+        // shortcut: the runner's own CSS is applied at creation, so a link to the same bytes can be neither disabled nor removed (theme switching between it and another sheet keeps the base rules), upgrade when the base sheet is a removable layer.
+        return 0;
+    }
+    // shortcut: relative url(...) inside the file resolves against the app root, not the file's directory (ract-css has no base-URL hook), upgrade when ract-css takes a base URL.
+    queue_css_add(&ctx, String::from_utf8_lossy(&bytes).into_owned()) as i32
+}
+
+/// Same roots and containment check as `native_read_local_asset`.
+fn read_local_file(relative: &std::path::Path) -> Option<Vec<u8>> {
+    let mut roots = Vec::new();
+    if let Ok(base) = std::env::var("RACT_PUBLIC_DIR") {
+        let b = std::path::PathBuf::from(base);
+        roots.push(b.join("public"));
+        roots.insert(0, b);
+    }
+    roots.push(std::path::PathBuf::from("."));
+    roots.push(std::path::PathBuf::from("public"));
+    for root in roots {
+        let Ok(root) = root.canonicalize() else { continue };
+        let Ok(file) = root.join(relative).canonicalize() else { continue };
+        if file.starts_with(&root) {
+            if let Ok(bytes) = std::fs::read(file) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn mark_css_dirty(ctx: &Ctx<'_>) {
+    let _ = ctx.globals().set("__ract_dirty", true);
+}
+
+/// Takes the sheet changes queued since the last render, in call order.
+pub fn take_css_ops() -> Vec<CssOp> {
+    WEB_STATE.with(|s| std::mem::take(&mut s.borrow_mut().css_ops))
+}
+
+/// Records the hash of the CSS the engine was created with, so a link to the same bytes is not injected twice.
+pub fn set_base_css_hash(hash: u64) {
+    WEB_STATE.with(|s| s.borrow_mut().base_css_hash = Some(hash));
 }
 
 fn open_url_in_system_browser(url: &str) -> bool {

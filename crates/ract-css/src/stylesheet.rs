@@ -19,13 +19,13 @@ impl CssStylesheet {
         self.raw_css.len()
     }
 
-    pub fn replace_tail(&mut self, base_len: usize, tail: &str) {
-        self.raw_css.truncate(base_len);
-        if !tail.is_empty() {
-            self.raw_css.push('\n');
-            self.raw_css.push_str(tail);
+    /// Rebuilds the sheet from its first `base_len` bytes followed by `layers`, in order.
+    pub fn replace_layers(&mut self, base_len: usize, layers: &[&str]) {
+        let mut raw = self.raw_css[..base_len].to_string();
+        for layer in layers.iter().filter(|layer| !layer.trim().is_empty()) {
+            raw.push('\n');
+            raw.push_str(layer);
         }
-        let raw = std::mem::take(&mut self.raw_css);
         self.replace_css(&raw);
     }
 
@@ -44,68 +44,6 @@ impl CssStylesheet {
 
     pub fn parse(css: &str) -> Self {
         Self::parse_with_runtime_state(css, HashMap::new(), None, Vec::new())
-    }
-
-    pub fn append_css_if_new(&mut self, extra: &str) {
-        use std::hash::{Hash, Hasher};
-        if extra.trim().is_empty() {
-            return;
-        }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        extra.hash(&mut h);
-        let key = h.finish();
-        if !self.injected_hashes.insert(key) {
-            return;
-        }
-        self.append_css(extra);
-    }
-
-    pub fn append_css(&mut self, extra: &str) {
-        if extra.trim().is_empty() {
-            return;
-        }
-        self.raw_css.push('\n');
-        self.raw_css.push_str(extra);
-        let parsed = Self::parse_with_runtime_state(
-            extra,
-            self.runtime_vars.clone(),
-            self.runtime_theme.clone(),
-            self.runtime_root_classes.clone(),
-        );
-        let has_new_vars = !parsed.vars.is_empty();
-        for (k, v) in parsed.vars {
-            self.vars.insert(k, v);
-        }
-        if has_new_vars {
-            let raw = std::mem::take(&mut self.raw_css);
-            let hashes = std::mem::take(&mut self.injected_hashes);
-            let mut rebuilt = Self::parse_with_runtime_state(
-                &raw,
-                self.runtime_vars.clone(),
-                self.runtime_theme.clone(),
-                self.runtime_root_classes.clone(),
-            );
-            rebuilt.injected_hashes = hashes;
-            *self = rebuilt;
-            return;
-        }
-        for (k, rule) in parsed.rules {
-            self.rules
-                .entry(k)
-                .and_modify(|existing| {
-                    merge_rule(&mut existing.style, &rule);
-                    existing.mask |= rule.mask;
-                })
-                .or_insert(rule);
-        }
-        self.descendant_rules.extend(parsed.descendant_rules);
-        for (k, pb) in parsed.after_rules {
-            self.after_rules.insert(k, pb);
-        }
-        for (k, pb) in parsed.after_checked_rules {
-            self.after_checked_rules.insert(k, pb);
-        }
-        self.used_attr_keys.extend(parsed.used_attr_keys);
     }
 
     pub fn update_runtime_state(
@@ -451,7 +389,6 @@ impl CssStylesheet {
             runtime_vars,
             runtime_theme,
             runtime_root_classes,
-            injected_hashes: HashSet::new(),
         }
     }
 

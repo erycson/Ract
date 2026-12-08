@@ -1618,6 +1618,7 @@ fn iframe_sandbox_is_a_live_token_list_over_the_attribute() {
 
 #[test]
 fn head_links_are_queryable_and_listed_in_style_sheets_after_load() {
+    std::fs::write(link_public_dir().join("theme.css"), ".theme-probe { color: #0000ff; }").unwrap();
     let engine = create_react_engine("", "").unwrap();
     engine.borrow_mut().eval_script(r#"
         globalThis.link = document.createElement("link");
@@ -1664,4 +1665,162 @@ fn head_links_are_queryable_and_listed_in_style_sheets_after_load() {
     engine.borrow_mut().eval_script(r#"
         if (document.styleSheets.length !== 0) throw Error("a link removed before load got a sheet entry");
     "#).unwrap();
+}
+
+/// Directory served as RACT_PUBLIC_DIR to every test that loads a stylesheet by href. The variable is process-wide,
+/// so it is set once, to this one directory.
+fn link_public_dir() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("ract-link-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("RACT_PUBLIC_DIR", &dir);
+        dir
+    })
+    .clone()
+}
+
+/// An engine whose only element is a `div.probe`, styled by the given base CSS.
+fn probe_engine(css: &str) -> Rc<RefCell<JsEngine>> {
+    create_react_engine(css, r#"
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement("div", { className: "probe" }));
+    "#).unwrap()
+}
+
+/// Color of the probe div, after any pending sheet changes are applied. The root is a fragment once the body has
+/// imperative children, so the first div is searched for.
+fn probe_color(engine: &Rc<RefCell<JsEngine>>) -> aura_core::Color {
+    fn first_div_color(el: &Element) -> Option<aura_core::Color> {
+        match el {
+            Element::Div { style, .. } => Some(style.color),
+            Element::Fragment(children) => children.iter().find_map(first_div_color),
+            Element::Measured(inner, _) => first_div_color(inner),
+            _ => None,
+        }
+    }
+    let mut js = engine.borrow_mut();
+    let root = js.render_element(engine).unwrap();
+    first_div_color(&root).expect("Expected div")
+}
+
+#[test]
+fn injected_style_applies_until_its_host_is_removed() {
+    let engine = probe_engine("");
+    let base = probe_color(&engine);
+    engine.borrow_mut().eval_script(r#"
+        globalThis.sheet = document.createElement("style");
+        sheet.textContent = ".probe { color: #ff0000; }";
+        document.body.appendChild(sheet);
+    "#).unwrap();
+    assert_eq!(probe_color(&engine), aura_core::Color::hex("#ff0000"));
+    let raw_len = engine.borrow().stylesheet.raw_css_len();
+    engine.borrow_mut().eval_script(r#"sheet.textContent = ".probe { color: #ff0000; }";"#).unwrap();
+    assert_eq!(probe_color(&engine), aura_core::Color::hex("#ff0000"));
+    assert_eq!(engine.borrow().stylesheet.raw_css_len(), raw_len, "the same text must not inject again");
+    engine.borrow_mut().eval_script(r#"sheet.textContent = ".probe { color: #00ff00; }";"#).unwrap();
+    assert_eq!(probe_color(&engine), aura_core::Color::hex("#00ff00"));
+    engine.borrow_mut().eval_script("sheet.remove();").unwrap();
+    assert_eq!(probe_color(&engine), base);
+}
+
+#[test]
+fn later_injected_sheet_wins_and_removing_it_restores_the_earlier_one() {
+    let engine = probe_engine("");
+    let base = probe_color(&engine);
+    engine.borrow_mut().eval_script(r#"
+        globalThis.first = document.createElement("style");
+        first.textContent = ".probe { color: #ff0000; }";
+        document.body.appendChild(first);
+        globalThis.second = document.createElement("style");
+        second.textContent = ".probe { color: #00ff00; }";
+        document.body.appendChild(second);
+    "#).unwrap();
+    assert_eq!(probe_color(&engine), aura_core::Color::hex("#00ff00"));
+    engine.borrow_mut().eval_script("second.remove();").unwrap();
+    assert_eq!(probe_color(&engine), aura_core::Color::hex("#ff0000"));
+    engine.borrow_mut().eval_script("first.remove();").unwrap();
+    assert_eq!(probe_color(&engine), base);
+}
+
+#[test]
+fn head_link_applies_its_file_until_disabled_or_removed() {
+    std::fs::write(link_public_dir().join("link-theme.css"), ".probe { color: #0000ff; }").unwrap();
+    let engine = probe_engine("");
+    let base = probe_color(&engine);
+    engine.borrow_mut().eval_script(r#"
+        globalThis.link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = "/link-theme.css";
+        document.head.appendChild(link);
+    "#).unwrap();
+    assert_eq!(probe_color(&engine), aura_core::Color::hex("#0000ff"));
+    engine.borrow_mut().eval_script(r#"
+        if (document.styleSheets[0].ownerNode !== link || document.styleSheets[0].disabled !== false) throw Error("no entry");
+        link.disabled = true;
+        if (document.styleSheets[0].disabled !== true) throw Error("disabled is not mirrored");
+    "#).unwrap();
+    assert_eq!(probe_color(&engine), base);
+    engine.borrow_mut().eval_script("link.disabled = false;").unwrap();
+    assert_eq!(probe_color(&engine), aura_core::Color::hex("#0000ff"));
+    engine.borrow_mut().eval_script("link.remove();").unwrap();
+    assert_eq!(probe_color(&engine), base);
+}
+
+#[test]
+fn head_link_appended_disabled_is_not_applied_until_enabled() {
+    std::fs::write(link_public_dir().join("late-theme.css"), ".probe { color: #0000ff; }").unwrap();
+    let engine = probe_engine("");
+    let base = probe_color(&engine);
+    engine.borrow_mut().eval_script(r#"
+        globalThis.link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = "/late-theme.css";
+        link.disabled = true;
+        document.head.appendChild(link);
+    "#).unwrap();
+    assert_eq!(probe_color(&engine), base);
+    engine.borrow_mut().eval_script("link.disabled = false;").unwrap();
+    assert_eq!(probe_color(&engine), aura_core::Color::hex("#0000ff"));
+}
+
+#[test]
+fn head_link_to_a_missing_file_fires_onerror_and_gets_no_entry() {
+    let engine = probe_engine("");
+    engine.borrow_mut().eval_script(r#"
+        globalThis.failed = false;
+        globalThis.link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = "/no-such-theme.css";
+        link.onerror = function () { failed = true; };
+        document.head.appendChild(link);
+    "#).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        if (failed !== true) throw Error("onerror did not fire");
+        if (document.styleSheets.length !== 0) throw Error("a missing file got an entry");
+        if (__ract_eval_local_css("/no-such-theme.css") !== -1) throw Error("a missing file must be -1");
+    "#).unwrap();
+}
+
+#[test]
+fn link_to_the_initial_stylesheet_is_not_injected_again() {
+    let css = ".probe { color: #123456; }";
+    std::fs::write(link_public_dir().join("initial-theme.css"), css).unwrap();
+    let engine = probe_engine(css);
+    let initial = aura_core::Color::hex("#123456");
+    assert_eq!(probe_color(&engine), initial);
+    let raw_len = engine.borrow().stylesheet.raw_css_len();
+    engine.borrow_mut().eval_script(r#"
+        globalThis.link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = "/initial-theme.css";
+        document.head.appendChild(link);
+    "#).unwrap();
+    assert_eq!(probe_color(&engine), initial);
+    assert_eq!(engine.borrow().stylesheet.raw_css_len(), raw_len, "the initial CSS must not be injected again");
+    engine.borrow_mut().eval_script(r#"
+        if (document.styleSheets.length !== 1) throw Error("the link needs its entry");
+        if (__ract_eval_local_css("/initial-theme.css") !== 0) throw Error("the initial CSS must map to id 0");
+        __ract_remove_css(0);
+    "#).unwrap();
+    assert_eq!(probe_color(&engine), initial, "the runner's own CSS cannot be removed");
 }
