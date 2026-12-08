@@ -139,10 +139,6 @@ impl RenderState {
             };
             children.insert(0, element);
         }
-        // The marker comes before any ::before content, as a browser's ::marker does.
-        if let Some(marker) = list_marker(&tag, &style, list_number) {
-            children.insert(0, marker);
-        }
         if tag == "__fragment__" {
             return Element::Fragment(children);
         }
@@ -154,6 +150,16 @@ impl RenderState {
                     || val_to_str(&v).map(|s| s != "false").unwrap_or(false)
             })
             .unwrap_or(false);
+        // The marker comes before any ::before content, as a browser's ::marker does. An inside marker is the item's
+        // first run. An outside one is out of the flow, so the item's content becomes one text box beside it.
+        if let Some((text, marker)) = list_marker(&tag, &style, list_number) {
+            if style.list_inside {
+                children.insert(0, Element::span(marker, text));
+            } else {
+                let body = item_text(&style, std::mem::take(&mut children), is_ce);
+                children = vec![outside_marker(text, marker), body];
+            }
+        }
         // Block containers whose children are all text-only inline content lay out as one paragraph.
         let paragraph = if !children.is_empty()
             && is_block_container(style.display)
@@ -377,6 +383,7 @@ impl RenderState {
         style.text_align = inherited_style.text_align;
         // list-style-type is inherited, so a list item takes its list's marker unless its own rules set one.
         style.list_style = inherited_style.list_style;
+        style.list_inside = inherited_style.list_inside;
         // The browser's display roles for table parts. Author CSS overrides them in the cascade below.
         let table_display = match tag {
             "table" => Some(aura_layout::DisplayMode::Table),
@@ -488,10 +495,9 @@ fn element_type(value: &Value<'_>) -> String {
     value.as_object().and_then(|node| get_str(node, "type")).unwrap_or_default()
 }
 
-/// The marker of a list item, as a run of text: its bullet, or its number. None for any element but a list item,
-/// for an item whose list style is none, and for an item with its own display, which browsers draw without one.
-// shortcut: the marker is an inline run, so a wrapped item's lines start under it, not in the hanging indent a browser draws outside the marker; upgrade when paragraphs take a hanging first line.
-fn list_marker(tag: &str, style: &Style, number: Option<u32>) -> Option<Element> {
+/// The marker of a list item: its text and the style it is drawn in, a bullet or a number. None for any element but a
+/// list item, for an item whose list style is none, and for an item with its own display, which browsers draw without one.
+fn list_marker(tag: &str, style: &Style, number: Option<u32>) -> Option<(String, Style)> {
     if tag != "li" || style.display != aura_layout::DisplayMode::Unspecified {
         return None;
     }
@@ -508,7 +514,57 @@ fn list_marker(tag: &str, style: &Style, number: Option<u32>) -> Option<Element>
         line_height: style.line_height,
         ..Style::default()
     };
-    Some(Element::span(marker, text))
+    Some((text, marker))
+}
+
+/// An outside marker: a box beside its item, out of the flow. It sits level with the item's top, and its right edge
+/// meets the item's left edge, so the item's text starts at that edge on every line.
+fn outside_marker(text: String, marker: Style) -> Element {
+    let inset = aura_layout::Edges {
+        top: aura_layout::Val::Px(0.0),
+        right: aura_layout::Val::Percent(100.0),
+        ..aura_layout::Edges::all(aura_layout::Val::Auto)
+    };
+    let hanging = Style { position_absolute: true, inset, ..marker.clone() };
+    Element::div(hanging, None, vec![Element::span(marker, text)])
+}
+
+/// The text of a list item whose marker hangs outside it: its children laid out the way the item lays them out with no
+/// marker, as one box that starts at the item's edge.
+fn item_text(item: &Style, children: Vec<Element>, is_ce: bool) -> Element {
+    let text = Style {
+        color: item.color,
+        font_size: item.font_size,
+        font_weight: item.font_weight,
+        font_italic: item.font_italic,
+        line_height: item.line_height,
+        letter_spacing: item.letter_spacing,
+        text_align: item.text_align,
+        white_space_nowrap: item.white_space_nowrap,
+        ..Style::default()
+    };
+    if paragraph_allowed("li", item, is_ce) {
+        if let Some(runs) = paragraph_runs(&text, &children) {
+            return Element::Paragraph { style: text, runs, on_click: None };
+        }
+    }
+    if children.len() > 1 && children.iter().all(is_inline_element) {
+        // The wrapping row that a block of inline children lays out as.
+        let justify_content = match item.text_align {
+            aura_layout::Align::Center => aura_layout::Justify::Center,
+            aura_layout::Align::End => aura_layout::Justify::End,
+            _ => Style::default().justify_content,
+        };
+        let row = Style {
+            display: aura_layout::DisplayMode::Flex,
+            flex_direction: aura_layout::FlexDir::Row,
+            flex_wrap: !item.white_space_nowrap,
+            justify_content,
+            ..text
+        };
+        return Element::div(row, None, children);
+    }
+    Element::div(text, None, children)
 }
 
 /// Boxes whose children are inline content: blocks, and table cells and captions.

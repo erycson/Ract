@@ -182,6 +182,32 @@ mod tests {
     }
 
     #[test]
+    fn an_outside_marker_hangs_beside_every_line_of_its_item() {
+        let js = r#"
+            function App() {
+                return Ract.createElement(Ract.View, null,
+                    Ract.createElement("ul", null,
+                        Ract.createElement("li", null, "alpha beta gamma delta epsilon zeta eta theta")),
+                    Ract.createElement("ul", { style: { listStyle: "square inside" } },
+                        Ract.createElement("li", null, "inline marker")));
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let mut measure = crate::bridge::fallback_measure;
+        let boxes = aura_core::runner::layout_text_boxes(&el, 200.0, 400.0, &mut measure);
+        // The item's text is one box of wrapped lines, and the renderer draws each of its lines from the box's left edge.
+        let text = boxes.iter().find(|(t, _)| t.starts_with("alpha")).expect("the item's text").1;
+        let bullet = boxes.iter().find(|(t, _)| t.starts_with('•')).expect("a bullet").1;
+        assert!(text.height > bullet.height * 1.5, "the item wraps onto several lines");
+        assert!(bullet.x + bullet.width <= text.x + 0.01, "an outside bullet sits left of every line's start");
+        let square = boxes.iter().find(|(t, _)| t.starts_with('▪')).expect("a square").1;
+        assert!((square.x - text.x).abs() < 0.01, "an inside marker starts where the text does");
+    }
+
+    #[test]
     fn heading_and_paragraph_take_their_sizes_and_spacing_from_the_ua_sheet() {
         let js = r#"
             function App() {
