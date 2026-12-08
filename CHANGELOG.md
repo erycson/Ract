@@ -42,6 +42,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `createSVGRect` / `createSVGPoint` / `createSVGMatrix`; `<iframe>.sandbox` is a live token list;
   `<link rel=stylesheet>` elements in `<head>` are queryable and listed in `document.styleSheets`.
 
+- Workers: structured clone of rich values (Map, Set, Date, RegExp, typed arrays, Blob, errors,
+  cycles), transfer lists that detach `ArrayBuffer`s, a real shared `SharedArrayBuffer`,
+  `Atomics.wait` inside workers and `crossOriginIsolated`. The global `structuredClone` uses the
+  same codec.
+- Native HTTP client (ureq + rustls on ring) behind `fetch` and `XMLHttpRequest`: binary request and
+  response bodies, every response header, redirects, `AbortSignal` cancellation and `fetch(Request)`.
+- Web Audio on cpal and symphonia: `AudioContext`, `OfflineAudioContext`, `GainNode`,
+  `AudioBufferSourceNode`, `OscillatorNode`, `AudioParam` automation and `decodeAudioData`
+  (mp3, flac, vorbis, wav, aac/mp4).
+- `new Audio()` / `HTMLAudioElement` on that audio engine instead of Windows MCI, so it works on every
+  platform: sources load through `fetch` (service workers apply; `data:` and file paths also work),
+  media events, `currentTime` seeking, `loop`, `volume`, `playbackRate`, `autoplay`, `buffered` /
+  `seekable` / `played`, `cloneNode()`, `MediaError`, and a decoded-buffer cache per URL.
+- Service workers and the Cache API: `navigator.serviceWorker.register`, `fetch` events with
+  `respondWith`, `caches` persisted under `RACT_PROFILE_DIR/cache-storage`.
+- Remote images: `<img>`, CSS `background-image` and video posters with `http(s):` or `blob:`
+  sources load through `fetch` (so the service worker and its auth apply), decode off the UI thread
+  and fire `onLoad` / `onError` once per mount. `e.currentTarget.src = fallback` in `onError` loads
+  the fallback. `new Image()` preloads; `naturalWidth` / `naturalHeight` / `complete` are set.
+  Decoded images (remote, `data:` and public files) share one LRU capped by `RACT_IMAGE_CACHE_MB`
+  (default 64). `URL.createObjectURL` / `revokeObjectURL` and `fetch("blob:...")` work.
+- `localStorage` persists to `RACT_PROFILE_DIR/localStorage.bin` (atomic writes, 10 MiB quota with
+  `QuotaExceededError`).
+- Removable CSS: injected sheets can be removed again (`__ract_remove_css`, `<style>` removal), and
+  add-only frames merge into the stylesheet without a full rebuild.
+- Inline formatting: text and inline links in a block lay out as one wrapping paragraph, and children
+  of flex and grid containers are blockified as in CSS.
+- Synchronous layout: reading `offsetLeft` / `offsetTop` / `offsetWidth` / `offsetHeight` or
+  `getBoundingClientRect()` on stale geometry lays the tree out at once with the window's text
+  measurer and scroll offsets; repeated reads without a mutation reuse one layout.
+- CSS tables: `display: table` and every table role, `<table>` markup with shared column widths,
+  `colspan` / `rowspan`, captions, `border-spacing`, `vertical-align`, `table-layout: fixed`,
+  `<col>` widths, row and row-group backgrounds and click handlers, and shrink-to-fit width.
+- `#id` selectors match.
+- Real `Location` and `History`: a session stack, `pushState` / `replaceState` / `back` / `forward`
+  / `go`, `location.assign` / `replace` and setters, `popstate` and `hashchange` events.
+
 ### Fixed
 - App bundles now run as classic sloppy-mode scripts, like a browser `<script>`. They ran strict on
   the uncached path, so feature probes such as `window.undefined = 1` threw. The bytecode cache
@@ -62,18 +99,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `document.currentScript` is a complete stand-in element (Prism-style libraries read its
   attributes).
 
+- Long inline text inside a flex column measured as one line and overlapped the next item; inline
+  spans no longer default to `nowrap`.
+- An extra space showed after a link inside a paragraph (each segment's width was summed from rounded
+  pieces).
+- `props.children` follows React: a single array child stays an array (Element's language dropdown
+  crashed).
+
 ### Known limitations
+- Selector matching in `ract-css` is key-based: `:is` / `:where` / `:has`, `~`, attribute operators
+  and `:nth-child(An+B)` are not fully supported, and rules merge in a fixed order instead of by
+  specificity. A real selector engine is in progress.
+- No WebRTC.
 - Programmatic scrolling (`scrollTo`, `scrollTop` writes) is not wired to native scroll views yet.
-- Workers copy messages, so `SharedArrayBuffer` stays hidden; Actual's legacy (absurd-sql) storage
-  reports it missing, as in a non-isolated browser.
-- CSS `!important` priority is not modelled.
-- No synchronous layout: `offsetLeft` / `getBoundingClientRect` on a node inserted in the same tick
-  read zeros until the next frame (Modernizr's `display: table` probe fails), and `display: table`
-  is not laid out as a table.
-- No Web Audio (`AudioContext`) and no service workers.
-- Native `fetch` shells out to `curl`: request bodies are text only, network responses carry no
-  headers, and `AbortSignal` does not cancel the request.
-- `<link rel=stylesheet>` added at runtime is not loaded, and CSS cannot be removed once injected.
+- `<video>` sources are not played; only the poster is shown.
+- `<link rel=stylesheet>` added at runtime is not loaded.
 
 ## [0.2.2] - 2026-12-07
 

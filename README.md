@@ -34,12 +34,12 @@ Measured with full production bundles and automatic binary caches (`.qbc` QuickJ
 
 | App | Original (Electron / Browser typ.) | Ract WinAPI GDI (`WS` / `Priv`) | Ract GPU `wgpu` DX12 (`WS` / `Priv`) | Savings (GDI) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Heroic Games Launcher** | ~300–450 MB | **85.7 MB** / 73.8 MB | 163.0 MB / 203.8 MB | **~71–81% less** |
-| **Element Web** | ~400–800 MB | **81.1 MB** / 70.5 MB | 190.1 MB / 232.5 MB | **~80–90% less** |
-| **Bruno** | ~300–450 MB | **192.5 MB** / 185.6 MB | 245.4 MB / 287.9 MB | **~36–57% less** |
-| **Actual Budget** | ~300–500 MB | **193.6 MB** / 182.5 MB | 289.2 MB / 327.1 MB | **~35–61% less** |
+| **Heroic Games Launcher** | ~300–450 MB | **92.5 MB** / 79.2 MB | 163.0 MB / 203.8 MB | **~69–79% less** |
+| **Element Web** | ~400–800 MB | **117.8 MB** / 101.1 MB | 190.1 MB / 232.5 MB | **~71–85% less** |
+| **Bruno** | ~300–450 MB | **199.0 MB** / 183.9 MB | 245.4 MB / 287.9 MB | **~34–56% less** |
+| **Actual Budget** | ~300–500 MB | **206.8 MB** / 186.3 MB | 289.2 MB / 327.1 MB | **~31–59% less** |
 
-All GDI numbers were re-measured on 2026-12-07 (warm caches, second run). Heroic and Bruno run their own, unmodified Electron preload through `RACT_ELECTRON_COMPAT=1` and render the real UI. Element Web now boots from its real entry (`bundle.js`; earlier runs loaded a webpack chunk) and stops at its "unsupported browser" screen, because Ract still lacks synchronous layout (`display: table` probe) and Web Audio. Actual stops at its loading screen, because worker messages cannot yet share a `SharedArrayBuffer`. The `wgpu` column is from the previous measurement.
+All GDI numbers were re-measured on 2026-12-08 (warm caches, mean of three runs). Heroic and Bruno run their own, unmodified Electron preload through `RACT_ELECTRON_COMPAT=1` and render the real UI. Element Web now passes its browser feature check and boots into the real app, which is why its number rose from the earlier "unsupported browser" screen. Actual reaches its real "Connect to a server" screen. Part of the small rise elsewhere is the decoded-image cache (about 2 MB on Heroic, capped by `RACT_IMAGE_CACHE_MB`). Cinny (63.7 / 45.7 MB) and Notely (41.7 / 24.7 MB) were measured the same way. The `wgpu` column is from an earlier measurement.
 
 ## Quick Build (Windows x64)
 
