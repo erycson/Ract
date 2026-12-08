@@ -282,6 +282,17 @@ mod tests {
     }
 
     #[test]
+    fn cached_sheet_keeps_position_fixed() {
+        let css = ".f { position: fixed; } div.f { position: fixed; }";
+        let path = std::env::temp_dir().join(format!("ract-css-fixed-{}.rcss", std::process::id()));
+        let (_, first_hit) = CssStylesheet::parse_cached(css, Some(&path), (800.0, 600.0));
+        let (sheet, second_hit) = CssStylesheet::parse_cached(css, Some(&path), (800.0, 600.0));
+        let _ = std::fs::remove_file(&path);
+        assert!(!first_hit && second_hit, "the second parse reads the cache written by the first");
+        assert!(sheet.resolve("div", Some("f"), None).position_fixed);
+    }
+
+    #[test]
     fn supports_tailwind_v3_escaped_selectors_color4_and_borders() {
         let css = r#"
             .bg-\[\#1c2128\] {
