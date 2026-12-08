@@ -94,33 +94,33 @@ impl From<i32> for Val {
 impl Val {
     pub(crate) fn to_dimension_vp(self, vp_w: f32, vp_h: f32) -> Dimension {
         match self {
-            Val::Auto => Dimension::Auto,
-            Val::Px(v) => Dimension::Length(v),
-            Val::Percent(v) | Val::Calc(v, _) => Dimension::Percent(v / 100.0),
+            Val::Auto => Dimension::auto(),
+            Val::Px(v) => Dimension::length(v),
+            Val::Percent(v) | Val::Calc(v, _) => Dimension::percent(v / 100.0),
             Val::Viewport { vw, vh, px } => {
-                Dimension::Length((vw / 100.0) * vp_w + (vh / 100.0) * vp_h + px)
+                Dimension::length((vw / 100.0) * vp_w + (vh / 100.0) * vp_h + px)
             }
         }
     }
 
     pub(crate) fn to_length_pct_vp(self, vp_w: f32, vp_h: f32) -> LengthPercentage {
         match self {
-            Val::Auto => LengthPercentage::Length(0.0),
-            Val::Px(v) => LengthPercentage::Length(v),
-            Val::Percent(v) | Val::Calc(v, _) => LengthPercentage::Percent(v / 100.0),
+            Val::Auto => LengthPercentage::length(0.0),
+            Val::Px(v) => LengthPercentage::length(v),
+            Val::Percent(v) | Val::Calc(v, _) => LengthPercentage::percent(v / 100.0),
             Val::Viewport { vw, vh, px } => {
-                LengthPercentage::Length((vw / 100.0) * vp_w + (vh / 100.0) * vp_h + px)
+                LengthPercentage::length((vw / 100.0) * vp_w + (vh / 100.0) * vp_h + px)
             }
         }
     }
 
     pub(crate) fn to_length_pct_auto_vp(self, vp_w: f32, vp_h: f32) -> LengthPercentageAuto {
         match self {
-            Val::Auto => LengthPercentageAuto::Auto,
-            Val::Px(v) => LengthPercentageAuto::Length(v),
-            Val::Percent(v) | Val::Calc(v, _) => LengthPercentageAuto::Percent(v / 100.0),
+            Val::Auto => LengthPercentageAuto::auto(),
+            Val::Px(v) => LengthPercentageAuto::length(v),
+            Val::Percent(v) | Val::Calc(v, _) => LengthPercentageAuto::percent(v / 100.0),
             Val::Viewport { vw, vh, px } => {
-                LengthPercentageAuto::Length((vw / 100.0) * vp_w + (vh / 100.0) * vp_h + px)
+                LengthPercentageAuto::length((vw / 100.0) * vp_w + (vh / 100.0) * vp_h + px)
             }
         }
     }
@@ -305,19 +305,16 @@ pub enum GridTrack {
 
 impl GridTrack {
     pub(crate) fn to_taffy(self) -> taffy::TrackSizingFunction {
-        use taffy::prelude::*;
-        match self {
-            Self::Auto => auto(),
-            Self::Px(v) => length(v),
-            Self::Percent(v) => percent(v / 100.0),
-            Self::Fr(v) => fr(v),
-            Self::MinMaxPxFr(min_px, max_fr) => {
-                minmax(MinTrackSizingFunction::Fixed(LengthPercentage::Length(min_px)), MaxTrackSizingFunction::Fraction(max_fr))
-            }
-            Self::MinMaxPx(min_px, max_px) => {
-                minmax(MinTrackSizingFunction::Fixed(LengthPercentage::Length(min_px)), MaxTrackSizingFunction::Fixed(LengthPercentage::Length(max_px)))
-            }
-        }
+        use taffy::{MaxTrackSizingFunction as Max, MinTrackSizingFunction as Min};
+        let (min, max) = match self {
+            Self::Auto => (Min::auto(), Max::auto()),
+            Self::Px(v) => (Min::length(v), Max::length(v)),
+            Self::Percent(v) => (Min::percent(v / 100.0), Max::percent(v / 100.0)),
+            Self::Fr(v) => (Min::auto(), Max::fr(v)),
+            Self::MinMaxPxFr(min_px, max_fr) => (Min::length(min_px), Max::fr(max_fr)),
+            Self::MinMaxPx(min_px, max_px) => (Min::length(min_px), Max::length(max_px)),
+        };
+        taffy::TrackSizingFunction { min, max }
     }
 }
 
@@ -334,14 +331,14 @@ impl GridLine {
         let start = if self.start != 0 {
             line(self.start)
         } else {
-            auto()
+            GridPlacement::Auto
         };
         let end = if self.span > 0 {
             span(self.span)
         } else if self.end != 0 {
             line(self.end)
         } else {
-            auto()
+            GridPlacement::Auto
         };
         Line { start, end }
     }

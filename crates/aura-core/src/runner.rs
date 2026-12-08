@@ -6,6 +6,7 @@ use std::rc::Rc;
 use aura_layout::{Color, ComputedRect, Style, Val};
 use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
 use aura_render::{DisplayCommand, Renderer, TextMeasurer};
+use taffy::compute_leaf_layout;
 use taffy::prelude::*;
 
 use crate::element::Element;
@@ -321,11 +322,11 @@ pub(crate) fn layout_frame(
         None
     }?;
     let mut root_taffy_style = taffy.style(root_node.taffy_id).unwrap().clone();
-    if matches!(root_taffy_style.size.width, Dimension::Auto) {
-        root_taffy_style.size.width = Dimension::Length(width);
+    if root_taffy_style.size.width.is_auto() {
+        root_taffy_style.size.width = Dimension::length(width);
     }
-    if matches!(root_taffy_style.size.height, Dimension::Auto) {
-        root_taffy_style.size.height = Dimension::Length(height);
+    if root_taffy_style.size.height.is_auto() {
+        root_taffy_style.size.height = Dimension::length(height);
     }
     let _ = taffy.set_style(root_node.taffy_id, root_taffy_style);
     let _ = taffy.compute_layout_with_measure(
@@ -334,9 +335,11 @@ pub(crate) fn layout_frame(
             width: AvailableSpace::Definite(width),
             height: AvailableSpace::Definite(height),
         },
-        |known_dimensions, available_space, _node_id, node_context, _style| match node_context {
-            Some(tm) => measure_text_leaf(tm, known_dimensions, available_space, &mut *measure_text),
-            None => Size::ZERO,
+        |inputs, _node_id, node_context, style| match node_context {
+            Some(tm) => compute_leaf_layout(inputs, style, |_, _| 0.0, |known, available| {
+                measure_text_leaf(tm, known, available, &mut *measure_text)
+            }),
+            None => compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
         },
     );
     Some((taffy, root_node))

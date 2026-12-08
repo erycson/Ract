@@ -201,25 +201,25 @@ impl Style {
                 FlexDir::ColumnReverse => FlexDirection::ColumnReverse,
                 FlexDir::RowReverse => FlexDirection::RowReverse,
             },
-            justify_content: Some(match self.justify_content {
-                Justify::Start => JustifyContent::FlexStart,
-                Justify::Center => JustifyContent::Center,
-                Justify::End => JustifyContent::FlexEnd,
-                Justify::SpaceBetween => JustifyContent::SpaceBetween,
-                Justify::SpaceAround => JustifyContent::SpaceAround,
-                Justify::SpaceEvenly => JustifyContent::SpaceEvenly,
-            }),
-            align_items: Some(match self.align_items {
-                Align::Stretch => AlignItems::Stretch,
-                Align::Start => AlignItems::FlexStart,
-                Align::Center => AlignItems::Center,
-                Align::End => AlignItems::FlexEnd,
-            }),
+            justify_content: match self.justify_content {
+                Justify::Start => JustifyContent::FLEX_START,
+                Justify::Center => JustifyContent::CENTER,
+                Justify::End => JustifyContent::FLEX_END,
+                Justify::SpaceBetween => JustifyContent::SPACE_BETWEEN,
+                Justify::SpaceAround => JustifyContent::SPACE_AROUND,
+                Justify::SpaceEvenly => JustifyContent::SPACE_EVENLY,
+            },
+            align_items: match self.align_items {
+                Align::Stretch => AlignItems::STRETCH,
+                Align::Start => AlignItems::FLEX_START,
+                Align::Center => AlignItems::CENTER,
+                Align::End => AlignItems::FLEX_END,
+            },
             align_self: match self.align_self {
-                Some(Align::Start) => Some(AlignSelf::FlexStart),
-                Some(Align::Center) => Some(AlignSelf::Center),
-                Some(Align::End) => Some(AlignSelf::FlexEnd),
-                Some(Align::Stretch) => Some(AlignSelf::Stretch),
+                Some(Align::Start) => Some(AlignSelf::FLEX_START),
+                Some(Align::Center) => Some(AlignSelf::CENTER),
+                Some(Align::End) => Some(AlignSelf::FLEX_END),
+                Some(Align::Stretch) => Some(AlignSelf::STRETCH),
                 None => None,
             },
             flex_wrap: if self.flex_wrap { FlexWrap::Wrap } else { FlexWrap::NoWrap },
@@ -227,11 +227,11 @@ impl Style {
             flex_grow: self.flex_grow,
             flex_shrink: self.flex_shrink,
             gap: Size {
-                width: LengthPercentage::Length(self.column_gap.unwrap_or(self.gap)),
-                height: LengthPercentage::Length(self.row_gap.unwrap_or(self.gap)),
+                width: LengthPercentage::length(self.column_gap.unwrap_or(self.gap)),
+                height: LengthPercentage::length(self.row_gap.unwrap_or(self.gap)),
             },
-            grid_template_columns: self.grid_template_columns.iter().map(|t| t.to_taffy()).collect(),
-            grid_template_rows: self.grid_template_rows.iter().map(|t| t.to_taffy()).collect(),
+            grid_template_columns: self.grid_template_columns.iter().map(|t| GridTemplateComponent::Single(t.to_taffy())).collect(),
+            grid_template_rows: self.grid_template_rows.iter().map(|t| GridTemplateComponent::Single(t.to_taffy())).collect(),
             grid_column: self.grid_column.map(|l| l.to_taffy()).unwrap_or_default(),
             grid_row: self.grid_row.map(|l| l.to_taffy()).unwrap_or_default(),
             size: Size {
@@ -240,15 +240,15 @@ impl Style {
             },
             min_size: Size {
                 width: if matches!(self.min_width, Val::Auto) {
-                    Dimension::Length(0.0)
+                    LengthPercentageAuto::length(0.0)
                 } else {
-                    self.min_width.to_dimension_vp(vp_w, vp_h)
+                    self.min_width.to_length_pct_auto_vp(vp_w, vp_h)
                 },
-                height: self.min_height.to_dimension_vp(vp_w, vp_h),
+                height: self.min_height.to_length_pct_auto_vp(vp_w, vp_h),
             },
             max_size: Size {
-                width: self.max_width.to_dimension_vp(vp_w, vp_h),
-                height: self.max_height.to_dimension_vp(vp_w, vp_h),
+                width: self.max_width.to_length_pct_auto_vp(vp_w, vp_h),
+                height: self.max_height.to_length_pct_auto_vp(vp_w, vp_h),
             },
             padding: Rect {
                 top: self.padding.top.to_length_pct_vp(vp_w, vp_h),

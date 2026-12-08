@@ -111,15 +111,15 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
                 && style.gap > 0.0
                 && child_ids.iter().skip(1).any(|cid| {
                     tree.style(*cid)
-                        .map(|s| s.margin.left == taffy::style::LengthPercentageAuto::Auto)
+                        .map(|s| s.margin.left.is_auto())
                         .unwrap_or(false)
                 });
             if row_has_auto_left {
-                container_taffy.gap.width = taffy::style::LengthPercentage::Length(0.0);
+                container_taffy.gap.width = taffy::style::LengthPercentage::length(0.0);
                 for cid in child_ids.iter().skip(1) {
                     if let Ok(mut cs) = tree.style(*cid).cloned() {
-                        if cs.margin.left == taffy::style::LengthPercentageAuto::Length(0.0) {
-                            cs.margin.left = taffy::style::LengthPercentageAuto::Length(style.gap);
+                        if cs.margin.left == taffy::style::LengthPercentageAuto::length(0.0) {
+                            cs.margin.left = taffy::style::LengthPercentageAuto::length(style.gap);
                             let _ = tree.set_style(*cid, cs);
                         }
                     }
@@ -151,7 +151,7 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
                 {
                     container_taffy.display = Display::Flex;
                     container_taffy.flex_direction = FlexDirection::Row;
-                    container_taffy.align_items = Some(AlignItems::FlexStart);
+                    container_taffy.align_items = AlignItems::FLEX_START;
                     let spacer = tree.new_leaf(taffy::Style { flex_grow: 1.0, ..Default::default() }).unwrap();
                     left.push(spacer);
                     left.extend(right.into_iter().rev());
@@ -202,13 +202,13 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
                 } else {
                     props.style.font_size * 1.5 + 16.0
                 };
-                taffy_style.size.height = Dimension::Length(h);
+                taffy_style.size.height = Dimension::length(h);
             }
             if matches!(props.style.width, Val::Auto) {
                 taffy_style.size.width = if props.multiline {
-                    Dimension::Percent(1.0)
+                    Dimension::percent(1.0)
                 } else {
-                    Dimension::Length(240.0)
+                    Dimension::length(240.0)
                 };
             }
             let taffy_id = tree.new_leaf(taffy_style).unwrap();
@@ -235,11 +235,11 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
             let mut taffy_style = props.style.to_taffy_with_viewport(vp.0, vp.1);
             taffy_style.flex_shrink = 0.0;
             if matches!(props.style.width, Val::Auto) {
-                taffy_style.size.width = Dimension::Length(props.width as f32);
-                taffy_style.min_size.width = Dimension::Length(props.width as f32);
+                taffy_style.size.width = Dimension::length(props.width as f32);
+                taffy_style.min_size.width = LengthPercentageAuto::length(props.width as f32);
             }
             if matches!(props.style.height, Val::Auto) {
-                taffy_style.size.height = Dimension::Length(props.height as f32);
+                taffy_style.size.height = Dimension::length(props.height as f32);
             }
             let taffy_id = tree.new_leaf(taffy_style).unwrap();
             vec![BuiltNode {
@@ -266,7 +266,7 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
                 taffy_style.flex_shrink = 0.0;
             } else {
                 taffy_style.flex_shrink = 1.0;
-                taffy_style.min_size.width = Dimension::Length(0.0);
+                taffy_style.min_size.width = LengthPercentageAuto::length(0.0);
             }
             let runs = Rc::new(runs.clone());
             let taffy_id = tree
@@ -300,7 +300,7 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
                 taffy_style.flex_shrink = 0.0;
             } else {
                 taffy_style.flex_shrink = 1.0;
-                taffy_style.min_size.width = Dimension::Length(0.0);
+                taffy_style.min_size.width = LengthPercentageAuto::length(0.0);
             }
             let taffy_id = if style.font_size <= 0.0 {
                 tree.new_leaf(taffy_style)
@@ -332,20 +332,20 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
 }
 
 fn track_auto() -> TrackSizingFunction {
-    auto()
+    TrackSizingFunction { min: MinTrackSizingFunction::auto(), max: MaxTrackSizingFunction::auto() }
 }
 
 fn track_px(px: f32) -> TrackSizingFunction {
-    length(px)
+    TrackSizingFunction { min: MinTrackSizingFunction::length(px), max: MaxTrackSizingFunction::length(px) }
 }
 
 /// A track at least `px` long, which grows with its content.
 fn track_at_least(px: f32) -> TrackSizingFunction {
-    minmax(length(px), auto())
+    TrackSizingFunction { min: MinTrackSizingFunction::length(px), max: MaxTrackSizingFunction::auto() }
 }
 
 fn track_fr() -> TrackSizingFunction {
-    fr(1.0_f32)
+    TrackSizingFunction { min: MinTrackSizingFunction::auto(), max: MaxTrackSizingFunction::fr(1.0) }
 }
 
 /// A row's track. Its `height` or `min-height` is the least it takes, and its content can make it taller.
@@ -583,16 +583,16 @@ fn align_cell(tree: &mut TaffyTree<TextMeasure>, id: NodeId, align: Align) {
     let Ok(mut style) = tree.style(id).cloned() else { return };
     // shortcut: baseline aligns as top, upgrade when cells in a row share a text baseline.
     let (justify, cross, lines) = match align {
-        Align::Center => (JustifyContent::Center, AlignItems::Center, AlignContent::Center),
-        Align::End => (JustifyContent::FlexEnd, AlignItems::FlexEnd, AlignContent::FlexEnd),
-        _ => (JustifyContent::FlexStart, AlignItems::FlexStart, AlignContent::FlexStart),
+        Align::Center => (JustifyContent::CENTER, AlignItems::CENTER, AlignContent::CENTER),
+        Align::End => (JustifyContent::FLEX_END, AlignItems::FLEX_END, AlignContent::FLEX_END),
+        _ => (JustifyContent::FLEX_START, AlignItems::FLEX_START, AlignContent::FLEX_START),
     };
     match style.flex_direction {
-        FlexDirection::Column | FlexDirection::ColumnReverse => style.justify_content = Some(justify),
+        FlexDirection::Column | FlexDirection::ColumnReverse => style.justify_content = justify,
         _ => {
-            style.align_items = Some(cross);
+            style.align_items = cross;
             if style.flex_wrap == FlexWrap::Wrap {
-                style.align_content = Some(lines);
+                style.align_content = lines;
             }
         }
     }
@@ -610,9 +610,9 @@ fn split_paragraph_cell(tree: &mut TaffyTree<TextMeasure>, node: BuiltNode) -> B
         let kind = BuiltKind::Paragraph { style, runs, on_click };
         return BuiltNode { taffy_id: text_id, on_layout, background, kind, children };
     };
-    let zero = taffy::style::LengthPercentage::Length(0.0);
-    let zero_auto = taffy::style::LengthPercentageAuto::Length(0.0);
-    let auto = taffy::style::LengthPercentageAuto::Auto;
+    let zero = taffy::style::LengthPercentage::length(0.0);
+    let zero_auto = taffy::style::LengthPercentageAuto::length(0.0);
+    let auto = taffy::style::LengthPercentageAuto::auto();
     let mut box_style = text.clone();
     box_style.display = Display::Flex;
     box_style.flex_direction = FlexDirection::Column;
@@ -622,12 +622,12 @@ fn split_paragraph_cell(tree: &mut TaffyTree<TextMeasure>, node: BuiltNode) -> B
     text.margin = taffy::Rect { top: zero_auto, right: zero_auto, bottom: zero_auto, left: zero_auto };
     text.inset = taffy::Rect { top: auto, right: auto, bottom: auto, left: auto };
     text.position = Position::Relative;
-    text.size = Size { width: Dimension::Auto, height: Dimension::Auto };
-    text.min_size = Size { width: Dimension::Length(0.0), height: Dimension::Auto };
-    text.max_size = Size { width: Dimension::Auto, height: Dimension::Auto };
+    text.size = Size { width: Dimension::auto(), height: Dimension::auto() };
+    text.min_size = Size { width: LengthPercentageAuto::length(0.0), height: LengthPercentageAuto::auto() };
+    text.max_size = Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::auto() };
     text.flex_grow = 0.0;
     text.flex_shrink = 1.0;
-    text.flex_basis = Dimension::Auto;
+    text.flex_basis = Dimension::auto();
     text.align_self = None;
     let _ = tree.set_style(text_id, text);
     let box_id = tree.new_with_children(box_style, &[text_id]).unwrap();
@@ -729,15 +729,15 @@ fn shrink_table(tree: &mut TaffyTree<TextMeasure>, style: &Style, table: BuiltNo
         return table;
     }
     let Ok(mut inner) = tree.style(table.taffy_id).cloned() else { return table };
-    let is_auto = |m: taffy::style::LengthPercentageAuto| m == taffy::style::LengthPercentageAuto::Auto;
+    let is_auto = |m: taffy::style::LengthPercentageAuto| m.is_auto();
     let justify = match (is_auto(inner.margin.left), is_auto(inner.margin.right)) {
-        (true, true) => JustifyContent::Center,
-        (true, false) => JustifyContent::FlexEnd,
-        _ => JustifyContent::FlexStart,
+        (true, true) => JustifyContent::CENTER,
+        (true, false) => JustifyContent::FLEX_END,
+        _ => JustifyContent::FLEX_START,
     };
     let outer = taffy::Style {
         display: Display::Flex,
-        justify_content: Some(justify),
+        justify_content: justify,
         margin: inner.margin,
         align_self: inner.align_self,
         flex_grow: inner.flex_grow,
@@ -747,13 +747,13 @@ fn shrink_table(tree: &mut TaffyTree<TextMeasure>, style: &Style, table: BuiltNo
         inset: inner.inset,
         ..Default::default()
     };
-    let zero_auto = taffy::style::LengthPercentageAuto::Length(0.0);
-    let auto = taffy::style::LengthPercentageAuto::Auto;
+    let zero_auto = taffy::style::LengthPercentageAuto::length(0.0);
+    let auto = taffy::style::LengthPercentageAuto::auto();
     inner.margin = taffy::Rect { top: zero_auto, right: zero_auto, bottom: zero_auto, left: zero_auto };
-    inner.align_self = (style.height == Val::Auto).then_some(AlignSelf::FlexStart);
+    inner.align_self = (style.height == Val::Auto).then_some(AlignSelf::FLEX_START);
     inner.flex_grow = 0.0;
     inner.flex_shrink = 1.0;
-    inner.flex_basis = Dimension::Auto;
+    inner.flex_basis = Dimension::auto();
     inner.position = Position::Relative;
     inner.inset = taffy::Rect { top: auto, right: auto, bottom: auto, left: auto };
     let _ = tree.set_style(table.taffy_id, inner);
@@ -897,19 +897,19 @@ fn build_table<'a>(
 
     let mut container = style.to_taffy_with_viewport(vp.0, vp.1);
     // to_taffy aligns the tracks to the start, which would stop the columns from sharing the table width.
-    container.justify_content = None;
+    container.justify_content = JustifyContent::NORMAL;
     container.display = Display::Grid;
     // shortcut: border-collapse only drops the spacing, not the merging of cell borders, upgrade when cells have borders.
     let spacing = if style.border_collapse { 0.0 } else { style.border_spacing.unwrap_or(2.0) };
     container.gap = Size {
-        width: LengthPercentage::Length(spacing),
-        height: LengthPercentage::Length(spacing),
+        width: LengthPercentage::length(spacing),
+        height: LengthPercentage::length(spacing),
     };
-    container.grid_template_columns = column_tracks;
-    container.grid_template_rows = row_tracks;
+    container.grid_template_columns = column_tracks.into_iter().map(GridTemplateComponent::Single).collect();
+    container.grid_template_rows = row_tracks.into_iter().map(GridTemplateComponent::Single).collect();
     // A table without a height has no spare height to give its rows, even in a box that is taller than it.
     if style.height == Val::Auto {
-        container.align_content = Some(AlignContent::FlexStart);
+        container.align_content = AlignContent::FLEX_START;
     }
 
     let mut kids: Vec<BuiltNode> = Vec::new();

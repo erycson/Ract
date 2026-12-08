@@ -41,7 +41,7 @@ raw-window-handle = "0.6"
 wgpu = { version = "23", default-features = false, features = ["wgsl"] }
 pollster = "0.4"
 bytemuck = { version = "1.19", features = ["derive"] }
-taffy = "0.7"
+taffy = "0.16"
 cosmic-text = "0.12"
 
 # Low-RAM data structures

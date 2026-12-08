@@ -162,7 +162,8 @@ pub(crate) fn collect_commands(
             ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
             paint_background(ctx.commands, rect, node);
             let scroll_y = ctx.interaction.scroll_offsets.borrow().get(id).copied().unwrap_or(0.0);
-            let mut max_bottom = layout.content_size.height;
+            // Taffy 0.16's overflow rect leaves out the end padding that Taffy 0.7's content_size included.
+            let mut max_bottom = layout.scrollable_overflow_rect.bottom() + layout.padding.bottom;
             for child in &node.children {
                 let cl = ctx.tree.layout(child.taffy_id).unwrap();
                 max_bottom = max_bottom.max(cl.location.y + cl.size.height);
@@ -477,6 +478,7 @@ mod tests {
     use super::*;
     use crate::element::{Element, ImageProps, InlineRun};
     use crate::layout_tree::build_taffy_node;
+    use taffy::compute_leaf_layout;
 
     /// Every char is 10px wide and each line is 20px tall.
     fn fake_measure(text: &str, _: f32, _: u16, _: f32, _: Option<f32>) -> (f32, f32) {
@@ -614,14 +616,18 @@ mod tests {
         tree.compute_layout_with_measure(
             root.taffy_id,
             Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) },
-            |known, available, _, context, _| {
-                let Some(runs) = context.and_then(|tm| tm.paragraph.clone()) else { return Size::ZERO };
-                let max = known.width.or(match available.width {
-                    AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
-                });
-                let layout = layout_paragraph(&runs, WrapMode::Normal, max, &mut fake_measure);
-                Size { width: known.width.unwrap_or(layout.width), height: known.height.unwrap_or(layout.height) }
+            |inputs, _, context, style| {
+                let Some(runs) = context.and_then(|tm| tm.paragraph.clone()) else {
+                    return compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO);
+                };
+                compute_leaf_layout(inputs, style, |_, _| 0.0, |known, available| {
+                    let max = known.width.or(match available.width {
+                        AvailableSpace::Definite(w) => Some(w),
+                        _ => None,
+                    });
+                    let layout = layout_paragraph(&runs, WrapMode::Normal, max, &mut fake_measure);
+                    Size { width: known.width.unwrap_or(layout.width), height: known.height.unwrap_or(layout.height) }
+                })
             },
         )
         .unwrap();
@@ -669,14 +675,18 @@ mod tests {
         tree.compute_layout_with_measure(
             root.taffy_id,
             Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) },
-            |known, available, _, context, _| {
-                let Some(runs) = context.and_then(|tm| tm.paragraph.clone()) else { return Size::ZERO };
-                let max = known.width.or(match available.width {
-                    AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
-                });
-                let layout = layout_paragraph(&runs, WrapMode::Normal, max, &mut fractional_measure);
-                Size { width: known.width.unwrap_or(layout.width), height: known.height.unwrap_or(layout.height) }
+            |inputs, _, context, style| {
+                let Some(runs) = context.and_then(|tm| tm.paragraph.clone()) else {
+                    return compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO);
+                };
+                compute_leaf_layout(inputs, style, |_, _| 0.0, |known, available| {
+                    let max = known.width.or(match available.width {
+                        AvailableSpace::Definite(w) => Some(w),
+                        _ => None,
+                    });
+                    let layout = layout_paragraph(&runs, WrapMode::Normal, max, &mut fractional_measure);
+                    Size { width: known.width.unwrap_or(layout.width), height: known.height.unwrap_or(layout.height) }
+                })
             },
         )
         .unwrap();
@@ -728,6 +738,40 @@ mod tests {
         let second = tree.layout(root.children[1].taffy_id).unwrap();
         assert_eq!(first.size.height, 100.0, "five 20px lines in the 200px item");
         assert!(second.location.y >= first.location.y + first.size.height, "the next item starts below the wrapped text");
+    }
+
+    #[test]
+    fn scroll_content_height_keeps_the_end_padding_below_its_last_child() {
+        // A 50px child in a 100px scroll box with 10px bottom padding scrolls to 60px, plus the 12px tail.
+        let child = Element::div(Style { height: Val::Px(50.0), ..Default::default() }, None, Vec::new());
+        let el = Element::ScrollView(crate::element::ScrollViewProps {
+            id: "list".into(),
+            style: Style {
+                width: Val::Px(100.0),
+                height: Val::Px(100.0),
+                padding: aura_layout::Edges { bottom: Val::Px(10.0), ..Default::default() },
+                ..Default::default()
+            },
+            children: vec![child],
+        });
+        let (tree, root) = crate::runner::layout_frame(&el, 400.0, 400.0, &mut fake_measure).unwrap();
+        let (mut commands, mut deferred, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let interaction = InteractionState::default();
+        let mut ctx = CollectCtx {
+            tree: &tree,
+            interaction: &interaction,
+            commands: &mut commands,
+            deferred: &mut deferred,
+            hits: &mut hits,
+            scrolls: &mut scrolls,
+            inputs: &mut inputs,
+            measure_text: &mut fake_measure,
+            hit_counter: 0,
+            active_z: 0,
+        };
+        collect_commands(&mut ctx, &root, 0.0, 0.0);
+        assert_eq!(scrolls.len(), 1);
+        assert_eq!(scrolls[0].content_height, 72.0, "50px child, 10px end padding, 12px tail");
     }
 
     #[test]
