@@ -27,6 +27,16 @@ fn list_style_type_and_its_shorthand_set_the_marker() {
 }
 
 #[test]
+fn min_max_and_clamp_of_absolute_lengths_resolve_to_px() {
+    // rem is 16px, as in the browser's default root size. clamp(150px, 10rem, 372px) is 160px.
+    assert_eq!(apply("width", "clamp(150px, 10rem, 372px)").width, Val::Px(160.0));
+    assert_eq!(apply("width", "clamp(200px, 10rem, 372px)").width, Val::Px(200.0), "the lower bound wins");
+    assert_eq!(apply("width", "clamp(0px, 900px, 372px)").width, Val::Px(372.0), "the upper bound wins");
+    assert_eq!(apply("width", "max(300px, 2rem)").width, Val::Px(300.0));
+    assert_eq!(apply("width", "min(300px, 2rem)").width, Val::Px(32.0));
+}
+
+#[test]
 fn logical_pairs_take_start_then_end() {
     let s = apply("padding-inline", "4px 12px");
     assert_eq!((s.padding.left, s.padding.right), (Val::Px(4.0), Val::Px(12.0)));

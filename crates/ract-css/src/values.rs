@@ -90,6 +90,8 @@ pub(crate) fn parse_val(val: &str) -> Val {
             }
         }
         Val::Auto
+    } else if let Some(px) = absolute_length_fn(v) {
+        Val::Px(px)
     } else if v.starts_with("min(") && v.ends_with(')') {
         let inner = &v[4..v.len() - 1];
         for part in inner.split(',') {
@@ -109,6 +111,26 @@ pub(crate) fn parse_val(val: &str) -> Val {
         Val::Px(px)
     } else {
         Val::Auto
+    }
+}
+
+/// `min()`, `max()` or `clamp()` whose arguments are all px, rem or em lengths, resolved now. A percentage or viewport
+/// argument needs the layout, so those stay with the caller.
+// shortcut: min() and max() with a percentage or vw argument still take the first argument, upgrade when Val can hold a min/max of two lengths.
+fn absolute_length_fn(v: &str) -> Option<f32> {
+    // 0 is min(), 1 is max(), 2 is clamp(min, value, max).
+    let (kind, inner) = [("min(", 0), ("max(", 1), ("clamp(", 2)]
+        .iter()
+        .find_map(|(f, kind)| v.strip_prefix(f).map(|inner| (*kind, inner)))?;
+    let args = split_top_level_commas(inner.strip_suffix(')')?)
+        .into_iter()
+        .map(|arg| parse_px(arg.trim()))
+        .collect::<Option<Vec<f32>>>()?;
+    match (kind, args.as_slice()) {
+        (0, [first, rest @ ..]) => Some(rest.iter().fold(*first, |a, b| a.min(*b))),
+        (1, [first, rest @ ..]) => Some(rest.iter().fold(*first, |a, b| a.max(*b))),
+        (2, [lo, value, hi]) => Some(lo.max(value.min(*hi))),
+        _ => None,
     }
 }
 
