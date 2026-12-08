@@ -2629,3 +2629,32 @@ fn table_without_a_width_shrinks_in_a_block_parent() {
     // The same as the flex parent above: the table is as wide as its columns, not as its block parent.
     assert_eq!(b.x, 12.0, "the table shrinks to fit its content in a block parent too");
 }
+
+#[test]
+fn table_cells_read_their_offsets_synchronously() {
+    // Modernizr-style probe in real table markup, built and read in the same turn, before any frame.
+    let engine = create_react_engine("", r#"
+        const table = document.createElement("table");
+        const tbody = document.createElement("tbody");
+        const tr = document.createElement("tr");
+        const first = document.createElement("td");
+        const second = document.createElement("td");
+        first.textContent = "a";
+        second.textContent = "b";
+        tr.appendChild(first);
+        tr.appendChild(second);
+        tbody.appendChild(tr);
+        table.appendChild(tbody);
+        // Top-level elements fill the width of the root, so the table sits in a div, as it does in an app.
+        const wrap = document.createElement("div");
+        wrap.appendChild(table);
+        document.body.appendChild(wrap);
+        const left = first.offsetLeft;
+        const right = second.offsetLeft;
+        document.body.removeChild(wrap);
+        if (!(left < right)) throw Error("cells must lay out left to right: " + left + " " + right);
+        const gap = right - (left + first.offsetWidth);
+        if (gap !== 2) throw Error("the cells are separated by the 2px spacing: " + gap);
+    "#);
+    assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
+}

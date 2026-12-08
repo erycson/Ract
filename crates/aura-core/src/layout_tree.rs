@@ -1255,6 +1255,21 @@ mod table_tests {
     }
 
     #[test]
+    fn row_cells_centre_their_items_on_the_cross_axis() {
+        // A cell whose inline items flow in a wrapping row centres them vertically, as a row's cells do.
+        let flow = Element::div(
+            Style { flex_direction: FlexDir::Row, flex_wrap: true, ..role(TableRole::Cell) },
+            None,
+            vec![text("A"), text("B")],
+        );
+        let tall = cell(vec![text("C"), text("D")]);
+        let middle_row = Element::div(Style { vertical_align: Some(Align::Center), ..role(TableRole::Row) }, None, vec![flow, tall]);
+        let (taffy, root) = layout(&table(Style::default(), vec![middle_row]));
+        let root = table_of(root);
+        assert_eq!(first_child_y(&taffy, &root.children[0]), 10.0, "the items sit in the middle of the 40px row");
+    }
+
+    #[test]
     fn table_without_cells_takes_no_height() {
         // The clearfix and centring wrappers are display:table boxes with nothing in them.
         let empty = table(Style::default(), Vec::new());
