@@ -1251,7 +1251,8 @@ fn keyed_reorder_keeps_each_host_and_component_state() {
     engine.borrow_mut().eval_script("var before = { a: refs.a.current, b: refs.b.current, c: refs.c.current };").unwrap();
     engine.borrow_mut().eval_script(r#"order = ["c", "a", "b"];"#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    assert_eq!(element_text(unwrap_measured(&el)), "cab", "the reordered list must render in key order");
+    // Each item's bullet is part of its rendered text, so the order shows as bullet-and-id pairs.
+    assert_eq!(element_text(unwrap_measured(&el)), "• c• a• b", "the reordered list must render in key order");
     engine.borrow_mut().eval_script(r#"
         for (const id of ["a", "b", "c"]) {
             if (refs[id].current !== before[id]) throw Error("host of " + id + " was recreated");
@@ -1716,7 +1717,7 @@ fn insert_before_places_imperative_children_before_their_react_anchor() {
         }
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    assert_eq!(element_text(unwrap_measured(&el)), "AXB", "the rendered order must match the DOM order");
+    assert_eq!(element_text(unwrap_measured(&el)), "• A• X• B", "the rendered order must match the DOM order");
 }
 
 #[test]
