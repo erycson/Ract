@@ -11,7 +11,7 @@ use crate::resolve::{apply_declarations_with_vars, extract_vars_and_var_decls, p
 use crate::selector::{find_matching_brace, matches_media_query, strip_css_comments, unescape_css_selector};
 use crate::selector_parse::{parse_selector_list, state_deps, Complex, Pseudo, PseudoKind, Simple};
 use crate::values::{split_top_level, split_top_level_commas, split_ws};
-use crate::{debug_log_missing, fnv1a64, CssRule, CssStylesheet, FontFaceRule, DEFAULT_VIEWPORT};
+use crate::{debug_log_missing, fnv1a64, CssRule, CssStylesheet, FontFaceRule, FontRel, RelLen, DEFAULT_VIEWPORT};
 
 /// Attribute names that pseudo-classes read, so the bridge supplies them with each element.
 pub(crate) const STATE_ATTRS: [&str; 14] = [
@@ -345,7 +345,60 @@ fn decl_rule(body: &str, vars: &HashMap<String, String>) -> Option<CssRule> {
     let (local_vars, var_decls) = extract_vars_and_var_decls(body);
     rule.local_vars = local_vars;
     rule.var_decls = var_decls;
+    rule.rel = rel_of(body);
     Some(rule)
+}
+
+/// A length in `em`, as its number.
+fn em_number(value: &str) -> Option<f32> {
+    value.strip_suffix("em")?.parse::<f32>().ok()
+}
+
+/// The font-relative declarations of a body: `em` margins by side, and a font size that is `em` or `inherit`. In a
+/// later declaration of the same side, a value that is not `em` clears the earlier `em`.
+fn rel_of(body: &str) -> Option<Box<RelLen>> {
+    let mut rel = RelLen::default();
+    for decl in split_top_level(body, ';') {
+        let Some((prop, value)) = decl.trim().split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if prop == "font-size" {
+            rel.font = if value == "inherit" { Some(FontRel::Inherit) } else { em_number(value).map(FontRel::Em) };
+            continue;
+        }
+        let parts: Vec<Option<f32>> = split_ws(value).into_iter().map(em_number).collect();
+        let at = |i: usize| parts.get(i).copied().flatten();
+        // Each side the declaration names, as (named, em) in top, right, bottom, left order. A side it names with
+        // a value that is not `em` gets None, which clears an earlier `em` on that side.
+        let named: [(bool, Option<f32>); 4] = match prop.as_str() {
+            "margin" => {
+                let idx = match parts.len() {
+                    0 => continue,
+                    1 => [0, 0, 0, 0],
+                    2 => [0, 1, 0, 1],
+                    3 => [0, 1, 2, 1],
+                    _ => [0, 1, 2, 3],
+                };
+                idx.map(|i| (true, at(i)))
+            }
+            "margin-block" => [(true, at(0)), (false, None), (true, at(1).or(at(0))), (false, None)],
+            "margin-inline" => [(false, None), (true, at(0)), (false, None), (true, at(1).or(at(0)))],
+            "margin-top" | "margin-block-start" => [(true, at(0)), (false, None), (false, None), (false, None)],
+            "margin-right" | "margin-inline-end" => [(false, None), (true, at(0)), (false, None), (false, None)],
+            "margin-bottom" | "margin-block-end" => [(false, None), (false, None), (true, at(0)), (false, None)],
+            "margin-left" | "margin-inline-start" => [(false, None), (false, None), (false, None), (true, at(0))],
+            _ => continue,
+        };
+        for (side, (is_named, em)) in rel.margin_em.iter_mut().zip(named) {
+            if is_named {
+                *side = em;
+            }
+        }
+    }
+    let any = rel.font.is_some() || rel.margin_em.iter().any(Option::is_some);
+    any.then(|| Box::new(rel))
 }
 
 /// The index of a body's declaration block in `decls`, adding the block on first sight. A rule list's selectors all

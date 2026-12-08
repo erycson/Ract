@@ -79,6 +79,24 @@ pub struct CssRule {
     pub mask: u32,
     pub local_vars: Vec<(String, String)>,
     pub var_decls: Option<String>,
+    /// Lengths that depend on the font size, which the cascade resolves once the element's own size is known.
+    pub(crate) rel: Option<Box<RelLen>>,
+}
+
+/// A font-size declaration whose value depends on the parent's size.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum FontRel {
+    /// `em`: a multiple of the parent's font size.
+    Em(f32),
+    Inherit,
+}
+
+/// The font-relative parts of a declaration block. Margins are in `em` of the element's own final font size.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RelLen {
+    /// Top, right, bottom, left. None where the block sets no `em` margin on that side.
+    pub margin_em: [Option<f32>; 4],
+    pub font: Option<FontRel>,
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -461,5 +479,29 @@ mod tests {
         assert!(!sheet.resolve("i", Some("plain"), None).font_italic);
         assert!(sheet.resolve("u", None, None).text_underline);
         assert!(!sheet.resolve("u", Some("none"), None).text_underline);
+    }
+
+    #[test]
+    fn em_margins_and_font_sizes_resolve_against_the_final_font_size() {
+        let sheet = CssStylesheet::parse(
+            "h2 { font-size: 1.5em; margin-block: 0.83em; } .big { font-size: 40px } .gap { margin: 0.5em 2px } \
+             .inh { font-size: inherit } .a { margin-top: 1em } .b { margin-top: 3px }",
+        );
+        let parent = |px: f32| Some(Style { font_size: px, ..Style::default() });
+        // A heading takes 1.5em of its parent's size, and its margin is in the size it ends with.
+        let h2 = sheet.resolve("h2", None, parent(20.0));
+        assert_eq!(h2.font_size, 30.0);
+        assert_eq!(h2.margin.top, Val::Px(0.83 * 30.0));
+        // A px size later in the cascade wins, and the margin still scales with it.
+        let big = sheet.resolve("h2", Some("big"), parent(20.0));
+        assert_eq!(big.font_size, 40.0);
+        assert_eq!(big.margin.bottom, Val::Px(0.83 * 40.0));
+        // inherit takes the parent's size.
+        assert_eq!(sheet.resolve("div", Some("inh"), parent(20.0)).font_size, 20.0);
+        // A shorthand with a px value on one axis: the em sides scale, the px side is exact.
+        let gap = sheet.resolve("p", Some("gap"), parent(10.0));
+        assert_eq!((gap.margin.top, gap.margin.left), (Val::Px(5.0), Val::Px(2.0)));
+        // A later px margin on the same side replaces the em one.
+        assert_eq!(sheet.resolve("div", Some("a b"), parent(10.0)).margin.top, Val::Px(3.0));
     }
 }

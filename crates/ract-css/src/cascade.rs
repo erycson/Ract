@@ -10,13 +10,16 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use aura_layout::{Color, PseudoBox, Style};
+use aura_layout::{Color, PseudoBox, Style, Val};
 use serde::{Deserialize, Serialize};
 
 use crate::resolve::{apply_declarations_with_vars, merge_rule, resolve_css_vars};
 use crate::selector_match::{compound_matches, matches_complex, ElementState, MatchEnv, SelectorElement};
 use crate::selector_parse::{Complex, Compound, Pseudo, PseudoKind, Simple};
-use crate::{CssRule, CssStylesheet, BIT_COLOR_INHERIT};
+use crate::{
+    CssRule, CssStylesheet, FontRel, BIT_COLOR_INHERIT, BIT_FONT_SIZE, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
+    BIT_MARGIN_RIGHT, BIT_MARGIN_TOP,
+};
 
 /// The parts of an `::after` rule that restyle a box already made: `:checked::after` moves it or recolours it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -356,6 +359,13 @@ impl CssStylesheet {
             .collect();
         important.sort_by_key(|&i| self.important_key(i));
         let scope = self.scoped_vars(el, &normal, &important);
+        // The font-relative values that the last declaration of each property set. They resolve once the final font
+        // size is known: an `em` size against the parent's, which is the base size, and an `em` margin against the
+        // element's own.
+        let parent_font = out.font_size;
+        let mut font_em: Option<f32> = None;
+        let mut margin_em: [Option<f32>; 4] = [None; 4];
+        const MARGIN_BITS: [u32; 4] = [BIT_MARGIN_TOP, BIT_MARGIN_RIGHT, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT];
         for (rules, is_important) in [(&normal, false), (&important, true)] {
             for &i in rules {
                 let rule = &self.rules[i as usize];
@@ -366,9 +376,32 @@ impl CssStylesheet {
                 if block.mask & BIT_COLOR_INHERIT != 0 {
                     out.color = inherited;
                 }
+                if block.mask & BIT_FONT_SIZE != 0 {
+                    font_em = None;
+                    match block.rel.as_ref().and_then(|rel| rel.font) {
+                        Some(FontRel::Em(em)) => font_em = Some(em),
+                        Some(FontRel::Inherit) => out.font_size = parent_font,
+                        None => {}
+                    }
+                }
+                for (side, bit) in MARGIN_BITS.iter().enumerate() {
+                    if block.mask & bit != 0 {
+                        margin_em[side] = block.rel.as_ref().and_then(|rel| rel.margin_em[side]);
+                    }
+                }
                 if let (Some(scope), Some(var_decls)) = (&scope, &block.var_decls) {
                     apply_declarations_with_vars(&mut out, var_decls, scope);
                 }
+            }
+        }
+        if let Some(em) = font_em {
+            out.font_size = em * parent_font;
+        }
+        let [top, right, bottom, left] = margin_em;
+        let margin = &mut out.margin;
+        for (slot, em) in [(&mut margin.top, top), (&mut margin.right, right), (&mut margin.bottom, bottom), (&mut margin.left, left)] {
+            if let Some(em) = em {
+                *slot = Val::Px(em * out.font_size);
             }
         }
         out
