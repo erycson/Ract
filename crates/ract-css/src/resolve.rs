@@ -9,9 +9,9 @@ use crate::values::{parse_color, parse_grid_cols_fr, parse_px, split_top_level, 
 use crate::{
     debug_log_missing, CssRule, BIT_BG, BIT_BORDER_COLOR, BIT_BORDER_RADIUS, BIT_BORDER_WIDTH,
     BIT_COLOR,
-    BIT_FLEX_DIR, BIT_FONT_WEIGHT, BIT_MARGIN, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
+    BIT_FLEX_DIR, BIT_FONT_SIZE, BIT_FONT_STYLE, BIT_FONT_WEIGHT, BIT_MARGIN, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
     BIT_MARGIN_RIGHT, BIT_MARGIN_TOP, BIT_MAX_WIDTH, BIT_PADDING, BIT_PADDING_BOTTOM,
-    BIT_PADDING_LEFT, BIT_PADDING_RIGHT, BIT_PADDING_TOP,
+    BIT_PADDING_LEFT, BIT_PADDING_RIGHT, BIT_PADDING_TOP, BIT_TEXT_DECORATION,
     BIT_CLEAR_BACKGROUND_IMAGE, BIT_CLEAR_SHADOW, BIT_COLOR_INHERIT, BIT_POSITION,
 };
 
@@ -114,6 +114,9 @@ pub fn apply_declarations_with_vars(
             "color" => {}
             "max-width" => mask |= BIT_MAX_WIDTH,
             "font-weight" => mask |= BIT_FONT_WEIGHT,
+            "font-size" => mask |= BIT_FONT_SIZE,
+            "font-style" => mask |= BIT_FONT_STYLE,
+            "text-decoration" => mask |= BIT_TEXT_DECORATION,
             "position" => mask |= BIT_POSITION,
             _ => {}
         }
@@ -249,7 +252,7 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     if (m & BIT_BORDER_WIDTH) != 0 || src.border_width != def.border_width { target.border_width = src.border_width; }
     if (m & BIT_BORDER_COLOR) != 0 || src.border_color != def.border_color { target.border_color = src.border_color; }
     if (m & BIT_COLOR) != 0 || src.color != def.color { target.color = src.color; }
-    if src.font_size != def.font_size { target.font_size = src.font_size; }
+    if (m & BIT_FONT_SIZE) != 0 || src.font_size != def.font_size { target.font_size = src.font_size; }
     if (m & BIT_FONT_WEIGHT) != 0 || src.font_weight != def.font_weight { target.font_weight = src.font_weight; }
     if src.align_self.is_some() { target.align_self = src.align_self; }
     if src.flex_wrap { target.flex_wrap = true; }
@@ -267,9 +270,15 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     if src.white_space_nowrap { target.white_space_nowrap = true; }
     if src.text_overflow_ellipsis { target.text_overflow_ellipsis = true; }
     if src.text_uppercase { target.text_uppercase = true; }
-    if src.font_italic { target.font_italic = true; }
-    if src.text_underline { target.text_underline = true; }
-    if src.text_line_through { target.text_line_through = true; }
+    // A declaration that names the property decides it, even to clear it. Otherwise only a set flag is carried.
+    if (m & BIT_FONT_STYLE) != 0 { target.font_italic = src.font_italic; } else if src.font_italic { target.font_italic = true; }
+    if (m & BIT_TEXT_DECORATION) != 0 {
+        target.text_underline = src.text_underline;
+        target.text_line_through = src.text_line_through;
+    } else {
+        if src.text_underline { target.text_underline = true; }
+        if src.text_line_through { target.text_line_through = true; }
+    }
     if !src.grid_cols_fr.is_empty() { target.grid_cols_fr = src.grid_cols_fr.clone(); }
     if !src.grid_template_columns.is_empty() { target.grid_template_columns = src.grid_template_columns.clone(); }
     if !src.grid_template_rows.is_empty() { target.grid_template_rows = src.grid_template_rows.clone(); }

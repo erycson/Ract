@@ -54,6 +54,9 @@ pub(crate) const BIT_BG: u32 = 1 << 5;
 pub(crate) const BIT_COLOR: u32 = 1 << 6;
 pub(crate) const BIT_MAX_WIDTH: u32 = 1 << 7;
 pub(crate) const BIT_POSITION: u32 = 1 << 19;
+pub(crate) const BIT_FONT_SIZE: u32 = 1 << 20;
+pub(crate) const BIT_FONT_STYLE: u32 = 1 << 21;
+pub(crate) const BIT_TEXT_DECORATION: u32 = 1 << 22;
 
 pub(crate) fn debug_log_missing(category: &str, item: &str) {
     if std::env::var_os("RACT_DEBUG").is_none() {
@@ -444,5 +447,19 @@ mod tests {
         assert!(!fast.append_layer(".k { --fresh: 1px; }"), "a new variable needs a rebuild");
         assert!(!fast.vars.contains_key("--fresh"), "a refused layer changes nothing");
         assert!(!fast.append_layer(".a { margin: 9px; }"), "a shared rule key needs a rebuild");
+    }
+
+    #[test]
+    fn a_later_declaration_clears_a_value_an_earlier_one_set() {
+        let sheet = CssStylesheet::parse(
+            ".big { font-size: 40px } .std { font-size: 16px } i { font-style: italic } \
+             .plain { font-style: normal } u { text-decoration: underline } .none { text-decoration: none }",
+        );
+        // A font size equal to the default still overrides a larger one before it.
+        assert_eq!(sheet.resolve("div", Some("big std"), None).font_size, 16.0);
+        assert!(sheet.resolve("i", None, None).font_italic);
+        assert!(!sheet.resolve("i", Some("plain"), None).font_italic);
+        assert!(sheet.resolve("u", None, None).text_underline);
+        assert!(!sheet.resolve("u", Some("none"), None).text_underline);
     }
 }
