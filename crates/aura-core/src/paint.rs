@@ -10,19 +10,97 @@ use crate::calc_tree::CalcTree;
 use crate::element::LayoutBox;
 use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
 use crate::inline::{layout_paragraph, WrapMode};
-use crate::layout_tree::{BuiltKind, BuiltNode, TextMeasure};
+use crate::layout_tree::{built_style, BuiltKind, BuiltNode, TextMeasure};
 
 pub(crate) struct CollectCtx<'a> {
     pub tree: &'a CalcTree<TextMeasure>,
     pub interaction: &'a InteractionState,
     pub commands: &'a mut Vec<DisplayCommand>,
-    pub deferred: &'a mut Vec<(i32, Vec<DisplayCommand>, Vec<HitTarget>)>,
     pub hits: &'a mut Vec<HitTarget>,
     pub scrolls: &'a mut Vec<ScrollTarget>,
     pub inputs: &'a mut Vec<TextInputTarget>,
     pub measure_text: &'a mut dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32),
     pub hit_counter: usize,
-    pub active_z: i32,
+    /// The stacking context being painted: the child contexts it has collected so far.
+    pub layers: Layers,
+}
+
+/// A child stacking context's commands and hits, with its z-index.
+type Layer = (i32, Vec<DisplayCommand>, Vec<HitTarget>);
+
+/// What a stacking context collects while its content paints (CSS 2.1 Appendix E). `below` holds the children with a
+/// negative z-index and `above` those with zero or a positive one. `depth` counts the contexts around the paint.
+#[derive(Default)]
+pub(crate) struct Layers {
+    depth: usize,
+    below: Vec<Layer>,
+    above: Vec<Layer>,
+}
+
+/// The parent context's buffers and layers, kept while a child context paints into fresh ones.
+struct SavedContext {
+    commands: Vec<DisplayCommand>,
+    hits: Vec<HitTarget>,
+    layers: Layers,
+}
+
+fn open_context(ctx: &mut CollectCtx<'_>) -> SavedContext {
+    let (mut commands, mut hits) = (Vec::new(), Vec::new());
+    std::mem::swap(ctx.commands, &mut commands);
+    std::mem::swap(ctx.hits, &mut hits);
+    let depth = ctx.layers.depth + 1;
+    let layers = std::mem::replace(&mut ctx.layers, Layers { depth, ..Layers::default() });
+    SavedContext { commands, hits, layers }
+}
+
+/// Ends the context opened by `open_context` and files it with its parent. `mark` is where its content paints
+/// its first child, so the negative layers go there: after the context's own background, before its content.
+fn close_context(ctx: &mut CollectCtx<'_>, saved: SavedContext, z: i32, mark: (usize, usize)) {
+    let (mut own_cmds, mut own_hits) = (Vec::new(), Vec::new());
+    std::mem::swap(ctx.commands, &mut own_cmds);
+    std::mem::swap(ctx.hits, &mut own_hits);
+    *ctx.commands = saved.commands;
+    *ctx.hits = saved.hits;
+    let mut layers = std::mem::replace(&mut ctx.layers, saved.layers);
+    layers.below.sort_by_key(|layer| layer.0);
+    let (mut below_cmds, mut below_hits) = (Vec::new(), Vec::new());
+    for (_, cmds, layer_hits) in layers.below {
+        below_cmds.extend(cmds);
+        below_hits.extend(layer_hits);
+    }
+    let tail = own_cmds.split_off(mark.0);
+    own_cmds.extend(below_cmds);
+    own_cmds.extend(tail);
+    let tail = own_hits.split_off(mark.1);
+    own_hits.extend(below_hits);
+    own_hits.extend(tail);
+    if z < 0 {
+        ctx.layers.below.push((z, own_cmds, own_hits));
+    } else {
+        ctx.layers.above.push((z, own_cmds, own_hits));
+    }
+}
+
+/// Paints the child contexts of the current context that sit over its content, lowest z first, in tree order on ties.
+fn paint_over(ctx: &mut CollectCtx<'_>) {
+    let mut above = std::mem::take(&mut ctx.layers.above);
+    above.sort_by_key(|layer| layer.0);
+    for (_, cmds, layer_hits) in above {
+        ctx.commands.extend(cmds);
+        ctx.hits.extend(layer_hits);
+    }
+}
+
+/// Paints the root of a tree and the contexts that sit over the whole page.
+pub(crate) fn paint_root(ctx: &mut CollectCtx<'_>, root: &BuiltNode) {
+    collect_commands(ctx, root, 0.0, 0.0, false);
+    paint_over(ctx);
+}
+
+/// Paints a child box. A fixed box is placed against the window, so the origin of its parent does not move it.
+fn collect_child(ctx: &mut CollectCtx<'_>, child: &BuiltNode, parent_x: f32, parent_y: f32, under_hover: bool) {
+    let (x, y) = if built_style(&child.kind).position_fixed { (0.0, 0.0) } else { (parent_x, parent_y) };
+    collect_commands(ctx, child, x, y, under_hover);
 }
 
 /// Paints `node` and its children. `under_hover` is set when an ancestor is a hover anchor and the pointer is over it, so
@@ -77,20 +155,11 @@ pub(crate) fn collect_commands(
             if effective_style.opacity <= 0.001 {
                 return;
             }
+            // z-index 0 is auto, so it makes no context. shortcut: ract has no auto z-index, so an explicit 0 also paints in
+            // tree order, upgrade when Style keeps auto apart from 0. A negative z-index makes a context only inside another.
             let z = effective_style.z_index;
-            let lift_layer = z > 0 && z > ctx.active_z;
-            let mut layer_cmds = Vec::new();
-            let mut prev_cmds = Vec::new();
-            let mut layer_hits = Vec::new();
-            let mut prev_hits = Vec::new();
-            let prev_z = ctx.active_z;
-            if lift_layer {
-                std::mem::swap(ctx.commands, &mut prev_cmds);
-                std::mem::swap(ctx.commands, &mut layer_cmds);
-                std::mem::swap(ctx.hits, &mut prev_hits);
-                std::mem::swap(ctx.hits, &mut layer_hits);
-                ctx.active_z = z;
-            }
+            let context = z > 0 || (z < 0 && ctx.layers.depth > 0);
+            let saved = context.then(|| open_context(ctx));
 
             let clipped = effective_style.overflow != OverflowMode::Visible;
             let after_box = effective_style.after_box;
@@ -111,6 +180,7 @@ pub(crate) fn collect_commands(
                     ctx.commands.push(DisplayCommand::PushClip(rect));
                 }
             }
+            let mark = (ctx.commands.len(), ctx.hits.len());
             if let Some(after) = after_box {
                 let ax = if let Some(l) = after.left {
                     rect.x + l + after.translate_x
@@ -144,20 +214,17 @@ pub(crate) fn collect_commands(
             }
             let child_under_hover = under_hover || (is_hovered && *hover_anchor);
             for child in &node.children {
-                collect_commands(ctx, child, rect.x, rect.y, child_under_hover);
+                collect_child(ctx, child, rect.x, rect.y, child_under_hover);
+            }
+            // The layers over this content paint inside its clip, so they go in before the clip ends.
+            if context {
+                paint_over(ctx);
             }
             if clipped {
                 ctx.commands.push(DisplayCommand::PopClip);
             }
-            if lift_layer {
-                let mut finished = Vec::new();
-                let mut finished_hits = Vec::new();
-                std::mem::swap(ctx.commands, &mut finished);
-                std::mem::swap(ctx.commands, &mut prev_cmds);
-                std::mem::swap(ctx.hits, &mut finished_hits);
-                std::mem::swap(ctx.hits, &mut prev_hits);
-                ctx.active_z = prev_z;
-                ctx.deferred.push((z, finished, finished_hits));
+            if let Some(saved) = saved {
+                close_context(ctx, saved, z, mark);
             }
         }
         BuiltKind::Scroll { id, style } => {
@@ -177,7 +244,7 @@ pub(crate) fn collect_commands(
             });
             ctx.commands.push(DisplayCommand::PushClip(rect));
             for child in &node.children {
-                collect_commands(ctx, child, rect.x, rect.y - scroll_y, under_hover);
+                collect_child(ctx, child, rect.x, rect.y - scroll_y, under_hover);
             }
             ctx.commands.push(DisplayCommand::PopClip);
 
@@ -503,7 +570,6 @@ mod tests {
         measure: &mut dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32),
     ) -> (Vec<DisplayCommand>, Vec<HitTarget>) {
         let mut commands = Vec::new();
-        let mut deferred = Vec::new();
         let mut hits = Vec::new();
         let mut scrolls = Vec::new();
         let mut inputs = Vec::new();
@@ -511,15 +577,14 @@ mod tests {
             tree,
             interaction,
             commands: &mut commands,
-            deferred: &mut deferred,
             hits: &mut hits,
             scrolls: &mut scrolls,
             inputs: &mut inputs,
             measure_text: measure,
             hit_counter: 0,
-            active_z: 0,
+            layers: Layers::default(),
         };
-        collect_commands(&mut ctx, root, 0.0, 0.0, false);
+        paint_root(&mut ctx, root);
         (commands, hits)
     }
 
@@ -857,21 +922,20 @@ mod tests {
             children: vec![child],
         });
         let (tree, root) = crate::runner::layout_frame(&el, 400.0, 400.0, &mut fake_measure).unwrap();
-        let (mut commands, mut deferred, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut commands, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let interaction = InteractionState::default();
         let mut ctx = CollectCtx {
             tree: &tree,
             interaction: &interaction,
             commands: &mut commands,
-            deferred: &mut deferred,
             hits: &mut hits,
             scrolls: &mut scrolls,
             inputs: &mut inputs,
             measure_text: &mut fake_measure,
             hit_counter: 0,
-            active_z: 0,
+            layers: Layers::default(),
         };
-        collect_commands(&mut ctx, &root, 0.0, 0.0, false);
+        paint_root(&mut ctx, &root);
         assert_eq!(scrolls.len(), 1);
         assert_eq!(scrolls[0].content_height, 72.0, "50px child, 10px end padding, 12px tail");
     }
@@ -1077,6 +1141,66 @@ mod tests {
                 (0.0, 0.0, 400.0, 300.0),     // the fixed box, against the window and not the parent
             ]
         );
+    }
+
+    #[test]
+    fn modal_backdrop_paints_over_the_page_and_under_its_dialog() {
+        // The modal root is fixed, inset 100px, z 1300. Its dialog is listed before the z -1 backdrop, so tree order alone
+        // would paint the backdrop over the dialog. The page's z 10 layer sits under the modal. The backdrop covers the
+        // window, not the modal.
+        let green = Color::rgba(0, 255, 0, 1.0);
+        let red = Color::rgba(255, 0, 0, 1.0);
+        let dim = Color::rgba(0, 0, 0, 0.5);
+        let page = Element::div(
+            Style { position_absolute: true, z_index: 10, width: Val::Px(100.0), height: Val::Px(100.0), background_color: green, ..Default::default() },
+            None,
+            Vec::new(),
+        );
+        let dialog = Element::div(
+            Style { width: Val::Px(100.0), height: Val::Px(100.0), background_color: red, ..Default::default() },
+            None,
+            Vec::new(),
+        );
+        let backdrop = Element::div(
+            Style {
+                position_absolute: true,
+                position_fixed: true,
+                z_index: -1,
+                inset: aura_layout::Edges::all(Val::Px(0.0)),
+                background_color: dim,
+                ..Default::default()
+            },
+            None,
+            Vec::new(),
+        );
+        let modal = Element::div(
+            Style {
+                position_absolute: true,
+                position_fixed: true,
+                z_index: 1300,
+                inset: aura_layout::Edges::all(Val::Px(100.0)),
+                ..Default::default()
+            },
+            None,
+            vec![dialog, backdrop],
+        );
+        let root = Element::div(Style { width: Val::Px(400.0), height: Val::Px(300.0), ..Default::default() }, None, vec![page, modal]);
+        let (tree, built) = crate::runner::layout_frame(&root, 400.0, 300.0, &mut fake_measure).unwrap();
+        let (commands, _) = paint(&built, &tree, &InteractionState::default());
+        let index_of = |colour: Color| {
+            commands
+                .iter()
+                .position(|c| matches!(c, DisplayCommand::Quad { style, .. } if style.background_color == colour))
+                .unwrap_or_else(|| panic!("{colour:?} is painted"))
+        };
+        let (page_at, backdrop_at, dialog_at) = (index_of(green), index_of(dim), index_of(red));
+        assert!(page_at < backdrop_at, "the backdrop paints over the page");
+        assert!(backdrop_at < dialog_at, "the dialog paints over the backdrop");
+        let backdrop_rect = commands.iter().find_map(|c| match c {
+            DisplayCommand::Quad { rect, style } if style.background_color == dim => Some((rect.x, rect.y, rect.width, rect.height)),
+            _ => None,
+        });
+        assert_eq!(backdrop_rect, Some((0.0, 0.0, 400.0, 300.0)), "fixed, so it covers the window");
     }
 
     #[test]

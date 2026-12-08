@@ -1134,7 +1134,7 @@ mod table_tests {
 
     use super::*;
     use crate::events::InteractionState;
-    use crate::paint::{collect_commands, CollectCtx};
+    use crate::paint::{paint_root, CollectCtx, Layers};
     use crate::runner::layout_frame;
 
     fn measure(text: &str) -> (f32, f32) {
@@ -1200,21 +1200,20 @@ mod table_tests {
     fn click_at(el: &Element, x: f32, y: f32) -> bool {
         let (taffy, root) = layout(el);
         let interaction = InteractionState::default();
-        let (mut commands, mut deferred, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut commands, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut measure_fn = |t: &str, _: f32, _: u16, _: f32, _: Option<f32>| measure(t);
         let mut cctx = CollectCtx {
             tree: &taffy,
             interaction: &interaction,
             commands: &mut commands,
-            deferred: &mut deferred,
             hits: &mut hits,
             scrolls: &mut scrolls,
             inputs: &mut inputs,
             measure_text: &mut measure_fn,
             hit_counter: 0,
-            active_z: 0,
+            layers: Layers::default(),
         };
-        collect_commands(&mut cctx, &root, 0.0, 0.0, false);
+        paint_root(&mut cctx, &root);
         match hits.iter().rev().find(|h| h.rect.contains(x, y)) {
             Some(hit) => {
                 hit.click();

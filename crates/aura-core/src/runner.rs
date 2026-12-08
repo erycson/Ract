@@ -15,7 +15,7 @@ use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
 use crate::calc_tree::{calc_value, CalcTree};
 use crate::layout_tree::{assign_calc, build_taffy_node, built_style, BuiltKind, BuiltNode, TextMeasure};
-use crate::paint::{collect_commands, find_hit_by_label, CollectCtx};
+use crate::paint::{find_hit_by_label, paint_root, CollectCtx, Layers};
 
 pub fn run_app<F>(config: WindowConfig, root_component: F) -> Result<(), String>
 where
@@ -187,27 +187,18 @@ where
                         renderer.measure_text(t, fs, fw, lh, mw)
                     };
                     if let Some((taffy, root_node)) = layout_frame(&root_el, vp.0, vp.1, &mut measure_fn) {
-                        let mut deferred = Vec::new();
                         let mut cctx = CollectCtx {
                             tree: &taffy,
                             interaction: &interaction,
                             commands: &mut commands,
-                            deferred: &mut deferred,
                             hits: &mut hits,
                             scrolls: &mut scrolls,
                             inputs: &mut inputs,
                             measure_text: &mut measure_fn,
                             hit_counter: 0,
-                            active_z: 0,
+                            layers: Layers::default(),
                         };
-                        collect_commands(&mut cctx, &root_node, 0.0, 0.0, false);
-                        if !deferred.is_empty() {
-                            deferred.sort_by_key(|(z, _, _)| *z);
-                            for (_, cmds, layer_hits) in deferred {
-                                commands.extend(cmds);
-                                hits.extend(layer_hits);
-                            }
-                        }
+                        paint_root(&mut cctx, &root_node);
                         if std::env::var_os("RACT_DEBUG").is_some() {
                             eprintln!("[RACT_DEBUG] CMDS count={} sample={:?}", commands.len(), commands.iter().take(5).collect::<Vec<_>>());
                         }
@@ -265,20 +256,19 @@ pub fn layout_text_boxes_scrolled(
     let Some((taffy, root_node)) = layout_frame(root, width, height, measure_text) else { return Vec::new() };
     let mut interaction = InteractionState::default();
     interaction.scroll_offsets = Rc::clone(scroll_offsets);
-    let (mut commands, mut deferred, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut commands, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut cctx = CollectCtx {
         tree: &taffy,
         interaction: &interaction,
         commands: &mut commands,
-        deferred: &mut deferred,
         hits: &mut hits,
         scrolls: &mut scrolls,
         inputs: &mut inputs,
         measure_text,
         hit_counter: 0,
-        active_z: 0,
+        layers: Layers::default(),
     };
-    collect_commands(&mut cctx, &root_node, 0.0, 0.0, false);
+    paint_root(&mut cctx, &root_node);
     commands
         .iter()
         .filter_map(|cmd| match cmd {
@@ -298,17 +288,19 @@ pub(crate) fn layout_frame(
 ) -> Option<(CalcTree<TextMeasure>, BuiltNode)> {
     let mut taffy: CalcTree<TextMeasure> = CalcTree::new();
     let mut roots = build_taffy_node(&mut taffy, root_el, (width, height));
-    // position:fixed boxes are placed against the window, so they leave their parents for a window-sized wrapper.
+    // position:fixed boxes are placed against the window, so each leaves its parent's box for a window-sized wrapper.
     let mut fixed = Vec::new();
-    detach_fixed(&mut taffy, &mut roots, &mut fixed);
+    let mut placed = Vec::new();
+    detach_fixed(&mut taffy, &mut roots, false, &mut fixed, &mut placed);
     if roots.len() == 1 {
         fill_window(&mut taffy, roots[0].taffy_id, width, height);
     }
-    let root_node = if roots.len() == 1 && fixed.is_empty() {
+    let root_node = if roots.len() == 1 && placed.is_empty() {
         roots.pop()
-    } else if !roots.is_empty() || !fixed.is_empty() {
+    } else if !roots.is_empty() || !placed.is_empty() {
+        let mut child_ids: Vec<NodeId> = roots.iter().map(|c| c.taffy_id).collect();
+        child_ids.extend(placed);
         roots.append(&mut fixed);
-        let child_ids: Vec<NodeId> = roots.iter().map(|c| c.taffy_id).collect();
         let root_style = Style {
             width: Val::Percent(100.0),
             height: Val::Percent(100.0),
@@ -360,20 +352,35 @@ fn fill_window(taffy: &mut CalcTree<TextMeasure>, id: NodeId, width: f32, height
     let _ = taffy.set_style(id, style);
 }
 
-/// Moves every position:fixed box out of its parent into `out`, so it is placed against the window.
+/// Takes every position:fixed box out of its parent's layout, so the window-sized wrapper places it. A fixed box inside a
+/// stacking context stays in the tree where it is, so it paints in that context's order. Any other moves to `out`, which
+/// paints after the page. `placed` gets the taffy id of every fixed box.
 // shortcut: a fixed box with auto insets sits at the window's top left, not at its place in the flow, upgrade when a static position is needed.
-fn detach_fixed(taffy: &mut CalcTree<TextMeasure>, nodes: &mut Vec<BuiltNode>, out: &mut Vec<BuiltNode>) {
+fn detach_fixed(
+    taffy: &mut CalcTree<TextMeasure>,
+    nodes: &mut Vec<BuiltNode>,
+    in_context: bool,
+    out: &mut Vec<BuiltNode>,
+    placed: &mut Vec<NodeId>,
+) {
     let mut i = 0;
     while i < nodes.len() {
-        if built_style(&nodes[i].kind).position_fixed {
-            let mut node = nodes.remove(i);
-            detach_fixed(taffy, &mut node.children, out);
-            if let Some(parent) = taffy.parent(node.taffy_id) {
-                let _ = taffy.remove_child(parent, node.taffy_id);
+        let style = built_style(&nodes[i].kind);
+        let fixed = style.position_fixed;
+        let children_in_context = in_context || style.z_index > 0;
+        if fixed {
+            let id = nodes[i].taffy_id;
+            if let Some(parent) = taffy.parent(id) {
+                let _ = taffy.remove_child(parent, id);
             }
+            placed.push(id);
+        }
+        if fixed && !in_context {
+            let mut node = nodes.remove(i);
+            detach_fixed(taffy, &mut node.children, children_in_context, out, placed);
             out.push(node);
         } else {
-            detach_fixed(taffy, &mut nodes[i].children, out);
+            detach_fixed(taffy, &mut nodes[i].children, children_in_context, out, placed);
             i += 1;
         }
     }
