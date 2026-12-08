@@ -175,6 +175,7 @@ O Ract inclui um servidor HTTP local leve (zero dependências externas) para ins
 | `RACT_PRELOAD` | *(nenhum)* | Caminho de um JS executado antes do bundle (ex.: polyfill de `ipcRenderer`) |
 | `RACT_BYTECODE_CACHE` | Ativo (`!= "0"`) | Cache automático `.qbc` (bytecode QuickJS) para scripts `>= 64 KB` |
 | `RACT_CSS_CACHE` | Ativo (`!= "0"`) | Cache automático `.rcss` (`postcard` binário) para CSS `>= 16 KB` |
+| `RACT_CACHE_MAX_MB` | `512` | Limite de cada diretório de cache; remove as entradas usadas há mais tempo |
 | `RACT_CACHE_DIR` | `%LOCALAPPDATA%\ract\{bytecode,css}-cache` | Diretório personalizado para armazenar os caches `.qbc` e `.rcss` |
 | `RACT_PROFILE_DIR` | Temporário / memória | Pasta persistente para `localStorage` e `IndexedDB` |
 | `RACT_NODE_COMPAT` | Desativado (`0`) | Quando `1`, expõe `require`, `Buffer` e `process` globalmente (módulos Rust) |

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The bytecode (`.qbc`) and stylesheet (`.rcss`) caches are capped: each cache directory keeps at most
+  `RACT_CACHE_MAX_MB` (512 MB by default), evicting the least recently used entries.
 - **Real CSS selector engine** in `ract-css`: selector AST with specificity, `:is` / `:where` /
   `:not` / `:has`, `:nth-child(An+B)` and siblings, all attribute operators and combinators,
   `@layer` ordering and an `!important` pass, matched over a per-frame node arena.

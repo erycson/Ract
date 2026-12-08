@@ -29,6 +29,36 @@ fn cache_dir(sub: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join(format!("ract-{sub}")))
 }
 
+/// Byte budget of each cache directory: `RACT_CACHE_MAX_MB`, 512 MB by default.
+fn cache_budget() -> u64 {
+    std::env::var("RACT_CACHE_MAX_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512) * 1024 * 1024
+}
+
+/// Marks a cache entry used (its mtime is the recency `prune_cache` orders by) and, when the entry was just written,
+/// deletes the least recently used entries of its directory until the directory fits `budget`. The entry itself stays.
+fn touch_and_prune(entry: &std::path::Path, written: bool, budget: u64) {
+    if let Ok(file) = std::fs::File::options().write(true).open(entry) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+    let Some(dir) = entry.parent().filter(|_| written) else { return };
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = read
+        .flatten()
+        .filter(|e| e.path() != entry && matches!(e.path().extension().and_then(|x| x.to_str()), Some("qbc" | "rcss")))
+        .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| (m.modified().ok(), m.len(), e.path())))
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum::<u64>() + std::fs::metadata(entry).map_or(0, |m| m.len());
+    files.sort_by_key(|f| f.0);
+    for (_, len, path) in files {
+        if total <= budget {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= len;
+        }
+    }
+}
+
 fn bytecode_cache_path(source: &str, filename: &str) -> Option<std::path::PathBuf> {
     if source.len() < 64 * 1024
         || std::env::var_os("RACT_BYTECODE_CACHE").is_some_and(|v| v == "0")
@@ -104,6 +134,12 @@ fn build_engine(
     }
     let cache_path = bytecode_cache_path(source, filename);
     let hit = engine.eval_source_cached(source, filename, cache_path.as_deref())?;
+    let budget = cache_budget();
+    for (path, written) in [(css_cache.as_deref(), !css_hit), (cache_path.as_deref(), !hit)] {
+        if let Some(path) = path {
+            touch_and_prune(path, written, budget);
+        }
+    }
     if debug {
         eprintln!(
             "[RACT_DEBUG][SCRIPT_READY] {filename} (bytecode_cache={})",
@@ -519,6 +555,31 @@ mod tests;
 
 #[cfg(test)]
 mod tests_location;
+
+#[cfg(test)]
+mod cache_prune_tests {
+    #[test]
+    fn a_written_entry_evicts_the_least_recently_used_until_the_budget_fits() {
+        let dir = std::env::temp_dir().join(format!("ract-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        for (i, name) in ["old.qbc", "mid.rcss", "new.qbc"].iter().enumerate() {
+            let p = dir.join(name);
+            std::fs::write(&p, vec![0u8; 100]).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(t0 + std::time::Duration::from_secs(i as u64 * 10)).unwrap();
+        }
+        std::fs::write(dir.join("other.txt"), vec![0u8; 1000]).unwrap();
+        let fresh = dir.join("fresh.qbc");
+        std::fs::write(&fresh, vec![0u8; 100]).unwrap();
+        super::touch_and_prune(&fresh, true, 250);
+        let left = |n: &str| dir.join(n).exists();
+        assert!(!left("old.qbc") && !left("mid.rcss"), "the two oldest entries go");
+        assert!(left("new.qbc") && left("fresh.qbc") && left("other.txt"), "the newest, the entry and foreign files stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 
 #[cfg(test)]
 mod dump_tests {
