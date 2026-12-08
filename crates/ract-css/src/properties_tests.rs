@@ -1,6 +1,6 @@
 //! Property tests: logical properties, the font shorthand, and overflow axes.
 
-use aura_layout::{Style, Val};
+use aura_layout::{OverflowMode, Style, Val};
 
 use crate::properties::apply_property;
 use crate::CssStylesheet;
@@ -58,6 +58,19 @@ fn font_shorthand_reads_a_var_chain_and_ignores_system_keywords() {
     let x = sheet.resolve("div", Some("x"), None);
     assert_eq!((x.font_weight, x.font_size), (600, 14.0));
     assert_eq!(sheet.resolve("div", Some("y"), None).font_size, 9.0);
+}
+
+#[test]
+fn overflow_shorthand_and_axes_combine_into_one_mode() {
+    assert_eq!(apply("overflow", "hidden auto").overflow, OverflowMode::Scroll);
+    assert_eq!(apply("overflow", "hidden hidden").overflow, OverflowMode::Hidden);
+    assert_eq!(apply("overflow", "hidden").overflow, OverflowMode::Hidden);
+    // A clipped axis beside a visible one computes to auto, so it scrolls.
+    assert_eq!(apply("overflow-x", "hidden").overflow, OverflowMode::Scroll);
+    // A scroll on one axis survives a later clip on the other.
+    let mut s = apply("overflow", "scroll");
+    apply_property(&mut s, "overflow-y", "hidden");
+    assert_eq!(s.overflow, OverflowMode::Scroll);
 }
 
 #[test]

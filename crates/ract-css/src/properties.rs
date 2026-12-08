@@ -20,8 +20,8 @@ pub fn apply_property(style: &mut Style, prop: &str, val: &str) {
         | "-webkit-box-orient"
         | "-webkit-font-smoothing"
         | "text-rendering"
+        // shortcut: taffy 0.7 has no order field on its style, so children keep document order, upgrade when layout reorders by order.
         | "order"
-        | "overflow-x"
         | "scrollbar-gutter"
         | "scrollbar-width"
         | "scrollbar-color"
@@ -293,13 +293,12 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
                 style.z_index = z;
             }
         }
-        "overflow" | "overflow-y" => {
-            style.overflow = match val {
-                "hidden" => OverflowMode::Hidden,
-                "scroll" | "auto" => OverflowMode::Scroll,
-                _ => OverflowMode::Visible,
-            };
+        "overflow" => {
+            let mut axes = val.split_whitespace().map(overflow_axis);
+            let x = axes.next().unwrap_or(OverflowMode::Visible);
+            style.overflow = combine_axes(x, axes.next().unwrap_or(x));
         }
+        "overflow-x" | "overflow-y" => style.overflow = combine_axes(overflow_axis(val), style.overflow),
         _ => return false,
     }
     true
@@ -650,6 +649,25 @@ fn apply_font_shorthand(style: &mut Style, val: &str) {
     style.font_size = size;
     if let Some(lh) = line_height {
         apply_property(style, "line-height", lh);
+    }
+}
+
+fn overflow_axis(val: &str) -> OverflowMode {
+    match val {
+        "hidden" => OverflowMode::Hidden,
+        "scroll" | "auto" => OverflowMode::Scroll,
+        _ => OverflowMode::Visible,
+    }
+}
+
+/// Style keeps one overflow for both axes. A visible axis beside a clipped one computes to auto in CSS, so it scrolls,
+/// and scroll on either axis means scroll.
+// shortcut: one value serves both axes, so a visible on one axis cannot clear a hidden on the same axis, upgrade when Style keeps each axis.
+fn combine_axes(x: OverflowMode, y: OverflowMode) -> OverflowMode {
+    match (x, y) {
+        (OverflowMode::Visible, OverflowMode::Visible) => OverflowMode::Visible,
+        (OverflowMode::Hidden, OverflowMode::Hidden) => OverflowMode::Hidden,
+        _ => OverflowMode::Scroll,
     }
 }
 
