@@ -654,15 +654,16 @@ struct PartBox<'a> {
     hover_style: Option<&'a Style>,
     on_click: Option<&'a ClickHandler>,
     background: Option<&'a ImageProps>,
+    on_layout: Option<&'a LayoutHandler>,
 }
 
 fn part_box(el: &Element) -> Option<PartBox<'_>> {
     match el {
         Element::Div { style, hover_style, on_click, .. } | Element::Button { style, hover_style, on_click, .. } => {
-            Some(PartBox { style, hover_style: hover_style.as_ref(), on_click: on_click.as_ref(), background: None })
+            Some(PartBox { style, hover_style: hover_style.as_ref(), on_click: on_click.as_ref(), background: None, on_layout: None })
         }
         Element::Background(inner, image) => part_box(inner).map(|part| PartBox { background: Some(image), ..part }),
-        Element::Measured(inner, _) => part_box(inner),
+        Element::Measured(inner, handler) => part_box(inner).map(|part| PartBox { on_layout: Some(handler), ..part }),
         _ => None,
     }
 }
@@ -687,15 +688,16 @@ fn part_box_node(
     cols: usize,
 ) -> Option<BuiltNode> {
     let part = part_box(el)?;
+    // A box a layout callback watches is kept even when it paints nothing, so a synchronous read of the row gets its rect.
     let paints = paints_box(part.style) || part.background.is_some() || part.on_click.is_some() || part.hover_style.is_some();
-    if !paints {
+    if !paints && part.on_layout.is_none() {
         return None;
     }
     let taffy_id = tree.new_leaf(taffy::Style::default()).unwrap();
     place_in_grid(tree, taffy_id, (first_row, 1), (cols, rows));
     Some(BuiltNode {
         taffy_id,
-        on_layout: None,
+        on_layout: part.on_layout.cloned(),
         background: part.background.cloned(),
         kind: BuiltKind::Quad {
             style: part.style.clone(),

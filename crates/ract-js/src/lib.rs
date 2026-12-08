@@ -3446,6 +3446,39 @@ mod tests {
         assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
     }
 
+    #[test]
+    fn public_background_decodes_once_and_is_never_fetched() {
+        let dir = public_test_dir("public_background");
+        std::fs::write(dir.join("pic.png"), test_png()).unwrap();
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().state.borrow_mut().public_dir = Some(dir.clone());
+        engine
+            .borrow_mut()
+            .eval_script(
+                r#"
+                globalThis.__misses = 0;
+                const miss = globalThis.__ract_image_miss;
+                globalThis.__ract_image_miss = (...args) => { globalThis.__misses++; return miss(...args); };
+                __ract_set_root(function Box() {
+                    return Ract.createElement("div", { style: { width: 16, height: 16, backgroundImage: "url(/pic.png)" } });
+                });
+                "#,
+            )
+            .unwrap();
+        let before = crate::bridge_media::DECODES.with(|count| count.get());
+        for _ in 0..5 {
+            let el = engine.borrow_mut().render_element(&engine).unwrap();
+            let image = find_image(&el).expect("the public background draws on every render");
+            assert_eq!((image.width, image.height), (2, 2));
+            engine.borrow_mut().tick();
+        }
+        assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
+        engine
+            .borrow_mut()
+            .eval_script(r#"if (globalThis.__misses !== 0) throw Error("the public background asked the loader " + globalThis.__misses + " times");"#)
+            .unwrap();
+    }
+
     /// A unique directory for a test's public files. A test points its engine at it through `public_dir`, not the process
     /// environment, so tests that run in parallel do not see each other's directory.
     fn public_test_dir(name: &str) -> std::path::PathBuf {

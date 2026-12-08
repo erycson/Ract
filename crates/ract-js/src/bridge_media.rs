@@ -17,7 +17,12 @@ impl RenderState {
     /// `mount` is the element's mount id (0 for none), which `remote_image` asks to load a missing image. A background
     /// draws at the bitmap size itself (paint_background), so an SVG keeps its intrinsic size.
     pub(crate) fn background_image(&self, ctx: &Ctx<'_>, src: &str, style: &Style, mount: u32) -> Option<ImageProps> {
-        let mut image = if src.starts_with("data:") { data_image(ctx, src, None)? } else { remote_image(ctx, src, None, mount)? };
+        // A public file first, as an <img> does: it decodes once, and nothing is fetched for it.
+        let mut image = if src.starts_with("data:") {
+            data_image(ctx, src, None)?
+        } else {
+            public_file_image(ctx, src, None, self.public_dir.as_deref()).or_else(|| remote_image(ctx, src, None, mount))?
+        };
         image.style = style.clone();
         Some(image)
     }
@@ -35,7 +40,7 @@ impl RenderState {
         let image = if src.starts_with("data:") {
             data_image(ctx, src, Some(data_target(style)))
         } else {
-            public_file_image(ctx, src, style, self.public_dir.as_deref()).or_else(|| remote_image(ctx, src, drawn_size(style), mount))
+            public_file_image(ctx, src, Some(data_target(style)), self.public_dir.as_deref()).or_else(|| remote_image(ctx, src, drawn_size(style), mount))
         }?;
         Some(Element::Image(ImageProps { style: style.clone(), on_click, ..image }))
     }
@@ -875,10 +880,10 @@ fn load_cached(
     }
 }
 
-/// A relative `src` in the public directory, drawn at the element's size. See `public_file`.
-fn public_file_image(ctx: &Ctx<'_>, src: &str, style: &Style, base: Option<&std::path::Path>) -> Option<ImageProps> {
+/// A relative `src` in the public directory, drawn at `target` pixels (None keeps the intrinsic size). See `public_file`.
+fn public_file_image(ctx: &Ctx<'_>, src: &str, target: Option<(u32, u32)>, base: Option<&std::path::Path>) -> Option<ImageProps> {
     let (key, path, svg) = public_file(src, base?)?;
-    load_cached(ctx, &key, Some(data_target(style)), || decode_public_file(&std::fs::read(&path).ok()?, svg))
+    load_cached(ctx, &key, target, || decode_public_file(&std::fs::read(&path).ok()?, svg))
 }
 
 /// The file a relative `src` names in the public directory `base`, as (cache key, path, is an SVG), or None. The key holds

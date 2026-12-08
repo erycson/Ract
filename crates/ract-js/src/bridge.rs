@@ -731,7 +731,8 @@ fn eval_classic(qctx: &Ctx<'_>, source: &str) -> rquickjs::Result<()> {
 fn ensure_root_fills_width(el: &mut Element) {
     match el {
         Element::Measured(element, _) | Element::Background(element, _) => ensure_root_fills_width(element),
-        Element::Div { style, .. } => {
+        // A block-level box fills its container. A table or an inline-level box shrinks to fit, as in a browser.
+        Element::Div { style, .. } if !style.inline && style.display != aura_core::DisplayMode::Table => {
             if matches!(style.width, aura_core::Val::Auto) {
                 style.width = aura_core::Val::Percent(100.0);
             }

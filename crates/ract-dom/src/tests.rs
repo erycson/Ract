@@ -2851,3 +2851,84 @@ fn location_ignores_schemes_the_window_cannot_load() {
         }
     "##);
 }
+
+#[test]
+fn table_at_the_root_shrinks_to_fit() {
+    let engine = create_react_engine("", r#"
+        function App() {
+            return React.createElement("table", null,
+                React.createElement("tr", null,
+                    React.createElement("td", null, "a"), React.createElement("td", null, "b")));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let b = boxes.iter().find(|(text, _)| text == "b").map(|(_, rect)| *rect).expect("b is painted");
+    // The table is the root, and it is as wide as its columns, as it is in a div.
+    assert_eq!(b.x, 12.0, "a table at the root shrinks to fit instead of filling the window");
+}
+
+#[test]
+fn table_appended_to_body_shrinks_to_fit() {
+    let engine = create_react_engine("", r#"
+        const table = document.createElement("table");
+        const tbody = document.createElement("tbody");
+        const tr = document.createElement("tr");
+        const first = document.createElement("td");
+        const second = document.createElement("td");
+        first.textContent = "a";
+        second.textContent = "b";
+        tr.appendChild(first);
+        tr.appendChild(second);
+        tbody.appendChild(tr);
+        table.appendChild(tbody);
+        // No wrapping div: the table is a direct child of the body.
+        document.body.appendChild(table);
+        const left = table.offsetLeft;
+        const width = table.offsetWidth;
+        const cellsEnd = second.offsetLeft + second.offsetWidth;
+        document.body.removeChild(table);
+        if (width >= 512) throw Error("a table without a width stretched to the window: " + width);
+        if (left + width !== cellsEnd) throw Error("the table ends where its last cell ends: " + (left + width) + " " + cellsEnd);
+    "#);
+    assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
+}
+
+#[test]
+fn table_rows_read_their_offsets_synchronously() {
+    // A row's box is its cells' box: rows sit one spacing apart, cells are as tall as their row, and the group spans its rows.
+    let engine = create_react_engine("", r#"
+        const table = document.createElement("table");
+        const tbody = document.createElement("tbody");
+        const row1 = document.createElement("tr");
+        const row2 = document.createElement("tr");
+        const cells = ["a", "b", "c", "d"].map((text) => {
+            const td = document.createElement("td");
+            td.textContent = text;
+            return td;
+        });
+        row1.appendChild(cells[0]);
+        row1.appendChild(cells[1]);
+        row2.appendChild(cells[2]);
+        row2.appendChild(cells[3]);
+        tbody.appendChild(row1);
+        tbody.appendChild(row2);
+        table.appendChild(tbody);
+        const wrap = document.createElement("div");
+        wrap.appendChild(table);
+        document.body.appendChild(wrap);
+        const row1Top = row1.offsetTop;
+        const row1Height = row1.offsetHeight;
+        const row2Top = row2.offsetTop;
+        const row2Height = row2.offsetHeight;
+        const groupHeight = tbody.offsetHeight;
+        const cellHeight = cells[0].offsetHeight;
+        document.body.removeChild(wrap);
+        if (row1Height <= 0) throw Error("a row reads as no height: " + row1Height);
+        if (row2Top !== row1Top + row1Height + 2) throw Error("the second row sits one spacing below the first: " + row2Top);
+        if (cellHeight !== row1Height) throw Error("a cell is as tall as its row: " + cellHeight + " " + row1Height);
+        if (groupHeight !== row1Height + 2 + row2Height) throw Error("the row group spans its rows: " + groupHeight);
+    "#);
+    assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
+}
