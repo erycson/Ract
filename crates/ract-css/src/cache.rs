@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::stylesheet::UA_CSS;
 use crate::CssStylesheet;
 
 /// Fast non-cryptographic 64-bit FNV-1a hash used for cache keys.
@@ -18,8 +19,9 @@ impl CssStylesheet {
     pub fn parse_cached(css: &str, cache_path: Option<&Path>, vp: (f32, f32)) -> (Self, bool) {
         const MAGIC: &[u8; 4] = b"RCSS";
         // postcard is positional: bump this whenever Style or a rule gains a field, or old caches misread.
-        const VERSION: u32 = 11;
-        let h = fnv1a64(css.as_bytes());
+        const VERSION: u32 = 12;
+        // The user-agent sheet is part of every parsed sheet, so a change to it must miss the cache too.
+        let h = fnv1a64(css.as_bytes()) ^ fnv1a64(UA_CSS.as_bytes());
         let len = css.len() as u64;
 
         if let Some(path) = cache_path {

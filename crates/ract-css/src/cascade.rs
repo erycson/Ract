@@ -4,8 +4,9 @@
 //! key of its subject: its id, else its first class, else its type, else the universal bucket. An element only
 //! tests the rules in the buckets its own id, classes, tag and the universal bucket select.
 //!
-//! Cascade order: unlayered rules beat layered ones, and later layers beat earlier ones. Within a layer, specificity
-//! then source order decides. Important declarations run in a second pass, where the order of the layers reverses.
+//! Cascade order: user-agent rules (from `ua.css`) lose to every author rule. Among author rules, unlayered rules beat
+//! layered ones, and later layers beat earlier ones. Within a layer, specificity then source order decides. Important
+//! declarations run in a second pass, where the order of the layers reverses and user-agent important rules win.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -36,6 +37,8 @@ pub(crate) struct Rule {
     pub order: u32,
     /// 0 for unlayered rules, else the layer's rank by first appearance.
     pub layer: u32,
+    /// A user-agent rule, which loses to every author rule in both passes of the cascade.
+    pub ua: bool,
     /// The state pseudo-classes the selector names. A state variant can change this rule only if they match.
     pub deps: ElementState,
     /// Indices into the sheet's declaration blocks. Selectors in one list share a block.
@@ -502,15 +505,30 @@ impl CssStylesheet {
         current
     }
 
+    /// Ascending, so the last one wins. Normal user-agent rules sit below every author layer.
     fn normal_key(&self, i: u32) -> (u32, u32, u32) {
         let rule = &self.rules[i as usize];
-        let layer = if rule.layer == 0 { u32::MAX } else { rule.layer };
+        let layer = if rule.ua {
+            0
+        } else if rule.layer == 0 {
+            u32::MAX
+        } else {
+            rule.layer
+        };
         (layer, rule.selector.specificity, rule.order)
     }
 
+    /// Ascending, so the last one wins. Important user-agent rules beat every author important rule, as the origin
+    /// order of CSS has them.
     fn important_key(&self, i: u32) -> (u32, u32, u32) {
         let rule = &self.rules[i as usize];
-        let layer = if rule.layer == 0 { 0 } else { u32::MAX - rule.layer };
+        let layer = if rule.ua {
+            u32::MAX
+        } else if rule.layer == 0 {
+            0
+        } else {
+            u32::MAX - rule.layer
+        };
         (layer, rule.selector.specificity, rule.order)
     }
 }

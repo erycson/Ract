@@ -206,9 +206,12 @@ mod tests {
     #[test]
     fn a_selector_list_shares_one_declaration_block() {
         let sheet = CssStylesheet::parse(".a, .b, .c { margin: 4px; } .d { color: #111111; }");
-        assert_eq!(sheet.rules.len(), 4, "one rule per complex selector");
-        assert_eq!(sheet.decls.len(), 2, "the three selectors of the list point at one block");
-        assert_eq!(sheet.rules[0].normal, sheet.rules[2].normal);
+        // The user-agent rules come first in the store, so count and index only the author ones.
+        let ua_blocks = CssStylesheet::parse("").decls.len();
+        let author: Vec<&cascade::Rule> = sheet.rules.iter().filter(|r| !r.ua).collect();
+        assert_eq!(author.len(), 4, "one rule per complex selector");
+        assert_eq!(sheet.decls.len() - ua_blocks, 2, "the three selectors of the list point at one block");
+        assert_eq!(author[0].normal, author[2].normal);
         assert_eq!(sheet.resolve("div", Some("b"), None).margin.top, Val::Px(4.0));
     }
 
@@ -503,5 +506,51 @@ mod tests {
         assert_eq!((gap.margin.top, gap.margin.left), (Val::Px(5.0), Val::Px(2.0)));
         // A later px margin on the same side replaces the em one.
         assert_eq!(sheet.resolve("div", Some("a b"), parent(10.0)).margin.top, Val::Px(3.0));
+    }
+
+    #[test]
+    fn ua_rules_apply_only_where_no_author_rule_speaks() {
+        let none = CssStylesheet::parse("");
+        let h1 = none.resolve("h1", None, None);
+        assert_eq!((h1.font_size, h1.font_weight), (32.0, 700));
+        assert_eq!(h1.margin.top, Val::Px(0.67 * 32.0));
+        assert_eq!(none.resolve("p", None, None).margin.top, Val::Px(16.0));
+        assert_eq!(none.resolve("div", None, None).font_size, 16.0, "a plain div keeps the inherited size");
+        assert_eq!(none.resolve("script", None, None).display, aura_layout::DisplayMode::None);
+        assert_eq!(none.resolve("body", None, None).margin.top, Val::Px(8.0));
+        assert!(none.resolve("em", None, None).font_italic);
+        assert!(none.resolve("s", None, None).text_line_through);
+    }
+
+    #[test]
+    fn author_rules_beat_ua_rules_whatever_their_specificity() {
+        // The user-agent `ul ul` rule is the more specific selector, but the author rule still wins.
+        let sheet = CssStylesheet::parse("ul { list-style-type: square } ul { margin: 0 }");
+        let nested = sheet.resolve_with_ancestors("ul", None, &["ul".to_string()], None);
+        assert_eq!(nested.list_style, Some(aura_layout::ListStyle::Square));
+        assert_eq!(nested.margin.top, Val::Px(0.0));
+        // An author font size and weight win over the heading's.
+        let plain = CssStylesheet::parse("h1 { font-size: inherit; font-weight: normal }");
+        let h1 = plain.resolve("h1", None, Some(Style { font_size: 20.0, ..Style::default() }));
+        assert_eq!((h1.font_size, h1.font_weight), (20.0, 400));
+    }
+
+    #[test]
+    fn a_preflight_style_reset_leaves_the_ua_headings_and_lists_plain() {
+        // A reset in the shape of Tailwind's preflight: it zeroes margins and padding, sets list-style to none,
+        // and inherits heading sizes. Each rule must win over the user-agent one it resets.
+        let sheet = CssStylesheet::parse(
+            "*, ::before, ::after { margin: 0; padding: 0; } \
+             h1, h2 { font-size: inherit; font-weight: inherit; } \
+             ol, ul { list-style: none; } \
+             i.fa { font-style: normal; }",
+        );
+        let h1 = sheet.resolve("h1", None, None);
+        assert_eq!((h1.font_size, h1.font_weight), (16.0, 400));
+        assert_eq!(h1.margin.top, Val::Px(0.0));
+        let ul = sheet.resolve("ul", None, None);
+        assert_eq!((ul.list_style, ul.padding.left), (Some(aura_layout::ListStyle::None), Val::Px(0.0)));
+        assert!(!sheet.resolve("i", Some("fa"), None).font_italic);
+        assert!(sheet.resolve("i", None, None).font_italic);
     }
 }

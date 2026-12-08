@@ -13,6 +13,9 @@ use crate::selector_parse::{parse_selector_list, state_deps, Complex, Pseudo, Ps
 use crate::values::{split_top_level, split_top_level_commas, split_ws};
 use crate::{debug_log_missing, fnv1a64, CssRule, CssStylesheet, FontFaceRule, FontRel, RelLen, DEFAULT_VIEWPORT};
 
+/// The user-agent sheet, which every author sheet is cascaded over.
+pub(crate) const UA_CSS: &str = include_str!("ua.css");
+
 /// Attribute names that pseudo-classes read, so the bridge supplies them with each element.
 pub(crate) const STATE_ATTRS: [&str; 14] = [
     "id",
@@ -548,6 +551,7 @@ impl CssStylesheet {
             self.layer_names.clone(),
             self.next_order,
             self.viewport,
+            false,
         );
         if parsed.vars.iter().any(|(k, v)| self.vars.get(k) != Some(v))
             || parsed.rule_keys.iter().any(|key| self.rule_keys.contains(key))
@@ -609,12 +613,60 @@ impl CssStylesheet {
         runtime_root_classes: Vec<String>,
         vp: (f32, f32),
     ) -> Self {
-        Self::parse_seeded(css, HashMap::new(), runtime_vars, runtime_theme, runtime_root_classes, Vec::new(), 0, vp)
+        let author = Self::parse_seeded(
+            css,
+            HashMap::new(),
+            runtime_vars,
+            runtime_theme,
+            runtime_root_classes,
+            Vec::new(),
+            0,
+            vp,
+            false,
+        );
+        Self::with_ua(author)
+    }
+
+    /// The user-agent sheet, parsed once. Its rules are the lowest origin in the cascade.
+    fn ua_sheet() -> &'static CssStylesheet {
+        static UA: std::sync::OnceLock<CssStylesheet> = std::sync::OnceLock::new();
+        UA.get_or_init(|| {
+            Self::parse_seeded(
+                UA_CSS,
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                0,
+                DEFAULT_VIEWPORT,
+                true,
+            )
+        })
+    }
+
+    /// Puts the user-agent rules ahead of an author sheet's rules. The cascade keeps them below every author
+    /// declaration whatever their specificity, so only the user-agent ones are added here, not their selector keys.
+    fn with_ua(mut author: Self) -> Self {
+        let ua = Self::ua_sheet();
+        let base = ua.decls.len() as u32;
+        let mut rules = ua.rules.clone();
+        rules.extend(author.rules.drain(..).map(|mut rule| {
+            rule.normal = rule.normal.map(|id| id + base);
+            rule.important = rule.important.map(|id| id + base);
+            rule
+        }));
+        let mut decls = ua.decls.clone();
+        decls.append(&mut author.decls);
+        author.rules = rules;
+        author.decls = decls;
+        author.index = Index::build(&author.rules, &author.decls);
+        author
     }
 
     /// Parses `css` as if it followed sheets that already define `seed`: `var()` resolves against it, and a
     /// declaration of a seeded name follows the usual cascade rules for variables. Rules take their source order
-    /// from `order_base` on, and layers keep the ranks in `layer_names`.
+    /// from `order_base` on, and layers keep the ranks in `layer_names`. `ua` marks the rules as user-agent rules.
     #[allow(clippy::too_many_arguments)]
     fn parse_seeded(
         css: &str,
@@ -625,6 +677,7 @@ impl CssStylesheet {
         layer_names: Vec<String>,
         order_base: u32,
         vp: (f32, f32),
+        ua: bool,
     ) -> Self {
         let cleaned = strip_css_comments(css);
         let mut layers = LayerNames(layer_names);
@@ -781,6 +834,7 @@ impl CssStylesheet {
                             selector: complex,
                             order,
                             layer,
+                            ua,
                             deps,
                             normal: if is_after { None } else { normal },
                             important: if is_after { None } else { important },
