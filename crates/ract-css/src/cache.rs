@@ -18,7 +18,7 @@ impl CssStylesheet {
     pub fn parse_cached(css: &str, cache_path: Option<&Path>, vp: (f32, f32)) -> (Self, bool) {
         const MAGIC: &[u8; 4] = b"RCSS";
         // postcard is positional: bump this whenever Style or a rule gains a field, or old caches misread.
-        const VERSION: u32 = 6;
+        const VERSION: u32 = 7;
         let h = fnv1a64(css.as_bytes());
         let len = css.len() as u64;
 

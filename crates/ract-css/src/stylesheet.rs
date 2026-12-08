@@ -10,7 +10,7 @@ use crate::resolve::{apply_declarations_with_vars, extract_vars_and_var_decls, p
 use crate::selector::{find_matching_brace, matches_media_query, strip_css_comments, unescape_css_selector};
 use crate::selector_parse::{parse_selector_list, state_deps, Complex, Pseudo, PseudoKind, Simple};
 use crate::values::split_top_level;
-use crate::{debug_log_missing, CssRule, CssStylesheet, FontFaceRule, DEFAULT_VIEWPORT};
+use crate::{debug_log_missing, fnv1a64, CssRule, CssStylesheet, FontFaceRule, DEFAULT_VIEWPORT};
 
 /// Attribute names that pseudo-classes read, so the bridge supplies them with each element.
 pub(crate) const STATE_ATTRS: [&str; 14] = [
@@ -500,7 +500,7 @@ impl CssStylesheet {
         let mut rules: Vec<Rule> = Vec::new();
         let mut decls: Vec<CssRule> = Vec::new();
         let mut decl_ids: HashMap<String, u32> = HashMap::new();
-        let mut rule_keys: HashSet<String> = HashSet::new();
+        let mut rule_keys: HashSet<u64> = HashSet::new();
         let mut used_attr_keys: HashSet<String> = STATE_ATTRS.iter().map(|s| s.to_string()).collect();
         let mut keyframes: HashMap<String, CssRule> = HashMap::new();
         let mut primary_font_family: Option<String> = None;
@@ -520,7 +520,7 @@ impl CssStylesheet {
                         debug_log_missing("SKIPPED_SELECTOR", selector);
                         continue;
                     }
-                    rule_keys.insert(selector.to_string());
+                    rule_keys.insert(fnv1a64(selector.as_bytes()));
                     if selector == "body" || selector == ":root" {
                         for decl in body.split(';') {
                             if let Some((p, v)) = decl.split_once(':') {

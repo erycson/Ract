@@ -107,8 +107,9 @@ pub struct CssStylesheet {
     runtime_root_classes: Vec<String>,
     /// Layer names by rank, so a later sheet's layers continue the same order.
     layer_names: Vec<String>,
-    /// The selector text of each rule, so an appended sheet can tell when it repeats one.
-    rule_keys: HashSet<String>,
+    /// A hash of each rule's selector text, so an appended sheet can tell when it repeats one. A collision only makes
+    /// the append rebuild the sheet, which is always correct.
+    rule_keys: HashSet<u64>,
     /// The next source-order number.
     next_order: u32,
     /// The viewport the `@media` queries were last evaluated at.
