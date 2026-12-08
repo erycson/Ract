@@ -13,7 +13,7 @@ use crate::values::split_top_level;
 use crate::{debug_log_missing, CssRule, CssStylesheet, FontFaceRule, DEFAULT_VIEWPORT};
 
 /// Attribute names that pseudo-classes read, so the bridge supplies them with each element.
-const STATE_ATTRS: [&str; 14] = [
+pub(crate) const STATE_ATTRS: [&str; 14] = [
     "id",
     "checked",
     "disabled",
@@ -213,7 +213,7 @@ fn subject_is_checked(complex: &Complex) -> bool {
 }
 
 /// Attribute names a complex selector reads, including those inside its functional pseudo-classes.
-fn collect_attr_keys(complex: &Complex, out: &mut HashSet<String>) {
+pub(crate) fn collect_attr_keys(complex: &Complex, out: &mut HashSet<String>) {
     let compounds = std::iter::once(&complex.subject).chain(complex.rest.iter().map(|(_, c)| c));
     for compound in compounds {
         for simple in &compound.simples {

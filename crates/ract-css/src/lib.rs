@@ -24,7 +24,7 @@ pub use cache::fnv1a64;
 pub use properties::apply_property;
 pub use resolve::{apply_declarations, apply_declarations_with_vars};
 pub use selector::matches_media_query;
-pub use selector_match::{ElementState, SelectorElement};
+pub use selector_match::{CompiledSelector, ElementState, SelectorElement};
 pub use values::parse_color;
 
 pub(crate) const BIT_PADDING_TOP: u32 = 1 << 0;

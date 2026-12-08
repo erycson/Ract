@@ -3,7 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::selector_parse::{AttrOp, AttrSel, Comb, Complex, Compound, Pseudo, Simple};
+use std::collections::HashSet;
+
+use crate::selector_parse::{parse_selector_list, AttrOp, AttrSel, Comb, Complex, Compound, Pseudo, Simple};
+use crate::stylesheet::{collect_attr_keys, STATE_ATTRS};
 
 /// Dynamic element state that selectors can test.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +75,30 @@ impl<E: SelectorElement> MatchEnv<'_, E> {
             }
         }
         state
+    }
+}
+
+/// A selector list parsed once, for matching the nodes of a host tree. Text that does not parse compiles to an empty
+/// list, which matches nothing.
+pub struct CompiledSelector(Vec<Complex>);
+
+impl CompiledSelector {
+    pub fn new(text: &str) -> Self {
+        Self(parse_selector_list(text))
+    }
+
+    /// The attributes a match reads: the state set the stylesheet always keeps, `class`, and any a selector names.
+    pub fn attr_names(&self) -> Vec<String> {
+        let mut names: HashSet<String> = STATE_ATTRS.iter().map(|s| s.to_string()).collect();
+        names.insert("class".to_string());
+        for complex in &self.0 {
+            collect_attr_keys(complex, &mut names);
+        }
+        names.into_iter().collect()
+    }
+
+    pub fn matches<E: SelectorElement>(&self, el: &E) -> bool {
+        matches_list(&MatchEnv::plain(), el, &self.0)
     }
 }
 

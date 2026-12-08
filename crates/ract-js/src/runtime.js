@@ -1465,177 +1465,94 @@
       if (sheet.ownerNode === record.host) sheet.disabled = disabled;
     }
   }
-
-  // Selectors: type, universal, #id, .class, [attr] with = ~= ^= $= *=, :first-child, :last-child,
-  // :only-child, :not(compound), and the descendant, >, + and ~ combinators. Each compound is
-  // [parts], each complex selector is [{c: compound, comb}] where comb joins it to the previous one.
-  // Anything unsupported parses to no groups, so queries return nothing instead of throwing.
-  function parseSelectors(text) {
-    let rest = String(text).trim();
-    const groups = [];
-    let complex = [];
-    let compound = null;
-    let comb = null;
-    const flush = () => {
-      if (compound) complex.push({ c: compound, comb });
-      compound = null;
-    };
-    const add = part => {
-      if (!compound) compound = [];
-      compound.push(part);
-    };
-    while (rest.length) {
-      let m;
-      if ((m = /^\s*([>+~])\s*/.exec(rest))) {
-        if (!compound) return [];
-        flush();
-        comb = m[1];
-      } else if ((m = /^\s*,\s*/.exec(rest))) {
-        if (!compound) return [];
-        flush();
-        groups.push(complex);
-        complex = [];
-        comb = null;
-      } else if ((m = /^\s+/.exec(rest))) {
-        if (!compound) return [];
-        flush();
-        comb = " ";
-      } else if ((m = /^(\*|[A-Za-z_][\w-]*)/.exec(rest))) {
-        if (compound) return [];
-        compound = [m[1] === "*" ? ["any"] : ["tag", m[1].toLowerCase()]];
-      } else if ((m = /^\.([A-Za-z_][\w-]*)/.exec(rest))) {
-        add(["attr", "class", "~=", m[1]]);
-      } else if ((m = /^#([A-Za-z_][\w-]*)/.exec(rest))) {
-        add(["attr", "id", "=", m[1]]);
-      } else if ((m = /^\[\s*([A-Za-z_][\w-]*)\s*(?:([~^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\s"'\]]+))\s*)?\]/.exec(rest))) {
-        add(["attr", m[1].toLowerCase(), m[2] ?? null, m[3] ?? m[4] ?? m[5] ?? null]);
-      } else if ((m = /^:(first|last|only)-child/.exec(rest))) {
-        add([m[1]]);
-      } else if ((m = /^:not\(([^()]*)\)/.exec(rest))) {
-        const inner = parseSelectors(m[1]);
-        if (inner.length !== 1 || inner[0].length !== 1) return [];
-        add(["not", inner[0][0].c]);
-      } else {
-        return [];
+  // Selectors run in the native engine (ract-css) over a snapshot of the host tree: the tree is flattened in document
+  // order, the engine returns the indices that match, and they map back to hosts here.
+  // shortcut: each query flattens the snapshot it needs, O(N) per call; upgrade with one snapshot per frame if a frame loop queries the tree.
+  function selectHosts(selector, groups) {
+    const text = String(selector);
+    const names = global.__ract_selector_attrs(text);
+    const hosts = [];
+    const nodes = [];
+    const visit = (host, parent, prev) => {
+      const index = hosts.length;
+      hosts.push(host);
+      const items = renderedChildren(hostGeometry.get(host));
+      const attrs = [];
+      for (const name of names) {
+        const value = host.getAttribute(name);
+        if (value !== null) attrs.push(name, value);
       }
-      rest = rest.slice(m[0].length);
+      nodes.push({
+        tag: String(host.tagName).toLowerCase(),
+        parent,
+        prev,
+        text: items.some(item => !hostGeometry.has(item)),
+        attrs,
+      });
+      let last = -1;
+      for (const child of items) {
+        if (hostGeometry.has(child)) last = visit(child, index, last);
+      }
+      return index;
+    };
+    for (const group of groups) {
+      let last = -1;
+      for (const root of group) last = visit(root, -1, last);
     }
-    if (!compound) return [];
-    flush();
-    groups.push(complex);
-    return groups;
+    return global.__ract_select(text, nodes).map(index => hosts[index]);
   }
 
-  function matchAttr(host, name, op, expected) {
-    const value = host.getAttribute(name);
-    if (value === null) return false;
-    if (op === null) return true;
-    if (op === "=") return value === expected;
-    if (op === "~=") return expected !== "" && value.split(/\s+/).includes(expected);
-    if (expected === "") return false;
-    if (op === "^=") return value.startsWith(expected);
-    if (op === "$=") return value.endsWith(expected);
-    if (op === "*=") return value.includes(expected);
-    return false;
-  }
-
-  // Element sibling at an offset from host (-1 previous, +1 next), in commit order.
-  function siblingAt(host, delta) {
+  // The hosts that share host's parent, in the order the parent's childNodes gives (a plain parent such as
+  // document.body keeps its order there). A host whose parent is not in the list stands alone.
+  function siblingHosts(host) {
     const parent = host.parentElement;
-    const parentRecord = parent ? hostGeometry.get(parent) : null;
-    let list = [host];
-    if (parentRecord) list = childHosts(parentRecord);
-    // A plain parent such as document.head keeps its hosts in childNodes.
-    else if (parent && Array.isArray(parent.childNodes)) list = parent.childNodes.filter(item => hostGeometry.has(item));
-    const i = list.indexOf(host);
-    const j = i + delta;
-    return i >= 0 && j >= 0 && j < list.length ? list[j] : null;
+    const list = parent && Array.isArray(parent.childNodes) ? parent.childNodes.filter(item => hostGeometry.has(item)) : [];
+    return list.includes(host) ? list : [host];
   }
 
-  function matchCompound(host, compound) {
-    // Only real hosts match; a plain parent such as document.head ends a descendant walk.
-    if (!hostGeometry.has(host)) return false;
-    for (const part of compound) {
-      switch (part[0]) {
-        case "any": break;
-        case "tag": if (String(host.tagName).toLowerCase() !== part[1]) return false; break;
-        case "attr": if (!matchAttr(host, part[1], part[2], part[3])) return false; break;
-        case "first": if (siblingAt(host, -1)) return false; break;
-        case "last": if (siblingAt(host, 1)) return false; break;
-        case "only": if (siblingAt(host, -1) || siblingAt(host, 1)) return false; break;
-        case "not": if (matchCompound(host, part[1])) return false; break;
-      }
-    }
-    return true;
-  }
-
-  // Right-to-left with backtracking: each combinator may match several candidates.
-  function matchFrom(host, complex, k) {
-    if (!matchCompound(host, complex[k].c)) return false;
-    if (k === 0) return true;
-    const comb = complex[k].comb;
-    if (comb === ">") {
-      const parent = host.parentElement;
-      return !!parent && matchFrom(parent, complex, k - 1);
-    }
-    if (comb === " ") {
-      for (let a = host.parentElement; a; a = a.parentElement) {
-        if (matchFrom(a, complex, k - 1)) return true;
-      }
-      return false;
-    }
-    if (comb === "+") {
-      const prev = siblingAt(host, -1);
-      return !!prev && matchFrom(prev, complex, k - 1);
-    }
-    for (let s = siblingAt(host, -1); s; s = siblingAt(s, -1)) {
-      if (matchFrom(s, complex, k - 1)) return true;
-    }
-    return false;
-  }
-
-  function matchComplex(host, complex) {
-    return matchFrom(host, complex, complex.length - 1);
+  // The sibling group of the highest host above host, so a query sees every ancestor. Empty for a plain object.
+  function treeGroups(host) {
+    let top = host;
+    while (hostGeometry.has(top.parentElement)) top = top.parentElement;
+    return hostGeometry.has(top) ? [siblingHosts(top)] : [];
   }
 
   function matchesSelector(host, selector) {
-    return parseSelectors(selector).some(complex => matchComplex(host, complex));
+    return hostGeometry.has(host) && selectHosts(selector, treeGroups(host)).includes(host);
   }
 
-  // Filters a plain list of hosts (document.head's children) with the same grammar as queries.
-  global.__ract_match_hosts = function (hosts, selector) {
-    const groups = parseSelectors(selector);
-    return hosts.filter(host => groups.some(complex => matchComplex(host, complex)));
-  };
+  function isWithin(host, ancestor) {
+    for (let a = host.parentElement; a; a = a.parentElement) {
+      if (a === ancestor) return true;
+    }
+    return false;
+  }
 
   function childHosts(record) {
     return renderedChildren(record).filter(item => hostGeometry.has(item));
   }
 
-  function collectHosts(record, hit, out) {
-    if (!record) return;
-    for (const host of childHosts(record)) {
-      if (hit(host)) out.push(host);
-      collectHosts(hostGeometry.get(host), hit, out);
-    }
-  }
-
-  // Without a root, only connected hosts are searched (hostNodes); with a root, its subtree.
+  // Without a root, the connected hosts are searched (hostNodes); with a root, the hosts below it.
   function queryHosts(selector, root) {
-    const groups = parseSelectors(selector);
-    const out = [];
-    if (groups.length === 0) return out;
-    const hit = host => groups.some(complex => matchComplex(host, complex));
     if (root) {
-      collectHosts(hostGeometry.get(root), hit, out);
-    } else {
-      for (const record of hostNodes.values()) {
-        if (hit(record.host)) out.push(record.host);
-      }
+      if (!hostGeometry.has(root)) return [];
+      return selectHosts(selector, treeGroups(root)).filter(host => isWithin(host, root));
     }
-    return out;
+    const groups = new Map();
+    for (const record of hostNodes.values()) {
+      const host = record.host;
+      if (hostGeometry.has(host.parentElement)) continue;
+      const group = siblingHosts(host);
+      if (!groups.has(group[0])) groups.set(group[0], group);
+    }
+    return selectHosts(selector, [...groups.values()]);
   }
   global.__ract_query_hosts = queryHosts;
+
+  // Filters a plain list of hosts (document.head's children). Their descendants match too.
+  global.__ract_match_hosts = function (hosts, selector) {
+    return selectHosts(selector, [hosts.filter(host => hostGeometry.has(host))]);
+  };
 
   // Host records are created by commit (React children) or by document.createElement (imperative).
   let nextHostId = 1;
@@ -2194,8 +2111,9 @@
     querySelectorAll(selector) { return queryHosts(selector, this); },
     matches(selector) { return matchesSelector(this, selector); },
     closest(selector) {
+      const hits = new Set(selectHosts(selector, treeGroups(this)));
       for (let el = this; el; el = el.parentElement) {
-        if (matchesSelector(el, selector)) return el;
+        if (hits.has(el)) return el;
       }
       return null;
     },

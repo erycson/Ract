@@ -4,7 +4,7 @@ use aura_layout::Style;
 
 use crate::selector_match::{matches_complex, ElementState, MatchEnv, SelectorElement};
 use crate::selector_parse::{pack, parse_anb, parse_selector_list, unpack, Comb, Pseudo, PseudoKind, Simple};
-use crate::{matches_media_query, CssStylesheet};
+use crate::{matches_media_query, CompiledSelector, CssStylesheet};
 
 struct Node {
     tag: String,
@@ -642,4 +642,13 @@ fn background_color_leaves_a_background_image_painted() {
     let style = sheet.resolve_element(&tree.at(named(&tree, "dots")), Style::default());
     assert_eq!(style.gradients.len(), 1, "a background-color rule does not remove the gradient");
     assert_eq!(style.background_color, aura_layout::Color::hex("#f2f2f2"));
+}
+
+#[test]
+fn compiled_selector_names_the_attributes_its_match_reads() {
+    let names: std::collections::HashSet<String> =
+        CompiledSelector::new("input:disabled, .card[data-x], #main:nth-child(2)").attr_names().into_iter().collect();
+    for name in ["class", "id", "disabled", "data-x"] {
+        assert!(names.contains(name), "{name} is read by the match");
+    }
 }

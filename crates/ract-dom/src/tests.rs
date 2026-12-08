@@ -225,6 +225,24 @@ fn input_placeholder_uses_ancestor_css_without_changing_entered_text() {
 }
 
 #[test]
+fn disabled_pseudo_class_reads_the_disabled_prop_on_react_inputs() {
+    let engine = create_react_engine(
+        "input:disabled { font-style: italic }",
+        r#"ReactDOM.createRoot(document.getElementById("root")).render(
+            React.createElement("div", null,
+                React.createElement("input", { disabled: true }),
+                React.createElement("input", null))); "#,
+    ).unwrap();
+    let Element::Div { children, .. } = engine.borrow_mut().render_element(&engine).unwrap() else {
+        panic!("Expected input container");
+    };
+    let Element::TextInput(off) = &children[0] else { panic!("Expected disabled input") };
+    let Element::TextInput(on) = &children[1] else { panic!("Expected enabled input") };
+    assert!(off.style.font_italic, ":disabled must match the disabled prop");
+    assert!(!on.style.font_italic);
+}
+
+#[test]
 fn input_focus_uses_author_style_and_keeps_normal_style() {
     let engine = create_react_engine(
         "input:focus { box-shadow: 0 0 2px 2px #cf7d7d; }",
@@ -767,13 +785,18 @@ fn selectors_support_combinators_attributes_and_structural_pseudo_classes() {
             ["section > div", 2], [".a + .b", 1], [".a ~ span", 1], ["div:first-child", 1],
             ["div:not(.a)", 1], ["[class^=a]", 1], ["[class$=hit]", 1], ["[class*=c]", 1],
             ["[class~=b]", 1], ['[class="a"]', 1], ["[class='a']", 1], ['[class^="a"]', 1], ["[class^='b']", 1], [".root > *", 3], ["span:last-child", 1], ["div:last-child", 0],
-            ["i:only-child", 1], ["section span i", 1], ["div:hover", 0], ["div:nth-child(2)", 0],
+            ["i:only-child", 1], ["section span i", 1], ["div:hover", 0],
+            // div.b is the second child of .root, so nth-child matches it; the old matcher lacked nth-child and said 0.
+            ["div:nth-child(2)", 1], [".root .a", 1], [".root > div", 2], [":is(.a, .b)", 2], ["span:has(> i)", 1],
             ["div, span", 3],
         ];
         for (const [sel, want] of checks) {
             const got = root.querySelectorAll(sel).length;
             if (got !== want) throw Error("selector " + sel + " matched " + got + ", wanted " + want);
         }
+        const i = root.querySelector("i");
+        if (!i.matches("span > i") || i.matches("div > i")) throw Error("matches() ignored the parent");
+        if (i.closest(".c") !== i.parentElement || i.closest(".root") !== root) throw Error("closest() missed an ancestor");
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
     let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected section") };
@@ -781,6 +804,23 @@ fn selectors_support_combinators_attributes_and_structural_pseudo_classes() {
     let Element::Div { style: b, .. } = &children[1] else { panic!("Expected second div") };
     assert_eq!(a.gap, 0.0, "only the selected sibling gets the class");
     assert_eq!(b.gap, 8.0, "the adjacent sibling selector must have matched");
+}
+
+#[test]
+fn query_from_a_node_matches_ancestors_above_it() {
+    let engine = create_react_engine("", r#"
+        ReactDOM.createRoot(document.getElementById("root")).render(
+            React.createElement("main", { className: "wrap" },
+                React.createElement("section", { className: "root" },
+                    React.createElement("div", { className: "a" }))));
+    "#).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const root = document.querySelector(".root");
+        if (root.querySelectorAll(".wrap .a").length !== 1) throw Error("an ancestor above the query root was not seen");
+        if (root.querySelectorAll(".wrap > .root > .a").length !== 1) throw Error("a child chain above the root was not seen");
+        if (root.querySelectorAll(".wrap").length !== 0) throw Error("a query matched its own ancestor as a descendant");
+    "#).unwrap();
 }
 
 #[test]

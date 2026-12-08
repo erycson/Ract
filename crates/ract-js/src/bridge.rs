@@ -125,6 +125,14 @@ impl JsEngine {
             let stamp = Function::new(qctx.clone(), scroll_stamp).map_err(|e| format_error(&qctx, e))?;
             qctx.globals()
                 .set("__ract_scroll_stamp", stamp)
+                .map_err(|e| format_error(&qctx, e))?;
+            let select = Function::new(qctx.clone(), crate::bridge_arena::select_nodes).map_err(|e| format_error(&qctx, e))?;
+            qctx.globals()
+                .set("__ract_select", select)
+                .map_err(|e| format_error(&qctx, e))?;
+            let attrs = Function::new(qctx.clone(), crate::bridge_arena::selector_attrs).map_err(|e| format_error(&qctx, e))?;
+            qctx.globals()
+                .set("__ract_selector_attrs", attrs)
                 .map_err(|e| format_error(&qctx, e))
         })?;
         Ok((Self { ctx, rt, state, devtools }, css_hit))

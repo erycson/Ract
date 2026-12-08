@@ -4,10 +4,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ract_css::{ElementState, SelectorElement};
+use ract_css::{CompiledSelector, ElementState, SelectorElement};
 use rquickjs::{Object, Value};
 
-use crate::qjs::{arr_get, arr_len, get_str, val_to_f64, val_to_str};
+use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_f64, val_to_str};
 
 /// No node: the link a node does not have.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -175,6 +175,47 @@ fn set_attrs<'js>(arena: &mut Arena, idx: u32, props: &Object<'js>, keys: &HashS
         } else if let Some(n) = val_to_f64(&value) {
             arena.set_attr(idx, key, n.to_string());
         }
+    }
+}
+
+/// `__ract_selector_attrs(selector)`: the attribute names a selector reads, which a host snapshot must copy.
+pub(crate) fn selector_attrs(selector: String) -> Vec<String> {
+    CompiledSelector::new(&selector).attr_names()
+}
+
+/// `__ract_select(selector, nodes)`: the indices of the nodes the selector matches, in order. `nodes` is a host
+/// snapshot in document order, each `{tag, parent, prev, text, attrs}`: `parent` and `prev` are earlier indices, -1
+/// for none, `text` says the node has a text child, and `attrs` is a flat `[name, value, ...]` list.
+pub(crate) fn select_nodes<'js>(selector: String, nodes: Object<'js>) -> Vec<u32> {
+    let compiled = CompiledSelector::new(&selector);
+    let mut arena = Arena::default();
+    for i in 0..arr_len(&nodes) {
+        // Every entry takes a slot, even a malformed one, so indices stay aligned with the caller's list.
+        let node = arr_get(&nodes, i).ok().and_then(|v| v.into_object());
+        let field = |key: &str| node.as_ref().and_then(|n| get_num(n, key));
+        let tag = node.as_ref().and_then(|n| get_str(n, "tag")).unwrap_or_default();
+        let parent = link(field("parent"), i);
+        let prev = link(field("prev"), i);
+        let idx = arena.add(&i.to_string(), &tag, parent, prev);
+        let Some(node) = node else { continue };
+        arena.nodes[idx as usize].has_text = get_bool(&node, "text") == Some(true);
+        let Some(attrs) = node.get::<_, Value<'js>>("attrs").ok().and_then(|v| v.into_object()) else { continue };
+        for k in 0..arr_len(&attrs) / 2 {
+            let name = arr_get(&attrs, 2 * k).ok().and_then(|v| val_to_str(&v));
+            let value = arr_get(&attrs, 2 * k + 1).ok().and_then(|v| val_to_str(&v));
+            if let (Some(name), Some(value)) = (name, value) {
+                arena.set_attr(idx, &name, value);
+            }
+        }
+    }
+    (0..arena.nodes.len() as u32).filter(|&idx| compiled.matches(&arena.element(idx))).collect()
+}
+
+/// A link to an earlier entry, or NONE. A link at or past `before` would point forward, so it is dropped.
+fn link(value: Option<f64>, before: usize) -> u32 {
+    match value {
+        Some(n) if n >= 0.0 && (n as usize) < before => n as u32,
+        _ => NONE,
     }
 }
 
