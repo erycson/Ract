@@ -53,6 +53,8 @@ impl JsEngine {
                 let _ = qctx.eval::<(), _>("globalThis.__ract_debug = true;");
             }
             crate::web_apis::install(&qctx)?;
+            // Only page engines bind the profile; worker runtimes run install too but never write it.
+            crate::web_apis::bind_local_storage_from_env();
             crate::native_bridge::install(&qctx)?;
             crate::canvas2d::install(&qctx)?;
             let fn_prop = Function::new(qctx.clone(), |name: String| -> String {

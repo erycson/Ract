@@ -225,6 +225,117 @@ mod tests {
         .unwrap();
     }
 
+    /// Runs `script` in a fresh engine on its own thread, bound to `profile` (in memory when None). A new
+    /// thread starts with empty storage, so anything the script reads back came from the profile file.
+    fn run_storage_script(profile: Option<std::path::PathBuf>, script: &'static str) -> Result<(), String> {
+        std::thread::spawn(move || {
+            let rt = rquickjs::Runtime::new().map_err(|e| e.to_string())?;
+            let ctx = rquickjs::Context::full(&rt).map_err(|e| e.to_string())?;
+            ctx.with(|qctx| {
+                crate::web_apis::install(&qctx)?;
+                crate::web_apis::bind_local_storage(profile.as_deref());
+                qctx.eval::<(), _>(script).map_err(|e| crate::qjs::format_error(&qctx, e))
+            })
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[test]
+    fn local_storage_persists_in_the_profile_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "ract-localstorage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        // Engine A writes two keys, removes one, and its thread ends.
+        run_storage_script(Some(dir.clone()), r#"
+            localStorage.setItem("theme", "dark");
+            localStorage.setItem("gone", "x");
+            localStorage.removeItem("gone");
+        "#)
+        .unwrap();
+        assert!(dir.join("localStorage.bin").is_file(), "nothing was written to the profile");
+        // Engine B reads them back, clears the store and writes one key.
+        run_storage_script(Some(dir.clone()), r#"
+            if (localStorage.getItem("theme") !== "dark") throw new Error("theme was not loaded");
+            if (localStorage.getItem("gone") !== null) throw new Error("removed key came back");
+            localStorage.clear();
+            localStorage.setItem("after", "1");
+        "#)
+        .unwrap();
+        // Engine C sees the clear and the later write, and a value over the quota throws.
+        run_storage_script(Some(dir.clone()), r#"
+            if (localStorage.getItem("theme") !== null) throw new Error("clear did not persist");
+            if (localStorage.getItem("after") !== "1") throw new Error("later write did not persist");
+            let caught = null;
+            try { localStorage.setItem("big", "x".repeat(10 * 1024 * 1024)); } catch (e) { caught = e; }
+            if (!caught || caught.name !== "QuotaExceededError") throw new Error("quota not enforced");
+        "#)
+        .unwrap();
+        // Engine D: the rejected value was never persisted.
+        run_storage_script(Some(dir.clone()), r#"
+            if (localStorage.getItem("big") !== null) throw new Error("rejected value was persisted");
+            if (localStorage.getItem("after") !== "1") throw new Error("later write lost");
+        "#)
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_storage_rejects_values_over_the_quota() {
+        // The limit counts UTF-8 bytes of keys plus values: 10 MiB.
+        run_storage_script(None, r#"
+            localStorage.setItem("small", "x".repeat(1024));
+            // "small" (5 + 1024) and "edge" (4 + 10484727) total exactly the limit, which is allowed.
+            localStorage.setItem("edge", "y".repeat(10 * 1024 * 1024 - 1029 - 4));
+            let caught = null;
+            try { localStorage.setItem("more", "z"); } catch (e) { caught = e; }
+            if (!caught || caught.name !== "QuotaExceededError") throw new Error("quota not enforced at the limit");
+            if (localStorage.getItem("more") !== null) throw new Error("rejected value was stored");
+            // Replacing "edge" frees its bytes, so "more" now fits.
+            localStorage.setItem("edge", "w");
+            localStorage.setItem("more", "z");
+        "#)
+        .unwrap();
+    }
+
+    #[test]
+    fn local_storage_failed_write_throws_and_leaves_memory_as_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "ract-localstorage-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let thread_dir = dir.clone();
+        std::thread::spawn(move || {
+            let rt = rquickjs::Runtime::new().unwrap();
+            let ctx = rquickjs::Context::full(&rt).unwrap();
+            ctx.with(|qctx| {
+                crate::web_apis::install(&qctx).unwrap();
+                crate::web_apis::bind_local_storage(Some(&thread_dir));
+                qctx.eval::<(), _>(r#"localStorage.setItem("kept", "1");"#)
+                    .map_err(|e| crate::qjs::format_error(&qctx, e))
+                    .unwrap();
+                // Put a directory where the store file goes, so the next write cannot be renamed into place.
+                std::fs::remove_file(thread_dir.join("localStorage.bin")).unwrap();
+                std::fs::create_dir(thread_dir.join("localStorage.bin")).unwrap();
+                qctx.eval::<(), _>(r#"
+                    let caught = null;
+                    try { localStorage.setItem("lost", "2"); } catch (e) { caught = e; }
+                    if (!caught) throw new Error("failed write did not throw");
+                    if (localStorage.getItem("lost") !== null) throw new Error("failed write stayed in memory");
+                    if (localStorage.getItem("kept") !== "1") throw new Error("earlier value lost");
+                "#)
+                .map_err(|e| crate::qjs::format_error(&qctx, e))
+                .unwrap();
+            });
+        })
+        .join()
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn classic_worker_exchanges_messages_in_isolated_scope() {
         let mut engine = JsEngine::new("").unwrap();

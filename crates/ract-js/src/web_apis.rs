@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -73,10 +74,172 @@ unsafe impl<'js> JsLifetime<'js> for WebState {
     type Changed<'to> = WebState;
 }
 
+/// Total size limit in UTF-8 bytes of keys plus values; close to the browsers' 10 MB.
+const LOCAL_STORAGE_QUOTA: usize = 10 * 1024 * 1024;
+const LOCAL_STORAGE_FILE: &str = "localStorage.bin";
+const LOCAL_STORAGE_MAGIC: &[u8; 4] = b"RLS1";
+
+/// One thread's localStorage. With a profile bound, every change is written through to its file.
+#[derive(Default)]
+struct LocalStorage {
+    file: Option<PathBuf>,
+    items: HashMap<String, String>,
+}
+
+impl LocalStorage {
+    fn size(&self) -> usize {
+        self.items.iter().map(|(k, v)| k.len() + v.len()).sum()
+    }
+
+    /// Ok(false) when the value would exceed the quota; nothing changes then.
+    fn set(&mut self, key: String, val: String) -> Result<bool, String> {
+        let replaced = self.items.get(&key).map_or(0, |v| key.len() + v.len());
+        if self.size() - replaced + key.len() + val.len() > LOCAL_STORAGE_QUOTA {
+            return Ok(false);
+        }
+        let previous = self.items.insert(key.clone(), val);
+        if let Err(err) = self.persist() {
+            match previous {
+                Some(old) => self.items.insert(key, old),
+                None => self.items.remove(&key),
+            };
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    fn remove(&mut self, key: &str) -> Result<(), String> {
+        let Some(previous) = self.items.remove(key) else {
+            return Ok(());
+        };
+        if let Err(err) = self.persist() {
+            self.items.insert(key.to_string(), previous);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<(), String> {
+        let previous = std::mem::take(&mut self.items);
+        if let Err(err) = self.persist() {
+            self.items = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// shortcut: every change rewrites the whole file, so each setItem costs a full write of the store (bounded by the 10 MB quota); upgrade to an append log if apps write many keys.
+    fn persist(&self) -> Result<(), String> {
+        let Some(path) = &self.file else {
+            return Ok(());
+        };
+        write_file_atomic(path, &encode_items(&self.items)).map_err(|err| err.to_string())
+    }
+}
+
 thread_local! {
     /// localStorage is per thread, not per engine: a new engine on the same thread still sees the values an
-    /// earlier one wrote, as a browser keeps an origin's storage across page loads. Kept as it was.
-    static LOCAL_STORAGE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// earlier one wrote, as a browser keeps an origin's storage across page loads.
+    static LOCAL_STORAGE: RefCell<LocalStorage> = RefCell::new(LocalStorage::default());
+}
+
+/// Binds this thread's localStorage to the file in `profile_dir`, or to memory alone when None. Binding the
+/// file already bound keeps the items. A file that cannot be read or decoded is left alone, and the thread
+/// stays in memory, so a later write cannot overwrite it.
+pub fn bind_local_storage(profile_dir: Option<&Path>) {
+    let file = profile_dir.map(|dir| dir.join(LOCAL_STORAGE_FILE));
+    LOCAL_STORAGE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.file == file {
+            return;
+        }
+        let loaded = match &file {
+            Some(path) => load_items(path).map_err(|err| eprintln!("[ract] localStorage stays in memory: {err}")),
+            None => Ok(HashMap::new()),
+        };
+        match loaded {
+            Ok(items) => {
+                s.file = file;
+                s.items = items;
+            }
+            Err(()) => {
+                s.file = None;
+                s.items = HashMap::new();
+            }
+        }
+    });
+}
+
+/// Binds to the directory named by RACT_PROFILE_DIR, the same directory IndexedDB uses.
+pub fn bind_local_storage_from_env() {
+    bind_local_storage(profile_dir().as_deref());
+}
+
+/// Reads a bound file. A missing file is an empty store; any other failure is an error.
+fn load_items(path: &Path) -> Result<HashMap<String, String>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => decode_items(&bytes).ok_or_else(|| format!("{} is not a localStorage file", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
+}
+
+/// Magic, then each key and value as a little-endian u64 length followed by its UTF-8 bytes.
+fn encode_items(items: &HashMap<String, String>) -> Vec<u8> {
+    let mut out = LOCAL_STORAGE_MAGIC.to_vec();
+    for (key, val) in items {
+        for part in [key.as_bytes(), val.as_bytes()] {
+            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+    }
+    out
+}
+
+/// Parses what `encode_items` wrote. Each length is checked against the bytes left before any slicing.
+fn decode_items(bytes: &[u8]) -> Option<HashMap<String, String>> {
+    fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a str> {
+        let bytes: &'a [u8] = *rest;
+        let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+        let body = bytes.get(8..)?;
+        let len = usize::try_from(u64::from_le_bytes(head)).ok()?;
+        if len > body.len() {
+            return None;
+        }
+        let (text, tail) = body.split_at(len);
+        *rest = tail;
+        std::str::from_utf8(text).ok()
+    }
+    let mut rest = bytes.strip_prefix(LOCAL_STORAGE_MAGIC)?;
+    let mut items = HashMap::new();
+    while !rest.is_empty() {
+        let key = field(&mut rest)?.to_string();
+        let val = field(&mut rest)?.to_string();
+        items.insert(key, val);
+    }
+    Some(items)
+}
+
+/// Writes `data` to `path` through a synced temp file beside it, then renames it over `path`, so a crash
+/// leaves the old file or the new one, never a partial write.
+fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&temporary)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Runs `f` on the calling engine's state. `install` stores that state before any native that uses it is registered.
@@ -104,8 +267,13 @@ fn native_console(level: String, msg: String) {
     }
 }
 
-fn indexed_db_path(name: &str) -> Option<std::path::PathBuf> {
-    let root = std::env::var_os("RACT_PROFILE_DIR").map(std::path::PathBuf::from)?;
+/// The persistent profile directory, from RACT_PROFILE_DIR. Unset means nothing persists.
+fn profile_dir() -> Option<PathBuf> {
+    std::env::var_os("RACT_PROFILE_DIR").map(PathBuf::from)
+}
+
+fn indexed_db_path(name: &str) -> Option<PathBuf> {
+    let root = profile_dir()?;
     // Encode the database name as an opaque filename. A stable full-width
     // hash also accommodates names longer than the filesystem permits.
     let hash = name.as_bytes().iter().fold(0x6c62272e07bb014262b821756295c58du128, |hash, byte| {
@@ -126,26 +294,10 @@ fn indexed_db_read<'js>(ctx: Ctx<'js>, name: String) -> QjsResult<Value<'js>> {
 }
 
 fn indexed_db_write<'js>(ctx: Ctx<'js>, name: String, data: String) -> QjsResult<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
     let Some(path) = indexed_db_path(&name) else {
         return Ok(());
     };
-    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
-    let write = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(path.parent().expect("profile has a directory"))?;
-        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&temporary)?;
-        file.write_all(data.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &path)
-    })();
-    if let Err(err) = write {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(throw_err(&ctx, err.to_string()));
-    }
-    Ok(())
+    write_file_atomic(&path, data.as_bytes()).map_err(|err| throw_err(&ctx, err.to_string()))
 }
 
 fn native_read_local_asset<'js>(ctx: Ctx<'js>, raw_url: String) -> QjsResult<Value<'js>> {
@@ -185,23 +337,24 @@ fn native_now_ms<'js>(ctx: Ctx<'js>) -> f64 {
 }
 
 fn native_storage_get<'js>(ctx: Ctx<'js>, key: String) -> QjsResult<Value<'js>> {
-    let val = LOCAL_STORAGE.with(|s| s.borrow().get(&key).cloned());
+    let val = LOCAL_STORAGE.with(|s| s.borrow().items.get(&key).cloned());
     Ok(match val {
         Some(v) => rquickjs::String::from_str(ctx, &v)?.into(),
         None => Value::new_null(ctx),
     })
 }
 
-fn native_storage_set(key: String, val: String) {
-    LOCAL_STORAGE.with(|s| s.borrow_mut().insert(key, val));
+/// False when the quota would be exceeded; the JS side throws QuotaExceededError.
+fn native_storage_set<'js>(ctx: Ctx<'js>, key: String, val: String) -> QjsResult<bool> {
+    LOCAL_STORAGE.with(|s| s.borrow_mut().set(key, val)).map_err(|err| throw_err(&ctx, err))
 }
 
-fn native_storage_remove(key: String) {
-    LOCAL_STORAGE.with(|s| s.borrow_mut().remove(&key));
+fn native_storage_remove<'js>(ctx: Ctx<'js>, key: String) -> QjsResult<()> {
+    LOCAL_STORAGE.with(|s| s.borrow_mut().remove(&key)).map_err(|err| throw_err(&ctx, err))
 }
 
-fn native_storage_clear() {
-    LOCAL_STORAGE.with(|s| s.borrow_mut().clear());
+fn native_storage_clear<'js>(ctx: Ctx<'js>) -> QjsResult<()> {
+    LOCAL_STORAGE.with(|s| s.borrow_mut().clear()).map_err(|err| throw_err(&ctx, err))
 }
 
 fn native_set_timer<'js>(ctx: Ctx<'js>, cb_id: usize, delay_ms: f64, repeat: bool) -> f64 {

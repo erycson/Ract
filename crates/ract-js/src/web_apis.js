@@ -74,7 +74,12 @@
 
   global.localStorage = {
     getItem: function (k) { return global.__ract_storage_get(String(k)); },
-    setItem: function (k, v) { global.__ract_storage_set(String(k), String(v)); },
+    setItem: function (k, v) {
+      const key = String(k);
+      if (!global.__ract_storage_set(key, String(v))) {
+        throw new global.DOMException("Setting the value of '" + key + "' exceeded the quota.", "QuotaExceededError");
+      }
+    },
     removeItem: function (k) { global.__ract_storage_remove(String(k)); },
     clear: function () { global.__ract_storage_clear(); },
   };
