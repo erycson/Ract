@@ -1235,7 +1235,8 @@ fn a_link_in_a_paragraph_leaves_one_space_on_each_side() {
 
 #[test]
 fn actual_style_text_with_a_link_in_a_fragment_is_one_paragraph() {
-    // Actual's Text is a span with a className, <Trans> returns a fragment, and the link is an <a> with a handler.
+    // Actual's Text is a span with a className inside a fragment in a flex View. <Trans> returns a fragment,
+    // and the link is an <a> with a handler and a color.
     let js = r#"
         globalThis.log = [];
         function Trans({ children }) {
@@ -1243,21 +1244,26 @@ fn actual_style_text_with_a_link_in_a_fragment_is_one_paragraph() {
         }
         function App() {
             return React.createElement("div", { style: { display: "flex", flexDirection: "column", width: 1400 } },
-                React.createElement("span", { className: "css-text", style: { fontSize: 16, lineHeight: 1.5, marginTop: 10 } },
-                    React.createElement(Trans, null,
-                        "If you already run a server, enter its URL below. Otherwise you can",
-                        " ",
-                        React.createElement("a", { className: "css-link", style: { color: "purple" }, onClick: () => log.push("link") },
-                            "learn how to set one up"),
-                        " ",
-                        React.createElement("span", null, "and connect it whenever you are ready."))));
+                React.createElement(React.Fragment, null,
+                    React.createElement("span", { className: "css-text", style: { fontSize: 16, lineHeight: 1.5, marginTop: 10 } },
+                        React.createElement(Trans, null,
+                            "If you already run a server, enter its URL below. Otherwise you can",
+                            " ",
+                            React.createElement("a", { className: "css-link", style: { color: "purple" }, onClick: () => log.push("link") },
+                                "learn how to set one up"),
+                            " ",
+                            React.createElement("span", null, "and connect it whenever you are ready.")))));
         }
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
     "#;
     let engine = create_react_engine("", js).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
     let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the flex column") };
-    let Element::Paragraph { runs, .. } = &children[0] else {
+    let paragraph = match &children[0] {
+        Element::Fragment(items) => &items[0],
+        other => other,
+    };
+    let Element::Paragraph { runs, .. } = paragraph else {
         panic!("Text with a link inside a fragment must lay out as one paragraph")
     };
     let text: String = runs.iter().map(|run| run.text.as_str()).collect();
@@ -1279,6 +1285,39 @@ fn actual_style_text_with_a_link_in_a_fragment_is_one_paragraph() {
     let tail = rect_of(" and connect it whenever you are ready.");
     assert_eq!(tail.y, link_rect.y, "the text after the link stays on the link's line");
     assert_eq!(tail.x, link_rect.x + 230.0, "the text after the link starts with exactly one space");
+}
+
+#[test]
+fn actual_link_without_a_handler_or_color_stays_in_the_paragraph() {
+    // An <a href> with no onClick and no color has the same style as the text around it, so its runs merge.
+    let js = r#"
+        function App() {
+            return React.createElement("div", { style: { display: "flex", flexDirection: "column", width: 1400 } },
+                React.createElement(React.Fragment, null,
+                    React.createElement("span", { className: "css-text", style: { fontSize: 16, lineHeight: 1.5, marginTop: 10 } },
+                        "If you already run a server, enter its URL below. Otherwise you can",
+                        " ",
+                        React.createElement("a", { href: "https://actualbudget.org/docs/install/", target: "_blank", rel: "noopener noreferrer" },
+                            "learn how to set one up"),
+                        " and connect it whenever you are ready.")));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the flex column") };
+    let paragraph = match &children[0] {
+        Element::Fragment(items) => &items[0],
+        other => other,
+    };
+    let Element::Paragraph { runs, .. } = paragraph else {
+        panic!("A link with no handler must not split the text into rows")
+    };
+    let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+    assert_eq!(
+        text,
+        "If you already run a server, enter its URL below. Otherwise you can learn how to set one up and connect it whenever you are ready."
+    );
 }
 
 #[test]
