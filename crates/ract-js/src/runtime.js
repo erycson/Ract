@@ -420,9 +420,10 @@
         if (safeProps[name] === undefined) safeProps[name] = type.defaultProps[name];
       }
     }
-    if (children.length > 0 && safeProps.children === undefined) {
-      safeProps.children = children.length === 1 ? children[0] : children;
-    }
+    // As React: one child argument is props.children as passed (an array stays an array), several are their raw
+    // array, and child arguments override props.children. jsx() passes props.children itself, kept as given.
+    if (arguments.length === 3) safeProps.children = arguments[2];
+    else if (arguments.length > 3) safeProps.children = rawChildren;
 
     if (typeof type === "function" || (typeof type === "object" && type !== null && type.$$typeof === "ract.context")) {
       // As in React 18, a component never sees `ref` in its props: forwardRef receives it as the
