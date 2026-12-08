@@ -126,6 +126,61 @@ mod tests {
         }
     }
 
+    /// The text of a subtree, in order, with the markers that are part of it.
+    fn text_of(el: &Element) -> String {
+        match el {
+            Element::Span { text, .. } => text.clone(),
+            Element::Paragraph { runs, .. } => runs.iter().map(|run| run.text.as_str()).collect(),
+            Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => {
+                children.iter().map(text_of).collect()
+            }
+            Element::Measured(inner, _) | Element::Background(inner, _) => text_of(inner),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn list_items_draw_their_markers_and_lists_their_indent() {
+        let js = r#"
+            function App() {
+                return Ract.createElement(Ract.View, null,
+                    Ract.createElement("ul", null,
+                        Ract.createElement("li", null, "one"),
+                        Ract.createElement("li", null, "two"),
+                        Ract.createElement("li", null, "outer",
+                            Ract.createElement("ul", null, Ract.createElement("li", null, "inner")))),
+                    Ract.createElement("ol", { start: 3 },
+                        Ract.createElement("li", null, "three"),
+                        Ract.createElement("li", { value: 9 }, "nine")),
+                    Ract.createElement("ul", { style: { listStyle: "none" } },
+                        Ract.createElement("li", null, "plain")),
+                    Ract.createElement("ul", null,
+                        Ract.createElement("li", { style: { display: "flex" } }, "boxed")));
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let Element::Div { children, .. } = el else {
+            panic!("expected the view as a Div");
+        };
+        let items = |list: &Element| -> Vec<String> {
+            let Element::Div { children, .. } = list else {
+                panic!("expected a list box");
+            };
+            children.iter().map(text_of).collect()
+        };
+        let bulleted = items(&children[0]);
+        assert_eq!(bulleted[..2], ["• one", "• two"]);
+        assert_eq!(bulleted[2], "• outer◦ inner", "a nested list draws circles");
+        assert_eq!(items(&children[1]), ["3. three", "9. nine"], "start and value set the numbers");
+        assert_eq!(items(&children[2]), ["plain"], "list-style none draws no marker");
+        assert_eq!(items(&children[3]), ["boxed"], "an item with its own display draws no marker");
+        let list = box_style(&children[0]).expect("ul box");
+        assert_eq!(list.padding.left, aura_core::Val::Px(40.0), "a list is indented 40px");
+    }
+
     #[test]
     fn heading_and_paragraph_take_their_sizes_and_spacing_from_the_ua_sheet() {
         let js = r#"

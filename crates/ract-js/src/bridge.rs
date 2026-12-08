@@ -586,7 +586,7 @@ impl RenderState {
             .and_then(|props| props.get::<_, Value<'js>>("__ract_document_mount").ok())
             .is_some_and(|value| val_to_bool(&value));
         body_style.color = base_color;
-        let mut root_el = self.js_to_element(qctx, &vdom, &body_style, "0");
+        let mut root_el = self.js_to_element(qctx, &vdom, &body_style, "0", None);
         ensure_root_fills_width(&mut root_el);
         if document_mount {
             if body_style.display == aura_core::DisplayMode::Unspecified {

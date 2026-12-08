@@ -15,12 +15,14 @@ use crate::bridge::{layout_nums, propagate_text_style, RenderState};
 use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_str};
 
 impl RenderState {
+    /// `list_number` is the number of a list item among its siblings, which its marker shows, and None for any other node.
     pub(crate) fn js_to_element<'js>(
         &mut self,
         ctx: &Ctx<'js>,
         val: &Value<'js>,
         inherited_style: &Style,
         node_path: &str,
+        list_number: Option<u32>,
     ) -> Element {
         let Some(obj) = val.as_object() else {
             return Element::Fragment(Vec::new());
@@ -136,6 +138,10 @@ impl RenderState {
                 Element::span(pseudo, content)
             };
             children.insert(0, element);
+        }
+        // The marker comes before any ::before content, as a browser's ::marker does.
+        if let Some(marker) = list_marker(&tag, &style, list_number) {
+            children.insert(0, marker);
         }
         if tag == "__fragment__" {
             return Element::Fragment(children);
@@ -369,6 +375,8 @@ impl RenderState {
     ) -> (Style, HoverStyles) {
         let mut style = self.default_tag_style(tag, inherited_style.color, inherited_style.font_size);
         style.text_align = inherited_style.text_align;
+        // list-style-type is inherited, so a list item takes its list's marker unless its own rules set one.
+        style.list_style = inherited_style.list_style;
         // The browser's display roles for table parts. Author CSS overrides them in the cascade below.
         let table_display = match tag {
             "table" => Some(aura_layout::DisplayMode::Table),
@@ -436,10 +444,18 @@ impl RenderState {
             return children;
         };
         let len = arr_len(&arr);
+        // An ordered list numbers its items from its `start`, and a list item's `value` sets its own number.
+        let mut next_number = props_of(obj).and_then(|p| get_num(&p, "start")).map_or(1, |n| n as u32);
         for i in 0..len {
             if let Ok(item) = arr_get(&arr, i) {
                 let child_path = format!("{parent_path}.{i}");
-                let mut child_el = self.js_to_element(ctx, &item, inherited_style, &child_path);
+                let number = (element_type(&item) == "li").then(|| {
+                    let value = item.as_object().and_then(props_of).and_then(|p| get_num(&p, "value"));
+                    let n = value.map_or(next_number, |v| v as u32);
+                    next_number = n + 1;
+                    n
+                });
+                let mut child_el = self.js_to_element(ctx, &item, inherited_style, &child_path, number);
                 if !grid_frs.is_empty() {
                     let fr = grid_frs.get(i % grid_frs.len()).copied().unwrap_or(1.0);
                     match child_el {
@@ -459,6 +475,39 @@ impl RenderState {
         }
         children
     }
+}
+
+/// The `props` object of a vdom node.
+fn props_of<'js>(node: &Object<'js>) -> Option<Object<'js>> {
+    node.get::<_, Value<'js>>("props").ok()?.into_object()
+}
+
+/// The `type` of a vdom node, or empty for a value that is not one.
+fn element_type(value: &Value<'_>) -> String {
+    value.as_object().and_then(|node| get_str(node, "type")).unwrap_or_default()
+}
+
+/// The marker of a list item, as a run of text: its bullet, or its number. None for any element but a list item,
+/// for an item whose list style is none, and for an item with its own display, which browsers draw without one.
+// shortcut: the marker is an inline run, so a wrapped item's lines start under it, not in the hanging indent a browser draws outside the marker; upgrade when paragraphs take a hanging first line.
+fn list_marker(tag: &str, style: &Style, number: Option<u32>) -> Option<Element> {
+    if tag != "li" || style.display != aura_layout::DisplayMode::Unspecified {
+        return None;
+    }
+    let text = match style.list_style.unwrap_or(aura_layout::ListStyle::Disc) {
+        aura_layout::ListStyle::None => return None,
+        aura_layout::ListStyle::Disc => "• ".to_string(),
+        aura_layout::ListStyle::Circle => "◦ ".to_string(),
+        aura_layout::ListStyle::Square => "▪ ".to_string(),
+        aura_layout::ListStyle::Decimal => format!("{}. ", number.unwrap_or(1)),
+    };
+    let marker = Style {
+        color: style.color,
+        font_size: style.font_size,
+        line_height: style.line_height,
+        ..Style::default()
+    };
+    Some(Element::span(marker, text))
 }
 
 /// Boxes whose children are inline content: blocks, and table cells and captions.
