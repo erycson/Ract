@@ -20,15 +20,28 @@
   let committing = false;
   let lastCommitGen = 0;
   let rendering = false;
+  // A DOM write made while a frame renders (by an effect or a render body) changes the host tree after that frame's
+  // commit. The frame commits again before it returns, so the write shows in that frame; React does not render again.
+  // Only React state (markStateDirty) and writes outside a render ask for another frame.
+  let frameWrites = false;
+  const askFrame = value => {
+    if (value && rendering) {
+      if (!committing) {
+        mutationGen++;
+        frameWrites = true;
+      }
+      return;
+    }
+    dirtyFlag = Boolean(value);
+    if (dirtyFlag && !committing) mutationGen++;
+  };
   Object.defineProperty(global, "__ract_dirty", {
     configurable: true,
     enumerable: true,
     get() { return dirtyFlag; },
-    set(value) {
-      dirtyFlag = Boolean(value);
-      if (dirtyFlag && !committing) mutationGen++;
-    },
+    set(value) { askFrame(value); },
   });
+  const markStateDirty = () => { dirtyFlag = true; if (!committing) mutationGen++; };
   const markFrameDirty = () => { dirtyFlag = true; };
   global.__ract_dirty = true;
 
@@ -58,7 +71,7 @@
           const nextVal = typeof next === "function" ? next(prev) : next;
           if (!Object.is(prev, nextVal)) {
             slot.val = nextVal;
-            global.__ract_dirty = true;
+            markStateDirty();
           }
         },
       };
@@ -239,12 +252,12 @@
     if (next != null) this.state = Object.assign({}, this.state, next);
     if (typeof callback === "function") (this.__ractAfterUpdate || (this.__ractAfterUpdate = [])).push(callback);
     this.__ractForce = true;
-    global.__ract_dirty = true;
+    markStateDirty();
   };
   Component.prototype.forceUpdate = function (callback) {
     if (typeof callback === "function") (this.__ractAfterUpdate || (this.__ractAfterUpdate = [])).push(callback);
     this.__ractForce = true;
-    global.__ract_dirty = true;
+    markStateDirty();
   };
   Component.prototype.render = function () {
     return null;
@@ -357,7 +370,7 @@
       Promise.resolve().then(function () { inst.componentDidCatch(error, { componentStack: "" }); });
     }
     entry.committedState = inst.state;
-    global.__ract_dirty = true;
+    markStateDirty();
     return true;
   }
 
@@ -2326,7 +2339,9 @@
       if (node.type === "__fragment__") {
         if (node.props && node.props.portal != null) reach = node.props.portal;
       } else {
-        const props = node.props;
+        // The render's own props are the base for imperative writes. node.props is replaced at every commit, so a
+        // second commit in the same frame must not read the merged props back in as React's props.
+        const props = node.reactProps ?? (node.reactProps = node.props);
         const imp = node.imp;
         const key = imp ? "#" + imp.id : node.slot + ":" + node.type;
         let record = imp ?? hostNodes.get(key);
@@ -2339,18 +2354,23 @@
         record.props = props;
         record.inputKey = node.inputKey ?? null;
         record.uncontrolled = node.uncontrolled === true;
+        let committedProps = props;
         if (hasOverrides(record)) {
           pruneOverrides(record, props);
-          if (hasOverrides(record)) node.props = mergeOverrides(record, props);
+          if (hasOverrides(record)) committedProps = mergeOverrides(record, props);
         }
-        if (inject && node.props.__onClickId == null) {
-          node.props = { ...node.props, __onClickId: registerCallback(clickFnOf(record)) };
+        // Callback ids live on the node, so a later commit of the same node reuses them instead of registering again.
+        if (committedProps.__onClickId == null) {
+          if (inject && node.clickId === undefined) node.clickId = registerCallback(clickFnOf(record));
+          if (node.clickId !== undefined) committedProps = { ...committedProps, __onClickId: node.clickId };
         }
-        if (node.props.__onClickId != null) {
-          const onClick = callbacks[node.props.__onClickId];
+        if (node.layoutId !== undefined) committedProps = { ...committedProps, __onLayoutId: node.layoutId };
+        node.props = committedProps;
+        if (committedProps.__onClickId != null) {
+          const onClick = callbacks[committedProps.__onClickId];
           if (onClick) clickHostOf.set(onClick, record.host);
         }
-        record.reactClick = node.props.__onClickId != null ? (callbacks[node.props.__onClickId]?.reactFn ?? null) : null;
+        record.reactClick = committedProps.__onClickId != null ? (callbacks[committedProps.__onClickId]?.reactFn ?? null) : null;
         record.portalFrom = reach && (!parent || parent.portal !== reach) ? reach : null;
         if (!imp) record.host.parentElement = parent?.record.host ?? null;
         record.host.isConnected = true;
@@ -2375,7 +2395,9 @@
         }
         record.index = ++order;
         record.texts = null;
-        if (record.imp.length) node.children = interleaveImp(node.children, record);
+        // A frame can commit twice, so the imperative items interleave into the children the render produced.
+        if (node.__ractOwnChildren === undefined) node.__ractOwnChildren = node.children;
+        node.children = record.imp.length ? interleaveImp(node.__ractOwnChildren, record) : node.__ractOwnChildren;
         parent = { node, record, portal: reach };
       }
       for (const child of node.children) {
@@ -2390,16 +2412,17 @@
       }
     }
     function measure(node, record) {
-      if (node.props.__onLayoutId != null) return;
+      if (node.layoutId !== undefined) return;
       const gen = mutationGen;
-      node.props = { ...node.props, __onLayoutId: registerCallback(bounds => {
+      node.layoutId = registerCallback(bounds => {
         record.measuredGen = gen;
         record.measuredScroll = global.__ract_scroll_stamp();
         if (record.bounds?.every((value, index) => value === bounds[index])) return;
         record.bounds = bounds;
         markFrameDirty();
         if (record.observers) for (const observer of record.observers) observer.schedule();
-      }) };
+      });
+      node.props = { ...node.props, __onLayoutId: node.layoutId };
     }
     visit(tree, null);
     // Records not visited this commit are gone. A host that another record now owns is skipped.
@@ -2475,6 +2498,7 @@
     }
     const root = withBodyItems(tree);
     if (!root) return null;
+    frameWrites = false;
     committing = true;
     try {
       commitHostNodes(root);
@@ -2501,6 +2525,15 @@
         }
       } catch (e) {
         if (typeof console !== "undefined") console.error("EFFECT_THROW:", e && e.message ? e.message : String(e), e && e.stack ? e.stack : "");
+      }
+    }
+    if (frameWrites) {
+      frameWrites = false;
+      committing = true;
+      try {
+        commitHostNodes(root);
+      } finally {
+        committing = false;
       }
     }
     return root;

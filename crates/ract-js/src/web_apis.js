@@ -36,7 +36,6 @@
       } catch (e) {
         global.__ract_console("error", (e && e.stack) ? (String(e) + "\n" + e.stack) : String(e));
       }
-      global.__ract_dirty = true;
     }
   };
 

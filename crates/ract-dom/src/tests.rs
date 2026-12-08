@@ -62,6 +62,124 @@ fn host_refs_observe_native_parent_geometry() {
 }
 
 #[test]
+fn dom_writes_made_while_a_frame_renders_do_not_request_another_frame() {
+    let engine = create_react_engine("", r#"
+        let renders = 0;
+        function App() {
+            renders++;
+            React.useEffect(() => {
+                document.body.setAttribute("data-rendered", String(renders));
+            });
+            return React.createElement("div", null, "app");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    assert!(!engine.borrow_mut().tick(), "An effect's DOM write asked for another frame");
+    engine.borrow_mut().eval_script(r#"
+        if (renders !== 1 || document.body.getAttribute("data-rendered") !== "1") throw Error("Unexpected renders " + renders);
+    "#).unwrap();
+}
+
+#[test]
+fn dom_writes_made_by_an_effect_show_in_the_frame_that_made_them() {
+    let engine = create_react_engine(".a { gap: 5px; } .b { gap: 9px; }", r#"
+        const box = React.createRef();
+        let rerender;
+        function App() {
+            const [version, setVersion] = React.useState(0);
+            rerender = () => setVersion(version + 1);
+            React.useLayoutEffect(() => {
+                if (version === 1) box.current.classList.add("b");
+            });
+            return React.createElement("div", { className: "a" },
+                React.createElement("div", { ref: box, className: "a" }, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script("rerender()").unwrap();
+    assert!(engine.borrow_mut().tick());
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the root") };
+    let Element::Div { style, .. } = unwrap_measured(&children[0]) else { panic!("Expected the box") };
+    assert_eq!(style.gap, 9.0, "A class added by a layout effect must show in the frame that added it");
+    assert!(!engine.borrow_mut().tick(), "A frame that only wrote the DOM must not ask for another frame");
+}
+
+#[test]
+fn a_style_written_by_an_effect_survives_a_later_frame_that_writes_again() {
+    let engine = create_react_engine("", r#"
+        const box = React.createRef();
+        let rerender;
+        function App() {
+            const [version, setVersion] = React.useState(0);
+            rerender = () => setVersion(version + 1);
+            React.useLayoutEffect(() => {
+                if (version === 1) box.current.style.gap = "9px";
+                if (version === 2) box.current.style.margin = "3px";
+            });
+            return React.createElement("div", null,
+                React.createElement("div", { ref: box }, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script("rerender()").unwrap();
+    assert!(engine.borrow_mut().tick());
+    engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script("rerender()").unwrap();
+    assert!(engine.borrow_mut().tick());
+    engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script("rerender()").unwrap();
+    assert!(engine.borrow_mut().tick());
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the root") };
+    let Element::Div { style, .. } = unwrap_measured(&children[0]) else { panic!("Expected the box") };
+    assert_eq!(style.gap, 9.0, "A style written by an effect must survive the frame after the one that wrote the DOM again");
+}
+#[test]
+fn state_set_by_an_effect_still_requests_another_frame() {
+    let engine = create_react_engine("", r#"
+        let renders = 0;
+        function App() {
+            const [label, setLabel] = React.useState("first");
+            renders++;
+            React.useEffect(() => { if (label === "first") setLabel("second"); });
+            return React.createElement("div", null, label);
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    assert!(engine.borrow_mut().tick(), "A state update from an effect did not ask for another frame");
+    engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        if (renders !== 2) throw Error("Expected two renders, got " + renders);
+    "#).unwrap();
+}
+
+#[test]
+fn a_timer_that_changes_nothing_does_not_request_a_frame() {
+    let engine = create_react_engine("", r#"
+        let renders = 0;
+        function App() {
+            renders++;
+            return React.createElement("div", null, "app");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+        function spin() { requestAnimationFrame(spin); }
+        requestAnimationFrame(spin);
+    "#).unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!engine.borrow_mut().tick(), "A callback that changed nothing asked for a frame");
+    }
+    engine.borrow_mut().eval_script(r#"
+        if (renders !== 1) throw Error("A no-op animation frame rendered React " + renders + " times");
+    "#).unwrap();
+}
+#[test]
 fn fragment_links_navigate_and_respect_prevent_default() {
     let engine = create_react_engine("", r##"
         let changed;
@@ -652,8 +770,11 @@ fn delegated_clicks_reach_document_listeners_without_react_handlers() {
     "#;
     let css = ".item { gap: 5px; } .picked { gap: 9px; }";
     let engine = create_react_engine(css, js).unwrap();
-    let _ = engine.borrow_mut().render_element(&engine).unwrap();
-    assert!(engine.borrow_mut().tick(), "registering the first click listener must schedule a render");
+    // The effect registers the listener inside this frame, so the frame already commits the items as clickable.
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
+    assert!(matches!(&children[1], Element::Div { on_click: Some(_), .. }), "A document listener must make the item natively clickable");
+    assert!(!engine.borrow_mut().tick(), "A listener registered during a frame must not render React again");
     let el = engine.borrow_mut().render_element(&engine).unwrap();
     let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected list") };
     let Element::Div { on_click: Some(click), .. } = &children[1] else {
