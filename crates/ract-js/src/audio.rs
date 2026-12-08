@@ -44,24 +44,41 @@ fn frames_at(when: f64, sample_rate: f64) -> u64 {
     (when * sample_rate - 1e-6).ceil().max(0.0) as u64
 }
 
-/// Decoded or created audio, keyed by id. Graph nodes read it under the global lock, so JS
-/// uploads and decode results never touch a context lock.
-struct BufferData {
+/// Sample data a source plays. The planes are Arc-shared with the store, so the realtime
+/// callback reads them without a lock and without copying.
+#[derive(Clone)]
+struct Clip {
     sample_rate: f64,
-    channels: Vec<Vec<f32>>,
+    channels: Vec<Arc<[f32]>>,
 }
 
-fn buffers() -> MutexGuard<'static, HashMap<u32, BufferData>> {
-    static STORE: OnceLock<Mutex<HashMap<u32, BufferData>>> = OnceLock::new();
+/// A stored buffer and the engine that owns it. Dropping the engine frees its buffers.
+struct Stored {
+    owner: u32,
+    clip: Clip,
+}
+
+fn buffers() -> MutexGuard<'static, HashMap<u32, Stored>> {
+    static STORE: OnceLock<Mutex<HashMap<u32, Stored>>> = OnceLock::new();
     STORE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Moves decoded or rendered planes into the shared, read-only form the store and sources use.
+fn share(planes: Vec<Vec<f32>>) -> Vec<Arc<[f32]>> {
+    planes.into_iter().map(Arc::from).collect()
+}
+
+/// The clip a source should play for buffer `id`, if that buffer exists.
+fn clip_of(id: u32) -> Option<Clip> {
+    buffers().get(&id).map(|s| s.clip.clone())
+}
+
 enum Event {
     Ended(u32),
-    Decoded { req: u32, buffer: u32, channels: usize, length: usize, rate: f64 },
+    Decoded { req: u32, buffer: u32, clip: Clip },
     DecodeError { req: u32, message: String },
 }
 
@@ -200,6 +217,8 @@ fn wave_sample(wave: Wave, phase: f64) -> f64 {
 
 struct Source {
     buffer: Option<u32>,
+    /// Samples read from the store by start(); see render_source.
+    clip: Option<Clip>,
     looping: bool,
     loop_start: f64,
     loop_end: f64,
@@ -217,6 +236,7 @@ impl Source {
     fn new() -> Source {
         Source {
             buffer: None,
+            clip: None,
             looping: false,
             loop_start: 0.0,
             loop_end: 0.0,
@@ -304,9 +324,10 @@ fn mix_add(dst: &mut Block, src: &Block) {
 
 /// Renders one source block. Positions are in buffer frames; the step is scaled by the ratio
 /// of buffer rate to context rate, with linear interpolation between samples.
+/// shortcut: a realtime source plays the samples it had when start() ran; offline renders re-read
+/// their buffers first (native_render_offline).
 fn render_source(src: &mut Source, sample_rate: f64, frame0: u64) -> Block {
-    let store = buffers();
-    let data = src.buffer.and_then(|id| store.get(&id));
+    let data = src.clip.as_ref();
     let channels = data.map_or(1, |d| d.channels.len().max(1));
     let mut out = Block::silent(channels);
     let Some(start) = src.start else {
@@ -483,6 +504,8 @@ impl Graph {
     }
 
     fn render_block(&mut self) {
+        // shortcut: each quantum allocates a Block per node and a memo map on the driver thread;
+        // upgrade to a preallocated block pool if the callback ever underruns.
         let frame0 = self.frame;
         let mut memo: HashMap<u32, Block> = HashMap::new();
         // Sources and oscillators run whether or not they reach the destination, so their
@@ -567,9 +590,9 @@ thread_local! {
 }
 
 /// Identifies one JS engine, stored as its runtime userdata. Dropping it, which happens when the
-/// engine is dropped, closes that engine's contexts and forgets its queued decodes.
-/// shortcut: decoded and rendered buffers live in the process-wide store and are not freed with
-/// their engine; a decode still running at drop leaves its result in the queue until thread exit.
+/// engine is dropped, closes that engine's contexts, forgets its queued decodes and frees its
+/// buffers.
+/// shortcut: a decode still running at drop leaves its result in the queue until thread exit.
 /// shortcut: web_apis timers are per thread, so a second engine on one thread cannot run its own
 /// audio pump; run one engine per thread until timers are per engine.
 struct Owner(u32);
@@ -586,6 +609,7 @@ impl Drop for Owner {
         let _ = DECODE_QUEUE.try_with(|queue| {
             queue.lock().unwrap_or_else(|e| e.into_inner()).retain(|(owner, _)| *owner != self.0)
         });
+        buffers().retain(|_, s| s.owner != self.0);
     }
 }
 
@@ -981,6 +1005,7 @@ fn native_start(context: f64, node: f64, when: f64, offset: f64, duration: f64) 
         let start = frames_at(when, sample_rate).max(g.frame);
         match g.nodes.get_mut(&(node as u32)) {
             Some(Kind::Source(src)) => {
+                src.clip = src.buffer.and_then(clip_of);
                 src.start = Some(start);
                 src.offset = offset.max(0.0);
                 src.duration = (duration >= 0.0).then(|| (duration * sample_rate).round() as u64);
@@ -1024,13 +1049,22 @@ fn native_render_offline(context: f64) -> f64 {
             .borrow()
             .get(&(context as u32))
             .filter(|c| c.offline)
-            .map(|c| (c.graph.clone(), c.length as usize, c.channels, c.sample_rate))
+            .map(|c| (c.graph.clone(), c.length as usize, c.channels, c.sample_rate, c.owner))
     });
-    let Some((graph, frames, channels, rate)) = rendered else {
+    let Some((graph, frames, channels, rate, owner)) = rendered else {
         return 0.0;
     };
     let mut interleaved = vec![0.0f32; frames * channels];
-    graph.lock().unwrap_or_else(|e| e.into_inner()).render(&mut interleaved);
+    {
+        let mut g = graph.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-read buffers so samples written after start() reach this render.
+        for kind in g.nodes.values_mut() {
+            if let Kind::Source(src) = kind {
+                src.clip = src.buffer.and_then(clip_of);
+            }
+        }
+        g.render(&mut interleaved);
+    }
     let mut planes = vec![Vec::with_capacity(frames); channels];
     for frame in 0..frames {
         for (c, plane) in planes.iter_mut().enumerate() {
@@ -1038,36 +1072,36 @@ fn native_render_offline(context: f64) -> f64 {
         }
     }
     let id = next_id();
-    buffers().insert(id, BufferData { sample_rate: rate, channels: planes });
+    buffers().insert(id, Stored { owner, clip: Clip { sample_rate: rate, channels: share(planes) } });
     f64::from(id)
 }
 
-fn native_buffer_create(channels: f64, length: f64, rate: f64) -> f64 {
+fn native_buffer_create<'js>(ctx: Ctx<'js>, channels: f64, length: f64, rate: f64) -> f64 {
     let channels = (channels as usize).clamp(1, 32);
     let length = length.max(0.0) as usize;
     let id = next_id();
-    buffers().insert(
-        id,
-        BufferData { sample_rate: rate, channels: vec![vec![0.0; length]; channels] },
-    );
+    // Channels start as one shared zero plane; an upload replaces a channel's Arc, never mutates it.
+    let zeros: Arc<[f32]> = vec![0.0; length].into();
+    let clip = Clip { sample_rate: rate, channels: vec![zeros; channels] };
+    buffers().insert(id, Stored { owner: owner_of(&ctx), clip });
     f64::from(id)
 }
 
 fn native_buffer_upload(id: f64, channel: f64, data: TypedArray<'_, f32>) {
     let samples = read_f32(&data);
     if let Some(buffer) = buffers().get_mut(&(id as u32)) {
-        if let Some(slot) = buffer.channels.get_mut(channel as usize) {
-            *slot = samples;
+        if let Some(slot) = buffer.clip.channels.get_mut(channel as usize) {
+            *slot = samples.into();
         }
     }
 }
 
 fn native_buffer_read<'js>(ctx: Ctx<'js>, id: f64, channel: f64) -> QjsResult<TypedArray<'js, f32>> {
-    let samples = buffers()
+    // Clone the Arc under the lock and copy the samples out after it is released.
+    let plane = buffers()
         .get(&(id as u32))
-        .and_then(|b| b.channels.get(channel as usize).cloned())
-        .unwrap_or_default();
-    TypedArray::<f32>::new(ctx, samples)
+        .and_then(|b| b.clip.channels.get(channel as usize).cloned());
+    TypedArray::<f32>::new(ctx, plane.map_or_else(Vec::new, |p| p.to_vec()))
 }
 
 fn native_buffer_free(id: f64) {
@@ -1086,13 +1120,11 @@ fn native_decode<'js>(ctx: Ctx<'js>, bytes: TypedArray<'js, u8>, req: f64, sampl
     let queue = DECODE_QUEUE.with(|q| q.clone());
     std::thread::spawn(move || {
         let event = match decode_audio(data, sample_rate) {
-            Ok(planes) => {
-                let channels = planes.len();
-                let length = planes[0].len();
-                let buffer = next_id();
-                buffers().insert(buffer, BufferData { sample_rate, channels: planes });
-                Event::Decoded { req, buffer, channels, length, rate: sample_rate }
-            }
+            Ok(planes) => Event::Decoded {
+                req,
+                buffer: next_id(),
+                clip: Clip { sample_rate, channels: share(planes) },
+            },
             Err(message) => Event::DecodeError { req, message },
         };
         queue.lock().unwrap_or_else(|e| e.into_inner()).push((owner, event));
@@ -1126,7 +1158,11 @@ fn native_drain<'js>(ctx: Ctx<'js>) -> QjsResult<Array<'js>> {
                 object.set("type", "ended")?;
                 object.set("node", f64::from(node))?;
             }
-            Event::Decoded { req, buffer, channels, length, rate } => {
+            Event::Decoded { req, buffer, clip } => {
+                let channels = clip.channels.len();
+                let length = clip.channels.first().map_or(0, |p| p.len());
+                let rate = clip.sample_rate;
+                buffers().insert(buffer, Stored { owner, clip });
                 object.set("type", "decoded")?;
                 object.set("req", f64::from(req))?;
                 object.set("buffer", f64::from(buffer))?;
@@ -1143,6 +1179,13 @@ fn native_drain<'js>(ctx: Ctx<'js>) -> QjsResult<Array<'js>> {
         array.set(index, object)?;
     }
     Ok(array)
+}
+
+/// Buffers the calling engine owns, for checking that collected buffers are freed.
+#[cfg(test)]
+fn native_live_buffers<'js>(ctx: Ctx<'js>) -> f64 {
+    let owner = owner_of(&ctx);
+    buffers().values().filter(|s| s.owner == owner).count() as f64
 }
 
 pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
@@ -1172,6 +1215,8 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     reg("__ract_audio_buffer_free", Function::new(ctx.clone(), native_buffer_free))?;
     reg("__ract_audio_decode", Function::new(ctx.clone(), native_decode))?;
     reg("__ract_audio_drain", Function::new(ctx.clone(), native_drain))?;
+    #[cfg(test)]
+    reg("__ract_audio_live_buffers", Function::new(ctx.clone(), native_live_buffers))?;
 
     ctx.eval::<(), _>(include_str!("audio.js"))
         .map_err(|e| format!("Failed to load audio.js: {}", format_error(ctx, e)))

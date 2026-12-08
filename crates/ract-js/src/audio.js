@@ -14,9 +14,8 @@
 // shortcut: OscillatorNode type "custom" and setPeriodicWave are absent.
 // shortcut: latencyHint is accepted and ignored; baseLatency is one 128-frame quantum and does
 // not include device buffering.
-// shortcut: sample data is copied into Rust when start() runs and when a pump follows a
-// getChannelData()/copyToChannel() call. Writes made through an array reference held across a
-// pump are not seen by a source that is already playing.
+// shortcut: sample data is copied into Rust when start() runs, and for OfflineAudioContext again
+// before startRendering(). A realtime source plays the samples it had when start() ran.
 // shortcut: decodeAudioData supports mp3, ogg/vorbis, wav, flac, aac and isomp4 through
 // symphonia; Opus is not supported and rejects with EncodingError.
 // shortcut: non-source nodes stay in the Rust graph until the context closes; finished sources
@@ -136,7 +135,6 @@
 
   // ---- AudioBuffer ----------------------------------------------------------------------------
 
-  const dirtyBuffers = new Set();
   const bufferRegistry = typeof FinalizationRegistry === "function"
     ? new FinalizationRegistry(native.bufferFree)
     : null;
@@ -161,11 +159,6 @@
     for (let c = 0; c < buffer._channels.length; c++) {
       native.bufferUpload(buffer._id, c, buffer._channels[c]);
     }
-    dirtyBuffers.delete(buffer);
-  }
-
-  function flushDirty() {
-    for (const buffer of dirtyBuffers) flushBuffer(buffer);
   }
 
   function checkChannel(buffer, channel) {
@@ -217,9 +210,7 @@
     }
 
     getChannelData(channel) {
-      const data = this._channels[checkChannel(this, channel)];
-      dirtyBuffers.add(this);
-      return data;
+      return this._channels[checkChannel(this, channel)];
     }
 
     copyFromChannel(destination, channelNumber, startInChannel = 0) {
@@ -238,7 +229,6 @@
       for (let i = 0; i < source.length && start + i < target.length; i++) {
         target[start + i] = source[i];
       }
-      dirtyBuffers.add(this);
     }
   }
 
@@ -387,6 +377,8 @@
       requireContext(context);
       const id = native.nodeCreate(context._id, "source");
       super(context, id, 0, 1);
+      // Offline contexts re-upload their sources' buffers before rendering; see startRendering.
+      if (context._sources) context._sources.push(this);
       this._buffer = null;
       this._loop = false;
       this._loopStart = 0;
@@ -666,6 +658,7 @@
       super(info);
       this._length = frames;
       this._rendered = false;
+      this._sources = [];
     }
 
     get length() {
@@ -678,7 +671,9 @@
       }
       this._rendered = true;
       this._state = "running";
-      flushDirty();
+      for (const source of this._sources) {
+        if (source._buffer) flushBuffer(source._buffer);
+      }
       const id = native.renderOffline(this._id);
       const buffer = adoptBuffer(id, this._channelCount, this._rate);
       return new Promise((resolve) => {
@@ -724,7 +719,6 @@
   }
 
   function drainEvents() {
-    flushDirty();
     for (const event of native.drain()) {
       try {
         dispatchNative(event);

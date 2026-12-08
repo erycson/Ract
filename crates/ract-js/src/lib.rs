@@ -1698,6 +1698,76 @@ mod tests {
     }
 
     #[test]
+    fn audio_offline_render_sees_writes_made_after_start() {
+        run_audio_js(
+            r##"
+            const ctx = new OfflineAudioContext(1, 128, 44100);
+            const buf = ctx.createBuffer(1, 128, 44100);
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.connect(ctx.destination);
+            src.start(0);
+            buf.getChannelData(0).fill(0.25);
+            ctx.startRendering().then((out) => {
+                globalThis.__late = out.getChannelData(0)[64];
+            });
+            "##,
+            r##"
+            const v = globalThis.__late;
+            if (v === undefined) throw Error("PENDING");
+            if (Math.abs(v - 0.25) > 1e-6) throw Error("write after start() lost: " + v);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_decoded_buffers_are_freed_once_collected() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine
+            .eval_script(
+                r##"
+                function wav(samples) {
+                    const n = samples.length;
+                    const bytes = new ArrayBuffer(44 + n * 2);
+                    const v = new DataView(bytes);
+                    const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+                    str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVE");
+                    str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+                    v.setUint32(24, 44100, true); v.setUint32(28, 88200, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+                    str(36, "data"); v.setUint32(40, n * 2, true);
+                    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, samples[i], true);
+                    return bytes;
+                }
+                const bytes = wav([0, 16384, -16384, 32767]);
+                globalThis.__bufs = [];
+                for (let i = 0; i < 100; i++) {
+                    new OfflineAudioContext(1, 1, 44100)
+                        .decodeAudioData(bytes.slice(0))
+                        .then((b) => __bufs.push(b));
+                }
+                "##,
+            )
+            .unwrap();
+        for _ in 0..800 {
+            engine.tick();
+            if audio_settled(&mut engine, r##"if (globalThis.__bufs.length < 100) throw Error("PENDING");"##) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        engine
+            .eval_script(r##"if (__ract_audio_live_buffers() !== 100) throw Error("live " + __ract_audio_live_buffers());"##)
+            .unwrap();
+        engine.eval_script("globalThis.__bufs = null;").unwrap();
+        // Each eval_script ends with a GC; the finalizer for a collected AudioBuffer frees its
+        // buffer on the next eval, so the count reaches zero after a few evals.
+        let freed = (0..50).any(|_| {
+            audio_settled(&mut engine, r##"if (__ract_audio_live_buffers() !== 0) throw Error("PENDING");"##)
+        });
+        assert!(freed, "collected decoded buffers were not freed");
+    }
+
+    #[test]
     fn audio_device_stream_pulls_frames_when_device_present() {
         // Skips on machines without an output device, such as CI runners.
         if let Some(frames) = crate::audio::device_stream_pulls_for_test() {
