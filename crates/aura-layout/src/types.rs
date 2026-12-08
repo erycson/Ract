@@ -224,6 +224,16 @@ pub enum DisplayMode {
     Contents,
 }
 
+/// `list-style-type` of a list item's marker. `Style::list_style` is None when no rule sets it, which inherits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ListStyle {
+    None,
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+}
+
 /// Which table part a `DisplayMode::TableRole` box is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TableRole {

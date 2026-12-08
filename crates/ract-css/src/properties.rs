@@ -1,6 +1,6 @@
 //! CSS property application onto `aura_layout::Style`.
 
-use aura_layout::{Align, DisplayMode, FlexDir, Justify, OverflowMode, Style, TableRole};
+use aura_layout::{Align, DisplayMode, FlexDir, Justify, ListStyle, OverflowMode, Style, TableRole};
 
 use crate::debug_log_missing;
 use crate::values::{split_ws, 
@@ -33,7 +33,6 @@ pub fn apply_property(style: &mut Style, prop: &str, val: &str) {
         | "resize"
         | "accent-color"
         | "color-scheme"
-        | "list-style"
         | "object-fit"
         | "clip"
         | "-webkit-app-region"
@@ -308,6 +307,18 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
     true
 }
 
+/// The marker a `list-style-type` keyword names. Other keywords are not read, so they leave the value unset.
+fn list_style_keyword(val: &str) -> Option<ListStyle> {
+    match val {
+        "none" => Some(ListStyle::None),
+        "disc" => Some(ListStyle::Disc),
+        "circle" => Some(ListStyle::Circle),
+        "square" => Some(ListStyle::Square),
+        "decimal" => Some(ListStyle::Decimal),
+        _ => None,
+    }
+}
+
 fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
     match prop {
         "background-color" | "background" | "background-image" => {
@@ -523,6 +534,13 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
         "text-overflow" => style.text_overflow_ellipsis = val == "ellipsis",
         "text-transform" => style.text_uppercase = val == "uppercase",
         "font-style" => style.font_italic = val == "italic",
+        "list-style-type" => style.list_style = list_style_keyword(val).or(style.list_style),
+        // shortcut: list-style-position and images are not read, so every marker sits inside its item.
+        "list-style" => {
+            for part in split_ws(val) {
+                style.list_style = list_style_keyword(part).or(style.list_style);
+            }
+        }
         "text-decoration" => {
             style.text_underline = val.contains("underline");
             style.text_line_through = val.contains("line-through");

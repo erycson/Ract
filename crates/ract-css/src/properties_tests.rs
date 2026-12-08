@@ -12,6 +12,21 @@ fn apply(prop: &str, val: &str) -> Style {
 }
 
 #[test]
+fn list_style_type_and_its_shorthand_set_the_marker() {
+    use aura_layout::ListStyle;
+    assert_eq!(apply("list-style-type", "circle").list_style, Some(ListStyle::Circle));
+    assert_eq!(apply("list-style", "none").list_style, Some(ListStyle::None));
+    assert_eq!(apply("list-style", "square inside").list_style, Some(ListStyle::Square));
+    assert_eq!(apply("list-style", "decimal url(x.png)").list_style, Some(ListStyle::Decimal));
+    // A keyword this engine does not draw leaves the marker unset, so it inherits.
+    assert_eq!(apply("list-style-type", "lower-roman").list_style, None);
+    // The cascade carries the value through, and a later rule can clear it.
+    let sheet = CssStylesheet::parse("ul { list-style: square } .plain { list-style: none }");
+    assert_eq!(sheet.resolve("ul", None, None).list_style, Some(ListStyle::Square));
+    assert_eq!(sheet.resolve("ul", Some("plain"), None).list_style, Some(ListStyle::None));
+}
+
+#[test]
 fn logical_pairs_take_start_then_end() {
     let s = apply("padding-inline", "4px 12px");
     assert_eq!((s.padding.left, s.padding.right), (Val::Px(4.0), Val::Px(12.0)));

@@ -87,6 +87,8 @@ pub struct Style {
     pub scale_y: f32,
     pub transition_ms: f32,
     pub visibility_hidden: bool,
+    /// `list-style-type`. None is unset, so an item takes its list's value.
+    pub list_style: Option<ListStyle>,
 }
 
 impl Default for Style {
@@ -165,6 +167,7 @@ impl Default for Style {
             scale_y: 1.0,
             transition_ms: 0.0,
             visibility_hidden: false,
+            list_style: None,
         }
     }
 }

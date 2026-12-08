@@ -263,6 +263,7 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     if (src.line_height - def.line_height).abs() > 0.01 { target.line_height = src.line_height; }
     if src.letter_spacing != 0.0 { target.letter_spacing = src.letter_spacing; }
     if src.text_align != def.text_align { target.text_align = src.text_align; }
+    if src.list_style.is_some() { target.list_style = src.list_style; }
     if src.white_space_nowrap { target.white_space_nowrap = true; }
     if src.text_overflow_ellipsis { target.text_overflow_ellipsis = true; }
     if src.text_uppercase { target.text_uppercase = true; }
