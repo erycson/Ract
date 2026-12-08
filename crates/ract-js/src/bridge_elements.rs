@@ -173,7 +173,7 @@ impl JsEngine {
         let on_key_down = text_callback("__onKeyDownId");
 
         // The element's mount id, which the loader uses to retry a failed CSS background when the element remounts.
-        let mount = props.as_ref().and_then(|p| get_num(p, "__mountId")).map_or(0, |id| id as u32);
+        let mount = get_num(obj, "__mountId").map_or(0, |id| id as u32);
         let background = style.background_image.as_deref()
             .and_then(|src| self.background_image(ctx, src, &style, mount));
         let mut element = match paragraph {

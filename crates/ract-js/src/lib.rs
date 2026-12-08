@@ -3415,6 +3415,80 @@ mod tests {
     }
 
     #[test]
+    fn remote_svg_background_draws_at_its_intrinsic_size() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let css = format!(r#".bg {{ width: 40px; height: 20px; background-image: url("{base}/a.svg"); }}"#);
+        let engine = Rc::new(RefCell::new(JsEngine::new(&css).unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(r#"__ract_set_root(function Box() { return Ract.createElement("div", { className: "bg" }); });"#)
+            .unwrap();
+        render_until(&engine, "the svg background", |el| find_image(el).is_some());
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let image = find_image(&el).unwrap();
+        // A background paints the bitmap at its own size, so the 2x2 SVG stays 2x2 inside the 40x20 box.
+        assert_eq!((image.width, image.height), (2, 2));
+    }
+
+    #[test]
+    fn error_handler_reads_the_failed_src_from_its_target() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(&format!(
+                r#"
+                globalThis.__seen = null;
+                __ract_set_root(function Pic() {{
+                    return Ract.createElement("img", {{
+                        src: "{base}/missing.png",
+                        style: {{ width: 16, height: 16 }},
+                        onError: (e) => {{ globalThis.__seen = e.currentTarget.src; }},
+                    }});
+                }});
+                "#
+            ))
+            .unwrap();
+        tick_until_js_with(&engine, "globalThis.__seen !== null", true);
+        engine
+            .borrow_mut()
+            .eval_script(&format!(
+                r#"if (globalThis.__seen !== "{base}/missing.png") throw Error('src ' + globalThis.__seen)"#
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn click_on_a_data_uri_img_fires_its_onclick() {
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(
+                r##"
+                globalThis.__clicks = 0;
+                __ract_set_root(function Pic() {
+                    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#c81e1e"/></svg>';
+                    return Ract.createElement("img", {
+                        src: "data:image/svg+xml," + encodeURIComponent(svg),
+                        style: { width: 16, height: 16 },
+                        onClick: () => { globalThis.__clicks++; },
+                    });
+                });
+                "##,
+            )
+            .unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let on_click = find_image(&el).unwrap().on_click.expect("a data-URI img keeps its onClick");
+        on_click();
+        engine
+            .borrow_mut()
+            .eval_script("if (globalThis.__clicks !== 1) throw Error('clicks ' + globalThis.__clicks)")
+            .unwrap();
+    }
+
+    #[test]
     fn images_drawn_together_stay_cached_over_the_cap() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let base = start_image_fixture(std::sync::Arc::clone(&log));

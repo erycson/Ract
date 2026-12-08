@@ -2358,6 +2358,7 @@
   }
 
   // The prop that carries an image's URL, for the element types that load one.
+  // shortcut: a write to e.currentTarget.src changes the src attribute, which the getter reads, but not the rendered image, which follows the src prop; upgrade by loading from the attribute on commit.
   const IMAGE_SRC_PROPS = new Map([["img", "src"], ["Image", "src"], ["video", "poster"]]);
 
   function commitHostNodes(tree) {
@@ -2403,9 +2404,9 @@
         if (!imp) record.host.parentElement = parent?.record.host ?? null;
         record.host.isConnected = true;
         next.set(key, record);
-        // A new record is a mount. Its id goes on the props, where bridge_elements reads it for CSS backgrounds.
+        // A new record is a mount. Its id goes on the node, where bridge_elements reads it for CSS backgrounds.
         if (record.mountId == null) record.mountId = global.__ract_image_mount(record);
-        if (node.props.__mountId !== record.mountId) node.props = { ...node.props, __mountId: record.mountId };
+        node.__mountId = record.mountId;
         if (IMAGE_SRC_PROPS.has(node.type)) {
           const url = props[IMAGE_SRC_PROPS.get(node.type)];
           imageOps.push(record.mountId, url == null ? "" : String(url));

@@ -17,7 +17,8 @@ impl JsEngine {
     /// `mount` is the element's mount id (0 for none), which `remote_image` asks to load a missing image.
     pub(crate) fn background_image(&mut self, ctx: &Ctx<'_>, src: &str, style: &Style, mount: u32) -> Option<ImageProps> {
         if !src.starts_with("data:") {
-            let mut image = remote_image(ctx, src, drawn_size(style), mount)?;
+            // A background draws at the bitmap size itself (paint_background), so an SVG keeps its intrinsic size.
+            let mut image = remote_image(ctx, src, None, mount)?;
             image.style = style.clone();
             return Some(image);
         }
