@@ -203,6 +203,7 @@ mod tests {
         let bullet = boxes.iter().find(|(t, _)| t.starts_with('•')).expect("a bullet").1;
         assert!(text.height > bullet.height * 1.5, "the item wraps onto several lines");
         assert!(bullet.x + bullet.width <= text.x + 0.01, "an outside bullet sits left of every line's start");
+        assert!(text.x - (bullet.x + bullet.width) >= 3.0, "a space's width separates the bullet from the text");
         let square = boxes.iter().find(|(t, _)| t.starts_with('▪')).expect("a square").1;
         assert!((square.x - text.x).abs() < 0.01, "an inside marker starts where the text does");
     }

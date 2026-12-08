@@ -525,8 +525,11 @@ fn outside_marker(text: String, marker: Style) -> Element {
         right: aura_layout::Val::Percent(100.0),
         ..aura_layout::Edges::all(aura_layout::Val::Auto)
     };
-    let hanging = Style { position_absolute: true, inset, ..marker.clone() };
-    Element::div(hanging, None, vec![Element::span(marker, text)])
+    // The marker's trailing space is the gap a browser leaves before the text; text runs drop trailing spaces, so it
+    // becomes padding of about one space's width.
+    let padding = aura_layout::Edges { right: aura_layout::Val::Px(marker.font_size * 0.3), ..aura_layout::Edges::default() };
+    let hanging = Style { position_absolute: true, inset, padding, ..marker.clone() };
+    Element::div(hanging, None, vec![Element::span(marker, text.trim_end().to_string())])
 }
 
 /// The text of a list item whose marker hangs outside it: its children laid out the way the item lays them out with no
