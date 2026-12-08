@@ -4,13 +4,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use aura_core::{
-    ClickHandler, Color, Edges, Element, ImageProps, InlineRun, OverflowMode, ScrollViewProps, Style,
+    ClickHandler, Color, Edges, Element, InlineRun, OverflowMode, ScrollViewProps, Style,
     TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
 
 use crate::bridge::{propagate_text_style, JsEngine};
-use crate::bridge_media::remote_image;
 use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_bool, val_to_f64, val_to_str};
 
 impl JsEngine {
@@ -173,32 +172,23 @@ impl JsEngine {
         let on_change = text_callback("__onChangeId");
         let on_key_down = text_callback("__onKeyDownId");
 
+        // The element's mount id, which the loader uses to retry a failed CSS background when the element remounts.
+        let mount = props.as_ref().and_then(|p| get_num(p, "__mountId")).map_or(0, |id| id as u32);
         let background = style.background_image.as_deref()
-            .and_then(|src| self.background_image(ctx, src, &style));
+            .and_then(|src| self.background_image(ctx, src, &style, mount));
         let mut element = match paragraph {
             Some(runs) => Element::Paragraph { style, runs, on_click },
             None => match tag.as_str() {
+                // The arm's value, not an early return, so background and layout wrapping still apply.
                 "img" | "Image" => {
-                    let mut loaded = None;
-                    if let Some(src) = props.as_ref().and_then(|p| get_str(p, "src")) {
-                        if let Some(el) = self.render_data_uri_image(&src, &style) {
-                            return el;
-                        }
-                        // The arm's value, not an early return, so background and layout wrapping still apply.
-                        loaded = remote_image(ctx, &src, props.as_ref().map(|p| (node_path, p)));
-                    }
-                    match loaded {
-                        Some(image) => Element::Image(ImageProps { style: style.clone(), ..image }),
-                        None => Element::div(style, on_click, Vec::new()),
-                    }
+                    let image = props.as_ref().and_then(|p| get_str(p, "src"))
+                        .and_then(|src| self.image_element(ctx, &src, &style, on_click.clone(), mount));
+                    image.unwrap_or_else(|| Element::div(style, on_click, Vec::new()))
                 }
                 "video" => {
-                    if let Some(poster) = props.as_ref().and_then(|p| get_str(p, "poster")) {
-                        if let Some(el) = self.render_data_uri_image(&poster, &style) {
-                            return el;
-                        }
-                    }
-                    Element::div(style, on_click, children)
+                    let poster = props.as_ref().and_then(|p| get_str(p, "poster"))
+                        .and_then(|src| self.image_element(ctx, &src, &style, on_click.clone(), mount));
+                    poster.unwrap_or_else(|| Element::div(style, on_click, children))
                 }
                 "audio" => {
                     let has_controls = props

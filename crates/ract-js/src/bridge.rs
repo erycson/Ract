@@ -154,12 +154,14 @@ impl JsEngine {
             Self::run_jobs_in(&qctx);
             let f = crate::web_apis::tick_timers(&qctx);
             Self::run_jobs_in(&qctx);
+            let images = crate::bridge_media::tick_images(&qctx);
+            Self::run_jobs_in(&qctx);
             let native_cmd = crate::native_bridge::poll(&qctx);
             Self::run_jobs_in(&qctx);
             let dev_eval = self.devtools.poll_evals(&qctx);
             Self::run_jobs_in(&qctx);
             let worker_message = crate::worker::poll(&qctx);
-            (f || native_cmd || dev_eval || worker_message, dev_eval)
+            (f || images || native_cmd || dev_eval || worker_message, dev_eval)
         });
         if fired.1 {
             self.devtools.update_memory(&self.rt);
@@ -334,6 +336,7 @@ impl JsEngine {
                 *props = self.stylesheet.vars.clone();
             }
         });
+        crate::bridge_media::begin_frame(qctx);
         let vdom: Value<'js> = qctx
             .eval("__ract_render_frame()")
             .map_err(|e| format!("JS render error: {}", format_error(qctx, e)))?;

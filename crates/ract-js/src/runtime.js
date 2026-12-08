@@ -2357,9 +2357,14 @@
     return out.concat(tail);
   }
 
+  // The prop that carries an image's URL, for the element types that load one.
+  const IMAGE_SRC_PROPS = new Map([["img", "src"], ["Image", "src"], ["video", "poster"]]);
+
   function commitHostNodes(tree) {
     const next = new Map();
     const attach = [];
+    // [mount id, src] pairs for image elements, applied once the tree is committed.
+    const imageOps = [];
     const seq = ++commitSeq;
     const inject = clickListeners > 0;
     let order = 0;
@@ -2398,6 +2403,13 @@
         if (!imp) record.host.parentElement = parent?.record.host ?? null;
         record.host.isConnected = true;
         next.set(key, record);
+        // A new record is a mount. Its id goes on the props, where bridge_elements reads it for CSS backgrounds.
+        if (record.mountId == null) record.mountId = global.__ract_image_mount(record);
+        if (node.props.__mountId !== record.mountId) node.props = { ...node.props, __mountId: record.mountId };
+        if (IMAGE_SRC_PROPS.has(node.type)) {
+          const url = props[IMAGE_SRC_PROPS.get(node.type)];
+          imageOps.push(record.mountId, url == null ? "" : String(url));
+        }
         const ref = props.ref;
         if (record.ref !== ref) {
           setHostRef(record.ref, null);
@@ -2436,7 +2448,10 @@
     visit(tree, null);
     // Records not visited this commit are gone. A host that another record now owns is skipped.
     for (const record of hostNodes.values()) {
-      if (record.seq === seq || hostGeometry.get(record.host) !== record) continue;
+      if (record.seq === seq) continue;
+      // Unmounted even when another record now owns the host, so its image state is dropped either way.
+      if (record.mountId != null) global.__ract_image_unmount(record.mountId);
+      if (hostGeometry.get(record.host) !== record) continue;
       record.host.isConnected = false;
       setHostRef(record.ref, null);
       dropListeners(record.host);
@@ -2444,6 +2459,7 @@
     }
     hostNodes = next;
     invalidateChildIndex();
+    for (let i = 0; i < imageOps.length; i += 2) global.__ract_image_src(imageOps[i], imageOps[i + 1]);
     for (const apply of attach) apply();
   }
   let commitSeq = 0;

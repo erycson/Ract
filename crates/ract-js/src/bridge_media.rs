@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use aura_core::{decode_image_bytes, rasterize_svg, Element, ImageProps, Style};
+use aura_core::{decode_image_bytes, rasterize_svg, ClickHandler, Element, ImageProps, Style};
 use rquickjs::function::IntoArgs;
 use rquickjs::{Ctx, Function, JsLifetime, Object, Result as QjsResult, TypedArray, Value};
 
@@ -14,9 +14,10 @@ use crate::bridge::JsEngine;
 use crate::qjs::{arr_get, arr_len, format_error, get_str, throw_err, throw_type, val_to_f64, val_to_str};
 
 impl JsEngine {
-    pub(crate) fn background_image(&mut self, ctx: &Ctx<'_>, src: &str, style: &Style) -> Option<ImageProps> {
+    /// `mount` is the element's mount id (0 for none), which `remote_image` asks to load a missing image.
+    pub(crate) fn background_image(&mut self, ctx: &Ctx<'_>, src: &str, style: &Style, mount: u32) -> Option<ImageProps> {
         if !src.starts_with("data:") {
-            let mut image = remote_image(ctx, src, None)?;
+            let mut image = remote_image(ctx, src, drawn_size(style), mount)?;
             image.style = style.clone();
             return Some(image);
         }
@@ -46,7 +47,25 @@ impl JsEngine {
         };
         let mut hasher = DefaultHasher::new();
         src.hash(&mut hasher);
-        Some(ImageProps { key: hasher.finish(), rgba: Arc::new(rgba), width, height, style: Style::default() })
+        Some(ImageProps { key: hasher.finish(), rgba: Arc::new(rgba), width, height, style: Style::default(), on_click: None })
+    }
+
+    /// The element for an `<img>` or a video poster: a data-URI image, or a remote one from the cache. `on_click` goes on
+    /// the image, so a click on the bitmap reaches the element's handler.
+    pub(crate) fn image_element(
+        &self,
+        ctx: &Ctx<'_>,
+        src: &str,
+        style: &Style,
+        on_click: Option<ClickHandler>,
+        mount: u32,
+    ) -> Option<Element> {
+        match self.render_data_uri_image(src, style) {
+            Some(Element::Image(image)) => Some(Element::Image(ImageProps { style: style.clone(), on_click, ..image })),
+            Some(other) => Some(other),
+            None => remote_image(ctx, src, drawn_size(style), mount)
+                .map(|image| Element::Image(ImageProps { style: style.clone(), on_click, ..image })),
+        }
     }
 
     pub(crate) fn render_data_uri_image(&self, src: &str, style: &Style) -> Option<Element> {
@@ -103,6 +122,7 @@ impl JsEngine {
             width: w,
             height: h,
             style: style.clone(),
+            on_click: None,
         }))
     }
 
@@ -257,6 +277,7 @@ impl JsEngine {
                     width: rw,
                     height: rh,
                     style: img_style,
+                    on_click: None,
                 });
                 let mut wrap_style = style;
                 if matches!(wrap_style.width, aura_core::Val::Auto) {
@@ -291,6 +312,7 @@ impl JsEngine {
                     width: rw,
                     height: rh,
                     style: img_style,
+                    on_click: None,
                 })
             }
         } else {
@@ -532,7 +554,8 @@ fn percent_decode_utf8(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-// Remote images: fetched by the JS loader in web_apis.js, decoded on a worker thread, cached per engine.
+// Remote images. web_apis.js decides when a URL is fetched and which element hears about it. This file holds the
+// bitmaps: fetched bytes decode on a worker thread and settle in JsEngine::tick, and the cache keeps them under a cap.
 
 /// Per-engine remote image state. It is the runtime's userdata, so natives and renders both reach it.
 pub(crate) struct ImageState(RefCell<ImageCache>);
@@ -543,38 +566,50 @@ unsafe impl<'js> JsLifetime<'js> for ImageState {
 
 const IMAGE_CACHE_DEFAULT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Load states as web_apis.js `__ract_image_wait` reads them.
-const IMAGE_PENDING: i32 = 0;
-const IMAGE_READY: i32 = 1;
-const IMAGE_FAILED: i32 = 2;
-
-/// A decode, or a failed fetch, that finished on a worker thread. The JS pump settles its URL.
+/// A fetch that finished on a worker thread. `decoded` is None when the fetch or the decode failed.
 struct ImageReply {
     url: String,
-    decoded: Option<(u32, u32, Vec<u8>)>,
+    decoded: Option<Decoded>,
 }
 
-enum Entry {
-    Pending,
-    Failed,
-    Ready { image: ImageProps, stamp: u64 },
+struct Decoded {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    /// The SVG source, kept so the image can be rasterized again at the size it is drawn at.
+    svg: Option<String>,
 }
 
-enum Lookup {
-    Missing,
-    Pending,
-    Failed,
-    Ready(ImageProps),
+struct Entry {
+    /// The intrinsic bitmap.
+    image: ImageProps,
+    /// The SVG source, when the image is an SVG.
+    svg: Option<Arc<str>>,
+    /// The SVG rasterized at its last drawn size, as (width, height) in pixels.
+    sized: Option<((u32, u32), ImageProps)>,
+    stamp: u64,
+    /// The frame that last drew this entry.
+    used: u64,
+}
+
+impl Entry {
+    fn bytes(&self) -> usize {
+        self.image.rgba.len() + self.sized.as_ref().map_or(0, |(_, s)| s.rgba.len())
+    }
 }
 
 struct ImageCache {
     queue: Arc<Mutex<Vec<ImageReply>>>,
     entries: HashMap<String, Entry>,
-    /// Ready entries by last-use stamp, oldest first. Pending and failed entries are never evicted.
+    /// Entry URLs by last-use stamp, oldest first.
     order: BTreeMap<u64, String>,
     stamp: u64,
+    /// Advanced by `begin_frame` at the start of each render.
+    frame: u64,
     total: usize,
     cap: usize,
+    /// Set by web_apis.js when it has loader events to deliver. `tick_images` delivers them.
+    flush: bool,
 }
 
 impl ImageCache {
@@ -589,8 +624,10 @@ impl ImageCache {
             entries: HashMap::new(),
             order: BTreeMap::new(),
             stamp: 0,
+            frame: 0,
             total: 0,
             cap,
+            flush: false,
         }
     }
 
@@ -599,58 +636,88 @@ impl ImageCache {
         self.stamp
     }
 
-    /// The state of `url`. A URL with no entry is marked pending here, so the caller must start its load.
-    fn lookup(&mut self, url: &str) -> Lookup {
-        let (image, old) = match self.entries.get(url) {
-            None => {
-                self.entries.insert(url.to_owned(), Entry::Pending);
-                return Lookup::Missing;
-            }
-            Some(Entry::Pending) => return Lookup::Pending,
-            Some(Entry::Failed) => return Lookup::Failed,
-            Some(Entry::Ready { image, stamp }) => (image.clone(), *stamp),
-        };
+    /// The cached bitmap for `url`, marked as drawn in this frame. An SVG with a `target` size is rasterized at it,
+    /// once per size, so it stays sharp at the size it is drawn.
+    fn get(&mut self, url: &str, target: Option<(u32, u32)>) -> Option<ImageProps> {
         let stamp = self.next_stamp();
+        let frame = self.frame;
+        let entry = self.entries.get_mut(url)?;
+        let old = std::mem::replace(&mut entry.stamp, stamp);
+        entry.used = frame;
         self.order.remove(&old);
         self.order.insert(stamp, url.to_owned());
-        self.entries.insert(url.to_owned(), Entry::Ready { image: image.clone(), stamp });
-        Lookup::Ready(image)
-    }
-
-    /// Stores a finished load. Returns true when `url` now holds a bitmap.
-    fn settle(&mut self, url: String, decoded: Option<(u32, u32, Vec<u8>)>) -> bool {
-        let Some((width, height, rgba)) = decoded else {
-            // shortcut: a failed URL is not retried for the rest of the run, so a transient network error stays empty; upgrade with a retry delay on Failed entries.
-            self.entries.insert(url, Entry::Failed);
-            return false;
-        };
-        if let Some(Entry::Ready { image, stamp }) = self.entries.remove(&url) {
-            self.order.remove(&stamp);
-            self.total -= image.rgba.len();
+        if let (Some(svg), Some((w, h))) = (&entry.svg, target) {
+            if entry.sized.as_ref().map(|(size, _)| *size) != Some((w, h)) {
+                let fresh = aura_core::rasterize_svg(svg, w, h).map(|(rw, rh, rgba)| {
+                    let image = ImageProps { key: image_key(url, Some((w, h))), rgba: Arc::new(rgba), width: rw, height: rh, style: Style::default(), on_click: None };
+                    ((w, h), image)
+                });
+                let before = entry.sized.as_ref().map_or(0, |(_, s)| s.rgba.len());
+                let after = fresh.as_ref().map_or(0, |(_, s)| s.rgba.len());
+                self.total = self.total + after - before;
+                entry.sized = fresh;
+            }
         }
-        let mut hasher = DefaultHasher::new();
-        url.hash(&mut hasher);
-        let bytes = rgba.len();
-        let stamp = self.next_stamp();
-        let image = ImageProps { key: hasher.finish(), rgba: Arc::new(rgba), width, height, style: Style::default() };
-        self.entries.insert(url.clone(), Entry::Ready { image, stamp });
-        self.order.insert(stamp, url);
-        self.total += bytes;
-        self.evict();
-        true
+        match (&entry.sized, target) {
+            (Some((_, sized)), Some(_)) => Some(sized.clone()),
+            _ => Some(entry.image.clone()),
+        }
     }
 
-    /// Drops least recently used bitmaps until the total fits the cap. The newest entry always stays, so an image
-    /// bigger than the cap stays cached alone instead of reloading on every frame.
+    /// Stores a finished fetch and returns the bitmap's size, or None when the fetch failed.
+    fn settle(&mut self, url: String, decoded: Option<Decoded>) -> Option<(u32, u32)> {
+        let Decoded { width, height, rgba, svg } = decoded?;
+        if let Some(old) = self.entries.remove(&url) {
+            self.order.remove(&old.stamp);
+            self.total -= old.bytes();
+        }
+        let stamp = self.next_stamp();
+        // Stamped with the current frame, so the bitmap survives until the frame that draws it.
+        let entry = Entry {
+            image: ImageProps { key: image_key(&url, None), rgba: Arc::new(rgba), width, height, style: Style::default(), on_click: None },
+            svg: svg.map(Arc::from),
+            sized: None,
+            stamp,
+            used: self.frame,
+        };
+        self.total += entry.bytes();
+        self.order.insert(stamp, url.clone());
+        self.entries.insert(url, entry);
+        self.evict();
+        Some((width, height))
+    }
+
+    /// Drops least recently used entries until the total fits the cap. An entry drawn in the current frame is never
+    /// dropped, so a cap smaller than the frame's images goes over instead of reloading them every frame.
     fn evict(&mut self) {
-        // shortcut: an image drawn this frame can be evicted when the visible set exceeds the cap, and it then reloads; upgrade by pinning images drawn this frame.
-        while self.total > self.cap && self.order.len() > 1 {
-            let Some((_, victim)) = self.order.pop_first() else { break };
-            if let Some(Entry::Ready { image, .. }) = self.entries.remove(&victim) {
-                self.total -= image.rgba.len();
+        let mut total = self.total;
+        let mut victims = Vec::new();
+        for (stamp, url) in &self.order {
+            if total <= self.cap {
+                break;
+            }
+            let Some(entry) = self.entries.get(url) else { continue };
+            if entry.used == self.frame {
+                continue;
+            }
+            total -= entry.bytes();
+            victims.push((*stamp, url.clone()));
+        }
+        for (stamp, url) in victims {
+            self.order.remove(&stamp);
+            if let Some(entry) = self.entries.remove(&url) {
+                self.total -= entry.bytes();
             }
         }
     }
+}
+
+/// The renderer's cache key for a bitmap: its URL, plus the size an SVG was rasterized at.
+fn image_key(url: &str, size: Option<(u32, u32)>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    url.hash(&mut hasher);
+    size.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn with_images<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut ImageCache) -> R) -> R {
@@ -667,7 +734,8 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<(), String> {
     let natives = [
         ("__ract_image_bytes", Function::new(ctx.clone(), native_image_bytes)),
         ("__ract_image_failed", Function::new(ctx.clone(), native_image_failed)),
-        ("__ract_image_drain", Function::new(ctx.clone(), native_image_drain)),
+        ("__ract_image_size", Function::new(ctx.clone(), native_image_size)),
+        ("__ract_image_request_flush", Function::new(ctx.clone(), native_request_flush)),
     ];
     for (name, func) in natives {
         let func = func.map_err(|e| format_error(ctx, e))?;
@@ -676,7 +744,7 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// `__ract_image_bytes(url, contentType, bytes)`: decodes on a worker thread. The JS pump settles `url` later.
+/// `__ract_image_bytes(url, contentType, bytes)`: decodes on a worker thread. `tick_images` settles `url` later.
 fn native_image_bytes<'js>(ctx: Ctx<'js>, url: String, content_type: String, bytes: Value<'js>) -> QjsResult<()> {
     let ta = TypedArray::<u8>::from_value(bytes).map_err(|_| throw_type(&ctx, "image bytes must be a Uint8Array"))?;
     let data = unsafe { ta.as_bytes() }
@@ -696,21 +764,25 @@ fn native_image_failed<'js>(ctx: Ctx<'js>, url: String) {
     push_reply(&queue, ImageReply { url, decoded: None });
 }
 
-/// `__ract_image_drain()`: moves finished loads into the cache, then settles each URL in web_apis.js.
-/// Returns how many loads settled.
-fn native_image_drain<'js>(ctx: Ctx<'js>) -> i32 {
-    let queue = with_images(&ctx, |c| Arc::clone(&c.queue));
-    let replies = match queue.lock() {
-        Ok(mut q) => std::mem::take(&mut *q),
-        Err(_) => return 0,
-    };
-    let settled = replies.len() as i32;
-    for ImageReply { url, decoded } in replies {
-        // The cache borrow ends before the hook runs, since the hook may call back into these natives.
-        let ok = with_images(&ctx, |c| c.settle(url.clone(), decoded));
-        call_image_hook(&ctx, "__ract_image_settled", (url, ok));
+/// `__ract_image_size(url)`: `[width, height]` when the bitmap is cached, else undefined. A data: URL decodes here,
+/// since it needs no fetch.
+fn native_image_size<'js>(ctx: Ctx<'js>, url: String) -> Option<Vec<u32>> {
+    if let Some(image) = with_images(&ctx, |c| c.get(&url, None)) {
+        return Some(vec![image.width, image.height]);
     }
-    settled
+    if !url.starts_with("data:") {
+        return None;
+    }
+    let image = JsEngine::decode_background_image(&url)?;
+    let rgba = Arc::try_unwrap(image.rgba).unwrap_or_else(|shared| (*shared).clone());
+    let decoded = Decoded { width: image.width, height: image.height, rgba, svg: None };
+    let (width, height) = with_images(&ctx, |c| c.settle(url, Some(decoded)))?;
+    Some(vec![width, height])
+}
+
+/// `__ract_image_request_flush()`: web_apis.js has loader events to deliver, so the next tick delivers them.
+fn native_request_flush<'js>(ctx: Ctx<'js>) {
+    with_images(&ctx, |c| c.flush = true);
 }
 
 fn push_reply(queue: &Mutex<Vec<ImageReply>>, reply: ImageReply) {
@@ -719,14 +791,60 @@ fn push_reply(queue: &Mutex<Vec<ImageReply>>, reply: ImageReply) {
     }
 }
 
+/// Settles the loads that finished since the last tick and delivers the events web_apis.js queued. JsEngine::tick
+/// calls it, so nothing loads on a timer and an idle engine makes no JS calls here. Returns true when a bitmap
+/// settled, which marks the frame dirty.
+pub(crate) fn tick_images(ctx: &Ctx<'_>) -> bool {
+    let replies = with_images(ctx, |c| match c.queue.lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(_) => Vec::new(),
+    });
+    let mut settled = false;
+    for ImageReply { url, decoded } in replies {
+        // The cache borrow ends before the hook runs, since the hook may call back into these natives.
+        let size = with_images(ctx, |c| c.settle(url.clone(), decoded));
+        settled |= size.is_some();
+        let (width, height) = size.unwrap_or((0, 0));
+        call_image_hook(ctx, "__ract_image_settled", (url, size.is_some(), width, height));
+    }
+    // Hooks above can queue events, so the flag is read after them.
+    if with_images(ctx, |c| std::mem::take(&mut c.flush)) {
+        call_image_hook(ctx, "__ract_image_flush", ());
+    }
+    if settled {
+        let _ = ctx.globals().set("__ract_dirty", true);
+    }
+    settled
+}
+
+/// Starts a render frame. Images the render draws are stamped with its number, so they survive eviction in the
+/// tick that follows.
+pub(crate) fn begin_frame(ctx: &Ctx<'_>) {
+    with_images(ctx, |c| c.frame += 1);
+}
+
 /// Decodes a fetched image. SVG is recognized by its content-type or a leading `<svg`, as browsers sniff it.
-fn decode_remote_image(bytes: &[u8], content_type: &str) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_remote_image(bytes: &[u8], content_type: &str) -> Option<Decoded> {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
     if content_type.contains("svg") || head.trim_start().starts_with("<svg") {
-        // shortcut: a remote SVG rasterizes at its intrinsic size, so it is sharp only where the element is that size; upgrade by rasterizing at the element size as the data URI path does.
-        return aura_core::rasterize_svg_intrinsic(&String::from_utf8_lossy(bytes));
+        let source = String::from_utf8_lossy(bytes).into_owned();
+        let (width, height, rgba) = aura_core::rasterize_svg_intrinsic(&source)?;
+        return Some(Decoded { width, height, rgba, svg: Some(source) });
     }
-    decode_image_bytes(bytes)
+    let (width, height, rgba) = decode_image_bytes(bytes)?;
+    Some(Decoded { width, height, rgba, svg: None })
+}
+
+/// The pixel size an element draws at. An SVG is rasterized at twice that, as the data-URI path does. None when the
+/// box is not a fixed pixel size, so the SVG keeps its intrinsic bitmap.
+// shortcut: an SVG in a box sized by layout (percent, auto, or flex) draws at its intrinsic size; upgrade by sizing from the laid-out rect.
+pub(crate) fn drawn_size(style: &Style) -> Option<(u32, u32)> {
+    match (style.width, style.height) {
+        (aura_core::Val::Px(w), aura_core::Val::Px(h)) => {
+            Some(((w * 2.0).clamp(16.0, 512.0) as u32, (h * 2.0).clamp(16.0, 512.0) as u32))
+        }
+        _ => None,
+    }
 }
 
 /// Calls a global hook from web_apis.js. A runtime without the loader has no hooks, so a missing one is skipped.
@@ -738,27 +856,18 @@ fn call_image_hook<'js, A: IntoArgs<'js>>(ctx: &Ctx<'js>, name: &str, args: A) {
     }
 }
 
-/// The bitmap for a remote `src` (http, https, blob, or a relative URL that is not a local file). The first call
-/// starts the load. The bitmap is returned once it is cached, and until then the caller draws an empty box.
-/// `waiter` is the element's path and props, so its onLoad or onError fires when the load settles.
-pub(crate) fn remote_image<'js>(ctx: &Ctx<'js>, src: &str, waiter: Option<(&str, &Object<'js>)>) -> Option<ImageProps> {
+/// The cached bitmap for a remote `src` (http, https, blob, or a relative URL that is not a local file), or None
+/// until it loads. `target` is the drawn size in pixels, which an SVG is rasterized to. A miss asks `mount` (the
+/// element's mount id, 0 for none) to load the image: web_apis.js decides, so a failed URL is not refetched per frame.
+pub(crate) fn remote_image(ctx: &Ctx<'_>, src: &str, target: Option<(u32, u32)>, mount: u32) -> Option<ImageProps> {
     if src.starts_with("data:") {
         return None;
     }
-    let (state, image, start) = match with_images(ctx, |c| c.lookup(src)) {
-        Lookup::Ready(image) => (IMAGE_READY, Some(image), false),
-        Lookup::Failed => (IMAGE_FAILED, None, false),
-        Lookup::Pending => (IMAGE_PENDING, None, false),
-        Lookup::Missing => (IMAGE_PENDING, None, true),
-    };
-    // Handlers are registered before the load starts, so the settle that follows always finds them.
-    if let Some((path, props)) = waiter {
-        call_image_hook(ctx, "__ract_image_wait", (src.to_owned(), path.to_owned(), props.clone(), state));
+    let found = with_images(ctx, |c| c.get(src, target));
+    if found.is_none() && mount != 0 {
+        call_image_hook(ctx, "__ract_image_miss", (mount, src.to_owned()));
     }
-    if start {
-        call_image_hook(ctx, "__ract_image_start", (src.to_owned(),));
-    }
-    image
+    found
 }
 
 #[cfg(test)]

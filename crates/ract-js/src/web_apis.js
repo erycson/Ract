@@ -288,26 +288,6 @@
     blobUrls.delete(String(url));
   };
 
-  if (typeof global.Image !== "function") {
-    global.Image = function Image() {
-      this.naturalWidth = 256;
-      this.naturalHeight = 256;
-      this.onload = null;
-      this.onerror = null;
-      let _src = "";
-      Object.defineProperty(this, "src", {
-        get: function () { return _src; },
-        set: function (v) {
-          _src = String(v || "");
-          const self = this;
-          global.queueMicrotask(function () {
-            if (_src && typeof self.onload === "function") self.onload();
-            else if (!_src && typeof self.onerror === "function") self.onerror();
-          });
-        },
-      });
-    };
-  }
   if (typeof global.TextEncoder !== "function") {
     global.TextEncoder = function TextEncoder() { this.encoding = "utf-8"; };
     global.TextEncoder.prototype.encode = function (str) {
@@ -808,113 +788,33 @@
     };
   }
 
-  // Remote <img> and CSS url() loads. Each URL is fetched once. Its bytes go to native (bridge_media.rs), which
-  // decodes them on a worker thread, and a pump settles the URL. Handlers fire from a timer, never during render.
-  // shortcut: naturalWidth, naturalHeight and complete are not set on <img> props, since no per-element image object carries the decoded size; upgrade by passing the size through __ract_image_wait.
-  const IMAGE_PENDING = 0;
-  const IMAGE_READY = 1;
-  const IMAGE_FAILED = 2;
-  // An element not rendered for this long counts as newly mounted, so a cached image still fires its onLoad.
-  // shortcut: this is a gap since the last render, not a mount event. Two failure modes: a remount inside the gap gets no onLoad, and after any quiet period over 1 s the next render re-fires onLoad or onError for every visible cached image. Upgrade with a mount hook in runtime.js or a render counter in bridge.rs.
-  const IMAGE_STALE_MS = 1000;
-  const IMAGE_PRUNE_MS = 60000;
-  const IMAGE_SLOT_CAP = 4096;
-  const imageSlots = new Map(); // url -> Map(path -> slot)
-  let imageSlotCount = 0;
-  let imagePrunedAt = -Infinity;
+  // Remote <img>, video posters, CSS url() backgrounds and `new Image()`. The bitmaps live in native (bridge_media.rs).
+  // This loader owns the element side. Each mount is an element record (runtime.js __ract_image_mount) and keeps its
+  // own src, whether its event has been delivered, and whether its load failed. A mount starts a load when its src
+  // changes, so a failed URL is retried only by a new mount or a new src, never on every frame.
+  if (typeof global.Image !== "function") global.Image = ImageElement;
+
+  const imageMounts = new Map(); // mount id -> mount
+  let imageMountSeq = 0;
+  const imageWaiting = new Map(); // url -> Set of mounts waiting on that fetch
   const imageInFlight = new Set();
-  let imagePumpArmed = false;
-  let imagePumpDelay = 16;
-  const imageNotifications = [];
-  let imageNotifyArmed = false;
+  let imageDue = []; // { mount, url, ok }: events delivered on the next tick
 
-  function notifyImageSlot(slot, ok) {
-    imageNotifications.push({ slot, ok });
-    if (imageNotifyArmed) return;
-    imageNotifyArmed = true;
-    global.setTimeout(flushImageNotifications, 0);
+  // The record's host carries the image state a page reads: naturalWidth, naturalHeight and complete.
+  function setImageHost(mount, size, complete) {
+    const host = mount.record.host;
+    host.naturalWidth = size ? size[0] : 0;
+    host.naturalHeight = size ? size[1] : 0;
+    host.complete = complete;
   }
 
-  function flushImageNotifications() {
-    imageNotifyArmed = false;
-    for (const { slot, ok } of imageNotifications.splice(0)) {
-      const handler = ok ? slot.onLoad : slot.onError;
-      if (typeof handler !== "function") continue;
-      // A load or error event as a browser gives it. The target is a stand-in carrying the src, not the host node.
-      // shortcut: writes such as e.currentTarget.src = fallback do not change the rendered image; upgrade with a host record for each img.
-      const target = { src: slot.url };
-      const event = new global.Event(ok ? "load" : "error");
-      event.target = target;
-      event.currentTarget = target;
-      try {
-        handler(event);
-      } catch (e) {
-        global.__ract_console("error", (e && e.stack) ? (String(e) + "\n" + e.stack) : String(e));
-      }
-    }
+  // The event fires on the next tick, never during render, as a browser's does.
+  function queueImageEvent(mount, url, ok) {
+    imageDue.push({ mount, url, ok });
+    global.__ract_image_request_flush();
   }
 
-  function pruneImageSlots(now) {
-    for (const [url, byPath] of imageSlots) {
-      for (const [path, slot] of byPath) {
-        if (slot.fired !== IMAGE_PENDING && now - slot.seen > IMAGE_PRUNE_MS) {
-          byPath.delete(path);
-          imageSlotCount--;
-        }
-      }
-      if (byPath.size === 0) imageSlots.delete(url);
-    }
-  }
-
-  // Called from render for each remote <img>, with its element path and props. Keeps the latest handlers.
-  global.__ract_image_wait = function (url, path, props, state) {
-    const now = global.__ract_now_ms();
-    if (imageSlotCount >= IMAGE_SLOT_CAP && now - imagePrunedAt > 1000) {
-      imagePrunedAt = now;
-      pruneImageSlots(now);
-    }
-    let byPath = imageSlots.get(url);
-    if (!byPath) {
-      byPath = new Map();
-      imageSlots.set(url, byPath);
-    }
-    let slot = byPath.get(path);
-    if (!slot) {
-      slot = { url, onLoad: null, onError: null, seen: now, fired: -1 };
-      byPath.set(path, slot);
-      imageSlotCount++;
-    }
-    slot.onLoad = typeof props.onLoad === "function" ? props.onLoad : null;
-    slot.onError = typeof props.onError === "function" ? props.onError : null;
-    const stale = now - slot.seen > IMAGE_STALE_MS;
-    slot.seen = now;
-    if (state === IMAGE_PENDING) {
-      slot.fired = IMAGE_PENDING; // the settle notifies this slot
-      return;
-    }
-    if (slot.fired === state && !stale) return;
-    slot.fired = state;
-    notifyImageSlot(slot, state === IMAGE_READY);
-  };
-
-  // Native calls this once the URL's bytes are decoded or its fetch failed.
-  global.__ract_image_settled = function (url, ok) {
-    imageInFlight.delete(url);
-    const byPath = imageSlots.get(url);
-    if (!byPath) return;
-    for (const slot of byPath.values()) {
-      if (slot.fired !== IMAGE_PENDING) continue;
-      slot.fired = ok ? IMAGE_READY : IMAGE_FAILED;
-      notifyImageSlot(slot, ok);
-    }
-  };
-
-  global.__ract_image_start = function (url) {
-    imageInFlight.add(url);
-    if (!imagePumpArmed) {
-      imagePumpArmed = true;
-      global.setTimeout(pumpImages, imagePumpDelay);
-    }
+  function startImageFetch(url) {
     let request;
     try {
       request = global.fetch(url);
@@ -930,21 +830,171 @@
     }).catch(function () {
       global.__ract_image_failed(url);
     });
-  };
+  }
 
-  // Settles finished decodes. It runs every 16 ms while loads are in flight, and backs off to 250 ms while none
-  // settle, so a stalled request does not keep the frame busy.
-  // shortcut: every pass marks the frame dirty, so a load in progress renders about 60 times a second; upgrade with a per-frame drain in JsEngine::tick.
-  function pumpImages() {
-    const settled = global.__ract_image_drain();
-    if (imageInFlight.size === 0) {
-      imagePumpArmed = false;
-      imagePumpDelay = 16;
+  // Joins the fetch of `url`, starting it when nothing is loading it. The mount hears the result in settled.
+  function awaitImage(mount, url) {
+    let waiting = imageWaiting.get(url);
+    if (!waiting) {
+      waiting = new Set();
+      imageWaiting.set(url, waiting);
+    }
+    waiting.add(mount);
+    if (imageInFlight.has(url)) return;
+    imageInFlight.add(url);
+    startImageFetch(url);
+  }
+
+  // The image mount's src changed (or it is new). A cached bitmap delivers its load event; otherwise it waits on a fetch.
+  function setImageSrc(mount, url) {
+    if (mount.url === url) return;
+    mount.url = url;
+    mount.done = null;
+    mount.failed = false;
+    if (!url) {
+      setImageHost(mount, null, false);
       return;
     }
-    imagePumpDelay = settled > 0 ? 16 : Math.min(imagePumpDelay * 2, 250);
-    global.setTimeout(pumpImages, imagePumpDelay);
+    const size = global.__ract_image_size(url);
+    if (size) {
+      setImageHost(mount, size, true);
+      mount.done = url;
+      queueImageEvent(mount, url, true);
+      return;
+    }
+    setImageHost(mount, null, false);
+    awaitImage(mount, url);
   }
+
+  // Native settles a fetch: its bitmap is cached (ok) or it failed. Mounts still on that URL hear the result once.
+  global.__ract_image_settled = function (url, ok, width, height) {
+    imageInFlight.delete(url);
+    const waiting = imageWaiting.get(url);
+    if (!waiting) return;
+    imageWaiting.delete(url);
+    for (const mount of waiting) {
+      if (!mount.live) continue;
+      if (mount.bgUrl === url) mount.bgFailed = !ok;
+      if (mount.url !== url) continue;
+      mount.failed = !ok;
+      setImageHost(mount, ok ? [width, height] : null, true);
+      if (mount.done !== url) {
+        mount.done = url;
+        queueImageEvent(mount, url, ok);
+      }
+    }
+  };
+
+  // Native calls this when events are queued, from a tick. The handler is read now, so the latest onLoad wins.
+  global.__ract_image_flush = function () {
+    const due = imageDue;
+    imageDue = [];
+    for (const { mount, url, ok } of due) {
+      if (!mount.live || mount.url !== url) continue;
+      const props = mount.record.props;
+      const handler = props ? (ok ? props.onLoad : props.onError) : null;
+      if (typeof handler !== "function") continue;
+      // The target is the element's host, so e.currentTarget.onerror = null and similar writes reach the element.
+      const target = mount.record.host;
+      const event = new global.Event(ok ? "load" : "error");
+      event.target = target;
+      event.currentTarget = target;
+      try {
+        handler.call(target, event);
+      } catch (e) {
+        global.__ract_console("error", (e && e.stack) ? (String(e) + "\n" + e.stack) : String(e));
+      }
+    }
+  };
+
+  // A mount per element record, made by runtime.js commit and dropped when the element unmounts.
+  global.__ract_image_mount = function (record) {
+    const id = ++imageMountSeq;
+    imageMounts.set(id, {
+      record,
+      live: true,
+      image: false,
+      url: null,
+      done: null,
+      failed: false,
+      bgUrl: null,
+      bgFailed: false,
+    });
+    return id;
+  };
+
+  global.__ract_image_unmount = function (id) {
+    const mount = imageMounts.get(id);
+    if (!mount) return;
+    imageMounts.delete(id);
+    mount.live = false;
+    mount.record = null;
+  };
+
+  // Commit gives each img, Image and video its src (or poster) after the tree is laid out. Unchanged srcs cost one compare.
+  global.__ract_image_src = function (id, url) {
+    const mount = imageMounts.get(id);
+    if (!mount) return;
+    mount.image = true;
+    setImageSrc(mount, url);
+  };
+
+  // Render found no bitmap for `url` on this mount. That happens while it loads, after a failure, or when the cache
+  // evicted an image that was not drawn in the last frame. A mount fetches once per failure: it retries only after a
+  // new mount or a new URL, so a broken image is not refetched on every frame.
+  global.__ract_image_miss = function (id, url) {
+    const mount = imageMounts.get(id);
+    if (!mount) return;
+    if (mount.url === url) {
+      if (!mount.failed) awaitImage(mount, url);
+      return;
+    }
+    if (mount.bgUrl !== url) {
+      mount.bgUrl = url;
+      mount.bgFailed = false;
+    }
+    if (!mount.bgFailed) awaitImage(mount, url);
+  };
+
+  // `new Image()` is an <img> that no tree mounts. Its src setter runs the same load, and its load or error event fires
+  // on the next tick, as a browser's does.
+  function ImageElement(width, height) {
+    const self = this;
+    this.onload = null;
+    this.onerror = null;
+    this.naturalWidth = 0;
+    this.naturalHeight = 0;
+    this.complete = true;
+    if (width !== undefined) this.width = width;
+    if (height !== undefined) this.height = height;
+    const props = {
+      get onLoad() { return self.onload; },
+      get onError() { return self.onerror; },
+    };
+    const mount = {
+      record: { host: this, props },
+      live: true,
+      image: true,
+      url: null,
+      done: null,
+      failed: false,
+      bgUrl: null,
+      bgFailed: false,
+    };
+    let src = "";
+    Object.defineProperty(this, "src", {
+      configurable: true,
+      enumerable: true,
+      get() { return src; },
+      set(value) {
+        src = String(value);
+        // A set src always loads, even the same URL again, as a browser's does.
+        mount.url = null;
+        setImageSrc(mount, src);
+      },
+    });
+  }
+
 
   if (typeof global.XMLHttpRequest !== "function") {
     // Event dispatch for XMLHttpRequest and its upload object. This runtime has no global EventTarget.

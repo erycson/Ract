@@ -291,7 +291,7 @@ pub(crate) fn collect_commands(
                 on_key_down: on_key_down.clone(),
             });
         }
-        BuiltKind::Image { key, rgba, width, height, style } => {
+        BuiltKind::Image { key, rgba, width, height, style, on_click } => {
             ctx.commands.push(DisplayCommand::Image {
                 rect,
                 key: *key,
@@ -301,6 +301,9 @@ pub(crate) fn collect_commands(
                 border_radius: style.border_radius,
                 opacity: style.opacity,
             });
+            if let Some(cb) = on_click {
+                ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: Rc::clone(cb) });
+            }
         }
         BuiltKind::Paragraph { style, runs, on_click } => {
             if style.background_color.a > 0.01 || style.border_width > 0.0 || style.box_shadow.is_some() {
@@ -469,7 +472,7 @@ pub(crate) fn find_hit_by_label<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element::{Element, InlineRun};
+    use crate::element::{Element, ImageProps, InlineRun};
     use crate::layout_tree::build_taffy_node;
 
     /// Every char is 10px wide and each line is 20px tall.
@@ -520,6 +523,38 @@ mod tests {
                 _ => None,
             })
             .expect("the container quad is painted")
+    }
+
+    #[test]
+    fn clickable_image_is_a_hit_target_over_its_box() {
+        let image = |on_click| {
+            Element::Image(ImageProps {
+                key: 7,
+                rgba: Arc::new(vec![0; 16]),
+                width: 2,
+                height: 2,
+                style: Style { width: Val::Px(50.0), height: Val::Px(50.0), ..Default::default() },
+                on_click,
+            })
+        };
+        let mut tree: TaffyTree<TextMeasure> = TaffyTree::new();
+        let root = build_taffy_node(&mut tree, &image(Some(Rc::new(|| {}))), (400.0, 400.0)).pop().unwrap();
+        tree.compute_layout(
+            root.taffy_id,
+            Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) },
+        )
+        .unwrap();
+        let (_, hits) = paint(&root, &tree, &InteractionState::default());
+        assert_eq!(hits.len(), 1, "an image with a handler is a click target");
+        assert!(hits[0].rect.contains(25.0, 25.0));
+        assert!(!hits[0].rect.contains(75.0, 75.0), "the target is the image's box");
+
+        let mut plain: TaffyTree<TextMeasure> = TaffyTree::new();
+        let root = build_taffy_node(&mut plain, &image(None), (400.0, 400.0)).pop().unwrap();
+        plain
+            .compute_layout(root.taffy_id, Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) })
+            .unwrap();
+        assert!(paint(&root, &plain, &InteractionState::default()).1.is_empty(), "an image without a handler is not");
     }
 
     #[test]

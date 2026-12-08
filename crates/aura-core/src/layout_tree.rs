@@ -45,6 +45,7 @@ pub(crate) enum BuiltKind {
         width: u32,
         height: u32,
         style: Style,
+        on_click: Option<ClickHandler>,
     },
 }
 
@@ -251,6 +252,7 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
                     width: props.width,
                     height: props.height,
                     style: props.style.clone(),
+                    on_click: props.on_click.clone(),
                 },
                 children: Vec::new(),
             }]

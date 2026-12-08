@@ -46,6 +46,9 @@ pub struct ImageProps {
     pub width: u32,
     pub height: u32,
     pub style: Style,
+    /// Hit-tested like a Div's click handler, so an image with `onClick` is clickable.
+    // shortcut: an image has no hover style, unlike a Div, and aura-core has no cursor; upgrade by adding hover_style here.
+    pub on_click: Option<ClickHandler>,
 }
 
 /// One styled piece of an `Element::Paragraph`.
