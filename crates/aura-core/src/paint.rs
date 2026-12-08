@@ -819,6 +819,31 @@ mod tests {
     }
 
     #[test]
+    fn display_contents_children_are_direct_flex_items_of_the_parent() {
+        // The wrapper has no box, so its two 100px children take the first two slots of the 300px row.
+        let fixed = || Element::div(Style { width: Val::Px(100.0), height: Val::Px(10.0), ..Default::default() }, None, Vec::new());
+        let wrapper = Element::div(
+            Style { display: aura_layout::DisplayMode::Contents, ..Default::default() },
+            None,
+            vec![fixed(), fixed()],
+        );
+        let row = Element::div(
+            Style {
+                display: aura_layout::DisplayMode::Flex,
+                flex_direction: aura_layout::FlexDir::Row,
+                width: Val::Px(300.0),
+                ..Default::default()
+            },
+            None,
+            vec![wrapper],
+        );
+        let (tree, root) = crate::runner::layout_frame(&row, 300.0, 300.0, &mut fake_measure).unwrap();
+        assert_eq!(root.children.len(), 2, "the wrapper adds its children to the row, not a box");
+        let x = |i: usize| tree.layout(root.children[i].taffy_id).unwrap().location.x;
+        assert_eq!((x(0), x(1)), (0.0, 100.0));
+    }
+
+    #[test]
     fn nowrap_text_paints_the_one_line_it_measured() {
         let el = column_with_span(Style { white_space_nowrap: true, flex_shrink: 0.0, inline: true, ..Default::default() });
         let (tree, root) = crate::runner::layout_frame(&el, 400.0, 400.0, &mut wrapping_measure).unwrap();

@@ -220,6 +220,8 @@ pub enum DisplayMode {
     Table,
     /// A table part. Its layout is decided by the table that holds it.
     TableRole(TableRole),
+    /// `display: contents`: the element has no box, and its children lay out where it was.
+    Contents,
 }
 
 /// Which table part a `DisplayMode::TableRole` box is.

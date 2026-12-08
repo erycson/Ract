@@ -187,6 +187,8 @@ impl Style {
                 DisplayMode::Table => Display::Grid,
                 // shortcut: a table part outside a table lays out as a plain flex box, not inside an anonymous table, upgrade when anonymous table boxes are generated.
                 DisplayMode::TableRole(_) => Display::Flex,
+                // shortcut: only div and button flatten display:contents, other elements keep a flex box, upgrade when span, paragraph and image flatten too.
+                DisplayMode::Contents => Display::Flex,
             },
             position: if self.position_absolute { Position::Absolute } else { Position::Relative },
             inset: Rect {

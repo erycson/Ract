@@ -76,6 +76,7 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
         "display" => {
             style.display = match val {
                 "none" => DisplayMode::None,
+                "contents" => DisplayMode::Contents,
                 "block" => DisplayMode::Block,
                 "grid" | "inline-grid" => DisplayMode::Grid,
                 "table" | "inline-table" => DisplayMode::Table,

@@ -267,6 +267,12 @@ mod tests {
     }
 
     #[test]
+    fn display_contents_is_its_own_display_mode() {
+        let sheet = CssStylesheet::parse(".w { display: contents; }");
+        assert_eq!(sheet.resolve("div", Some("w"), None).display, aura_layout::DisplayMode::Contents);
+    }
+
+    #[test]
     fn supports_tailwind_v3_escaped_selectors_color4_and_borders() {
         let css = r#"
             .bg-\[\#1c2128\] {

@@ -73,14 +73,18 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
         Element::Background(element, background) => {
             let mut nodes = build_taffy_node(tree, element, vp);
             if let [node] = nodes.as_mut_slice() {
-                box_node(node, element).background = Some(background.clone());
+                if !is_contents(element) {
+                    box_node(node, element).background = Some(background.clone());
+                }
             }
             nodes
         }
         Element::Measured(element, handler) => {
             let mut nodes = build_taffy_node(tree, element, vp);
             if let [node] = nodes.as_mut_slice() {
-                box_node(node, element).on_layout = Some(handler.clone());
+                if !is_contents(element) {
+                    box_node(node, element).on_layout = Some(handler.clone());
+                }
             }
             nodes
         }
@@ -102,6 +106,10 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
             }
             if style.display == DisplayMode::Table {
                 return vec![build_table(tree, style, hover_style, on_click, children, vp)];
+            }
+            if style.display == DisplayMode::Contents {
+                // No box of its own: the children lay out as siblings, as a fragment's do.
+                return children.iter().flat_map(|c| build_taffy_node(tree, c, vp)).collect();
             }
             let built_children: Vec<BuiltNode> =
                 children.iter().flat_map(|c| build_taffy_node(tree, c, vp)).collect();
@@ -427,6 +435,11 @@ pub(crate) fn resolve_calc(tree: &mut TaffyTree<TextMeasure>, node: &BuiltNode, 
         changed |= resolve_calc(tree, child, viewport);
     }
     changed
+}
+
+/// Whether the element is `display: contents`. Its wrappers must not reach the child it flattens into.
+fn is_contents(el: &Element) -> bool {
+    element_style(el).is_some_and(|s| s.display == DisplayMode::Contents)
 }
 
 /// The style of an element's box, looking through its wrappers. None for a fragment, which has no box.
