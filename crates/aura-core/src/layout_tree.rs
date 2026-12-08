@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use aura_layout::{Align, DisplayMode, FlexDir, GridLine, Style, TableRole, Val};
+use aura_layout::{Align, Color, DisplayMode, FlexDir, GridLine, Style, TableRole, Val};
 use taffy::prelude::*;
 use taffy::TrackSizingFunction;
 
@@ -73,14 +73,14 @@ pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, 
         Element::Background(element, background) => {
             let mut nodes = build_taffy_node(tree, element, vp);
             if let [node] = nodes.as_mut_slice() {
-                node.background = Some(background.clone());
+                box_node(node, element).background = Some(background.clone());
             }
             nodes
         }
         Element::Measured(element, handler) => {
             let mut nodes = build_taffy_node(tree, element, vp);
             if let [node] = nodes.as_mut_slice() {
-                node.on_layout = Some(handler.clone());
+                box_node(node, element).on_layout = Some(handler.clone());
             }
             nodes
         }
@@ -339,8 +339,18 @@ fn track_px(px: f32) -> TrackSizingFunction {
     length(px)
 }
 
+/// A track at least `px` long, which grows with its content.
+fn track_at_least(px: f32) -> TrackSizingFunction {
+    minmax(length(px), auto())
+}
+
 fn track_fr() -> TrackSizingFunction {
     fr(1.0_f32)
+}
+
+/// A row's track. Its `height` or `min-height` is the least it takes, and its content can make it taller.
+fn row_track(height: Option<f32>) -> TrackSizingFunction {
+    height.map_or_else(track_auto, track_at_least)
 }
 
 fn built_style(kind: &BuiltKind) -> &Style {
@@ -394,16 +404,36 @@ enum TableCell<'a> {
     Anonymous(Vec<&'a Element>),
 }
 
+/// A cell placed on the grid: its first row and column, its spans, and the vertical-align it lays out by.
+struct Placed<'a> {
+    row: usize,
+    col: usize,
+    cols: usize,
+    rows: usize,
+    align: Align,
+    cell: TableCell<'a>,
+}
+
 struct TableRowIn<'a> {
     /// 0 for a header group, 1 for the body and 2 for a footer group.
     section: u8,
+    /// The larger of the row's `height` and `min-height`.
     height: Option<f32>,
+    /// The row's vertical-align, or else its row group's, which its cells inherit.
+    align: Option<Align>,
+    /// The row group the row is in, as an index into `TableParts::groups`.
+    group: Option<usize>,
+    /// The row's element, whose box it paints. None for the anonymous row of loose cells.
+    el: Option<&'a Element>,
     cells: Vec<TableCell<'a>>,
 }
 
 #[derive(Default)]
 struct TableParts<'a> {
     rows: Vec<TableRowIn<'a>>,
+    groups: Vec<&'a Element>,
+    /// Each column's span and width, from the `col` and `colgroup` elements in document order.
+    cols: Vec<(usize, Option<f32>)>,
     top_captions: Vec<&'a Element>,
     bottom_captions: Vec<&'a Element>,
 }
@@ -436,8 +466,36 @@ fn row_cells<'a>(row: &'a Element) -> Vec<TableCell<'a>> {
     cells
 }
 
-/// Collects the rows of a table or row group, in document order. Loose cells form anonymous rows.
-fn collect_table_parts<'a>(children: &'a [Element], section: u8, parts: &mut TableParts<'a>) {
+/// A row's height: its `height` or `min-height`, whichever is larger.
+fn row_height(style: &Style) -> Option<f32> {
+    [style.height, style.min_height]
+        .into_iter()
+        .filter_map(|v| match v {
+            Val::Px(px) => Some(px),
+            _ => None,
+        })
+        .reduce(f32::max)
+}
+
+/// A `col` or `colgroup` element's span and width. Each spanned column takes the width.
+fn col_spec(style: &Style) -> (usize, Option<f32>) {
+    let span = style.grid_column.map_or(1, |g| usize::from(g.span.max(1)));
+    let width = match style.width {
+        Val::Px(px) => Some(px),
+        _ => None,
+    };
+    (span, width)
+}
+
+/// Collects the rows, row groups, columns and captions of a table or row group, in document order.
+/// Loose cells form anonymous rows. `group` and `group_align` belong to the enclosing row group.
+fn collect_table_parts<'a>(
+    children: &'a [Element],
+    section: u8,
+    group: Option<usize>,
+    group_align: Option<Align>,
+    parts: &mut TableParts<'a>,
+) {
     let mut items = Vec::new();
     flatten_children(children, &mut items);
     let mut loose: Option<TableRowIn<'a>> = None;
@@ -447,28 +505,45 @@ fn collect_table_parts<'a>(children: &'a [Element], section: u8, parts: &mut Tab
             continue;
         }
         match style.display {
-            // shortcut: col and colgroup widths are not applied to their columns, upgrade when a column takes its width from its col element.
-            DisplayMode::None | DisplayMode::TableRole(TableRole::Column | TableRole::ColumnGroup) => {}
-            // shortcut: a row and a row group have no box, so their background, border, size and click handler do not paint or hit-test, upgrade when Taffy gains display: contents or the rows get boxes of their own.
+            DisplayMode::None => {}
+            DisplayMode::TableRole(TableRole::Column) => parts.cols.push(col_spec(style)),
+            // A column group with col children takes its columns from them, and otherwise is a column (or span) itself.
+            DisplayMode::TableRole(TableRole::ColumnGroup) => {
+                let mut kids = Vec::new();
+                flatten_children(children_of(el), &mut kids);
+                let cols: Vec<(usize, Option<f32>)> = kids
+                    .iter()
+                    .filter_map(|kid| element_style(kid))
+                    .filter(|kid| kid.display == DisplayMode::TableRole(TableRole::Column))
+                    .map(col_spec)
+                    .collect();
+                if cols.is_empty() {
+                    parts.cols.push(col_spec(style));
+                } else {
+                    parts.cols.extend(cols);
+                }
+            }
             DisplayMode::TableRole(TableRole::Row) => {
                 parts.rows.extend(loose.take());
-                let height = match style.height {
-                    Val::Px(px) => Some(px),
-                    _ => None,
+                parts.rows.push(TableRowIn {
+                    section,
+                    height: row_height(style),
+                    align: style.vertical_align.or(group_align),
+                    group,
+                    el: Some(el),
+                    cells: row_cells(el),
+                });
+            }
+            DisplayMode::TableRole(role @ (TableRole::RowGroup | TableRole::HeaderGroup | TableRole::FooterGroup)) => {
+                parts.rows.extend(loose.take());
+                let section = match role {
+                    TableRole::HeaderGroup => 0,
+                    TableRole::FooterGroup => 2,
+                    _ => section,
                 };
-                parts.rows.push(TableRowIn { section, height, cells: row_cells(el) });
-            }
-            DisplayMode::TableRole(TableRole::RowGroup) => {
-                parts.rows.extend(loose.take());
-                collect_table_parts(children_of(el), section, parts);
-            }
-            DisplayMode::TableRole(TableRole::HeaderGroup) => {
-                parts.rows.extend(loose.take());
-                collect_table_parts(children_of(el), 0, parts);
-            }
-            DisplayMode::TableRole(TableRole::FooterGroup) => {
-                parts.rows.extend(loose.take());
-                collect_table_parts(children_of(el), 2, parts);
+                let id = parts.groups.len();
+                parts.groups.push(el);
+                collect_table_parts(children_of(el), section, Some(id), style.vertical_align.or(group_align), parts);
             }
             DisplayMode::TableRole(TableRole::Caption) => {
                 if style.caption_bottom {
@@ -479,7 +554,14 @@ fn collect_table_parts<'a>(children: &'a [Element], section: u8, parts: &mut Tab
             }
             _ => {
                 let is_cell = style.display == DisplayMode::TableRole(TableRole::Cell);
-                let row = loose.get_or_insert_with(|| TableRowIn { section, height: None, cells: Vec::new() });
+                let row = loose.get_or_insert_with(|| TableRowIn {
+                    section,
+                    height: None,
+                    align: group_align,
+                    group,
+                    el: None,
+                    cells: Vec::new(),
+                });
                 push_table_cell(&mut row.cells, el, is_cell);
             }
         }
@@ -488,24 +570,200 @@ fn collect_table_parts<'a>(children: &'a [Element], section: u8, parts: &mut Tab
 }
 
 /// Places a laid-out table part on the table's grid, 1-based as Taffy counts lines.
-fn place_in_grid(
-    tree: &mut TaffyTree<TextMeasure>,
-    id: NodeId,
-    (row, col): (usize, usize),
-    (cols, rows): (usize, usize),
-    align: Option<Align>,
-) {
+fn place_in_grid(tree: &mut TaffyTree<TextMeasure>, id: NodeId, (row, col): (usize, usize), (cols, rows): (usize, usize)) {
     let Ok(mut style) = tree.style(id).cloned() else { return };
     style.grid_row = Line { start: line(row as i16), end: span(rows as u16) };
     style.grid_column = Line { start: line(col as i16), end: span(cols as u16) };
-    if let Some(align) = align {
-        style.align_self = Some(match align {
-            Align::Center => AlignSelf::Center,
-            Align::End => AlignSelf::FlexEnd,
-            _ => AlignSelf::FlexStart,
-        });
+    let _ = tree.set_style(id, style);
+}
+
+/// Aligns a cell's content by its vertical-align, along the axis its flow runs. A column cell centres on its main
+/// axis. A row cell centres each item on the cross axis, and a wrapping row also centres its lines.
+fn align_cell(tree: &mut TaffyTree<TextMeasure>, id: NodeId, align: Align) {
+    let Ok(mut style) = tree.style(id).cloned() else { return };
+    // shortcut: baseline aligns as top, upgrade when cells in a row share a text baseline.
+    let (justify, cross, lines) = match align {
+        Align::Center => (JustifyContent::Center, AlignItems::Center, AlignContent::Center),
+        Align::End => (JustifyContent::FlexEnd, AlignItems::FlexEnd, AlignContent::FlexEnd),
+        _ => (JustifyContent::FlexStart, AlignItems::FlexStart, AlignContent::FlexStart),
+    };
+    match style.flex_direction {
+        FlexDirection::Column | FlexDirection::ColumnReverse => style.justify_content = Some(justify),
+        _ => {
+            style.align_items = Some(cross);
+            if style.flex_wrap == FlexWrap::Wrap {
+                style.align_content = Some(lines);
+            }
+        }
     }
     let _ = tree.set_style(id, style);
+}
+
+/// A paragraph cell is two boxes. The box keeps the cell's padding, border, background and size, is a column, and is
+/// what the vertical-align centres. The text inside it keeps the inline layout and paints no box of its own.
+fn split_paragraph_cell(tree: &mut TaffyTree<TextMeasure>, node: BuiltNode) -> BuiltNode {
+    let BuiltNode { taffy_id: text_id, on_layout, background, kind, children } = node;
+    let BuiltKind::Paragraph { style, runs, on_click } = kind else {
+        return BuiltNode { taffy_id: text_id, on_layout, background, kind, children };
+    };
+    let Ok(mut text) = tree.style(text_id).cloned() else {
+        let kind = BuiltKind::Paragraph { style, runs, on_click };
+        return BuiltNode { taffy_id: text_id, on_layout, background, kind, children };
+    };
+    let zero = taffy::style::LengthPercentage::Length(0.0);
+    let zero_auto = taffy::style::LengthPercentageAuto::Length(0.0);
+    let auto = taffy::style::LengthPercentageAuto::Auto;
+    let mut box_style = text.clone();
+    box_style.display = Display::Flex;
+    box_style.flex_direction = FlexDirection::Column;
+    box_style.flex_wrap = FlexWrap::NoWrap;
+    text.padding = taffy::Rect { top: zero, right: zero, bottom: zero, left: zero };
+    text.border = taffy::Rect { top: zero, right: zero, bottom: zero, left: zero };
+    text.margin = taffy::Rect { top: zero_auto, right: zero_auto, bottom: zero_auto, left: zero_auto };
+    text.inset = taffy::Rect { top: auto, right: auto, bottom: auto, left: auto };
+    text.position = Position::Relative;
+    text.size = Size { width: Dimension::Auto, height: Dimension::Auto };
+    text.min_size = Size { width: Dimension::Length(0.0), height: Dimension::Auto };
+    text.max_size = Size { width: Dimension::Auto, height: Dimension::Auto };
+    text.flex_grow = 0.0;
+    text.flex_shrink = 1.0;
+    text.flex_basis = Dimension::Auto;
+    text.align_self = None;
+    let _ = tree.set_style(text_id, text);
+    let box_id = tree.new_with_children(box_style, &[text_id]).unwrap();
+    let text_style = Style { background_color: Color::TRANSPARENT, border_width: 0.0, box_shadow: None, ..style.clone() };
+    let text_node = BuiltNode {
+        taffy_id: text_id,
+        on_layout: None,
+        background: None,
+        kind: BuiltKind::Paragraph { style: text_style, runs, on_click: None },
+        children: Vec::new(),
+    };
+    BuiltNode {
+        taffy_id: box_id,
+        on_layout,
+        background,
+        kind: BuiltKind::Quad { style, hover_style: None, on_click },
+        children: vec![text_node],
+    }
+}
+
+/// A table part's box: its style, hover style, click handler and background image, looking through wrappers.
+struct PartBox<'a> {
+    style: &'a Style,
+    hover_style: Option<&'a Style>,
+    on_click: Option<&'a ClickHandler>,
+    background: Option<&'a ImageProps>,
+}
+
+fn part_box(el: &Element) -> Option<PartBox<'_>> {
+    match el {
+        Element::Div { style, hover_style, on_click, .. } | Element::Button { style, hover_style, on_click, .. } => {
+            Some(PartBox { style, hover_style: hover_style.as_ref(), on_click: on_click.as_ref(), background: None })
+        }
+        Element::Background(inner, image) => part_box(inner).map(|part| PartBox { background: Some(image), ..part }),
+        Element::Measured(inner, _) => part_box(inner),
+        _ => None,
+    }
+}
+
+/// Whether a box paints anything of its own: a background, a border or a shadow.
+fn paints_box(style: &Style) -> bool {
+    style.background_color.a > 0.01
+        || style.border_width > 0.0
+        || style.border_widths.iter().any(|w| *w > 0.0)
+        || style.box_shadow.is_some()
+        || !style.gradients.is_empty()
+        || style.background_image.is_some()
+}
+
+/// A table row's or row group's box: a grid item that spans its rows and every column, so it paints behind the cells
+/// and takes the click. None when the box has nothing to paint.
+fn part_box_node(
+    tree: &mut TaffyTree<TextMeasure>,
+    el: &Element,
+    first_row: usize,
+    rows: usize,
+    cols: usize,
+) -> Option<BuiltNode> {
+    let part = part_box(el)?;
+    let paints = paints_box(part.style) || part.background.is_some() || part.on_click.is_some() || part.hover_style.is_some();
+    if !paints {
+        return None;
+    }
+    let taffy_id = tree.new_leaf(taffy::Style::default()).unwrap();
+    place_in_grid(tree, taffy_id, (first_row, 1), (cols, rows));
+    Some(BuiltNode {
+        taffy_id,
+        on_layout: None,
+        background: part.background.cloned(),
+        kind: BuiltKind::Quad {
+            style: part.style.clone(),
+            hover_style: part.hover_style.cloned(),
+            on_click: part.on_click.cloned(),
+        },
+        children: Vec::new(),
+    })
+}
+
+/// A table without a width is as wide as its content (CSS fit-content). Such a table is wrapped by `shrink_table`.
+fn table_wraps(style: &Style) -> bool {
+    style.display == DisplayMode::Table && style.width == Val::Auto && !style.position_absolute
+}
+
+/// The node that paints an element's box. A table without a width is wrapped, so its box is the table inside.
+fn box_node<'n>(node: &'n mut BuiltNode, element: &Element) -> &'n mut BuiltNode {
+    match element_style(element) {
+        Some(style) if table_wraps(style) => &mut node.children[0],
+        _ => node,
+    }
+}
+
+/// A table without a width sits in a row box that gives it its max-content width, capped by the space the box has.
+/// Taffy's block layout ignores align-self, so this is what makes the table shrink in a block parent too. The box
+/// takes the table's margin, flex and position, and centres the table between auto margins.
+fn shrink_table(tree: &mut TaffyTree<TextMeasure>, style: &Style, table: BuiltNode) -> BuiltNode {
+    if !table_wraps(style) {
+        return table;
+    }
+    let Ok(mut inner) = tree.style(table.taffy_id).cloned() else { return table };
+    let is_auto = |m: taffy::style::LengthPercentageAuto| m == taffy::style::LengthPercentageAuto::Auto;
+    let justify = match (is_auto(inner.margin.left), is_auto(inner.margin.right)) {
+        (true, true) => JustifyContent::Center,
+        (true, false) => JustifyContent::FlexEnd,
+        _ => JustifyContent::FlexStart,
+    };
+    let outer = taffy::Style {
+        display: Display::Flex,
+        justify_content: Some(justify),
+        margin: inner.margin,
+        align_self: inner.align_self,
+        flex_grow: inner.flex_grow,
+        flex_shrink: inner.flex_shrink,
+        flex_basis: inner.flex_basis,
+        position: inner.position,
+        inset: inner.inset,
+        ..Default::default()
+    };
+    let zero_auto = taffy::style::LengthPercentageAuto::Length(0.0);
+    let auto = taffy::style::LengthPercentageAuto::Auto;
+    inner.margin = taffy::Rect { top: zero_auto, right: zero_auto, bottom: zero_auto, left: zero_auto };
+    inner.align_self = (style.height == Val::Auto).then_some(AlignSelf::FlexStart);
+    inner.flex_grow = 0.0;
+    inner.flex_shrink = 1.0;
+    inner.flex_basis = Dimension::Auto;
+    inner.position = Position::Relative;
+    inner.inset = taffy::Rect { top: auto, right: auto, bottom: auto, left: auto };
+    let _ = tree.set_style(table.taffy_id, inner);
+    let taffy_id = tree.new_with_children(outer, &[table.taffy_id]).unwrap();
+    // The box paints nothing. It keeps the float, which the parent's layout reads from it.
+    BuiltNode {
+        taffy_id,
+        on_layout: None,
+        background: None,
+        kind: BuiltKind::Quad { style: Style { float: style.float, ..Style::default() }, hover_style: None, on_click: None },
+        children: vec![table],
+    }
 }
 
 /// A `display: table` box with no table cells is a block that shrinks to its content, so a clearfix or a
@@ -523,10 +781,6 @@ fn block_table(
     let child_ids: Vec<NodeId> = kids.iter().map(|k| k.taffy_id).collect();
     let mut container = style.to_taffy_with_viewport(vp.0, vp.1);
     container.display = Display::Flex;
-    if style.width == Val::Auto && style.align_self.is_none() {
-        // shortcut: a block parent stretches this box to its width, since Taffy's block layout ignores align-self, upgrade with a fit-content width.
-        container.align_self = Some(AlignSelf::FlexStart);
-    }
     let taffy_id = tree.new_with_children(container, &child_ids).unwrap();
     BuiltNode {
         taffy_id,
@@ -541,8 +795,9 @@ fn block_table(
     }
 }
 
-/// Lays out a `display: table` box as a CSS grid of its cells. Rows and row groups have no box, so
-/// their cells become grid items of the table. Every row shares the column tracks, as table columns do.
+/// Lays out a `display: table` box as a CSS grid of its cells. Rows and row groups have no box of their own, so the
+/// boxes they paint are grid items spanning them, placed before the cells. Every row shares the column tracks, as
+/// table columns do.
 fn build_table<'a>(
     tree: &mut TaffyTree<TextMeasure>,
     style: &Style,
@@ -552,29 +807,40 @@ fn build_table<'a>(
     vp: (f32, f32),
 ) -> BuiltNode {
     let mut parts = TableParts::default();
-    collect_table_parts(children, 1, &mut parts);
+    collect_table_parts(children, 1, None, None, &mut parts);
     parts.rows.sort_by_key(|row| row.section);
     if !parts.rows.iter().any(|row| row.cells.iter().any(|cell| matches!(cell, TableCell::Element(_)))) {
-        return block_table(tree, style, hover_style, on_click, children, vp);
+        let block = block_table(tree, style, hover_style, on_click, children, vp);
+        return shrink_table(tree, style, block);
     }
-    let row_heights: Vec<Option<f32>> = parts.rows.iter().map(|row| row.height).collect();
     let row_count = parts.rows.len();
+    // Each group's rows, as (first row, count) in the sorted rows. A group's rows are contiguous after the sort.
+    let mut group_span: Vec<Option<(usize, usize)>> = vec![None; parts.groups.len()];
+    for (r, row) in parts.rows.iter().enumerate() {
+        if let Some(g) = row.group {
+            let (first, count) = group_span[g].get_or_insert((r, 0));
+            *count = r + 1 - *first;
+        }
+    }
 
     // Each cell takes the first column its row has free, after rowspans from earlier rows. Its colspan
     // and rowspan come from `grid-column: span N` and `grid-row: span N`, which the bridge sets from the
     // colspan and rowspan attributes.
     let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); row_count];
-    let mut placed: Vec<(usize, usize, usize, usize, TableCell<'a>)> = Vec::new();
+    let mut placed: Vec<Placed<'a>> = Vec::new();
+    let mut row_meta: Vec<(Option<&'a Element>, Option<f32>)> = Vec::with_capacity(row_count);
     let mut ncols = 0;
     for (r, row) in parts.rows.into_iter().enumerate() {
+        row_meta.push((row.el, row.height));
+        let row_align = row.align;
         let mut col = 0;
         for cell in row.cells {
-            let (cs, rs) = match &cell {
-                TableCell::Element(el) => element_style(el).map_or((1, 1), |s| {
+            let (cs, rs, own) = match &cell {
+                TableCell::Element(el) => element_style(el).map_or((1, 1, None), |s| {
                     let span_of = |grid: Option<GridLine>| grid.map_or(1, |g| usize::from(g.span.max(1)));
-                    (span_of(s.grid_column), span_of(s.grid_row))
+                    (span_of(s.grid_column), span_of(s.grid_row), s.vertical_align)
                 }),
-                TableCell::Anonymous(_) => (1, 1),
+                TableCell::Anonymous(_) => (1, 1, None),
             };
             let rs = rs.min(row_count - r);
             while (col..col + cs).any(|c| occupied[r].get(c).copied().unwrap_or(false)) {
@@ -587,36 +853,43 @@ fn build_table<'a>(
                 occ[col..col + cs].iter_mut().for_each(|slot| *slot = true);
             }
             ncols = ncols.max(col + cs);
-            placed.push((r, col, cs, rs, cell));
+            placed.push(Placed { row: r, col, cols: cs, rows: rs, align: own.or(row_align).unwrap_or(Align::Start), cell });
             col += cs;
         }
     }
 
     let top = parts.top_captions.len();
     let bottom = parts.bottom_captions.len();
-    let ncols = ncols.max(1);
+    let col_widths: Vec<Option<f32>> = parts
+        .cols
+        .iter()
+        .flat_map(|&(span, width)| std::iter::repeat(width).take(span))
+        .collect();
+    let ncols = ncols.max(col_widths.len()).max(1);
 
-    // table-layout: fixed with a set width takes the first row's cell widths, and the rest of the width
-    // is split equally. Otherwise each auto column is sized by its cells.
+    // table-layout: fixed takes column widths from the col elements, then from the first row's cells, then an
+    // equal share of the width. Otherwise each column is at least its col width and grows with its cells.
     let fixed = style.table_fixed && style.width != Val::Auto;
     let column_tracks: Vec<TrackSizingFunction> = (0..ncols)
         .map(|c| {
-            if !fixed {
-                return track_auto();
-            }
-            let first_row_width = placed.iter().find_map(|(r, col, cs, _, cell)| match cell {
-                TableCell::Element(el) if *r == 0 && *col == c && *cs == 1 => match element_style(el)?.width {
-                    Val::Px(px) => Some(px),
+            let width = col_widths.get(c).copied().flatten();
+            if fixed {
+                let cell_width = placed.iter().find_map(|p| match &p.cell {
+                    TableCell::Element(el) if p.row == 0 && p.col == c && p.cols == 1 => match element_style(el)?.width {
+                        Val::Px(px) => Some(px),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            });
-            first_row_width.map_or_else(track_fr, track_px)
+                });
+                width.or(cell_width).map_or_else(track_fr, track_px)
+            } else {
+                width.map_or_else(track_auto, track_at_least)
+            }
         })
         .collect();
     let row_tracks: Vec<TrackSizingFunction> = (0..top)
         .map(|_| track_auto())
-        .chain(row_heights.iter().map(|h| h.map_or_else(track_auto, track_px)))
+        .chain(row_meta.iter().map(|(_, height)| row_track(*height)))
         .chain((0..bottom).map(|_| track_auto()))
         .collect();
 
@@ -632,21 +905,34 @@ fn build_table<'a>(
     };
     container.grid_template_columns = column_tracks;
     container.grid_template_rows = row_tracks;
-    if style.width == Val::Auto && style.align_self.is_none() {
-        // A table without a width shrinks to fit its columns, and auto margins still centre it.
-        // shortcut: in a block parent the table stretches instead, see block_table, upgrade with a fit-content width.
-        container.align_self = Some(AlignSelf::FlexStart);
+    // A table without a height has no spare height to give its rows, even in a box that is taller than it.
+    if style.height == Val::Auto {
+        container.align_content = Some(AlignContent::FlexStart);
     }
 
     let mut kids: Vec<BuiltNode> = Vec::new();
     for (i, caption) in parts.top_captions.iter().enumerate() {
         for node in build_taffy_node(tree, caption, vp) {
-            place_in_grid(tree, node.taffy_id, (i + 1, 1), (ncols, 1), None);
+            place_in_grid(tree, node.taffy_id, (i + 1, 1), (ncols, 1));
             kids.push(node);
         }
     }
-    for (r, col, cs, rs, cell) in placed {
-        let nodes = match cell {
+    // The row groups and then the rows paint before any cell, so a cell that spans into the next row paints over them.
+    for (g, span) in group_span.iter().enumerate() {
+        let Some((first, count)) = *span else { continue };
+        if let Some(node) = part_box_node(tree, parts.groups[g], top + first + 1, count, ncols) {
+            kids.push(node);
+        }
+    }
+    for (r, (el, _)) in row_meta.iter().enumerate() {
+        if let Some(el) = el {
+            if let Some(node) = part_box_node(tree, el, top + r + 1, 1, ncols) {
+                kids.push(node);
+            }
+        }
+    }
+    for p in placed {
+        let nodes = match p.cell {
             TableCell::Element(el) => build_taffy_node(tree, el, vp),
             TableCell::Anonymous(items) => {
                 // shortcut: stray content lays out as wrapping flex items, not as inline text, upgrade when cells hold inline content.
@@ -665,23 +951,22 @@ fn build_table<'a>(
             }
         };
         for node in nodes {
-            // A cell's vertical-align sets its alignment. td and th default to middle, other cells to top.
-            // shortcut: align-self shrinks a cell's box to its content, so a cell's background or border does not fill its row, upgrade with a stretched cell box whose content is aligned.
-            let align = built_style(&node.kind).vertical_align.unwrap_or(Align::Start);
-            place_in_grid(tree, node.taffy_id, (top + r + 1, col + 1), (cs, rs), Some(align));
+            let node = split_paragraph_cell(tree, node);
+            place_in_grid(tree, node.taffy_id, (top + p.row + 1, p.col + 1), (p.cols, p.rows));
+            align_cell(tree, node.taffy_id, p.align);
             kids.push(node);
         }
     }
     for (i, caption) in parts.bottom_captions.iter().enumerate() {
         for node in build_taffy_node(tree, caption, vp) {
-            place_in_grid(tree, node.taffy_id, (top + row_count + i + 1, 1), (ncols, 1), None);
+            place_in_grid(tree, node.taffy_id, (top + row_count + i + 1, 1), (ncols, 1));
             kids.push(node);
         }
     }
 
     let child_ids: Vec<NodeId> = kids.iter().map(|k| k.taffy_id).collect();
     let taffy_id = tree.new_with_children(container, &child_ids).unwrap();
-    BuiltNode {
+    let grid = BuiltNode {
         taffy_id,
         on_layout: None,
         background: None,
@@ -691,12 +976,18 @@ fn build_table<'a>(
             on_click: on_click.clone(),
         },
         children: kids,
-    }
+    };
+    shrink_table(tree, style, grid)
 }
 
 #[cfg(test)]
 mod table_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
+    use crate::events::InteractionState;
+    use crate::paint::{collect_commands, CollectCtx};
     use crate::runner::layout_frame;
 
     fn measure(text: &str) -> (f32, f32) {
@@ -707,8 +998,12 @@ mod table_tests {
         Element::span(Style::default(), s)
     }
 
+    fn role(role: TableRole) -> Style {
+        Style { display: DisplayMode::TableRole(role), ..Default::default() }
+    }
+
     fn cell(children: Vec<Element>) -> Element {
-        Element::div(Style { display: DisplayMode::TableRole(TableRole::Cell), ..Default::default() }, None, children)
+        Element::div(role(TableRole::Cell), None, children)
     }
 
     fn spanning_cell(children: Vec<Element>, grid_column: Option<GridLine>, grid_row: Option<GridLine>) -> Element {
@@ -717,26 +1012,74 @@ mod table_tests {
     }
 
     fn row(cells: Vec<Element>) -> Element {
-        Element::div(Style { display: DisplayMode::TableRole(TableRole::Row), ..Default::default() }, None, cells)
+        Element::div(role(TableRole::Row), None, cells)
     }
 
     fn table(style: Style, parts: Vec<Element>) -> Element {
         Element::div(Style { display: DisplayMode::Table, ..style }, None, parts)
     }
 
-    /// The table's laid out root, and the (x, y, width, height) of each of its direct taffy children in order.
+    fn layout(el: &Element) -> (TaffyTree<TextMeasure>, BuiltNode) {
+        layout_frame(el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: Option<f32>| measure(t))
+            .expect("the element has content")
+    }
+
+    /// A table without a width is laid out in a row box that gives it its width. The table is the box's child.
+    fn table_of(mut root: BuiltNode) -> BuiltNode {
+        let is_row_box = matches!(&root.kind, BuiltKind::Quad { style, .. } if style.display == DisplayMode::Unspecified)
+            && root.children.len() == 1
+            && matches!(&root.children[0].kind, BuiltKind::Quad { style, .. } if style.display == DisplayMode::Table);
+        if is_row_box {
+            root.children.pop().unwrap()
+        } else {
+            root
+        }
+    }
+
+    fn rect_of(taffy: &TaffyTree<TextMeasure>, node: &BuiltNode) -> (f32, f32, f32, f32) {
+        let l = taffy.layout(node.taffy_id).unwrap();
+        (l.location.x, l.location.y, l.size.width, l.size.height)
+    }
+
+    /// The table's laid out root, and the (x, y, width, height) of each of its direct children in order.
     fn laid_out(el: &Element) -> (TaffyTree<TextMeasure>, BuiltNode, Vec<(f32, f32, f32, f32)>) {
-        let (taffy, root) = layout_frame(el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: Option<f32>| measure(t))
-            .expect("the table has content");
-        let rects = root
-            .children
-            .iter()
-            .map(|c| {
-                let l = taffy.layout(c.taffy_id).unwrap();
-                (l.location.x, l.location.y, l.size.width, l.size.height)
-            })
-            .collect();
+        let (taffy, root) = layout(el);
+        let root = table_of(root);
+        let rects = root.children.iter().map(|c| rect_of(&taffy, c)).collect();
         (taffy, root, rects)
+    }
+
+    /// Clicks at (x, y) through the hit targets of `el`, and reports whether a handler ran.
+    fn click_at(el: &Element, x: f32, y: f32) -> bool {
+        let (taffy, root) = layout(el);
+        let interaction = InteractionState::default();
+        let (mut commands, mut deferred, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut measure_fn = |t: &str, _: f32, _: u16, _: f32, _: Option<f32>| measure(t);
+        let mut cctx = CollectCtx {
+            tree: &taffy,
+            interaction: &interaction,
+            commands: &mut commands,
+            deferred: &mut deferred,
+            hits: &mut hits,
+            scrolls: &mut scrolls,
+            inputs: &mut inputs,
+            measure_text: &mut measure_fn,
+            hit_counter: 0,
+            active_z: 0,
+        };
+        collect_commands(&mut cctx, &root, 0.0, 0.0);
+        match hits.iter().rev().find(|h| h.rect.contains(x, y)) {
+            Some(hit) => {
+                hit.click();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The y of a node's first child, relative to the node.
+    fn first_child_y(taffy: &TaffyTree<TextMeasure>, node: &BuiltNode) -> f32 {
+        taffy.layout(node.children[0].taffy_id).unwrap().location.y
     }
 
     #[test]
@@ -748,6 +1091,121 @@ mod table_tests {
         assert!(b.0 > a.0, "the second cell is to the right of the first");
         assert_eq!(a.1, b.1, "the cells share a row");
         assert_eq!(b.0, a.0 + a.2 + 2.0, "the cells are separated by the default 2px border-spacing");
+    }
+
+    #[test]
+    fn cells_stretch_to_the_row_height_so_their_backgrounds_fill_it() {
+        let red = Color::rgba(255, 0, 0, 1.0);
+        let short = Element::div(Style { background_color: red, ..role(TableRole::Cell) }, None, vec![text("A")]);
+        let tall = Element::div(Style { background_color: red, ..role(TableRole::Cell) }, None, vec![text("B"), text("C")]);
+        let el = table(Style::default(), vec![row(vec![short, tall])]);
+        let (_, _, rects) = laid_out(&el);
+        assert_eq!(rects[0].3, 40.0, "the short cell is as tall as the row");
+        assert_eq!(rects[1].3, 40.0, "the tall cell is the row's height");
+    }
+
+    #[test]
+    fn cell_contents_centre_by_the_vertical_align_they_inherit_or_set() {
+        let middle_row = Element::div(
+            Style { vertical_align: Some(Align::Center), ..role(TableRole::Row) },
+            None,
+            vec![
+                cell(vec![text("A")]),
+                Element::div(Style { vertical_align: Some(Align::Start), ..role(TableRole::Cell) }, None, vec![text("B")]),
+                cell(vec![text("C"), text("D")]),
+            ],
+        );
+        let (taffy, root) = layout(&table(Style::default(), vec![middle_row]));
+        let root = table_of(root);
+        let (inherits, own, tall) = (&root.children[0], &root.children[1], &root.children[2]);
+        assert_eq!(first_child_y(&taffy, inherits), 10.0, "the cell takes the row's middle: (40 - 20) / 2");
+        assert_eq!(first_child_y(&taffy, own), 0.0, "a cell's own vertical-align wins over the row's");
+        assert_eq!(first_child_y(&taffy, tall), 0.0, "the tallest cell has no room to move");
+    }
+
+    #[test]
+    fn row_background_paints_the_full_width_of_the_row_before_its_cells() {
+        let blue = Color::rgba(0, 0, 255, 1.0);
+        let striped = Element::div(Style { background_color: blue, ..role(TableRole::Row) }, None, vec![cell(vec![text("a")]), cell(vec![text("bb")])]);
+        let el = table(Style::default(), vec![striped]);
+        let (_, root, rects) = laid_out(&el);
+        assert!(matches!(&root.children[0].kind, BuiltKind::Quad { style, .. } if style.background_color.a > 0.5), "the row's box comes first");
+        let (row_box, a, b) = (rects[0], rects[1], rects[2]);
+        assert_eq!(row_box.0, a.0, "the row box starts at the first cell");
+        assert_eq!(row_box.2, b.0 + b.2 - a.0, "the row box covers both cells and the spacing between them");
+        assert_eq!((row_box.1, row_box.3), (a.1, a.3), "and is as tall as the row");
+    }
+
+    #[test]
+    fn click_between_cells_hits_the_row_handler() {
+        let clicked = Rc::new(Cell::new(false));
+        let handler: ClickHandler = {
+            let clicked = Rc::clone(&clicked);
+            Rc::new(move || clicked.set(true))
+        };
+        let striped = Element::div(role(TableRole::Row), Some(handler), vec![cell(vec![text("a")]), cell(vec![text("b")])]);
+        let el = table(Style::default(), vec![striped]);
+        // The first cell is 0..10 and the 2px spacing is 10..12, so x = 11 is in the gap.
+        assert!(click_at(&el, 11.0, 10.0), "a click in the gap reaches the row");
+        assert!(clicked.get(), "the row's onClick ran");
+    }
+
+    #[test]
+    fn row_height_is_a_minimum_that_content_can_grow() {
+        let tall_min = Element::div(Style { height: Val::Px(50.0), ..role(TableRole::Row) }, None, vec![cell(vec![text("a")])]);
+        let grows = Element::div(Style { min_height: Val::Px(10.0), ..role(TableRole::Row) }, None, vec![cell(vec![text("b"), text("c")])]);
+        let el = table(Style::default(), vec![tall_min, grows]);
+        let (_, _, rects) = laid_out(&el);
+        assert_eq!(rects[0].3, 50.0, "the row is at least its height");
+        assert_eq!(rects[1].3, 40.0, "a minimum height smaller than the content gives way to the content");
+    }
+
+    #[test]
+    fn row_group_background_spans_its_rows() {
+        let green = Color::rgba(0, 255, 0, 1.0);
+        let group = Element::div(
+            Style { background_color: green, ..role(TableRole::RowGroup) },
+            None,
+            vec![row(vec![cell(vec![text("a")])]), row(vec![cell(vec![text("b")])])],
+        );
+        let el = table(Style::default(), vec![group]);
+        let (_, _, rects) = laid_out(&el);
+        let (group_box, first, second) = (rects[0], rects[1], rects[2]);
+        assert_eq!(group_box.1, first.1, "the group's box starts with its first row");
+        assert_eq!(group_box.3, second.1 + second.3 - first.1, "and ends with its last row, the spacing between included");
+    }
+
+    #[test]
+    fn col_width_sets_its_column_track() {
+        let col = Element::div(Style { width: Val::Px(120.0), ..role(TableRole::Column) }, None, Vec::new());
+        let el = table(Style::default(), vec![col, row(vec![cell(vec![text("a")]), cell(vec![text("b")])])]);
+        let (_, _, rects) = laid_out(&el);
+        let (a, b) = (rects[0], rects[1]);
+        assert_eq!(a.2, 120.0, "the first column is the col's width");
+        assert_eq!(b.0, a.0 + 120.0 + 2.0, "the second column starts after it and the spacing");
+    }
+
+    #[test]
+    fn table_without_a_width_shrinks_in_a_block_parent_as_in_a_flex_parent() {
+        // The first cell's x, and the table's width, for a parent of the given display with 12px of padding.
+        fn first_cell(parent: DisplayMode) -> (f32, f32) {
+            let parts = vec![row(vec![cell(vec![text("a")]), cell(vec![text("b")])])];
+            let padding = aura_layout::Edges { top: Val::Px(0.0), right: Val::Px(0.0), bottom: Val::Px(0.0), left: Val::Px(12.0) };
+            let el = Element::div(Style { display: parent, padding, ..Default::default() }, None, vec![table(Style::default(), parts)]);
+            let (taffy, root) = layout(&el);
+            let table_box = &root.children[0];
+            let grid = &table_box.children[0];
+            let cell = &grid.children[0];
+            let x = taffy.layout(table_box.taffy_id).unwrap().location.x
+                + taffy.layout(grid.taffy_id).unwrap().location.x
+                + taffy.layout(cell.taffy_id).unwrap().location.x;
+            (x, taffy.layout(grid.taffy_id).unwrap().size.width)
+        }
+        let (flex_x, _) = first_cell(DisplayMode::Flex);
+        let (block_x, block_width) = first_cell(DisplayMode::Block);
+        assert_eq!(flex_x, 12.0, "the flex parent places the table after its padding");
+        assert_eq!(block_x, flex_x, "a block parent places it the same way");
+        assert!(block_width < 400.0 - 12.0, "the table is as wide as its columns, not its parent ({block_width})");
     }
 
     #[test]
@@ -788,11 +1246,7 @@ mod table_tests {
 
     #[test]
     fn caption_is_a_full_row_above_the_cells() {
-        let caption = Element::div(
-            Style { display: DisplayMode::TableRole(TableRole::Caption), ..Default::default() },
-            None,
-            vec![text("Caption")],
-        );
+        let caption = Element::div(role(TableRole::Caption), None, vec![text("Caption")]);
         let el = table(Style::default(), vec![caption, row(vec![cell(vec![text("a")])])]);
         let (_, _, rects) = laid_out(&el);
         let (caption, a) = (rects[0], rects[1]);

@@ -79,6 +79,19 @@ impl RenderState {
                 }
             }
         }
+        // A col or colgroup spans its columns. Its width attribute sets their width, unless CSS already did.
+        if matches!(tag.as_str(), "col" | "colgroup") {
+            if let Some(p) = props.as_ref() {
+                if let Some(span) = table_span(p, "span", "span") {
+                    style.grid_column = Some(aura_layout::GridLine { start: 0, end: 0, span });
+                }
+                if style.width == Val::Auto {
+                    if let Some(width) = table_col_width(p) {
+                        style.width = width;
+                    }
+                }
+            }
+        }
         // Children of a flex or grid box are blockified (css-display-3): inline, inline-block and
         // inline-flex become block-level items. The inline flag decides wrapping and paragraph
         // eligibility, so it is cleared before this node builds its own children and element.
@@ -364,9 +377,14 @@ impl RenderState {
         if let Some(display) = table_display {
             style.display = display;
         }
-        // shortcut: vertical-align is not inherited from a row or a row group, so a cell uses its own default, upgrade when Style inherits it.
-        if matches!(tag, "td" | "th") {
+        // Row groups centre their rows' cells. A row and its cells inherit that unless they set their own vertical-align.
+        if matches!(tag, "thead" | "tbody" | "tfoot") {
             style.vertical_align = Some(aura_layout::Align::Center);
+        }
+        // Header cells are bold and centred.
+        if tag == "th" {
+            style.font_weight = 700;
+            style.text_align = aura_layout::Align::Center;
         }
         let mut next_ancestors = ancestor_classes.to_vec();
         if tag != "__fragment__" {
@@ -510,6 +528,19 @@ fn table_span(props: &Object<'_>, camel: &str, lower: &str) -> Option<u16> {
     let n = get_num(props, camel)
         .or_else(|| get_str(props, lower).and_then(|s| s.trim().parse::<f64>().ok()))?;
     (n >= 1.0).then(|| n.min(f64::from(u16::MAX)) as u16)
+}
+
+/// A col's width attribute: a number of pixels, or a percentage.
+fn table_col_width(props: &Object<'_>) -> Option<Val> {
+    if let Some(px) = get_num(props, "width") {
+        return Some(Val::Px(px as f32));
+    }
+    let text = get_str(props, "width")?;
+    let text = text.trim();
+    match text.strip_suffix('%') {
+        Some(percent) => percent.trim().parse::<f32>().ok().map(Val::Percent),
+        None => text.parse::<f32>().ok().map(Val::Px),
+    }
 }
 
 /// Block containers that lay their text-only content out as one paragraph.

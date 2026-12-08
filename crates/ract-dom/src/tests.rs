@@ -2544,3 +2544,88 @@ fn the_window_size_is_in_place_before_the_first_script_runs() {
     "##, "app.js", &config).unwrap();
     engine.borrow_mut().eval_script(r##"if (width !== 1024) throw Error("the first read sees the window width: " + width);"##).unwrap();
 }
+
+/// The first span with this text, looking through wrappers.
+fn find_span_style<'a>(el: &'a Element, text: &str) -> Option<&'a aura_core::Style> {
+    match el {
+        Element::Span { style, text: span_text } if span_text == text => Some(style),
+        Element::Div { children, .. } | Element::Button { children, .. } => children.iter().find_map(|child| find_span_style(child, text)),
+        Element::Measured(inner, _) | Element::Background(inner, _) => find_span_style(inner, text),
+        Element::Fragment(items) => items.iter().find_map(|item| find_span_style(item, text)),
+        _ => None,
+    }
+}
+
+#[test]
+fn cell_text_centres_in_a_row_as_tall_as_its_tallest_cell() {
+    // The second cell has inline runs, so it is a paragraph, and its height makes the row 40px tall.
+    let engine = create_react_engine("", r#"
+        function App() {
+            return React.createElement("table", null,
+                React.createElement("tbody", null,
+                    React.createElement("tr", null,
+                        React.createElement("td", null, "short"),
+                        React.createElement("td", { style: { height: 40 } }, "two ", React.createElement("b", null, "lines")))));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
+    assert_eq!(rect_of("short").y, 10.0, "a plain cell's text centres in the 40px row: (40 - 20) / 2");
+    assert_eq!(rect_of("lines").y, 10.0, "a cell with inline runs centres its text in the same row");
+}
+
+#[test]
+fn header_cells_are_bold_and_centred() {
+    let engine = create_react_engine("", r#"
+        function App() {
+            return React.createElement("table", null,
+                React.createElement("thead", null,
+                    React.createElement("tr", null, React.createElement("th", null, "Head"))));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let head = find_span_style(&el, "Head").expect("Head is painted");
+    assert_eq!(head.font_weight, 700, "th text is bold");
+    assert_eq!(head.text_align, aura_core::Align::Center, "th text is centred");
+}
+
+#[test]
+fn col_width_attribute_sets_its_column() {
+    // The table sits in a div, as it does in a real app, because a bare root table is given the full width of the root.
+    let engine = create_react_engine("", r#"
+        function App() {
+            return React.createElement("div", null,
+                React.createElement("table", null,
+                    React.createElement("colgroup", null, React.createElement("col", { width: 120 })),
+                    React.createElement("tbody", null,
+                        React.createElement("tr", null,
+                            React.createElement("td", null, "a"), React.createElement("td", null, "b")))));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
+    assert_eq!(rect_of("b").x, 122.0, "the first column is the 120px col, then the 2px spacing");
+}
+
+#[test]
+fn table_without_a_width_shrinks_in_a_block_parent() {
+    let engine = create_react_engine("", r#"
+        function App() {
+            return React.createElement("div", { style: { display: "block", width: 400 } },
+                React.createElement("table", null,
+                    React.createElement("tr", null,
+                        React.createElement("td", null, "a"), React.createElement("td", null, "b"))));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let b = boxes.iter().find(|(text, _)| text == "b").map(|(_, rect)| *rect).expect("b is painted");
+    // The same as the flex parent above: the table is as wide as its columns, not as its block parent.
+    assert_eq!(b.x, 12.0, "the table shrinks to fit its content in a block parent too");
+}
