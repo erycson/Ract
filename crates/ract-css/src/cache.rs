@@ -17,7 +17,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 impl CssStylesheet {
     pub fn parse_cached(css: &str, cache_path: Option<&Path>) -> (Self, bool) {
         const MAGIC: &[u8; 4] = b"RCSS";
-        const VERSION: u32 = 2;
+        const VERSION: u32 = 3;
         let h = fnv1a64(css.as_bytes());
         let len = css.len() as u64;
 
@@ -29,7 +29,8 @@ impl CssStylesheet {
                     && u64::from_le_bytes(data[8..16].try_into().unwrap()) == len
                     && u64::from_le_bytes(data[16..24].try_into().unwrap()) == h
                 {
-                    if let Ok(sheet) = postcard::from_bytes::<Self>(&data[24..]) {
+                    if let Ok(mut sheet) = postcard::from_bytes::<Self>(&data[24..]) {
+                        sheet.index = crate::cascade::Index::build(&sheet.rules);
                         return (sheet, true);
                     }
                 }

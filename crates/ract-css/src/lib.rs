@@ -5,12 +5,18 @@
 
 use std::collections::{HashMap, HashSet};
 
-use aura_layout::{PseudoBox, Style};
+use aura_layout::Style;
 
 mod cache;
+mod cascade;
+mod compat;
 mod properties;
 mod resolve;
 mod selector;
+mod selector_match;
+mod selector_parse;
+#[cfg(test)]
+mod selector_tests;
 mod stylesheet;
 mod values;
 
@@ -18,6 +24,7 @@ pub use cache::fnv1a64;
 pub use properties::apply_property;
 pub use resolve::{apply_declarations, apply_declarations_with_vars};
 pub use selector::matches_media_query;
+pub use selector_match::{ElementState, SelectorElement};
 pub use values::parse_color;
 
 pub(crate) const BIT_PADDING_TOP: u32 = 1 << 0;
@@ -75,13 +82,13 @@ pub struct FontFaceRule {
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CssStylesheet {
-    before: Option<Box<CssStylesheet>>,
-    pub rules: HashMap<String, CssRule>,
-    pub descendant_rules: Vec<(Vec<String>, String, CssRule)>,
-    pub not_rules: Vec<(String, String, CssRule)>,
+    /// Every style rule, one per complex selector, in source order. Pseudo-element rules are in here too.
+    pub(crate) rules: Vec<cascade::Rule>,
+    /// The buckets over `rules`. Rebuilt after a cache load, so it is not stored.
+    #[serde(skip)]
+    pub(crate) index: cascade::Index,
     pub keyframes: HashMap<String, CssRule>,
-    pub after_rules: HashMap<String, PseudoBox>,
-    pub after_checked_rules: HashMap<String, PseudoBox>,
+    /// Attribute names that selectors read, which the bridge supplies with each element.
     pub used_attr_keys: HashSet<String>,
     pub vars: HashMap<String, String>,
     pub primary_font_family: Option<String>,
@@ -90,6 +97,12 @@ pub struct CssStylesheet {
     runtime_vars: HashMap<String, String>,
     runtime_theme: Option<String>,
     runtime_root_classes: Vec<String>,
+    /// Layer names by rank, so a later sheet's layers continue the same order.
+    layer_names: Vec<String>,
+    /// The selector text of each rule, so an appended sheet can tell when it repeats one.
+    rule_keys: HashSet<String>,
+    /// The next source-order number.
+    next_order: u32,
 }
 
 #[cfg(test)]

@@ -1,0 +1,521 @@
+//! Selector and cascade tests over a small in-memory tree that implements `SelectorElement`.
+
+use aura_layout::Style;
+
+use crate::selector_match::{matches_complex, ElementState, MatchEnv, SelectorElement};
+use crate::selector_parse::{pack, parse_anb, parse_selector_list, unpack, Comb, Pseudo, PseudoKind, Simple};
+use crate::CssStylesheet;
+
+struct Node {
+    tag: String,
+    attrs: Vec<(String, String)>,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    text: bool,
+    state: ElementState,
+}
+
+#[derive(Default)]
+struct Tree {
+    nodes: Vec<Node>,
+}
+
+impl Tree {
+    /// Adds a node under `parent`. A `data-n` attribute names it in the test table.
+    fn add(&mut self, parent: Option<usize>, tag: &str, attrs: &[(&str, &str)], text: bool) -> usize {
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            tag: tag.to_string(),
+            attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            parent,
+            children: Vec::new(),
+            text,
+            state: ElementState::default(),
+        });
+        if let Some(p) = parent {
+            self.nodes[p].children.push(index);
+        }
+        index
+    }
+
+    fn at(&self, i: usize) -> N<'_> {
+        N { tree: self, i }
+    }
+
+    fn name_of(&self, i: usize) -> &str {
+        self.nodes[i].attrs.iter().find(|(k, _)| k == "data-n").map_or("", |(_, v)| v.as_str())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct N<'a> {
+    tree: &'a Tree,
+    i: usize,
+}
+
+impl SelectorElement for N<'_> {
+    fn tag(&self) -> &str {
+        &self.tree.nodes[self.i].tag
+    }
+
+    fn id(&self) -> Option<&str> {
+        self.attr("id")
+    }
+
+    fn class_names(&self) -> &str {
+        self.attr("class").unwrap_or("")
+    }
+
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.tree.nodes[self.i].attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    fn parent(&self) -> Option<Self> {
+        self.tree.nodes[self.i].parent.map(|i| N { tree: self.tree, i })
+    }
+
+    fn prev_sibling(&self) -> Option<Self> {
+        let parent = self.tree.nodes[self.i].parent?;
+        let siblings = &self.tree.nodes[parent].children;
+        let at = siblings.iter().position(|&c| c == self.i)?;
+        (at > 0).then(|| N { tree: self.tree, i: siblings[at - 1] })
+    }
+
+    fn next_sibling(&self) -> Option<Self> {
+        let parent = self.tree.nodes[self.i].parent?;
+        let siblings = &self.tree.nodes[parent].children;
+        let at = siblings.iter().position(|&c| c == self.i)?;
+        siblings.get(at + 1).map(|&i| N { tree: self.tree, i })
+    }
+
+    fn first_child(&self) -> Option<Self> {
+        self.tree.nodes[self.i].children.first().map(|&i| N { tree: self.tree, i })
+    }
+
+    fn state(&self) -> ElementState {
+        self.tree.nodes[self.i].state
+    }
+
+    fn is_root(&self) -> bool {
+        self.tree.nodes[self.i].parent.is_none()
+    }
+
+    fn has_text_or_element_children(&self) -> bool {
+        let node = &self.tree.nodes[self.i];
+        node.text || !node.children.is_empty()
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        std::ptr::eq(self.tree, other.tree) && self.i == other.i
+    }
+}
+
+/// The page every selector case runs against. Names come from `data-n`, in document order.
+///
+/// html > body(app dark) > [nav#top.bar > [a1.link.active[href][lang=en-US], a2.link],
+///   main.content.wide[dir=rtl] > [section.card[lang=en] > [h1.title, p1.lead, p2, inp, chk, dis, ta, box0.box, box1.box],
+///   ul > [li1.item, li2.item.special, li3.item, li4.item], footer.footer.md:flex],
+///   hov.hovered (hovered)]
+fn page() -> Tree {
+    let mut t = Tree::default();
+    let html = t.add(None, "html", &[("data-n", "html")], false);
+    let body = t.add(Some(html), "body", &[("data-n", "body"), ("class", "app dark")], false);
+    let nav = t.add(Some(body), "nav", &[("data-n", "nav"), ("id", "top"), ("class", "bar")], false);
+    t.add(Some(nav), "a", &[("data-n", "a1"), ("class", "link active"), ("href", "/x"), ("lang", "en-US")], true);
+    t.add(Some(nav), "a", &[("data-n", "a2"), ("class", "link")], true);
+    let main = t.add(Some(body), "main", &[("data-n", "main"), ("class", "content wide"), ("dir", "rtl")], false);
+    let sec = t.add(Some(main), "section", &[("data-n", "sec"), ("class", "card"), ("lang", "en")], false);
+    t.add(Some(sec), "h1", &[("data-n", "h1"), ("class", "title")], true);
+    t.add(Some(sec), "p", &[("data-n", "p1"), ("class", "lead")], false);
+    t.add(Some(sec), "p", &[("data-n", "p2")], true);
+    t.add(Some(sec), "input", &[("data-n", "inp"), ("type", "text"), ("placeholder", "name")], false);
+    t.add(Some(sec), "input", &[("data-n", "chk"), ("type", "checkbox"), ("checked", "true")], false);
+    t.add(Some(sec), "input", &[("data-n", "dis"), ("type", "TEXT"), ("disabled", "true")], false);
+    t.add(Some(sec), "textarea", &[("data-n", "ta"), ("readonly", "true")], false);
+    t.add(Some(sec), "div", &[("data-n", "box0"), ("class", "box")], false);
+    t.add(Some(sec), "div", &[("data-n", "box1"), ("class", "box")], true);
+    let ul = t.add(Some(main), "ul", &[("data-n", "ul")], false);
+    t.add(Some(ul), "li", &[("data-n", "li1"), ("class", "item")], true);
+    t.add(Some(ul), "li", &[("data-n", "li2"), ("class", "item special")], true);
+    t.add(Some(ul), "li", &[("data-n", "li3"), ("class", "item")], true);
+    t.add(Some(ul), "li", &[("data-n", "li4"), ("class", "item")], true);
+    t.add(Some(main), "footer", &[("data-n", "footer"), ("class", "footer md:flex")], false);
+    let hov = t.add(Some(body), "div", &[("data-n", "hov"), ("class", "hovered")], false);
+    t.nodes[hov].state = ElementState::HOVER;
+    t
+}
+
+/// The names of the page's elements that the selector matches, in document order.
+fn matching(tree: &Tree, selector: &str) -> Vec<String> {
+    let list = parse_selector_list(selector);
+    (0..tree.nodes.len())
+        .filter(|&i| {
+            let node = tree.at(i);
+            let env: MatchEnv<'_, N<'_>> = MatchEnv::plain();
+            list.iter().any(|complex| matches_complex(&env, &node, complex))
+        })
+        .map(|i| tree.name_of(i).to_string())
+        .collect()
+}
+
+#[test]
+fn selector_table_matches_expected_elements() {
+    let tree = page();
+    let cases: &[(&str, &[&str])] = &[
+        ("div", &["box0", "box1", "hov"]),
+        (".link", &["a1", "a2"]),
+        ("a.link.active", &["a1"]),
+        ("#top", &["nav"]),
+        ("nav a", &["a1", "a2"]),
+        ("nav > a", &["a1", "a2"]),
+        ("main > section", &["sec"]),
+        ("section > h1", &["h1"]),
+        (".card .title", &["h1"]),
+        (".card > p", &["p1", "p2"]),
+        ("p + p", &["p2"]),
+        ("p ~ p", &["p2"]),
+        ("h1 + p", &["p1"]),
+        ("h1 ~ input", &["inp", "chk", "dis"]),
+        ("h1 ~ input[type=checkbox]", &["chk"]),
+        ("input:checked", &["chk"]),
+        ("input:checked + input", &["dis"]),
+        ("input:disabled", &["dis"]),
+        ("input:enabled", &["inp", "chk"]),
+        ("div:disabled", &[]),
+        ("input:placeholder-shown", &["inp"]),
+        ("textarea:read-only", &["ta"]),
+        ("input:read-write", &["inp"]),
+        ("a:link", &["a1"]),
+        ("a:any-link", &["a1"]),
+        ("a:visited", &[]),
+        ("a:target", &[]),
+        ("li:first-child", &["li1"]),
+        ("li:last-child", &["li4"]),
+        ("li:only-child", &[]),
+        ("li:nth-child(2)", &["li2"]),
+        ("li:nth-child(odd)", &["li1", "li3"]),
+        ("li:nth-child(even)", &["li2", "li4"]),
+        ("li:nth-child(2n+1)", &["li1", "li3"]),
+        ("li:nth-child(-n+2)", &["li1", "li2"]),
+        ("li:nth-child( 3n + 1 )", &["li1", "li4"]),
+        ("li:nth-last-child(1)", &["li4"]),
+        ("li:nth-last-child(2)", &["li3"]),
+        ("li:nth-child(2 of .special)", &[]),
+        ("li:nth-child(1 of .special)", &["li2"]),
+        ("li:nth-child(1 of .item)", &["li1"]),
+        ("li:nth-last-child(1 of .item)", &["li4"]),
+        ("div:first-of-type", &["box0", "hov"]),
+        ("div:last-of-type", &["box1", "hov"]),
+        ("div:only-of-type", &["hov"]),
+        ("p:empty", &["p1"]),
+        ("div:empty", &["box0", "hov"]),
+        (":root", &["html"]),
+        ("html:root", &["html"]),
+        ("body:root", &[]),
+        ("a:not(.active)", &["a2"]),
+        ("a:not([href])", &["a2"]),
+        ("li:not(.special)", &["li1", "li3", "li4"]),
+        (":is(a, p)", &["a1", "a2", "p1", "p2"]),
+        (":where(.item, .link)", &["a1", "a2", "li1", "li2", "li3", "li4"]),
+        ("li:is(.special, .x)", &["li2"]),
+        ("section:has(> h1)", &["sec"]),
+        ("section:has(> ul)", &[]),
+        ("main:has(ul)", &["main"]),
+        ("div:has(p)", &[]),
+        ("body:has(.hovered)", &["body"]),
+        ("nav:has(+ main)", &["nav"]),
+        ("nav:has(+ body)", &[]),
+        ("nav:has(~ main)", &["nav"]),
+        ("ul:has(~ footer)", &["ul"]),
+        ("li:has(~ li)", &["li1", "li2", "li3"]),
+        ("section:has(.title)", &["sec"]),
+        ("p:has(+ p)", &["p1"]),
+        ("[lang|=en]", &["a1", "sec"]),
+        ("[lang|=en-US]", &["a1"]),
+        ("[class~=special]", &["li2"]),
+        ("[class^=bo]", &["box0", "box1"]),
+        ("[class$=ed]", &["hov"]),
+        ("[class*=ontent]", &["main"]),
+        ("a[href='/x']", &["a1"]),
+        ("a[href=\"/x\"]", &["a1"]),
+        ("input[type=text i]", &["inp", "dis"]),
+        ("input[type=TEXT]", &["dis"]),
+        ("input[disabled]", &["dis"]),
+        ("input[type=\"checkbox\" i]", &["chk"]),
+        ("*.link", &["a1", "a2"]),
+        ("li.item.special", &["li2"]),
+        ("ul > li + li", &["li2", "li3", "li4"]),
+        ("ul li:first-child", &["li1"]),
+        ("body > nav ~ main", &["main"]),
+        ("nav ~ div", &["hov"]),
+        (".md\\:flex", &["footer"]),
+        ("div:hover", &["hov"]),
+        ("*:hover", &["hov"]),
+        ("div:focus", &[]),
+        ("li:hover", &[]),
+        ("section:not(:hover)", &["sec"]),
+        ("p:unknown", &[]),
+        ("p:-webkit-autofill", &[]),
+        ("li:nth-child()", &[]),
+        ("a:not()", &[]),
+        ("a:nth-child(n of)", &[]),
+        ("a:has()", &[]),
+        ("a[href", &[]),
+        ("a:lang(en)", &["a1"]),
+        ("p:lang(en)", &["p1", "p2"]),
+        ("nav:lang(en)", &[]),
+        ("main:dir(rtl)", &["main"]),
+        ("section:dir(rtl)", &["sec"]),
+        ("nav:dir(ltr)", &["nav"]),
+        ("section:dir(ltr)", &[]),
+    ];
+    let mut failures = Vec::new();
+    for (selector, want) in cases {
+        let got = matching(&tree, selector);
+        let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+        if got != want {
+            failures.push(format!("{selector}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{} selector cases failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(cases.len() >= 60, "the table has {} cases", cases.len());
+}
+
+#[test]
+fn an_plus_b_patterns_parse_and_match() {
+    let cases = [
+        ("odd", 2, 1),
+        ("even", 2, 0),
+        ("3", 0, 3),
+        ("-n+3", -1, 3),
+        ("2n+1", 2, 1),
+        ("2n + 1", 2, 1),
+        ("+n", 1, 0),
+        ("n", 1, 0),
+        ("-2n-1", -2, -1),
+        ("  - n  +  3 ", -1, 3),
+    ];
+    for (text, a, b) in cases {
+        let nth = parse_anb(text).unwrap_or_else(|| panic!("{text} should parse"));
+        assert_eq!((nth.a, nth.b), (a, b), "{text}");
+    }
+    assert!(parse_anb("2n+").is_none());
+    assert!(parse_anb("x").is_none());
+    // -n+3 matches the first three positions only.
+    let nth = parse_anb("-n+3").unwrap();
+    let hits: Vec<i32> = (1..=6).filter(|&p| (nth.a == 0 && p == nth.b) || (nth.a != 0 && (p - nth.b) % nth.a == 0 && (p - nth.b) / nth.a >= 0)).collect();
+    assert_eq!(hits, vec![1, 2, 3]);
+}
+
+#[test]
+fn parsed_shapes_cover_pseudo_elements_and_escapes() {
+    let before = parse_selector_list("p::before");
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].pseudo, Some(PseudoKind::Before));
+    let legacy = parse_selector_list("p:after");
+    assert_eq!(legacy[0].pseudo, Some(PseudoKind::After));
+    let placeholder = parse_selector_list("input::-webkit-input-placeholder");
+    assert_eq!(placeholder[0].pseudo, Some(PseudoKind::Placeholder));
+    let selection = parse_selector_list("p::selection");
+    assert_eq!(selection[0].pseudo, Some(PseudoKind::Other));
+    assert!(parse_selector_list("::before p").is_empty(), "a pseudo-element must end the selector");
+    let escaped = parse_selector_list(".py-2\\.5");
+    assert_eq!(escaped.len(), 1);
+    assert!(matches!(escaped[0].subject.simples.as_slice(), [Simple::Class(c)] if c == "py-2.5"));
+    let descendant = parse_selector_list("a b");
+    assert_eq!(descendant[0].rest[0].0, Comb::Descendant);
+    let sel_list = parse_selector_list("a, .b ,  #c");
+    assert_eq!(sel_list.len(), 3, "a selector list splits at top-level commas");
+    let with_commas = parse_selector_list(":is(.a, .b), [x=\"p,q\"]");
+    assert_eq!(with_commas.len(), 2, "commas inside parens and quotes do not split");
+    let of = parse_selector_list("li:nth-child(2 of .x)");
+    assert!(matches!(&of[0].subject.simples[1], Simple::Pseudo(Pseudo::NthChild(_, Some(list))) if list.len() == 1));
+}
+
+#[test]
+fn specificity_follows_selectors_level_4() {
+    let spec = |sel: &str| {
+        let list = parse_selector_list(sel);
+        assert_eq!(list.len(), 1, "{sel}");
+        unpack(list[0].specificity)
+    };
+    assert_eq!(spec("#a .b div"), (1, 1, 1));
+    assert_eq!(spec("a:is(.x, #y)"), (1, 0, 1), ":is takes its most specific argument");
+    assert_eq!(spec("a:where(#y)"), (0, 0, 1), ":where is zero");
+    assert_eq!(spec(".a:not(.a, #b)"), (1, 1, 0), ":not takes its most specific argument");
+    assert_eq!(spec("li:nth-child(2 of .x)"), (0, 2, 1), "nth-child of S adds S");
+    assert_eq!(spec("p::before"), (0, 0, 2), "a pseudo-element counts as a type");
+    assert_eq!(spec("*"), (0, 0, 0));
+    assert_eq!(spec("a[href]"), (0, 1, 1));
+    assert_eq!(spec("p:has(> #x)"), (1, 0, 1));
+    assert!(pack(1, 0, 0) > pack(0, 1023, 1023), "ids outrank any number of classes");
+}
+
+/// Index of the page element whose `data-n` is `name`.
+fn named(tree: &Tree, name: &str) -> usize {
+    (0..tree.nodes.len()).find(|&i| tree.name_of(i) == name).expect("a named element of the page")
+}
+
+fn gap_of(sheet: &CssStylesheet, tree: &Tree, name: &str) -> f32 {
+    let i = (0..tree.nodes.len()).find(|&i| tree.name_of(i) == name).expect("named node");
+    sheet.resolve_element(&tree.at(i), Style::default()).gap
+}
+
+#[test]
+fn id_rule_beats_a_later_class_rule() {
+    let tree = page();
+    let sheet = CssStylesheet::parse("#top { gap: 8px; } .bar { gap: 2px; }");
+    assert_eq!(gap_of(&sheet, &tree, "nav"), 8.0);
+    let reversed = CssStylesheet::parse(".bar { gap: 2px; } #top { gap: 8px; }");
+    assert_eq!(gap_of(&reversed, &tree, "nav"), 8.0);
+}
+
+#[test]
+fn a_later_rule_of_equal_specificity_wins() {
+    let tree = page();
+    let sheet = CssStylesheet::parse(".link { gap: 1px; } .active { gap: 2px; }");
+    assert_eq!(gap_of(&sheet, &tree, "a1"), 2.0);
+    let reversed = CssStylesheet::parse(".active { gap: 2px; } .link { gap: 1px; }");
+    assert_eq!(gap_of(&reversed, &tree, "a1"), 1.0, "the later rule, .link, wins");
+}
+
+#[test]
+fn where_loses_to_a_type_selector_whatever_the_order() {
+    let tree = page();
+    let first = CssStylesheet::parse(":where(.box) { gap: 2px; } div { gap: 1px; }");
+    assert_eq!(gap_of(&first, &tree, "box0"), 1.0);
+    let last = CssStylesheet::parse("div { gap: 1px; } :where(.box) { gap: 2px; }");
+    assert_eq!(gap_of(&last, &tree, "box0"), 1.0);
+}
+
+#[test]
+fn important_beats_a_more_specific_normal_rule() {
+    let tree = page();
+    let sheet = CssStylesheet::parse(".bar { gap: 3px !important; } #top { gap: 8px; }");
+    assert_eq!(gap_of(&sheet, &tree, "nav"), 3.0);
+}
+
+#[test]
+fn unlayered_rules_beat_layered_ones_and_later_layers_beat_earlier() {
+    let tree = page();
+    let unlayered = CssStylesheet::parse("@layer a { .bar { gap: 1px; } } .bar { gap: 2px; }");
+    assert_eq!(gap_of(&unlayered, &tree, "nav"), 2.0);
+    let layered_wins_important = CssStylesheet::parse("@layer a { .bar { gap: 1px !important; } } .bar { gap: 2px; }");
+    assert_eq!(gap_of(&layered_wins_important, &tree, "nav"), 1.0);
+    let later_layer = CssStylesheet::parse("@layer a, b; @layer a { .bar { gap: 1px; } } @layer b { .bar { gap: 2px; } }");
+    assert_eq!(gap_of(&later_layer, &tree, "nav"), 2.0);
+    let earlier_important = CssStylesheet::parse(
+        "@layer a, b; @layer a { .bar { gap: 1px !important; } } @layer b { .bar { gap: 2px !important; } }",
+    );
+    assert_eq!(gap_of(&earlier_important, &tree, "nav"), 1.0, "important declarations reverse layer order");
+}
+
+#[test]
+fn a_rule_right_after_a_layer_statement_is_kept() {
+    let tree = page();
+    let sheet = CssStylesheet::parse("@layer a, b;\n.bar { gap: 4px; }");
+    assert_eq!(gap_of(&sheet, &tree, "nav"), 4.0);
+}
+
+#[test]
+fn media_queries_are_evaluated_at_the_fixed_viewport() {
+    let tree = page();
+    let sheet = CssStylesheet::parse("@media (max-width: 600px) { .bar { gap: 9px; } } @media (min-width: 600px) { .bar { gap: 5px; } }");
+    assert_eq!(gap_of(&sheet, &tree, "nav"), 5.0);
+}
+
+#[test]
+fn hover_variant_forces_the_state_on_one_element_only() {
+    let tree = page();
+    let sheet = CssStylesheet::parse("div:hover { gap: 5px; } section:hover .box { gap: 6px; }");
+    let box0 = tree.at(named(&tree, "box0"));
+    assert_eq!(sheet.resolve_element(&box0, Style::default()).gap, 0.0, "a plain resolve does not hover");
+    // The forced state lands on box0 itself. Its ancestor section is not forced, so the descendant rule stays out.
+    let variant = sheet.resolve_state(&box0, &Style::default(), ElementState::HOVER).expect("a hover rule matches");
+    assert_eq!(variant.gap, 5.0);
+    // A forced state that no hover rule names gives no variant, so the normal style stands.
+    assert!(sheet.resolve_state(&tree.at(named(&tree, "p1")), &Style::default(), ElementState::HOVER).is_none());
+}
+
+#[test]
+fn unknown_and_never_matching_selectors_do_not_style_anything() {
+    let tree = page();
+    let sheet = CssStylesheet::parse("p:unknown { gap: 7px; } a:visited { gap: 7px; } p::selection { gap: 7px; }");
+    for name in ["p1", "a1", "p2"] {
+        assert_eq!(gap_of(&sheet, &tree, name), 0.0, "{name}");
+    }
+}
+
+#[test]
+fn a_pseudo_element_rule_styles_only_the_pseudo_element() {
+    let tree = page();
+    let sheet = CssStylesheet::parse(r#"p::before { content: ""; gap: 7px; }"#);
+    let style = sheet.resolve_element(&tree.at(named(&tree, "p1")), Style::default());
+    assert_eq!(style.gap, 0.0, "the element keeps its own style");
+    assert_eq!(style.before_style.as_ref().map(|s| s.gap), Some(7.0));
+}
+
+#[test]
+fn ancestor_scoped_custom_properties_reach_descendants() {
+    let tree = page();
+    let css = ".bar { --gapv: 11px; } .link { gap: var(--gapv); }";
+    let sheet = CssStylesheet::parse(css);
+    assert_eq!(gap_of(&sheet, &tree, "a1"), 11.0, "a1 is inside nav, which declares the variable");
+}
+
+/// Distinct class names in the stylesheet, in order of first appearance.
+fn bundle_classes(css: &str) -> Vec<String> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let bytes = css.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b'.' || !bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        let end = css[i + 1..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .map_or(css.len(), |e| i + 1 + e);
+        let name = &css[i + 1..end];
+        if seen.insert(name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Element bundle benchmark: 3000 elements, 12 deep, each with two bundle classes, resolved in one pass
+/// repeated. Ignored by default; run with
+/// `cargo test -p ract-css --release --target-dir target-wt -- --ignored --nocapture resolve_benchmark`.
+#[test]
+#[ignore]
+fn resolve_benchmark_on_element_bundle() {
+    let css = std::fs::read_to_string("D:/projetos/ract/apps/element-web/apps/web/dist-ract/bundle.css")
+        .expect("the element bundle css");
+    let started = std::time::Instant::now();
+    let sheet = CssStylesheet::parse(&css);
+    eprintln!("parse: {:?} for {} rules", started.elapsed(), sheet.rules.len());
+    let classes = bundle_classes(&css);
+    let mut tree = Tree::default();
+    let tags = ["div", "span", "a", "button", "li"];
+    let mut count = 0;
+    while count < 3000 {
+        let mut parent = None;
+        for depth in 0..12 {
+            let first = &classes[(count * 7 + depth * 3) % classes.len()];
+            let second = &classes[(count * 13 + depth * 5 + 1) % classes.len()];
+            let class = format!("{first} {second}");
+            parent = Some(tree.add(parent, tags[(count + depth) % tags.len()], &[("class", class.as_str())], false));
+            count += 1;
+        }
+    }
+    const PASSES: usize = 20;
+    let started = std::time::Instant::now();
+    let mut checksum = 0.0f32;
+    for _ in 0..PASSES {
+        for i in 0..tree.nodes.len() {
+            checksum += sheet.resolve_element(&tree.at(i), Style::default()).gap;
+        }
+    }
+    let per_element = started.elapsed() / (PASSES * tree.nodes.len()) as u32;
+    eprintln!("resolve: {per_element:?} per element over {} elements (checksum {checksum})", tree.nodes.len());
+}

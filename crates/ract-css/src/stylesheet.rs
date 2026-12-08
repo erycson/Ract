@@ -1,18 +1,241 @@
-//! CSS stylesheet parser and selector matcher.
+//! CSS stylesheet parser: splits the sheet into blocks (layers, media, keyframes, font faces, rules), and builds the
+//! rule store from them.
 
 use std::collections::{HashMap, HashSet};
 
-use aura_layout::{PseudoBox, Style};
+use aura_layout::PseudoBox;
 
-use crate::resolve::{
-    apply_declarations_with_vars, extract_vars_and_var_decls, merge_rule, parse_pseudo_box,
-    resolve_css_vars,
-};
-use crate::selector::{
-    extract_attr_keys, find_matching_brace, id_selectors_as_attributes, split_adjacent_selector,
-    strip_css_comments, unescape_css_selector, unwrap_css_blocks,
-};
-use crate::{debug_log_missing, CssRule, CssStylesheet};
+use crate::cascade::{AfterPartial, Index, Rule};
+use crate::resolve::{apply_declarations_with_vars, extract_vars_and_var_decls, parse_pseudo_box, resolve_css_vars};
+use crate::selector::{find_matching_brace, matches_media_query, strip_css_comments, unescape_css_selector};
+use crate::selector_parse::{parse_selector_list, state_deps, Complex, Pseudo, PseudoKind, Simple};
+use crate::values::split_top_level;
+use crate::{debug_log_missing, CssRule, CssStylesheet, FontFaceRule};
+
+/// The viewport width that `@media` queries are evaluated against when the sheet is parsed.
+const VIEWPORT_WIDTH: f32 = 1280.0;
+
+/// Attribute names that pseudo-classes read, so the bridge supplies them with each element.
+const STATE_ATTRS: [&str; 14] = [
+    "id",
+    "checked",
+    "disabled",
+    "readonly",
+    "required",
+    "placeholder",
+    "value",
+    "href",
+    "lang",
+    "dir",
+    "contenteditable",
+    "type",
+    "selected",
+    "indeterminate",
+];
+
+/// A top-level piece of a sheet, after `@layer`, `@media` and comments are resolved.
+enum Item<'a> {
+    Rule { selector: &'a str, body: &'a str, layer: u32 },
+    Keyframes { name: &'a str, body: &'a str },
+    FontFace(&'a str),
+}
+
+/// Layer names in order of first appearance, which is their cascade rank.
+struct LayerNames(Vec<String>);
+
+impl LayerNames {
+    /// The 1-based rank of a named layer, registering it when it is new.
+    fn rank(&mut self, name: &str) -> u32 {
+        match self.0.iter().position(|known| known == name) {
+            Some(i) => i as u32 + 1,
+            None => {
+                self.0.push(name.to_string());
+                self.0.len() as u32
+            }
+        }
+    }
+
+    /// An anonymous `@layer { }` block: a layer of its own.
+    fn anonymous(&mut self) -> u32 {
+        let name = format!("#anonymous-{}", self.0.len());
+        self.rank(&name)
+    }
+}
+
+/// The argument of an at-rule keyword, when the prelude starts with that keyword.
+fn at_rule_arg<'a>(prelude: &'a str, keyword: &str) -> Option<&'a str> {
+    let head = prelude.get(..keyword.len())?;
+    if !head.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    let rest = &prelude[keyword.len()..];
+    match rest.chars().next() {
+        None => Some(""),
+        Some(c) if c.is_whitespace() || c == '(' => Some(rest.trim()),
+        _ => None,
+    }
+}
+
+/// The index of the `{` or `;` that ends the prelude starting at `start`, skipping quoted strings.
+fn find_prelude_end(css: &str, start: usize) -> Option<usize> {
+    let bytes = css.as_bytes();
+    let mut quote = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                b'{' | b';' => return Some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits a sheet into items. `@layer` blocks and `@media` blocks that match the viewport are entered; the rest are
+/// kept whole.
+// shortcut: a layer nested in a layer is ranked by its own name, not as `outer.inner`; upgrade when a sheet orders nested layers
+fn split_blocks<'a>(css: &'a str, layer: u32, names: &mut LayerNames, out: &mut Vec<Item<'a>>) {
+    let mut pos = 0usize;
+    while pos < css.len() {
+        let Some(end) = find_prelude_end(css, pos) else {
+            break;
+        };
+        let prelude = css[pos..end].trim();
+        if css.as_bytes()[end] == b';' {
+            if let Some(list) = at_rule_arg(prelude, "@layer") {
+                for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                    names.rank(name);
+                }
+            }
+            pos = end + 1;
+            continue;
+        }
+        let Some(close) = find_matching_brace(css, end) else {
+            break;
+        };
+        let body = &css[end + 1..close];
+        pos = close + 1;
+        if let Some(name) = at_rule_arg(prelude, "@layer") {
+            let rank = if name.is_empty() { names.anonymous() } else { names.rank(name) };
+            split_blocks(body, rank, names, out);
+        } else if let Some(query) = at_rule_arg(prelude, "@media") {
+            if matches_media_query(query, VIEWPORT_WIDTH) {
+                split_blocks(body, layer, names, out);
+            }
+        } else if let Some(name) = at_rule_arg(prelude, "@keyframes") {
+            out.push(Item::Keyframes { name, body });
+        } else if prelude.eq_ignore_ascii_case("@font-face") {
+            out.push(Item::FontFace(body));
+        } else if prelude.starts_with('@') {
+            debug_log_missing("SKIPPED_AT_RULE", prelude.split('{').next().unwrap_or(prelude).trim());
+        } else if !prelude.is_empty() {
+            out.push(Item::Rule { selector: prelude, body, layer });
+        }
+    }
+}
+
+/// A declaration that ends in `!important`, without the suffix, or None.
+fn important_text(decl: &str) -> Option<&str> {
+    let lower = decl.to_ascii_lowercase();
+    let at = lower.rfind('!')?;
+    (lower[at + 1..].trim() == "important").then(|| decl[..at].trim())
+}
+
+/// Splits a rule body into its normal declarations and its important ones, each joined back with `;`.
+fn split_importance(body: &str) -> (String, String) {
+    let mut normal = Vec::new();
+    let mut important = Vec::new();
+    for decl in split_top_level(body, ';') {
+        let decl = decl.trim();
+        if decl.is_empty() {
+            continue;
+        }
+        match important_text(decl) {
+            Some(text) => important.push(text),
+            None => normal.push(decl),
+        }
+    }
+    (normal.join(";"), important.join(";"))
+}
+
+/// The declarations of a body as a rule part, or None for an empty body.
+fn decl_rule(body: &str, vars: &HashMap<String, String>) -> Option<CssRule> {
+    if body.trim().is_empty() {
+        return None;
+    }
+    let mut rule = CssRule::default();
+    rule.mask = apply_declarations_with_vars(&mut rule.style, body, vars);
+    let (local_vars, var_decls) = extract_vars_and_var_decls(body);
+    rule.local_vars = local_vars;
+    rule.var_decls = var_decls;
+    Some(rule)
+}
+
+/// The `::after` restyle of a `:checked` rule, read from its box, when the box has one of the three fields.
+fn after_partial_of(pbox: PseudoBox) -> AfterPartial {
+    AfterPartial {
+        translate_x: (pbox.translate_x != 0.0).then_some(pbox.translate_x),
+        left: pbox.left,
+        background: (pbox.background_color.a > 0.001).then_some(pbox.background_color),
+    }
+}
+
+fn subject_is_checked(complex: &Complex) -> bool {
+    complex
+        .subject
+        .simples
+        .iter()
+        .any(|simple| matches!(simple, Simple::Pseudo(Pseudo::Checked)))
+}
+
+/// Attribute names a complex selector reads, including those inside its functional pseudo-classes.
+fn collect_attr_keys(complex: &Complex, out: &mut HashSet<String>) {
+    let compounds = std::iter::once(&complex.subject).chain(complex.rest.iter().map(|(_, c)| c));
+    for compound in compounds {
+        for simple in &compound.simples {
+            match simple {
+                Simple::Attr(attr) => {
+                    out.insert(attr.name.clone());
+                }
+                Simple::Id(_) => {
+                    out.insert("id".to_string());
+                }
+                Simple::Pseudo(pseudo) => collect_pseudo_attr_keys(pseudo, out),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_pseudo_attr_keys(pseudo: &Pseudo, out: &mut HashSet<String>) {
+    match pseudo {
+        Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => {
+            list.iter().for_each(|c| collect_attr_keys(c, out));
+        }
+        Pseudo::NthChild(_, Some(list)) | Pseudo::NthLastChild(_, Some(list)) => {
+            list.iter().for_each(|c| collect_attr_keys(c, out));
+        }
+        Pseudo::Has(list) => list.iter().for_each(|(_, c)| collect_attr_keys(c, out)),
+        _ => {}
+    }
+}
 
 impl CssStylesheet {
     pub fn raw_css_len(&self) -> usize {
@@ -48,7 +271,8 @@ impl CssStylesheet {
 
     /// Adds one sheet after the current ones without reparsing them. Changes nothing and returns false when a full
     /// rebuild is needed instead: the sheet sets a variable to a value not already in effect, or it re-declares a
-    /// rule key the sheets already have (merging that rule can drop an override to a default value).
+    /// rule selector the sheets already have. The second case is a rebuild only by convention: the cascade would
+    /// order the repeat correctly.
     pub fn append_layer(&mut self, css: &str) -> bool {
         if css.trim().is_empty() {
             return true;
@@ -59,44 +283,34 @@ impl CssStylesheet {
             self.runtime_vars.clone(),
             self.runtime_theme.clone(),
             self.runtime_root_classes.clone(),
+            self.layer_names.clone(),
+            self.next_order,
         );
-        if parsed.vars.iter().any(|(k, v)| self.vars.get(k) != Some(v)) || self.shares_rule_key(&parsed) {
+        if parsed.vars.iter().any(|(k, v)| self.vars.get(k) != Some(v))
+            || parsed.rule_keys.iter().any(|key| self.rule_keys.contains(key))
+        {
             return false;
         }
         self.raw_css.push('\n');
         self.raw_css.push_str(css);
         self.merge_parsed(parsed);
-        // The ::before sheet resolves variables against the same map a full parse would give it.
-        if let Some(before) = self.before.as_mut() {
-            before.vars = self.vars.clone();
-        }
         true
     }
 
-    fn shares_rule_key(&self, parsed: &CssStylesheet) -> bool {
-        parsed.rules.keys().any(|key| self.rules.contains_key(key))
-            || match (&self.before, &parsed.before) {
-                (Some(mine), Some(theirs)) => mine.shares_rule_key(theirs),
-                _ => false,
-            }
-    }
-
-    /// Appends a parsed sheet's contents. Callers check there are no shared rule keys (see `append_layer`).
+    /// Appends a parsed sheet's contents. Its rules come after the current ones in the cascade.
     fn merge_parsed(&mut self, parsed: CssStylesheet) {
+        let start = self.rules.len();
         self.rules.extend(parsed.rules);
-        self.descendant_rules.extend(parsed.descendant_rules);
-        self.not_rules.extend(parsed.not_rules);
+        self.index.add(&self.rules, start);
         self.keyframes.extend(parsed.keyframes);
-        self.after_rules.extend(parsed.after_rules);
-        self.after_checked_rules.extend(parsed.after_checked_rules);
         self.used_attr_keys.extend(parsed.used_attr_keys);
         self.font_faces.extend(parsed.font_faces);
+        self.rule_keys.extend(parsed.rule_keys);
         if parsed.primary_font_family.is_some() {
             self.primary_font_family = parsed.primary_font_family;
         }
-        if let Some(theirs) = parsed.before {
-            self.before.get_or_insert_with(Box::default).merge_parsed(*theirs);
-        }
+        self.layer_names = parsed.layer_names;
+        self.next_order = parsed.next_order;
     }
 
     pub fn update_runtime_state(
@@ -120,66 +334,65 @@ impl CssStylesheet {
         runtime_theme: Option<String>,
         runtime_root_classes: Vec<String>,
     ) -> Self {
-        Self::parse_seeded(css, HashMap::new(), runtime_vars, runtime_theme, runtime_root_classes)
+        Self::parse_seeded(css, HashMap::new(), runtime_vars, runtime_theme, runtime_root_classes, Vec::new(), 0)
     }
 
     /// Parses `css` as if it followed sheets that already define `seed`: `var()` resolves against it, and a
-    /// declaration of a seeded name follows the usual cascade rules for variables.
+    /// declaration of a seeded name follows the usual cascade rules for variables. Rules take their source order
+    /// from `order_base` on, and layers keep the ranks in `layer_names`.
     fn parse_seeded(
         css: &str,
         seed: HashMap<String, String>,
         runtime_vars: HashMap<String, String>,
         runtime_theme: Option<String>,
         runtime_root_classes: Vec<String>,
+        layer_names: Vec<String>,
+        order_base: u32,
     ) -> Self {
-        let cleaned = unwrap_css_blocks(&strip_css_comments(css), 1280.0);
+        let cleaned = strip_css_comments(css);
+        let mut layers = LayerNames(layer_names);
+        let mut items = Vec::new();
+        split_blocks(&cleaned, 0, &mut layers, &mut items);
         let mut vars = seed;
         for (k, v) in &runtime_vars {
             vars.insert(k.clone(), v.clone());
         }
         let is_dark = runtime_theme.as_deref() == Some("dark");
 
+        // Variables from `:root`, from rules that match the root classes, then from other rules, which only fill gaps.
         let mut root_blocks: Vec<&str> = Vec::new();
         let mut matched_root_cls_blocks: Vec<&str> = Vec::new();
         let mut fallback_blocks: Vec<&str> = Vec::new();
-
-        let mut pos = 0usize;
-        while let Some(rel_open) = cleaned[pos..].find('{') {
-            let open = pos + rel_open;
-            let raw_sel = &cleaned[pos..open];
-            let after_brace = raw_sel.rfind('}').map(|i| &raw_sel[i + 1..]).unwrap_or(raw_sel);
-            let selector = after_brace.trim();
-            let Some(close) = find_matching_brace(&cleaned, open) else {
-                break;
+        for item in &items {
+            let Item::Rule { selector, body, .. } = item else {
+                continue;
             };
-            let body = &cleaned[open + 1..close];
             let is_dark_sel = selector.contains("data-theme=dark")
                 || selector.contains("data-theme=\"dark\"")
-                || selector == ".dark";
-            if !is_dark_sel || is_dark {
-                let is_root_sel = selector.split(',').any(|s| {
-                    let t = s.trim();
-                    t == ":root" || t == "html" || t == "body" || t == "*"
-                });
-                let matches_root_cls = !runtime_root_classes.is_empty()
-                    && selector.split(',').any(|s| {
-                        let t = unescape_css_selector(s.trim());
-                        if !t.starts_with('.') || t.contains(' ') || t.contains('>') || t.contains(':') {
-                            return false;
-                        }
-                        let parts: Vec<&str> = t.split('.').filter(|p| !p.is_empty()).collect();
-                        !parts.is_empty()
-                            && parts.iter().all(|p| runtime_root_classes.iter().any(|rc| rc == p))
-                    });
-                if is_root_sel {
-                    root_blocks.push(body);
-                } else if matches_root_cls {
-                    matched_root_cls_blocks.push(body);
-                } else {
-                    fallback_blocks.push(body);
-                }
+                || *selector == ".dark";
+            if is_dark_sel && !is_dark {
+                continue;
             }
-            pos = close + 1;
+            let is_root_sel = selector.split(',').any(|s| {
+                let t = s.trim();
+                t == ":root" || t == "html" || t == "body" || t == "*"
+            });
+            let matches_root_cls = !runtime_root_classes.is_empty()
+                && selector.split(',').any(|s| {
+                    let t = unescape_css_selector(s.trim());
+                    if !t.starts_with('.') || t.contains(' ') || t.contains('>') || t.contains(':') {
+                        return false;
+                    }
+                    let parts: Vec<&str> = t.split('.').filter(|p| !p.is_empty()).collect();
+                    !parts.is_empty() && parts.iter().all(|p| runtime_root_classes.iter().any(|rc| rc == p))
+                });
+            if is_root_sel {
+                root_blocks.push(body);
+            } else if matches_root_cls {
+                matched_root_cls_blocks.push(body);
+            } else {
+                fallback_blocks.push(body);
+            }
         }
 
         let collect_vars = |blocks: &[&str], vars: &mut HashMap<String, String>, overwrite: bool| {
@@ -187,10 +400,8 @@ impl CssStylesheet {
                 for decl in body.split(';') {
                     if let Some((k, v)) = decl.trim().split_once(':') {
                         let key = k.trim();
-                        if key.starts_with("--") {
-                            if overwrite || !vars.contains_key(key) {
-                                vars.insert(key.to_string(), v.trim().to_string());
-                            }
+                        if key.starts_with("--") && (overwrite || !vars.contains_key(key)) {
+                            vars.insert(key.to_string(), v.trim().to_string());
                         }
                     }
                 }
@@ -213,596 +424,153 @@ impl CssStylesheet {
             }
         }
 
-        let mut rules: HashMap<String, CssRule> = HashMap::new();
-        let mut descendant_rules: Vec<(Vec<String>, String, CssRule)> = Vec::new();
-        let mut not_rules: Vec<(String, String, CssRule)> = Vec::new();
+        let mut rules: Vec<Rule> = Vec::new();
+        let mut rule_keys: HashSet<String> = HashSet::new();
+        let mut used_attr_keys: HashSet<String> = STATE_ATTRS.iter().map(|s| s.to_string()).collect();
         let mut keyframes: HashMap<String, CssRule> = HashMap::new();
-        let mut after_rules: HashMap<String, PseudoBox> = HashMap::new();
-        let mut after_checked_rules: HashMap<String, PseudoBox> = HashMap::new();
-        let mut used_attr_keys: HashSet<String> = HashSet::new();
-        let mut before_css = String::new();
         let mut primary_font_family: Option<String> = None;
-        let mut font_faces: Vec<crate::FontFaceRule> = Vec::new();
-        let mut pos = 0usize;
-        while let Some(rel_open) = cleaned[pos..].find('{') {
-            let open = pos + rel_open;
-            let raw_sel = &cleaned[pos..open];
-            let after_brace = match raw_sel.rfind('}') {
-                Some(idx) => &raw_sel[idx + 1..],
-                None => raw_sel,
-            };
-            let selector = match after_brace.rfind("*/") {
-                Some(idx) => after_brace[idx + 2..].trim(),
-                None => after_brace.trim(),
-            };
-            let Some(close) = find_matching_brace(&cleaned, open) else {
-                break;
-            };
-            if !selector.starts_with('@') {
-                let body = &cleaned[open + 1..close];
-                for sel in selector.split(',') {
-                    let key = id_selectors_as_attributes(&unescape_css_selector(sel.trim()))
-                        .replace("::-webkit-input-placeholder", "::placeholder")
-                        .replace("::-moz-placeholder", "::placeholder");
-                    if key.is_empty() {
+        let mut font_faces: Vec<FontFaceRule> = Vec::new();
+        let mut order = order_base;
+        for item in items {
+            match item {
+                Item::Rule { selector, body, layer } => {
+                    let is_dark_sel = selector.contains("data-theme=dark")
+                        || selector.contains("data-theme=\"dark\"")
+                        || selector == ".dark";
+                    if is_dark_sel && !is_dark {
                         continue;
                     }
-                    if let Some(host) = key.strip_suffix("::before").or_else(|| key.strip_suffix(":before")) {
-                        before_css.push_str(&format!("{host}{{{body}}}"));
+                    let complexes = parse_selector_list(selector);
+                    if complexes.is_empty() {
+                        debug_log_missing("SKIPPED_SELECTOR", selector);
                         continue;
                     }
-                    if let Some((base_part, rest)) = key.split_once(":not(") {
-                        if let Some(neg_end) = rest.find(')') {
-                            let neg = rest[..neg_end].trim().to_string();
-                            let base_sel = base_part.trim().to_string();
-                            if !neg.is_empty() {
-                                let mut rule = CssRule::default();
-                                rule.mask = apply_declarations_with_vars(&mut rule.style, body, &vars);
-                                let (lvars, vdecls) = extract_vars_and_var_decls(body);
-                                rule.local_vars = lvars;
-                                rule.var_decls = vdecls;
-                                not_rules.push((base_sel, neg, rule));
-                                continue;
-                            }
-                        }
-                    }
-                    let normalized_key = key.replace('>', " > ");
-                    let parts: Vec<&str> = normalized_key.split_whitespace().collect();
-                    extract_attr_keys(&key, &mut used_attr_keys);
-                    if let Some((left, right)) = split_adjacent_selector(&key) {
-                        let mut source = left.split_whitespace().filter(|p| *p != ">");
-                        let Some(sibling) = source.next_back() else { continue };
-                        let mut rule = CssRule::default();
-                        rule.mask = apply_declarations_with_vars(&mut rule.style, body, &vars);
-                        let (lvars, vdecls) = extract_vars_and_var_decls(body);
-                        rule.local_vars = lvars;
-                        rule.var_decls = vdecls;
-                        descendant_rules.push((
-                            source.map(str::to_owned).collect(),
-                            format!("{sibling}+{}", right.trim()),
-                            rule,
-                        ));
-                    } else if parts.len() == 1 {
-                        if let Some(base_sel) = key.strip_suffix("::after") {
-                            if let Some(pbox) = parse_pseudo_box(body, &vars) {
-                                if let Some(chk_base) = base_sel.strip_suffix(":checked") {
-                                    after_checked_rules.insert(chk_base.to_string(), pbox);
-                                } else {
-                                    after_rules.insert(base_sel.to_string(), pbox);
-                                }
-                            }
-                        } else {
-                            if key == "body" || key == ":root" {
-                                for decl in body.split(';') {
-                                    if let Some((p, v)) = decl.split_once(':') {
-                                        if p.trim().eq_ignore_ascii_case("font-family") {
-                                            let resolved = resolve_css_vars(v.trim(), &vars);
-                                            let fams: Vec<String> = resolved
-                                                .split(',')
-                                                .map(|f| f.trim().trim_matches(|c| c == '"' || c == '\''))
-                                                .filter(|f| {
-                                                    !f.is_empty()
-                                                        && !f.eq_ignore_ascii_case("sans-serif")
-                                                        && !f.eq_ignore_ascii_case("system-ui")
-                                                        && !f.eq_ignore_ascii_case("-apple-system")
-                                                        && !f.eq_ignore_ascii_case("BlinkMacSystemFont")
-                                                })
-                                                .map(str::to_string)
-                                                .collect();
-                                            if !fams.is_empty() {
-                                                primary_font_family = Some(fams.join(", "));
-                                            }
-                                        }
+                    rule_keys.insert(selector.to_string());
+                    if selector == "body" || selector == ":root" {
+                        for decl in body.split(';') {
+                            if let Some((p, v)) = decl.split_once(':') {
+                                if p.trim().eq_ignore_ascii_case("font-family") {
+                                    let resolved = resolve_css_vars(v.trim(), &vars);
+                                    let fams: Vec<String> = resolved
+                                        .split(',')
+                                        .map(|f| f.trim().trim_matches(|c| c == '"' || c == '\''))
+                                        .filter(|f| {
+                                            !f.is_empty()
+                                                && !f.eq_ignore_ascii_case("sans-serif")
+                                                && !f.eq_ignore_ascii_case("system-ui")
+                                                && !f.eq_ignore_ascii_case("-apple-system")
+                                                && !f.eq_ignore_ascii_case("BlinkMacSystemFont")
+                                        })
+                                        .map(str::to_string)
+                                        .collect();
+                                    if !fams.is_empty() {
+                                        primary_font_family = Some(fams.join(", "));
                                     }
                                 }
                             }
-                            let mut rule = rules.get(&key).cloned().unwrap_or_default();
-                            rule.mask |= apply_declarations_with_vars(&mut rule.style, body, &vars);
-                            let (lvars, vdecls) = extract_vars_and_var_decls(body);
-                            rule.local_vars.extend(lvars);
-                            if let Some(vd) = vdecls {
-                                match rule.var_decls {
-                                    Some(ref mut existing) => {
-                                        existing.push(';');
-                                        existing.push_str(&vd);
-                                    }
-                                    None => rule.var_decls = Some(vd),
-                                }
+                        }
+                    }
+                    let (normal_body, important_body) = split_importance(body);
+                    let normal = decl_rule(&normal_body, &vars);
+                    let important = decl_rule(&important_body, &vars);
+                    for complex in complexes {
+                        collect_attr_keys(&complex, &mut used_attr_keys);
+                        let pseudo = complex.pseudo;
+                        if pseudo == Some(PseudoKind::Other) {
+                            continue;
+                        }
+                        let deps = state_deps(&complex);
+                        let (after_box, after_partial) = if pseudo == Some(PseudoKind::After) {
+                            match parse_pseudo_box(body, &vars) {
+                                Some(pbox) if subject_is_checked(&complex) => (None, Some(after_partial_of(pbox))),
+                                Some(pbox) => (Some(pbox), None),
+                                None => (None, None),
                             }
-                            rules.insert(key, rule);
-                        }
-                    } else if !parts.is_empty()
-                        && !parts.contains(&"+")
-                        && !parts.contains(&"~")
-                        && !key.contains('*')
-                    {
-                        let filtered: Vec<&str> = parts.into_iter().filter(|p| *p != ">").collect();
-                        if filtered.len() >= 2 {
-                            let ancs: Vec<String> = filtered[..filtered.len() - 1]
-                                .iter()
-                                .map(|s| s.to_string())
-                                .collect();
-                            let tgt = filtered[filtered.len() - 1].to_string();
-                            let mut rule = CssRule::default();
-                            rule.mask = apply_declarations_with_vars(&mut rule.style, body, &vars);
-                            let (lvars, vdecls) = extract_vars_and_var_decls(body);
-                            rule.local_vars = lvars;
-                            rule.var_decls = vdecls;
-                            descendant_rules.push((ancs, tgt, rule));
                         } else {
-                            debug_log_missing("SKIPPED_SELECTOR", &key);
-                        }
-                    } else {
-                        debug_log_missing("SKIPPED_SELECTOR", &key);
+                            (None, None)
+                        };
+                        let is_after = pseudo == Some(PseudoKind::After);
+                        order += 1;
+                        rules.push(Rule {
+                            selector: complex,
+                            order,
+                            layer,
+                            deps,
+                            normal: if is_after { None } else { normal.clone() },
+                            important: if is_after { None } else { important.clone() },
+                            after_box,
+                            after_partial,
+                        });
                     }
                 }
-            } else if selector.starts_with("@keyframes") {
-                let name = selector.trim_start_matches("@keyframes").trim().to_string();
-                let kf_body = &cleaned[open + 1..close];
-                if !name.is_empty() {
+                Item::Keyframes { name, body } => {
+                    if name.is_empty() {
+                        continue;
+                    }
                     let mut kf_pos = 0usize;
                     let mut target_rule = CssRule::default();
-                    while let Some(rel_o) = kf_body[kf_pos..].find('{') {
+                    while let Some(rel_o) = body[kf_pos..].find('{') {
                         let o = kf_pos + rel_o;
-                        let step = kf_body[kf_pos..o].trim();
-                        let Some(c) = find_matching_brace(kf_body, o) else { break };
+                        let step = body[kf_pos..o].trim();
+                        let Some(c) = find_matching_brace(body, o) else { break };
                         if step.contains("to") || step.contains("100%") {
                             target_rule.mask |= apply_declarations_with_vars(
                                 &mut target_rule.style,
-                                &kf_body[o + 1..c],
+                                &body[o + 1..c],
                                 &vars,
                             );
                         }
                         kf_pos = c + 1;
                     }
-                    keyframes.insert(name, target_rule);
+                    keyframes.insert(name.to_string(), target_rule);
                 }
-            } else if selector.eq_ignore_ascii_case("@font-face") {
-                let body = &cleaned[open + 1..close];
-                let mut family = String::new();
-                let mut src_urls: Vec<String> = Vec::new();
-                for decl in body.split(';') {
-                    if let Some((p, v)) = decl.split_once(':') {
-                        let prop = p.trim();
-                        let val = v.trim();
-                        if prop.eq_ignore_ascii_case("font-family") {
-                            family = val.trim_matches(|c| c == '"' || c == '\'').to_string();
-                        } else if prop.eq_ignore_ascii_case("src") {
-                            let mut rest = val;
-                            while let Some(u_idx) = rest.find("url(") {
-                                let after = &rest[u_idx + 4..];
-                                if let Some(end) = after.find(')') {
+                Item::FontFace(body) => {
+                    let mut family = String::new();
+                    let mut src_urls: Vec<String> = Vec::new();
+                    for decl in body.split(';') {
+                        if let Some((p, v)) = decl.split_once(':') {
+                            let prop = p.trim();
+                            let val = v.trim();
+                            if prop.eq_ignore_ascii_case("font-family") {
+                                family = val.trim_matches(|c| c == '"' || c == '\'').to_string();
+                            } else if prop.eq_ignore_ascii_case("src") {
+                                let mut rest = val;
+                                while let Some(u_idx) = rest.find("url(") {
+                                    let after = &rest[u_idx + 4..];
+                                    let Some(end) = after.find(')') else { break };
                                     let raw_u = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
                                     if !raw_u.is_empty() {
                                         src_urls.push(raw_u.to_string());
                                     }
                                     rest = &after[end + 1..];
-                                } else {
-                                    break;
                                 }
                             }
                         }
                     }
+                    for src in src_urls {
+                        font_faces.push(FontFaceRule { family: family.clone(), src });
+                    }
                 }
-                for src in src_urls {
-                    font_faces.push(crate::FontFaceRule {
-                        family: family.clone(),
-                        src,
-                    });
-                }
-            } else {
-                debug_log_missing("SKIPPED_AT_RULE", selector.split('{').next().unwrap_or(selector).trim());
             }
-            pos = close + 1;
         }
-        let before = (!before_css.is_empty()).then(|| Box::new(Self::parse_with_runtime_state(
-            &before_css, vars.clone(), runtime_theme.clone(), runtime_root_classes.clone(),
-        )));
-        if let Some(pseudo) = &before {
-            used_attr_keys.extend(pseudo.used_attr_keys.iter().cloned());
-        }
-        let mut rules = rules;
-        let mut descendant_rules = descendant_rules;
-        let mut not_rules = not_rules;
-        let mut keyframes = keyframes;
-        let mut after_rules = after_rules;
-        let mut after_checked_rules = after_checked_rules;
-        let mut used_attr_keys = used_attr_keys;
-        let mut vars = vars;
-        let mut font_faces = font_faces;
-        rules.shrink_to_fit();
-        descendant_rules.shrink_to_fit();
-        not_rules.shrink_to_fit();
-        keyframes.shrink_to_fit();
-        after_rules.shrink_to_fit();
-        after_checked_rules.shrink_to_fit();
-        used_attr_keys.shrink_to_fit();
-        vars.shrink_to_fit();
-        font_faces.shrink_to_fit();
-        let mut raw_css = css.to_string();
-        raw_css.shrink_to_fit();
-        Self {
-            before,
+
+        let mut sheet = Self {
+            index: Index::default(),
             rules,
-            descendant_rules,
-            not_rules,
             keyframes,
-            after_rules,
-            after_checked_rules,
             used_attr_keys,
             vars,
             primary_font_family,
             font_faces,
-            raw_css,
+            raw_css: css.to_string(),
             runtime_vars,
             runtime_theme,
             runtime_root_classes,
-        }
-    }
-
-    pub fn resolve(&self, tag: &str, class_name: Option<&str>, base: Option<Style>) -> Style {
-        self.resolve_with_ancestors(tag, class_name, &[], base)
-    }
-
-    pub fn resolve_with_ancestors(
-        &self,
-        tag: &str,
-        class_name: Option<&str>,
-        ancestor_classes: &[String],
-        base: Option<Style>,
-    ) -> Style {
-        self.resolve_with_attrs(tag, class_name, &[], ancestor_classes, base)
-    }
-
-    pub fn resolve_placeholder(&self, tag: &str, ancestors: &[String], base: &Style) -> Style {
-        let mut style = base.clone();
-        style.color = aura_layout::Color::hex("#757575");
-        if let Some(rule) = self.rules.get("::placeholder") {
-            merge_rule(&mut style, rule);
-        }
-        self.resolve_with_attrs(&format!("{tag}::placeholder"), None, &[], ancestors, Some(style))
-    }
-
-    pub fn resolve_focus(&self, tag: &str, classes: Option<&str>, base: &Style) -> Style {
-        let mut focused = base.clone();
-        if let Some(rule) = self.rules.get(":focus") {
-            merge_rule(&mut focused, rule);
-        }
-        if let Some(rule) = self.rules.get(&format!("{tag}:focus")) {
-            merge_rule(&mut focused, rule);
-        }
-        for class in classes.unwrap_or_default().split_whitespace() {
-            for selector in [format!(".{class}:focus"), format!("{tag}.{class}:focus")] {
-                if let Some(rule) = self.rules.get(&selector) {
-                    merge_rule(&mut focused, rule);
-                }
-            }
-        }
-        focused
-    }
-
-    pub fn resolve_with_attrs(
-        &self,
-        tag: &str,
-        class_name: Option<&str>,
-        attrs: &[(&str, &str)],
-        ancestor_classes: &[String],
-        base: Option<Style>,
-    ) -> Style {
-        self.resolve_with_sibling(tag, class_name, attrs, ancestor_classes, None, base)
-    }
-
-    pub fn resolve_with_sibling(
-        &self,
-        tag: &str,
-        class_name: Option<&str>,
-        attrs: &[(&str, &str)],
-        ancestor_classes: &[String],
-        previous: Option<(&str, &str, bool)>,
-        base: Option<Style>,
-    ) -> Style {
-        let mut out = base.unwrap_or_default();
-        let inherited_color = out.color;
-        let mut matched_rules: Vec<&CssRule> = Vec::new();
-        if let Some(tag_rule) = self.rules.get(tag) {
-            merge_rule(&mut out, tag_rule);
-            matched_rules.push(tag_rule);
-        }
-        let class_list: Vec<&str> = class_name
-            .map(|c| c.split_whitespace().collect())
-            .unwrap_or_default();
-        for cls in &class_list {
-            let dot_cls = format!(".{cls}");
-            if let Some(cls_rule) = self.rules.get(&dot_cls) {
-                merge_rule(&mut out, cls_rule);
-                matched_rules.push(cls_rule);
-            }
-            if let Some(&after_box) = self.after_rules.get(&dot_cls) {
-                out.after_box = Some(after_box);
-            }
-        }
-        if class_list.len() > 1 {
-            for a in &class_list {
-                for b in &class_list {
-                    if a != b {
-                        let compound = format!(".{a}.{b}");
-                        if let Some(cmp_rule) = self.rules.get(&compound) {
-                            merge_rule(&mut out, cmp_rule);
-                            matched_rules.push(cmp_rule);
-                        }
-                    }
-                }
-            }
-        }
-        for cls in &class_list {
-            if let Some(rule) = self.rules.get(&format!("{tag}.{cls}")) {
-                merge_rule(&mut out, rule);
-                matched_rules.push(rule);
-            }
-        }
-        for &(ak, av) in attrs {
-            for attr_part in [
-                format!("[{ak}=\"{av}\"]"),
-                format!("[{ak}={av}]"),
-                format!("[{ak}]"),
-            ] {
-                if let Some(r) = self.rules.get(&attr_part) {
-                    merge_rule(&mut out, r);
-                    matched_rules.push(r);
-                }
-                let tag_attr = format!("{tag}{attr_part}");
-                if let Some(r) = self.rules.get(&tag_attr) {
-                    merge_rule(&mut out, r);
-                    matched_rules.push(r);
-                }
-                for cls in &class_list {
-                    let cls_attr = format!(".{cls}{attr_part}");
-                    if let Some(r) = self.rules.get(&cls_attr) {
-                        merge_rule(&mut out, r);
-                        matched_rules.push(r);
-                    }
-                }
-            }
-            if ak == "checked" && av == "true" {
-                for cls in &class_list {
-                    let cls_chk = format!(".{cls}:checked");
-                    if let Some(r) = self.rules.get(&cls_chk) {
-                        merge_rule(&mut out, r);
-                        matched_rules.push(r);
-                    }
-                    let dot_cls = format!(".{cls}");
-                    if let Some(chk_after) = self.after_checked_rules.get(&dot_cls) {
-                        if let Some(ref mut ab) = out.after_box {
-                            if chk_after.translate_x != 0.0 {
-                                ab.translate_x = chk_after.translate_x;
-                            }
-                            if chk_after.left.is_some() {
-                                ab.left = chk_after.left;
-                            }
-                            if chk_after.background_color.a > 0.001 {
-                                ab.background_color = chk_after.background_color;
-                            }
-                        }
-                    }
-                }
-            }
-            if ak == "disabled" && (av == "true" || av.is_empty()) {
-                for key in [format!("{tag}:disabled"), ":disabled".to_string()] {
-                    if let Some(r) = self.rules.get(&key) {
-                        merge_rule(&mut out, r);
-                        matched_rules.push(r);
-                    }
-                }
-                for cls in &class_list {
-                    if let Some(r) = self.rules.get(&format!(".{cls}:disabled")) {
-                        merge_rule(&mut out, r);
-                        matched_rules.push(r);
-                    }
-                }
-            }
-            if (ak == "nth-child" && av == "1") || (ak == "first-child" && av == "true") {
-                for key in [format!("{tag}:first-child"), ":first-child".to_string()] {
-                    if let Some(r) = self.rules.get(&key) {
-                        merge_rule(&mut out, r);
-                        matched_rules.push(r);
-                    }
-                }
-                for cls in &class_list {
-                    if let Some(r) = self.rules.get(&format!(".{cls}:first-child")) {
-                        merge_rule(&mut out, r);
-                        matched_rules.push(r);
-                    }
-                }
-            }
-            if ak == "last-child" && av == "true" {
-                for key in [format!("{tag}:last-child"), ":last-child".to_string()] {
-                    if let Some(r) = self.rules.get(&key) {
-                        merge_rule(&mut out, r);
-                        matched_rules.push(r);
-                    }
-                }
-                for cls in &class_list {
-                    if let Some(r) = self.rules.get(&format!(".{cls}:last-child")) {
-                        merge_rule(&mut out, r);
-                        matched_rules.push(r);
-                    }
-                }
-            }
-        }
-        if !self.not_rules.is_empty() {
-            let matches_simple = |sel: &str| -> bool {
-                if sel.is_empty() || sel == "*" {
-                    return true;
-                }
-                if sel == ":disabled" {
-                    return attrs.iter().any(|&(k, v)| k == "disabled" && (v == "true" || v.is_empty()));
-                }
-                if sel == ":first-child" {
-                    return attrs.iter().any(|&(k, v)| (k == "nth-child" && v == "1") || (k == "first-child" && v == "true"));
-                }
-                if sel == ":last-child" {
-                    return attrs.iter().any(|&(k, v)| k == "last-child" && v == "true");
-                }
-                if let Some(cls) = sel.strip_prefix('.') {
-                    return class_list.contains(&cls);
-                }
-                if let Some(attr) = sel.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                    if let Some((ak, av)) = attr.split_once('=') {
-                        let av = av.trim().trim_matches(|c| c == '"' || c == '\'');
-                        return attrs.iter().any(|&(k, v)| k == ak.trim() && v == av);
-                    }
-                    return attrs.iter().any(|&(k, _)| k == attr.trim());
-                }
-                sel == tag
-            };
-            for (base_sel, neg_sel, rule) in &self.not_rules {
-                if matches_simple(base_sel) && !matches_simple(neg_sel) {
-                    merge_rule(&mut out, rule);
-                    matched_rules.push(rule);
-                }
-            }
-        }
-        if !ancestor_classes.is_empty() || previous.is_some() {
-            for (anc_sels, tgt_sel, rule) in &self.descendant_rules {
-                let tgt_sel = if let Some((left, right)) = split_adjacent_selector(tgt_sel) {
-                    let Some((previous_tag, previous_classes, checked)) = previous else { continue };
-                    let selector = if let Some(base) = left.strip_suffix(":checked") {
-                        if !checked { continue }
-                        base
-                    } else {
-                        left
-                    };
-                    let mut parts = selector.split('.');
-                    let required_tag = parts.next().unwrap_or_default();
-                    if (!required_tag.is_empty() && required_tag != "*" && required_tag != previous_tag)
-                        || !parts.all(|class| previous_classes.split_whitespace().any(|value| value == class))
-                    {
-                        continue;
-                    }
-                    right
-                } else {
-                    tgt_sel.as_str()
-                };
-                let anc_match = anc_sels.iter().all(|anc_sel| {
-                    if anc_sel.contains('[') {
-                        ancestor_classes.iter().any(|ac| ac == anc_sel)
-                    } else if anc_sel.contains('.') {
-                        let mut parts = anc_sel.split('.');
-                        let tag = parts.next().unwrap_or_default();
-                        (tag.is_empty() || ancestor_classes.contains(&format!("<{tag}>")))
-                            && parts.all(|class| ancestor_classes.iter().any(|ac| ac == class))
-                    } else {
-                        ancestor_classes.contains(&format!("<{anc_sel}>"))
-                    }
-                });
-                let (tgt_no_nth, nth_req) = if let Some((before, rest)) = tgt_sel.split_once(":nth-child(") {
-                    (before, rest.split(')').next())
-                } else {
-                    (tgt_sel, None)
-                };
-                let nth_match = match nth_req {
-                    Some(req) => attrs.iter().any(|&(k, v)| k == "nth-child" && v == req),
-                    None => true,
-                };
-                let tgt_base = tgt_no_nth.split('[').next().unwrap_or(tgt_no_nth);
-                let tgt_match = nth_match && if tgt_base == "*" {
-                    true
-                } else if tgt_base.contains('.') {
-                    let mut parts = tgt_base.split('.');
-                    let target_tag = parts.next().unwrap_or_default();
-                    (target_tag.is_empty() || target_tag == tag)
-                        && parts.all(|part| class_list.contains(&part))
-                } else {
-                    tgt_base == tag
-                };
-                if anc_match && tgt_match {
-                    merge_rule(&mut out, rule);
-                    matched_rules.push(rule);
-                }
-            }
-        }
-        let has_var_decls = matched_rules.iter().any(|r| r.var_decls.is_some());
-        if has_var_decls {
-            let has_local_vars = matched_rules.iter().any(|r| !r.local_vars.is_empty())
-                || ancestor_classes.iter().any(|ac| {
-                    let key = if let Some(t) = ac.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-                        t.to_string()
-                    } else if ac.starts_with('[') || ac.starts_with('.') {
-                        ac.clone()
-                    } else {
-                        format!(".{ac}")
-                    };
-                    self.rules.get(&key).is_some_and(|r| !r.local_vars.is_empty())
-                });
-            if has_local_vars {
-                let mut scoped = self.vars.clone();
-                for ac in ancestor_classes {
-                    let key = if let Some(t) = ac.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-                        t.to_string()
-                    } else if ac.starts_with('[') || ac.starts_with('.') {
-                        ac.clone()
-                    } else {
-                        format!(".{ac}")
-                    };
-                    if let Some(ar) = self.rules.get(&key) {
-                        for (k, v) in &ar.local_vars {
-                            let res = resolve_css_vars(v, &scoped);
-                            scoped.insert(k.clone(), res);
-                        }
-                    }
-                }
-                for r in &matched_rules {
-                    for (k, v) in &r.local_vars {
-                        let res = resolve_css_vars(v, &scoped);
-                        scoped.insert(k.clone(), res);
-                    }
-                }
-                for r in &matched_rules {
-                    if (r.mask & crate::BIT_COLOR_INHERIT) != 0 {
-                        out.color = inherited_color;
-                    }
-                    if let Some(ref vd) = r.var_decls {
-                        let _ = apply_declarations_with_vars(&mut out, vd, &scoped);
-                    }
-                }
-            }
-        } else {
-            for r in &matched_rules {
-                if (r.mask & crate::BIT_COLOR_INHERIT) != 0 {
-                    out.color = inherited_color;
-                }
-            }
-        }
-        if let Some(sheet) = &self.before {
-            let base = Style {
-                color: out.color, font_size: out.font_size, font_weight: out.font_weight,
-                line_height: out.line_height, content_box: Some(true), ..Default::default()
-            };
-            let pseudo = sheet.resolve_with_sibling(tag, class_name, attrs, ancestor_classes, previous, Some(base));
-            if pseudo.generated_content.as_ref().is_some_and(Option::is_some) {
-                out.before_style = Some(Box::new(pseudo));
-            }
-        }
-        out
+            layer_names: layers.0,
+            rule_keys,
+            next_order: order,
+        };
+        sheet.index = Index::build(&sheet.rules);
+        sheet
     }
 }

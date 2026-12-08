@@ -1,37 +1,5 @@
 //! CSS selector utilities, comment stripping, media-query matching, and unescaping.
 
-use std::collections::HashSet;
-
-pub(crate) fn split_adjacent_selector(selector: &str) -> Option<(&str, &str)> {
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut escaped = false;
-    for (index, character) in selector.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if character == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(delimiter) = quote {
-            if character == delimiter {
-                quote = None;
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' => quote = Some(character),
-            '[' | '(' => depth += 1,
-            ']' | ')' => depth = depth.saturating_sub(1),
-            '+' | '~' if depth == 0 => return Some((&selector[..index], &selector[index + 1..])),
-            _ => {}
-        }
-    }
-    None
-}
-
 pub(crate) fn strip_css_comments(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
@@ -62,32 +30,6 @@ pub(crate) fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
         }
     }
     None
-}
-
-pub(crate) fn extract_attr_keys(sel: &str, out: &mut HashSet<String>) {
-    let mut rest = sel;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else { break };
-        let inside = &after[..close];
-        let attr_name = inside
-            .split(|c: char| {
-                c == '='
-                    || c == '~'
-                    || c == '|'
-                    || c == '^'
-                    || c == '$'
-                    || c == '*'
-                    || c.is_whitespace()
-            })
-            .next()
-            .unwrap_or("")
-            .trim();
-        if !attr_name.is_empty() {
-            out.insert(attr_name.to_string());
-        }
-        rest = &after[close + 1..];
-    }
 }
 
 fn parse_media_px(raw: &str) -> Option<f32> {
@@ -156,80 +98,6 @@ pub fn matches_media_query(query: &str, vp_w: f32) -> bool {
         }
         ok
     })
-}
-
-pub(crate) fn unwrap_css_blocks(css: &str, vp_w: f32) -> String {
-    let mut out = String::with_capacity(css.len());
-    let mut pos = 0usize;
-    while pos < css.len() {
-        let next_layer = css[pos..].find("@layer").map(|i| (pos + i, false));
-        let next_media = css[pos..].find("@media").map(|i| (pos + i, true));
-        let next = match (next_layer, next_media) {
-            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        let Some((start, is_media)) = next else {
-            break;
-        };
-        let Some(rel_brace) = css[start..].find('{') else {
-            break;
-        };
-        let header = css[start..start + rel_brace].trim();
-        if header.contains(';') {
-            out.push_str(&css[pos..start + rel_brace]);
-            pos = start + rel_brace;
-            continue;
-        }
-        let open = start + rel_brace;
-        let Some(close) = find_matching_brace(css, open) else {
-            break;
-        };
-        out.push_str(&css[pos..start]);
-        if !is_media || matches_media_query(header.trim_start_matches("@media").trim(), vp_w) {
-            out.push_str(&unwrap_css_blocks(&css[open + 1..close], vp_w));
-        }
-        pos = close + 1;
-    }
-    out.push_str(&css[pos..]);
-    out
-}
-
-/// Rewrites id selectors (`#name`, `div#name`) to the attribute selector `[id=name]`, which matches the
-/// element's id attribute. Text inside an attribute selector is left alone.
-pub(crate) fn id_selectors_as_attributes(sel: &str) -> String {
-    let mut out = String::with_capacity(sel.len() + 8);
-    let mut chars = sel.chars().peekable();
-    let mut in_brackets = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '[' => {
-                in_brackets = true;
-                out.push(c);
-            }
-            ']' => {
-                in_brackets = false;
-                out.push(c);
-            }
-            '#' if !in_brackets => {
-                let mut name = String::new();
-                while let Some(&next) = chars.peek() {
-                    if !(next.is_alphanumeric() || next == '-' || next == '_') {
-                        break;
-                    }
-                    name.push(next);
-                    chars.next();
-                }
-                if name.is_empty() {
-                    out.push(c);
-                } else {
-                    out.push_str(&format!("[id={name}]"));
-                }
-            }
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 pub(crate) fn unescape_css_selector(s: &str) -> String {
