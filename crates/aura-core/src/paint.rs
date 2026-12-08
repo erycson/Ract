@@ -741,6 +741,39 @@ mod tests {
     }
 
     #[test]
+    fn clamped_percent_width_measures_its_paragraph_at_the_clamped_width() {
+        // A 143-char paragraph is 2 lines at the 736px that 100% of the 800px column gives, but 3 lines at
+        // the 700px max-width clamps it to. The box must be tall enough for the 3 lines it paints.
+        const TEXT: &str = "Your notes stay on this device unless you turn on sync. Sync encrypts them end to end and lets you use the app on several devices at once, too.";
+        let column = Style {
+            width: Val::Px(800.0),
+            ..Default::default()
+        };
+        let boxed = Style {
+            width: Val::Percent(100.0),
+            max_width: Val::Px(700.0),
+            margin: aura_layout::Edges::all(Val::Px(32.0)),
+            overflow: OverflowMode::Hidden,
+            ..Default::default()
+        };
+        let paragraph = Element::Paragraph {
+            style: Style::default(),
+            runs: vec![InlineRun { text: TEXT.into(), style: Style::default(), on_click: None }],
+            on_click: None,
+        };
+        let el = Element::Div {
+            style: column,
+            hover_style: None,
+            on_click: None,
+            children: vec![Element::Div { style: boxed, hover_style: None, on_click: None, children: vec![paragraph] }],
+        };
+        let (tree, root) = crate::runner::layout_frame(&el, 800.0, 800.0, &mut wrapping_measure).unwrap();
+        let child = tree.layout(root.children[0].taffy_id).unwrap();
+        assert_eq!(child.size.width, 700.0, "100% clamped by max-width 700px");
+        assert_eq!(child.size.height, 60.0, "the paragraph is 3 lines of 20px at 700px");
+    }
+
+    #[test]
     fn scroll_content_height_keeps_the_end_padding_below_its_last_child() {
         // A 50px child in a 100px scroll box with 10px bottom padding scrolls to 60px, plus the 12px tail.
         let child = Element::div(Style { height: Val::Px(50.0), ..Default::default() }, None, Vec::new());
