@@ -230,6 +230,93 @@
       contains: function (c) { return el._classes.indexOf(c) !== -1; },
     };
   }
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const HTML_NS = "http://www.w3.org/1999/xhtml";
+
+  // SVG root helpers (createSVGRect, createSVGPoint, createSVGMatrix), on svg elements only.
+  function createSVGRect() { return { x: 0, y: 0, width: 0, height: 0 }; }
+  function createSVGPoint() { return makeSVGPoint(0, 0); }
+  function createSVGMatrix() {
+    return typeof global.DOMMatrix === "function" ? new global.DOMMatrix() : makeSVGMatrix(1, 0, 0, 1, 0, 0);
+  }
+  function makeSVGPoint(x, y) {
+    return {
+      x,
+      y,
+      matrixTransform(m) {
+        return makeSVGPoint(m.a * this.x + m.c * this.y + m.e, m.b * this.x + m.d * this.y + m.f);
+      },
+    };
+  }
+  // 2D affine matrix standing in for DOMMatrix: x' = a*x + c*y + e, y' = b*x + d*y + f.
+  function makeSVGMatrix(a, b, c, d, e, f) {
+    return {
+      a, b, c, d, e, f,
+      multiply(o) {
+        return makeSVGMatrix(
+          this.a * o.a + this.c * o.b, this.b * o.a + this.d * o.b,
+          this.a * o.c + this.c * o.d, this.b * o.c + this.d * o.d,
+          this.a * o.e + this.c * o.f + this.e, this.b * o.e + this.d * o.f + this.f);
+      },
+      // A singular matrix gives NaN elements, as DOMMatrix.inverse does.
+      inverse() {
+        const det = this.a * this.d - this.b * this.c;
+        if (det === 0) return makeSVGMatrix(NaN, NaN, NaN, NaN, NaN, NaN);
+        return makeSVGMatrix(this.d / det, -this.b / det, -this.c / det, this.a / det,
+          (this.c * this.f - this.d * this.e) / det, (this.b * this.e - this.a * this.f) / det);
+      },
+      translate(tx = 0, ty = 0) { return this.multiply(makeSVGMatrix(1, 0, 0, 1, tx, ty)); },
+      // shortcut: DOMMatrix.scale's origin arguments are ignored, so scaling is about 0,0. Upgrade by accepting originX and originY.
+      scale(sx = 1, sy = sx) { return this.multiply(makeSVGMatrix(sx, 0, 0, sy, 0, 0)); },
+    };
+  }
+
+  // DOMTokenList over one attribute. Every read and write goes through the attribute, so it stays live.
+  // shortcut: empty and whitespace-containing tokens are skipped instead of throwing SyntaxError; upgrade by throwing like the DOM.
+  function makeAttrTokenList(el, name) {
+    const tokens = () => String(el.getAttribute(name) ?? "").split(/\s+/).filter(Boolean);
+    const write = next => {
+      // An absent attribute stays absent when there is nothing to write.
+      if (next.length === 0 && el.getAttribute(name) === null) return;
+      el.setAttribute(name, next.join(" "));
+    };
+    const list = {
+      get value() { return el.getAttribute(name) ?? ""; },
+      set value(next) { el.setAttribute(name, String(next)); },
+      get length() { return tokens().length; },
+      item(index) { return tokens()[index] ?? null; },
+      contains(token) { return tokens().includes(String(token)); },
+      add(...items) {
+        const next = tokens();
+        for (const token of items.map(String)) if (token && !next.includes(token)) next.push(token);
+        write(next);
+      },
+      remove(...items) {
+        const drop = items.map(String);
+        write(tokens().filter(token => !drop.includes(token)));
+      },
+      toggle(token, force) {
+        token = String(token);
+        const next = tokens();
+        const has = next.includes(token);
+        const want = force === undefined ? !has : Boolean(force);
+        if (want && !has) write([...next, token]);
+        else if (!want && has) write(next.filter(t => t !== token));
+        return want;
+      },
+      forEach(callback, thisArg) { tokens().forEach((token, i) => callback.call(thisArg, token, i, list)); },
+      [Symbol.iterator]() { return tokens()[Symbol.iterator](); },
+      toString() { return list.value; },
+    };
+    return list;
+  }
+
+  // Hosts read attributes through getAttribute; a plain object keeps its own properties.
+  function attrOf(el, name) {
+    if (typeof el.getAttribute === "function") return el.getAttribute(name);
+    return el[name] == null ? null : String(el[name]);
+  }
+
   if (!global.document) {
     const mountPoints = new Map();
     const hostQuery = sel => (typeof global.__ract_query_hosts === "function" ? global.__ract_query_hosts(sel) : []);
@@ -252,9 +339,19 @@
           if (el) {
             el.parentNode = this;
             this.childNodes.push(el);
-            if (el.tagName === "LINK" && el.rel === "stylesheet" && el.href) {
+            if (el.tagName === "LINK" && el.rel === "stylesheet" && attrOf(el, "href")) {
+              const raw = attrOf(el, "href");
               Promise.resolve().then(function () {
-                if (typeof global.__ract_eval_local_css === "function") global.__ract_eval_local_css(el.href);
+                if (typeof global.__ract_eval_local_css === "function") global.__ract_eval_local_css(raw);
+                const doc = global.document;
+                // A link removed before it loads gets no sheet entry.
+                if (doc.head.childNodes.indexOf(el) !== -1) {
+                  // shortcut: cssRules stays empty and the entry only mirrors the load, because no host defines
+                  // __ract_eval_local_css so link CSS is never applied. Upgrade when the host parses it into cssRules.
+                  doc.styleSheets.push({
+                    href: el.href, ownerNode: el, disabled: el.disabled === true, cssRules: [], media: [],
+                  });
+                }
                 if (typeof el.onload === "function") el.onload({ type: "load", target: el });
               });
             }
@@ -284,21 +381,18 @@
         },
         removeChild: function (el) {
           this.childNodes = this.childNodes.filter(function (c) { return c !== el; });
+          const sheets = global.document.styleSheets;
+          for (let i = sheets.length - 1; i >= 0; i--) {
+            if (sheets[i].ownerNode === el) sheets.splice(i, 1);
+          }
           return el;
         },
         insertBefore: function (el) {
           if (el) this.childNodes.unshift(el);
           return el;
         },
-        querySelector: function (sel) {
-          if (typeof sel === "string" && sel.charAt(0) === "#") {
-            const targetId = sel.slice(1);
-            for (let i = 0; i < this.childNodes.length; i++) {
-              if (this.childNodes[i] && this.childNodes[i].id === targetId) return this.childNodes[i];
-            }
-          }
-          return null;
-        },
+        querySelectorAll: function (sel) { return global.__ract_match_hosts(this.childNodes, sel); },
+        querySelector: function (sel) { return this.querySelectorAll(sel)[0] ?? null; },
       },
       getElementById: function (id) {
         const key = String(id);
@@ -308,7 +402,7 @@
         const element = {
           _connected: true,
           id: key,
-          style: {},
+          style: global.__ract_plain_style({}),
           dataset: {},
           appendChild: function (c) { if (c) c._connected = true; return c; },
           removeChild: function (c) { if (c) c._connected = false; return c; },
@@ -328,13 +422,13 @@
         get clientHeight() { return global.innerHeight; },
         get offsetWidth() { return this.clientWidth; },
         get offsetHeight() { return this.clientHeight; },
-        style: {
+        style: global.__ract_plain_style({
           _vars: {},
           setProperty: function (k, v) { this._vars[String(k)] = String(v); },
           getPropertyValue: function (k) { return this._vars[String(k)] || ""; },
           removeProperty: function (k) { const old = this._vars[String(k)] || ""; delete this._vars[String(k)]; return old; },
           getPropertyPriority: function () { return ""; },
-        },
+        }),
         scrollTop: 0,
         scrollLeft: 0,
         getBoundingClientRect: function () {
@@ -403,7 +497,7 @@
             set width(v) { w = Math.max(1, v | 0); if (cid) global.__ract_canvas_resize(cid, w, h); },
             get height() { return h; },
             set height(v) { h = Math.max(1, v | 0); if (cid) global.__ract_canvas_resize(cid, w, h); },
-            style: {},
+            style: global.__ract_plain_style({}),
             getContext(kind) { return kind === "2d" || !kind ? ctx2d : null; },
             toDataURL() { return drawnSrc || (cid ? global.__ract_canvas_to_data_url(cid) : "data:image/png;base64,"); },
           };
@@ -420,8 +514,33 @@
           },
           deleteRule: function (idx) { this.cssRules.splice(idx, 1); },
         };
-        el.dataset = {};
+        if (el.tagName === "IFRAME") {
+          const sandbox = makeAttrTokenList(el, "sandbox");
+          Object.defineProperty(el, "sandbox", {
+            configurable: true,
+            get() { return sandbox; },
+            set(value) { el.setAttribute("sandbox", String(value)); },
+          });
+        }
         if (el.tagName === "TEMPLATE") el.content = { childNodes: [] };
+        return el;
+      },
+      createElementNS: function (ns, qualifiedName) {
+        const name = String(qualifiedName);
+        const el = global.document.createElement(name);
+        if (ns == null || ns === HTML_NS) return el;
+        // Non-HTML elements report the qualified name as written, as the DOM does for SVG.
+        Object.defineProperties(el, {
+          tagName: { value: name, configurable: true },
+          nodeName: { value: name, configurable: true },
+        });
+        if (ns === SVG_NS && name === "svg") {
+          Object.defineProperties(el, {
+            createSVGRect: { value: createSVGRect, configurable: true },
+            createSVGPoint: { value: createSVGPoint, configurable: true },
+            createSVGMatrix: { value: createSVGMatrix, configurable: true },
+          });
+        }
         return el;
       },
       createTextNode: function (t) {
@@ -436,18 +555,19 @@
         if (sel === "body") return this.body;
         const hostHit = hostQuery(sel)[0];
         if (hostHit) return hostHit;
+        // Head comes before body in document order, and before the #id mount point below.
+        const headMatch = this.head.querySelector(sel);
+        if (headMatch) return headMatch;
         if (typeof sel === "string" && /^#[A-Za-z_][\w-]*$/.test(sel)) {
           return this.getElementById(sel.slice(1));
         }
-        const headMatch = this.head.querySelector(sel);
-        if (headMatch) return headMatch;
         if (global.__ract_debug && typeof console !== "undefined") {
           console.warn("[RACT_DEBUG][DOM] querySelector miss:", sel);
         }
         return null;
       },
       querySelectorAll: function (sel) {
-        const hits = hostQuery(sel);
+        const hits = this.head.querySelectorAll(sel).concat(hostQuery(sel));
         if (hits.length === 0 && global.__ract_debug && typeof console !== "undefined") {
           console.warn("[RACT_DEBUG][DOM] querySelectorAll miss:", sel);
         }
@@ -457,7 +577,7 @@
         const name = String(tag).toUpperCase();
         const matches = [];
         const visit = function (node) {
-          if (node.tagName && (name === "*" || node.tagName === name)) matches.push(node);
+          if (node.tagName && (name === "*" || String(node.tagName).toUpperCase() === name)) matches.push(node);
           for (const child of node.childNodes || []) visit(child);
         };
         visit(this.head);
@@ -532,8 +652,10 @@
         const padding = "padding" + side;
         const border = "border" + side + "Width";
         const pixels = value => typeof value === "number" ? value + "px" : value ?? "0px";
-        computed[padding] = pixels(edges?.[index] ?? style?.[padding] ?? style?.padding);
-        computed[border] = pixels(edges?.[index + 4] ?? style?.[border] ?? style?.borderWidth);
+        // An unset longhand reads as "" now (see __ract_plain_style), so "" falls through like undefined.
+        const firstSet = (...values) => values.find(v => v !== undefined && v !== null && v !== "");
+        computed[padding] = pixels(firstSet(edges?.[index], style?.[padding], style?.padding));
+        computed[border] = pixels(firstSet(edges?.[index + 4], style?.[border], style?.borderWidth));
       });
       return computed;
     };

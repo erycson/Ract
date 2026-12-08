@@ -1245,6 +1245,98 @@
     return parts.length ? parts.join(" ") : null;
   }
 
+  // Standard CSS property names in kebab-case; they are exposed in camelCase. `in` is true for these,
+  // and an unset one reads as "", as in a browser. Vendor-prefixed names are not listed: the native
+  // side (camel_to_kebab) turns webkitX into webkit-x, which ract-css does not match.
+  // shortcut: ract-css accepts object-fit, filter, transition and animation but does not paint them;
+  // they answer `in` as CSSOM properties anyway. Upgrade when ract-css paints them.
+  const CSS_PROPERTY_NAMES = new Set(`
+    width height min-width min-height max-width max-height block-size inline-size min-block-size
+    min-inline-size max-block-size max-inline-size aspect-ratio box-sizing
+    margin margin-top margin-right margin-bottom margin-left margin-block margin-block-start
+    margin-block-end margin-inline margin-inline-start margin-inline-end
+    padding padding-top padding-right padding-bottom padding-left padding-block padding-block-start
+    padding-block-end padding-inline padding-inline-start padding-inline-end
+    position top right bottom left inset inset-block inset-block-start inset-block-end inset-inline
+    inset-inline-start inset-inline-end z-index css-float clear
+    display visibility opacity overflow overflow-x overflow-y overflow-wrap overflow-anchor
+    overflow-clip-margin clip clip-path mask mask-image mask-mode mask-repeat mask-position mask-clip
+    mask-origin mask-size mask-composite mask-type
+    object-fit object-position image-rendering image-orientation
+    flex flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap order align-content
+    align-items align-self justify-content justify-items justify-self place-content place-items
+    place-self gap row-gap column-gap
+    grid grid-area grid-auto-columns grid-auto-flow grid-auto-rows grid-column grid-column-start
+    grid-column-end grid-row grid-row-start grid-row-end grid-template grid-template-areas
+    grid-template-columns grid-template-rows
+    columns column-count column-fill column-width column-span column-gap column-rule column-rule-color
+    column-rule-style column-rule-width break-after break-before break-inside
+    font font-family font-size font-size-adjust font-stretch font-style font-variant font-variant-caps
+    font-variant-ligatures font-variant-numeric font-variant-east-asian font-variant-position
+    font-variant-alternates font-weight font-feature-settings font-variation-settings font-kerning
+    font-optical-sizing font-synthesis font-palette font-smooth line-height letter-spacing
+    word-spacing text-align text-align-last text-decoration text-decoration-line text-decoration-style
+    text-decoration-color text-decoration-thickness text-underline-offset text-underline-position
+    text-indent text-justify text-overflow text-transform text-shadow text-rendering text-wrap
+    text-orientation text-combine-upright text-emphasis text-emphasis-color text-emphasis-style
+    text-emphasis-position text-size-adjust white-space white-space-collapse word-break hyphens
+    hyphenate-character line-break direction writing-mode unicode-bidi color tab-size quotes widows
+    orphans initial-letter ruby-align ruby-position vertical-align list-style list-style-type
+    list-style-position list-style-image caret-color accent-color
+    background background-attachment background-blend-mode background-clip background-color
+    background-image background-origin background-position background-position-x background-position-y
+    background-repeat background-size
+    border border-top border-right border-bottom border-left border-color border-top-color
+    border-right-color border-bottom-color border-left-color border-style border-top-style
+    border-right-style border-bottom-style border-left-style border-width border-top-width
+    border-right-width border-bottom-width border-left-width border-radius border-top-left-radius
+    border-top-right-radius border-bottom-left-radius border-bottom-right-radius border-collapse
+    border-spacing border-image border-image-source border-image-slice border-image-width
+    border-image-outset border-image-repeat border-block border-block-color border-block-style
+    border-block-width border-block-start border-block-start-color border-block-start-style
+    border-block-start-width border-block-end border-block-end-color border-block-end-style
+    border-block-end-width border-inline border-inline-color border-inline-style border-inline-width
+    border-inline-start border-inline-start-color border-inline-start-style border-inline-start-width
+    border-inline-end border-inline-end-color border-inline-end-style border-inline-end-width
+    border-start-start-radius border-start-end-radius border-end-start-radius border-end-end-radius
+    outline outline-color outline-style outline-width outline-offset
+    box-shadow filter backdrop-filter mix-blend-mode isolation
+    transform transform-origin transform-style transform-box perspective perspective-origin
+    backface-visibility translate rotate scale offset offset-path offset-distance offset-rotate
+    offset-anchor offset-position
+    transition transition-property transition-duration transition-timing-function transition-delay
+    transition-behavior
+    animation animation-name animation-duration animation-timing-function animation-delay
+    animation-iteration-count animation-direction animation-fill-mode animation-play-state
+    animation-composition animation-timeline animation-range animation-range-start animation-range-end
+    view-timeline view-timeline-name view-timeline-axis view-timeline-inset scroll-timeline
+    scroll-timeline-name scroll-timeline-axis
+    cursor pointer-events user-select touch-action appearance resize will-change all content
+    counter-reset counter-increment counter-set scroll-behavior scroll-margin scroll-margin-top
+    scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top
+    scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-type scroll-snap-align
+    scroll-snap-stop overscroll-behavior overscroll-behavior-x overscroll-behavior-y scrollbar-color
+    scrollbar-width scrollbar-gutter contain contain-intrinsic-size content-visibility container
+    container-name container-type zoom print-color-adjust color-scheme forced-color-adjust
+    color-adjust shape-outside shape-margin shape-image-threshold table-layout empty-cells
+    caption-side
+    fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-linecap stroke-linejoin
+    stroke-dasharray stroke-dashoffset stroke-miterlimit marker marker-start marker-mid marker-end
+    paint-order vector-effect dominant-baseline alignment-baseline baseline-shift stop-color
+    stop-opacity flood-color flood-opacity lighting-color shape-rendering color-interpolation
+  `.split(/\s+/).filter(Boolean).map(cssName));
+  function isCssProperty(key) { return typeof key === "string" && CSS_PROPERTY_NAMES.has(key); }
+  function unsetAsEmpty(key, value) { return value === undefined && isCssProperty(key) ? "" : value; }
+
+  // Plain style objects (documentElement, canvas, mount points) answer the same way as host styles.
+  global.__ract_plain_style = function (target) {
+    if (typeof Proxy !== "function") return target;
+    return new Proxy(target, {
+      has(t, key) { return key in t || isCssProperty(key); },
+      get(t, key) { return unsetAsEmpty(key, t[key]); },
+    });
+  };
+
   function makeHostStyle(record) {
     const methods = {
       get cssText() { return styleText(record) ?? ""; },
@@ -1266,8 +1358,9 @@
     return new Proxy(methods, {
       get(target, key) {
         if (typeof key !== "string" || key in target) return target[key];
-        return styleGet(record, key);
+        return unsetAsEmpty(key, styleGet(record, key));
       },
+      has(target, key) { return key in target || isCssProperty(key); },
       set(target, key, value) {
         if (typeof key !== "string") return true;
         if (key in target) target[key] = value;
@@ -1324,7 +1417,12 @@
 
   // Boolean reflection (disabled, checked): the value stays a real boolean for the native tree.
   function readBool(record, name) {
-    const value = record.attributes?.has(name) ? record.attributes.get(name) : ownProp(record.props, name);
+    if (record.attributes?.has(name)) {
+      // A string written by setAttribute is the attribute being present, so "" reads as true.
+      const stored = record.attributes.get(name);
+      return stored === true || typeof stored === "string";
+    }
+    const value = ownProp(record.props, name);
     return value === true || value === "true";
   }
 
@@ -1346,7 +1444,19 @@
       if (!record.attrBase.has(name)) record.attrBase.set(name, reactValue);
       record.attributes.set(name, value);
     }
+    if (name === "disabled" && record.tag === "link") mirrorSheetDisabled(record);
     global.__ract_dirty = true;
+  }
+
+  // A link's disabled flag is mirrored onto its document.styleSheets entry (added by the DOM shim).
+  // shortcut: toggling disabled does not remove the sheet's rules; Ract cannot un-inject CSS yet. Upgrade when it can.
+  function mirrorSheetDisabled(record) {
+    const sheets = global.document?.styleSheets;
+    if (!sheets) return;
+    const disabled = readBool(record, "disabled");
+    for (const sheet of sheets) {
+      if (sheet.ownerNode === record.host) sheet.disabled = disabled;
+    }
   }
 
   // Selectors: type, universal, #id, .class, [attr] with = ~= ^= $= *=, :first-child, :last-child,
@@ -1433,6 +1543,8 @@
   }
 
   function matchCompound(host, compound) {
+    // Only real hosts match; a plain parent such as document.head ends a descendant walk.
+    if (!hostGeometry.has(host)) return false;
     for (const part of compound) {
       switch (part[0]) {
         case "any": break;
@@ -1480,6 +1592,12 @@
     return parseSelectors(selector).some(complex => matchComplex(host, complex));
   }
 
+  // Filters a plain list of hosts (document.head's children) with the same grammar as queries.
+  global.__ract_match_hosts = function (hosts, selector) {
+    const groups = parseSelectors(selector);
+    return hosts.filter(host => groups.some(complex => matchComplex(host, complex)));
+  };
+
   function childHosts(record) {
     return renderedChildren(record).filter(item => hostGeometry.has(item));
   }
@@ -1519,7 +1637,7 @@
       id: nextHostId++, tag, host: null, props: EMPTY_PROPS, bounds: null, clickRect: null,
       ref: null, seq: 0, index: 0, texts: null, reactClick: null, portalFrom: null,
       observers: null, attributes: null, attrBase: null, classOverride: undefined,
-      classBase: undefined, styleOverride: undefined, styleBase: null, classList: null, style: null,
+      classBase: undefined, styleOverride: undefined, styleBase: null, classList: null, style: null, dataset: null,
       imp: NO_ITEMS, clickFn: null, wantsBounds: false, inputKey: null, uncontrolled: false,
     };
   }
@@ -1904,6 +2022,29 @@
     return next === undefined ? null : elementsOnly ? next : asNode(next);
   }
 
+  // The document base resolves link hrefs; an unparsable value reads back raw, as in the browser.
+  function absoluteUrl(raw) {
+    if (typeof global.URL !== "function") return raw;
+    try {
+      return new global.URL(raw, global.document?.baseURI ?? "http://localhost/").href;
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  // dataset is live: camelCase keys map to data-* attributes in the same attribute store.
+  function makeDataset(host) {
+    if (typeof Proxy !== "function") return {};
+    const attr = key => "data-" + String(key).replace(/[A-Z]/g, c => "-" + c.toLowerCase());
+    // shortcut: keys are not enumerable (no ownKeys trap), so Object.keys(dataset) is empty. Upgrade by adding ownKeys.
+    return new Proxy({}, {
+      get(_, key) { return typeof key === "string" ? host.getAttribute(attr(key)) ?? undefined : undefined; },
+      set(_, key, value) { if (typeof key === "string") host.setAttribute(attr(key), String(value)); return true; },
+      has(_, key) { return typeof key === "string" && host.hasAttribute(attr(key)); },
+      deleteProperty(_, key) { if (typeof key === "string") host.removeAttribute(attr(key)); return true; },
+    });
+  }
+
   const HostProto = {
     get tagName() { return String(recordOf(this).tag).toUpperCase(); },
     get nodeName() { return String(recordOf(this).tag).toUpperCase(); },
@@ -2039,8 +2180,21 @@
     set alt(value) { writeAttribute(recordOf(this), "alt", value == null ? null : String(value)); },
     get src() { return readAttribute(recordOf(this), "src") ?? ""; },
     set src(value) { writeAttribute(recordOf(this), "src", value == null ? null : String(value)); },
-    get href() { return readAttribute(recordOf(this), "href") ?? ""; },
+    get href() {
+      const record = recordOf(this);
+      const raw = readAttribute(record, "href");
+      if (raw === null) return "";
+      // Only links read back absolute; the attribute itself stays as written.
+      return record.tag === "link" ? absoluteUrl(raw) : raw;
+    },
     set href(value) { writeAttribute(recordOf(this), "href", value == null ? null : String(value)); },
+    get rel() { return readAttribute(recordOf(this), "rel") ?? ""; },
+    set rel(value) { writeAttribute(recordOf(this), "rel", value == null ? null : String(value)); },
+    get dataset() {
+      const record = recordOf(this);
+      if (!record.dataset) record.dataset = makeDataset(this);
+      return record.dataset;
+    },
     get disabled() { return readBool(recordOf(this), "disabled"); },
     set disabled(value) { writeAttribute(recordOf(this), "disabled", Boolean(value)); },
     get value() {

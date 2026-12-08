@@ -1531,3 +1531,123 @@ fn css_escape_follows_the_cssom_rules() {
         }
     "#).unwrap();
 }
+
+#[test]
+fn css_property_names_answer_in_and_unset_longhands_read_empty() {
+    let engine = create_react_engine("", "").unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const div = document.createElement("div");
+        if (!("objectFit" in div.style) || !("objectPosition" in div.style) || !("gridTemplateColumns" in div.style))
+            throw Error("standard CSS names are missing");
+        if ("fooBar" in div.style) throw Error("a junk name answers in");
+        if (div.style.objectFit !== "") throw Error("an unset longhand must read as empty");
+        if (document.createElement("modernizr").style.objectFit === undefined) throw Error("Modernizr's probe fails");
+        div.style.objectFit = "cover";
+        if (div.style.objectFit !== "cover") throw Error("a set value was lost");
+        if (!("objectFit" in document.documentElement.style)) throw Error("documentElement style misses CSS names");
+        if (getComputedStyle(div).paddingTop !== "0px") throw Error("unset padding must stay 0px");
+        if (document.createElement("div").createSVGRect !== undefined) throw Error("a div must not get SVG helpers");
+    "#).unwrap();
+}
+
+#[test]
+fn host_styles_answer_in_for_css_names_and_keep_their_values() {
+    let js = r#"
+        globalThis.box = React.createRef();
+        function App() { return React.createElement("div", { ref: box, style: { gap: 4 } }); }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        if (!("objectFit" in box.current.style)) throw Error("a rendered host misses CSS names");
+        if (box.current.style.gap !== 4) throw Error("React style value lost");
+    "#).unwrap();
+}
+
+#[test]
+fn svg_roots_expose_geometry_helpers_and_matrices_compose() {
+    let engine = create_react_engine("", "").unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        if (svg.tagName !== "svg") throw Error("svg tagName is " + svg.tagName);
+        const r1 = svg.createSVGRect(), r2 = svg.createSVGRect();
+        if (r1 === r2 || JSON.stringify(r1) !== '{"x":0,"y":0,"width":0,"height":0}') throw Error("createSVGRect");
+        const p = svg.createSVGPoint();
+        p.x = 1;
+        p.y = 2;
+        const scaled = p.matrixTransform({ a: 2, b: 0, c: 0, d: 3, e: 10, f: 20 });
+        if (scaled.x !== 12 || scaled.y !== 26 || scaled === p) throw Error("matrixTransform scale and translate");
+        const turned = p.matrixTransform({ a: 0, b: 1, c: -1, d: 0, e: 0, f: 0 });
+        if (turned.x !== -2 || turned.y !== 1) throw Error("matrixTransform must use b and c");
+        const m = svg.createSVGMatrix().translate(10, 20).scale(2);
+        if (m.a !== 2 || m.d !== 2 || m.e !== 10 || m.f !== 20) throw Error("translate then scale");
+        const inv = m.inverse();
+        if (inv.a !== 0.5 || inv.d !== 0.5 || inv.e !== -5 || inv.f !== -10) throw Error("inverse");
+        const id = m.multiply(inv);
+        if (id.a !== 1 || id.d !== 1 || id.e !== 0 || id.f !== 0) throw Error("multiply by the inverse");
+        if (!Number.isNaN(svg.createSVGMatrix().scale(0).inverse().a)) throw Error("a singular inverse is NaN");
+    "#).unwrap();
+}
+
+#[test]
+fn iframe_sandbox_is_a_live_token_list_over_the_attribute() {
+    let engine = create_react_engine("", "").unwrap();
+    engine.borrow_mut().eval_script(r#"
+        const frame = document.createElement("iframe");
+        frame.sandbox = "allow-scripts allow-forms";
+        if (frame.sandbox.length !== 2 || !frame.sandbox.contains("allow-forms")) throw Error("initial tokens");
+        frame.sandbox.add("allow-same-origin");
+        if (frame.getAttribute("sandbox") !== "allow-scripts allow-forms allow-same-origin") throw Error("add must reach the attribute");
+        frame.sandbox.remove("allow-forms");
+        if (frame.sandbox.toggle("allow-popups") !== true || frame.sandbox.toggle("allow-scripts", false) !== false)
+            throw Error("toggle results");
+        if (frame.sandbox.item(0) !== "allow-same-origin" || frame.sandbox.value !== "allow-same-origin allow-popups")
+            throw Error("item or value: " + frame.sandbox.value);
+        const seen = [];
+        for (const token of frame.sandbox) seen.push(token);
+        if (seen.join() !== "allow-same-origin,allow-popups" || String(frame.sandbox) !== frame.sandbox.value)
+            throw Error("iteration or toString");
+        frame.setAttribute("sandbox", "allow-top-navigation");
+        if (frame.sandbox.toString() !== "allow-top-navigation") throw Error("setAttribute must update the list");
+        frame.removeAttribute("sandbox");
+        if (frame.sandbox.length !== 0 || frame.hasAttribute("sandbox")) throw Error("removeAttribute");
+        if (document.createElement("div").sandbox !== undefined) throw Error("only iframes get sandbox");
+    "#).unwrap();
+}
+
+#[test]
+fn head_links_are_queryable_and_listed_in_style_sheets_after_load() {
+    let engine = create_react_engine("", "").unwrap();
+    engine.borrow_mut().eval_script(r#"
+        globalThis.link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = "theme.css";
+        link.dataset.mxTheme = "dark";
+        if (link.dataset.mxTheme !== "dark" || link.getAttribute("data-mx-theme") !== "dark")
+            throw Error("dataset is not the attribute");
+        if (link.getAttribute("href") !== "theme.css" || link.href !== "http://localhost/theme.css")
+            throw Error("href must stay raw and read back absolute");
+        document.head.appendChild(link);
+        if (document.querySelectorAll("[data-mx-theme]")[0] !== link) throw Error("head link not found");
+        globalThis.meta = document.createElement("meta");
+        meta.setAttribute("name", "theme-color");
+        document.head.appendChild(meta);
+        if (document.querySelector('meta[name="theme-color"]') !== meta) throw Error("head meta not found");
+    "#).unwrap();
+    // Microtasks run at the end of each eval, so the sheet entry is checked in the next one.
+    engine.borrow_mut().eval_script(r#"
+        const sheet = [...document.styleSheets].find(s => s.href === link.href);
+        if (!sheet || sheet.ownerNode !== link || sheet.disabled !== false) throw Error("no sheet entry after load");
+        if (document.querySelector('link[rel="stylesheet"]') !== link) throw Error("querySelector on head");
+        if (document.querySelectorAll('link[rel="stylesheet"], meta[name="theme-color"]').length !== 2)
+            throw Error("selector lists must match each part");
+        link.disabled = true;
+        if (sheet.disabled !== true) throw Error("disabled is not mirrored");
+        link.removeAttribute("disabled");
+        if (sheet.disabled !== false) throw Error("re-enabling is not mirrored");
+        document.head.removeChild(link);
+        if (document.styleSheets.length !== 0 || document.querySelector("[data-mx-theme]") !== null)
+            throw Error("removal must drop the entry");
+    "#).unwrap();
+}
