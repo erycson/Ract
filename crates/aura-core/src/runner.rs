@@ -13,7 +13,8 @@ use crate::element::Element;
 use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
 use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
-use crate::layout_tree::{build_taffy_node, built_style, resolve_calc, BuiltKind, BuiltNode, TextMeasure};
+use crate::calc_tree::{calc_value, CalcTree};
+use crate::layout_tree::{assign_calc, build_taffy_node, built_style, BuiltKind, BuiltNode, TextMeasure};
 use crate::paint::{collect_commands, find_hit_by_label, CollectCtx};
 
 pub fn run_app<F>(config: WindowConfig, root_component: F) -> Result<(), String>
@@ -287,9 +288,6 @@ pub fn layout_text_boxes_scrolled(
         .collect()
 }
 
-/// Extra layout passes after the first, for calc() chains that resolve one level per pass.
-const CALC_PASSES: usize = 4;
-
 /// Builds the Taffy tree of `root_el` in a `width` x `height` window and computes its layout.
 /// None when the root has nothing to lay out.
 pub(crate) fn layout_frame(
@@ -297,8 +295,8 @@ pub(crate) fn layout_frame(
     width: f32,
     height: f32,
     measure_text: &mut Measure<'_>,
-) -> Option<(TaffyTree<TextMeasure>, BuiltNode)> {
-    let mut taffy: TaffyTree<TextMeasure> = TaffyTree::new();
+) -> Option<(CalcTree<TextMeasure>, BuiltNode)> {
+    let mut taffy: CalcTree<TextMeasure> = CalcTree::new();
     let mut roots = build_taffy_node(&mut taffy, root_el, (width, height));
     // position:fixed boxes are placed against the window, so they leave their parents for a window-sized wrapper.
     let mut fixed = Vec::new();
@@ -331,30 +329,25 @@ pub(crate) fn layout_frame(
     } else {
         None
     }?;
-    // Each pass resolves the calc() lengths from the boxes the previous pass laid out, then lays out again.
-    for pass in 0..=CALC_PASSES {
-        let _ = taffy.compute_layout_with_measure(
-            root_node.taffy_id,
-            Size {
-                width: AvailableSpace::Definite(width),
-                height: AvailableSpace::Definite(height),
-            },
-            |inputs, _node_id, node_context, style| match node_context {
-                Some(tm) => compute_leaf_layout(inputs, style, |_, _| 0.0, |known, available| {
-                    measure_text_leaf(tm, known, available, &mut *measure_text)
-                }),
-                None => compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
-            },
-        );
-        if pass == CALC_PASSES || !resolve_calc(&mut taffy, &root_node, (width, height)) {
-            break;
-        }
-    }
+    assign_calc(&mut taffy, &root_node);
+    let _ = taffy.compute_layout_with_measure(
+        root_node.taffy_id,
+        Size {
+            width: AvailableSpace::Definite(width),
+            height: AvailableSpace::Definite(height),
+        },
+        |inputs, _node_id, node_context, style, calcs| match node_context {
+            Some(tm) => compute_leaf_layout(inputs, style, |h, basis| calc_value(calcs, h, basis), |known, available| {
+                measure_text_leaf(tm, known, available, &mut *measure_text)
+            }),
+            None => compute_leaf_layout(inputs, style, |h, basis| calc_value(calcs, h, basis), |_, _| Size::ZERO),
+        },
+    );
     Some((taffy, root_node))
 }
 
 /// A root with auto size fills the window.
-fn fill_window(taffy: &mut TaffyTree<TextMeasure>, id: NodeId, width: f32, height: f32) {
+fn fill_window(taffy: &mut CalcTree<TextMeasure>, id: NodeId, width: f32, height: f32) {
     let mut style = taffy.style(id).unwrap().clone();
     if style.size.width.is_auto() {
         style.size.width = Dimension::length(width);
@@ -367,7 +360,7 @@ fn fill_window(taffy: &mut TaffyTree<TextMeasure>, id: NodeId, width: f32, heigh
 
 /// Moves every position:fixed box out of its parent into `out`, so it is placed against the window.
 // shortcut: a fixed box with auto insets sits at the window's top left, not at its place in the flow, upgrade when a static position is needed.
-fn detach_fixed(taffy: &mut TaffyTree<TextMeasure>, nodes: &mut Vec<BuiltNode>, out: &mut Vec<BuiltNode>) {
+fn detach_fixed(taffy: &mut CalcTree<TextMeasure>, nodes: &mut Vec<BuiltNode>, out: &mut Vec<BuiltNode>) {
     let mut i = 0;
     while i < nodes.len() {
         if built_style(&nodes[i].kind).position_fixed {

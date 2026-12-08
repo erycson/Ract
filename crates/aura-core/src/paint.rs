@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val};
 use aura_render::DisplayCommand;
-use taffy::prelude::*;
 
+use crate::calc_tree::CalcTree;
 use crate::element::LayoutBox;
 use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
 use crate::inline::{layout_paragraph, WrapMode};
 use crate::layout_tree::{BuiltKind, BuiltNode, TextMeasure};
 
 pub(crate) struct CollectCtx<'a> {
-    pub tree: &'a TaffyTree<TextMeasure>,
+    pub tree: &'a CalcTree<TextMeasure>,
     pub interaction: &'a InteractionState,
     pub commands: &'a mut Vec<DisplayCommand>,
     pub deferred: &'a mut Vec<(i32, Vec<DisplayCommand>, Vec<HitTarget>)>,
@@ -470,7 +470,8 @@ mod tests {
     use super::*;
     use crate::element::{Element, ImageProps, InlineRun};
     use crate::layout_tree::build_taffy_node;
-    use taffy::compute_leaf_layout;
+    use taffy::{compute_leaf_layout, AvailableSpace, Size};
+    use crate::calc_tree::calc_value;
 
     /// Every char is 10px wide and each line is 20px tall.
     fn fake_measure(text: &str, _: f32, _: u16, _: f32, _: Option<f32>) -> (f32, f32) {
@@ -479,7 +480,7 @@ mod tests {
 
     fn paint(
         root: &BuiltNode,
-        tree: &TaffyTree<TextMeasure>,
+        tree: &CalcTree<TextMeasure>,
         interaction: &InteractionState,
     ) -> (Vec<DisplayCommand>, Vec<HitTarget>) {
         paint_with(root, tree, interaction, &mut fake_measure)
@@ -487,7 +488,7 @@ mod tests {
 
     fn paint_with(
         root: &BuiltNode,
-        tree: &TaffyTree<TextMeasure>,
+        tree: &CalcTree<TextMeasure>,
         interaction: &InteractionState,
         measure: &mut dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32),
     ) -> (Vec<DisplayCommand>, Vec<HitTarget>) {
@@ -534,7 +535,7 @@ mod tests {
                 on_click,
             })
         };
-        let mut tree: TaffyTree<TextMeasure> = TaffyTree::new();
+        let mut tree: CalcTree<TextMeasure> = CalcTree::new();
         let root = build_taffy_node(&mut tree, &image(Some(Rc::new(|| {}))), (400.0, 400.0)).pop().unwrap();
         tree.compute_layout(
             root.taffy_id,
@@ -546,7 +547,7 @@ mod tests {
         assert!(hits[0].rect.contains(25.0, 25.0));
         assert!(!hits[0].rect.contains(75.0, 75.0), "the target is the image's box");
 
-        let mut plain: TaffyTree<TextMeasure> = TaffyTree::new();
+        let mut plain: CalcTree<TextMeasure> = CalcTree::new();
         let root = build_taffy_node(&mut plain, &image(None), (400.0, 400.0)).pop().unwrap();
         plain
             .compute_layout(root.taffy_id, Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) })
@@ -567,7 +568,7 @@ mod tests {
             on_click: None,
             children: vec![child],
         };
-        let mut tree: TaffyTree<TextMeasure> = TaffyTree::new();
+        let mut tree: CalcTree<TextMeasure> = CalcTree::new();
         let root = build_taffy_node(&mut tree, &container, (400.0, 400.0)).pop().unwrap();
         tree.compute_layout(
             root.taffy_id,
@@ -603,16 +604,16 @@ mod tests {
             ],
             on_click: None,
         };
-        let mut tree: TaffyTree<TextMeasure> = TaffyTree::new();
+        let mut tree: CalcTree<TextMeasure> = CalcTree::new();
         let root = build_taffy_node(&mut tree, &el, (400.0, 400.0)).pop().unwrap();
         tree.compute_layout_with_measure(
             root.taffy_id,
             Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) },
-            |inputs, _, context, style| {
+            |inputs, _, context, style, calcs| {
                 let Some(runs) = context.and_then(|tm| tm.paragraph.clone()) else {
-                    return compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO);
+                    return compute_leaf_layout(inputs, style, |h, b| calc_value(calcs, h, b), |_, _| Size::ZERO);
                 };
-                compute_leaf_layout(inputs, style, |_, _| 0.0, |known, available| {
+                compute_leaf_layout(inputs, style, |h, b| calc_value(calcs, h, b), |known, available| {
                     let max = known.width.or(match available.width {
                         AvailableSpace::Definite(w) => Some(w),
                         _ => None,
@@ -662,16 +663,16 @@ mod tests {
                 on_click: None,
             }],
         };
-        let mut tree: TaffyTree<TextMeasure> = TaffyTree::new();
+        let mut tree: CalcTree<TextMeasure> = CalcTree::new();
         let root = build_taffy_node(&mut tree, &el, (400.0, 400.0)).pop().unwrap();
         tree.compute_layout_with_measure(
             root.taffy_id,
             Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) },
-            |inputs, _, context, style| {
+            |inputs, _, context, style, calcs| {
                 let Some(runs) = context.and_then(|tm| tm.paragraph.clone()) else {
-                    return compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO);
+                    return compute_leaf_layout(inputs, style, |h, b| calc_value(calcs, h, b), |_, _| Size::ZERO);
                 };
-                compute_leaf_layout(inputs, style, |_, _| 0.0, |known, available| {
+                compute_leaf_layout(inputs, style, |h, b| calc_value(calcs, h, b), |known, available| {
                     let max = known.width.or(match available.width {
                         AvailableSpace::Definite(w) => Some(w),
                         _ => None,
@@ -919,6 +920,58 @@ mod tests {
                 (0.0, 0.0, 400.0, 300.0),     // the fixed box, against the window and not the parent
             ]
         );
+    }
+
+    #[test]
+    fn calc_padding_is_a_percent_of_the_parent_content_box() {
+        // A leaf, so the padding is resolved by the leaf's own layout: 10% of the 300px parent plus 4px.
+        let leaf = Element::div(
+            Style {
+                width: Val::Px(50.0),
+                height: Val::Px(10.0),
+                padding: aura_layout::Edges { left: Val::Calc(10.0, 4.0), ..Default::default() },
+                ..Default::default()
+            },
+            None,
+            Vec::new(),
+        );
+        let parent = Element::div(Style { width: Val::Px(300.0), ..Default::default() }, None, vec![leaf]);
+        let (tree, root) = crate::runner::layout_frame(&parent, 400.0, 400.0, &mut fake_measure).unwrap();
+        assert_eq!(tree.layout(root.children[0].taffy_id).unwrap().padding.left, 34.0);
+    }
+
+    #[test]
+    fn calc_min_and_max_width_are_percents_of_the_parent_content_box() {
+        // In a 300px block: max-width calc(50% - 10px) caps the 400px box at 140px, and min-width calc(100% - 40px)
+        // lifts the 100px box to 260px. Block children do not shrink, so the widths are the clamped values.
+        let capped = Element::div(
+            Style {
+                width: Val::Px(400.0),
+                height: Val::Px(10.0),
+                max_width: Val::Calc(50.0, -10.0),
+                ..Default::default()
+            },
+            None,
+            Vec::new(),
+        );
+        let lifted = Element::div(
+            Style {
+                width: Val::Px(100.0),
+                height: Val::Px(10.0),
+                min_width: Val::Calc(100.0, -40.0),
+                ..Default::default()
+            },
+            None,
+            Vec::new(),
+        );
+        let parent = Element::div(
+            Style { display: aura_layout::DisplayMode::Block, width: Val::Px(300.0), ..Default::default() },
+            None,
+            vec![capped, lifted],
+        );
+        let (tree, root) = crate::runner::layout_frame(&parent, 400.0, 400.0, &mut fake_measure).unwrap();
+        let width = |i: usize| tree.layout(root.children[i].taffy_id).unwrap().size.width;
+        assert_eq!((width(0), width(1)), (140.0, 260.0));
     }
 
     /// 50 rows of 20 cells, each cell a div around one span: 2,050 nodes. `calc` gives every cell a calc() width.

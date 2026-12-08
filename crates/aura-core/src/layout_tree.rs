@@ -7,6 +7,7 @@ use aura_layout::{Align, Color, DisplayMode, FlexDir, GridLine, Style, TableRole
 use taffy::prelude::*;
 use taffy::TrackSizingFunction;
 
+use crate::calc_tree::CalcTree;
 use crate::element::{ClickHandler, Element, ImageProps, InlineRun, LayoutHandler, TextChangeHandler};
 
 pub(crate) enum BuiltKind {
@@ -68,7 +69,7 @@ pub(crate) struct TextMeasure {
     pub paragraph: Option<Rc<Vec<InlineRun>>>,
 }
 
-pub(crate) fn build_taffy_node(tree: &mut TaffyTree<TextMeasure>, el: &Element, vp: (f32, f32)) -> Vec<BuiltNode> {
+pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, vp: (f32, f32)) -> Vec<BuiltNode> {
     match el {
         Element::Background(element, background) => {
             let mut nodes = build_taffy_node(tree, element, vp);
@@ -369,71 +370,49 @@ pub(crate) fn built_style(kind: &BuiltKind) -> &Style {
     }
 }
 
-/// Taffy resolves calc() to 0 in a TaffyTree, so each calc() is written back as a length against the content box
-/// its parent laid out in the last pass. Returns whether a style changed, so the caller lays out again.
-// shortcut: calc() reads its parent's box from the previous pass, so a calc() in a shrink-to-fit parent can take a
-// different size each pass, and the caller stops after a fixed number of passes, upgrade when TaffyTree resolves calc().
-pub(crate) fn resolve_calc(tree: &mut TaffyTree<TextMeasure>, node: &BuiltNode, viewport: (f32, f32)) -> bool {
+/// Writes each calc() in the built styles into the tree as a handle, which the tree resolves during layout.
+pub(crate) fn assign_calc(tree: &mut CalcTree<TextMeasure>, node: &BuiltNode) {
     let style = built_style(&node.kind);
-    // Sizes, margins and padding are percents of the parent's content box; insets of its padding box.
-    let ((bw, bh), (pw, ph)) = match tree.parent(node.taffy_id) {
-        None => (viewport, viewport),
-        Some(parent) => {
-            let layout = tree.layout(parent).unwrap();
-            let (p, b) = (layout.padding, layout.border);
-            let padding_box = (layout.size.width - b.left - b.right, layout.size.height - b.top - b.bottom);
-            ((padding_box.0 - p.left - p.right, padding_box.1 - p.top - p.bottom), padding_box)
+    let sides = |e: &aura_layout::Edges| [e.top, e.right, e.bottom, e.left];
+    let sized = [style.width, style.height, style.min_width, style.min_height, style.max_width, style.max_height, style.flex_basis];
+    let has_calc = sized
+        .iter()
+        .chain(sides(&style.margin).iter())
+        .chain(sides(&style.padding).iter())
+        .chain(sides(&style.inset).iter())
+        .any(|v| matches!(v, Val::Calc(..)));
+    if has_calc {
+        let mut ts = tree.style(node.taffy_id).unwrap().clone();
+        if let Some(d) = calc_of(tree, style.width, Dimension::calc) { ts.size.width = d; }
+        if let Some(d) = calc_of(tree, style.height, Dimension::calc) { ts.size.height = d; }
+        if let Some(d) = calc_of(tree, style.min_width, LengthPercentageAuto::calc) { ts.min_size.width = d; }
+        if let Some(d) = calc_of(tree, style.min_height, LengthPercentageAuto::calc) { ts.min_size.height = d; }
+        if let Some(d) = calc_of(tree, style.max_width, LengthPercentageAuto::calc) { ts.max_size.width = d; }
+        if let Some(d) = calc_of(tree, style.max_height, LengthPercentageAuto::calc) { ts.max_size.height = d; }
+        if let Some(d) = calc_of(tree, style.flex_basis, Dimension::calc) { ts.flex_basis = d; }
+        let (m, p, i) = (style.margin, style.padding, style.inset);
+        for (slot, v) in [(&mut ts.margin.top, m.top), (&mut ts.margin.right, m.right), (&mut ts.margin.bottom, m.bottom), (&mut ts.margin.left, m.left)] {
+            if let Some(l) = calc_of(tree, v, LengthPercentageAuto::calc) { *slot = l; }
         }
-    };
-    let mut ts = tree.style(node.taffy_id).unwrap().clone();
-    let before = ts.clone();
-    let calc = |v: Val, basis: f32| match v {
-        Val::Calc(pct, px) => Some(pct / 100.0 * basis + px),
-        _ => None,
-    };
-    if let Some(w) = calc(style.width, bw) {
-        ts.size.width = Dimension::length(w);
-    }
-    if let Some(h) = calc(style.height, bh) {
-        ts.size.height = Dimension::length(h);
-    }
-    if let Some(w) = calc(style.min_width, bw) {
-        ts.min_size.width = LengthPercentageAuto::length(w);
-    }
-    if let Some(h) = calc(style.min_height, bh) {
-        ts.min_size.height = LengthPercentageAuto::length(h);
-    }
-    if let Some(w) = calc(style.max_width, bw) {
-        ts.max_size.width = LengthPercentageAuto::length(w);
-    }
-    if let Some(h) = calc(style.max_height, bh) {
-        ts.max_size.height = LengthPercentageAuto::length(h);
-    }
-    let (m, p, i) = (style.margin, style.padding, style.inset);
-    // Margins and padding take their percentages from the width, on every side.
-    for (slot, v) in [(&mut ts.margin.top, m.top), (&mut ts.margin.right, m.right), (&mut ts.margin.bottom, m.bottom), (&mut ts.margin.left, m.left)] {
-        if let Some(l) = calc(v, bw) {
-            *slot = LengthPercentageAuto::length(l);
+        for (slot, v) in [(&mut ts.padding.top, p.top), (&mut ts.padding.right, p.right), (&mut ts.padding.bottom, p.bottom), (&mut ts.padding.left, p.left)] {
+            if let Some(l) = calc_of(tree, v, LengthPercentage::calc) { *slot = l; }
         }
-    }
-    for (slot, v) in [(&mut ts.padding.top, p.top), (&mut ts.padding.right, p.right), (&mut ts.padding.bottom, p.bottom), (&mut ts.padding.left, p.left)] {
-        if let Some(l) = calc(v, bw) {
-            *slot = LengthPercentage::length(l);
+        for (slot, v) in [(&mut ts.inset.top, i.top), (&mut ts.inset.right, i.right), (&mut ts.inset.bottom, i.bottom), (&mut ts.inset.left, i.left)] {
+            if let Some(l) = calc_of(tree, v, LengthPercentageAuto::calc) { *slot = l; }
         }
-    }
-    for (slot, v, basis) in [(&mut ts.inset.top, i.top, ph), (&mut ts.inset.right, i.right, pw), (&mut ts.inset.bottom, i.bottom, ph), (&mut ts.inset.left, i.left, pw)] {
-        if let Some(l) = calc(v, basis) {
-            *slot = LengthPercentageAuto::length(l);
-        }
-    }
-    let mut changed = ts != before;
-    if changed {
-        tree.set_style(node.taffy_id, ts).unwrap();
+        let _ = tree.set_style(node.taffy_id, ts);
     }
     for child in &node.children {
-        changed |= resolve_calc(tree, child, viewport);
+        assign_calc(tree, child);
     }
-    changed
+}
+
+/// A calc() value as a handle of the tree, in the length type a style field takes.
+fn calc_of<T>(tree: &mut CalcTree<TextMeasure>, v: Val, make: fn(taffy::CalcHandle) -> T) -> Option<T> {
+    match v {
+        Val::Calc(pct, px) => Some(make(tree.calc(pct, px))),
+        _ => None,
+    }
 }
 
 /// Whether the element is `display: contents`. Its wrappers must not reach the child it flattens into.
@@ -650,7 +629,7 @@ fn collect_table_parts<'a>(
 }
 
 /// Places a laid-out table part on the table's grid, 1-based as Taffy counts lines.
-fn place_in_grid(tree: &mut TaffyTree<TextMeasure>, id: NodeId, (row, col): (usize, usize), (cols, rows): (usize, usize)) {
+fn place_in_grid(tree: &mut CalcTree<TextMeasure>, id: NodeId, (row, col): (usize, usize), (cols, rows): (usize, usize)) {
     let Ok(mut style) = tree.style(id).cloned() else { return };
     style.grid_row = Line { start: line(row as i16), end: span(rows as u16) };
     style.grid_column = Line { start: line(col as i16), end: span(cols as u16) };
@@ -659,7 +638,7 @@ fn place_in_grid(tree: &mut TaffyTree<TextMeasure>, id: NodeId, (row, col): (usi
 
 /// Aligns a cell's content by its vertical-align, along the axis its flow runs. A column cell centres on its main
 /// axis. A row cell centres each item on the cross axis, and a wrapping row also centres its lines.
-fn align_cell(tree: &mut TaffyTree<TextMeasure>, id: NodeId, align: Align) {
+fn align_cell(tree: &mut CalcTree<TextMeasure>, id: NodeId, align: Align) {
     let Ok(mut style) = tree.style(id).cloned() else { return };
     // shortcut: baseline aligns as top, upgrade when cells in a row share a text baseline.
     let (justify, cross, lines) = match align {
@@ -681,7 +660,7 @@ fn align_cell(tree: &mut TaffyTree<TextMeasure>, id: NodeId, align: Align) {
 
 /// A paragraph cell is two boxes. The box keeps the cell's padding, border, background and size, is a column, and is
 /// what the vertical-align centres. The text inside it keeps the inline layout and paints no box of its own.
-fn split_paragraph_cell(tree: &mut TaffyTree<TextMeasure>, node: BuiltNode) -> BuiltNode {
+fn split_paragraph_cell(tree: &mut CalcTree<TextMeasure>, node: BuiltNode) -> BuiltNode {
     let BuiltNode { taffy_id: text_id, on_layout, background, kind, children } = node;
     let BuiltKind::Paragraph { style, runs, on_click } = kind else {
         return BuiltNode { taffy_id: text_id, on_layout, background, kind, children };
@@ -761,7 +740,7 @@ fn paints_box(style: &Style) -> bool {
 /// A table row's or row group's box: a grid item that spans its rows and every column, so it paints behind the cells
 /// and takes the click. None when the box has nothing to paint.
 fn part_box_node(
-    tree: &mut TaffyTree<TextMeasure>,
+    tree: &mut CalcTree<TextMeasure>,
     el: &Element,
     first_row: usize,
     rows: usize,
@@ -804,7 +783,7 @@ fn box_node<'n>(node: &'n mut BuiltNode, element: &Element) -> &'n mut BuiltNode
 /// A table without a width sits in a row box that gives it its max-content width, capped by the space the box has.
 /// Taffy's block layout ignores align-self, so this is what makes the table shrink in a block parent too. The box
 /// takes the table's margin, flex and position, and centres the table between auto margins.
-fn shrink_table(tree: &mut TaffyTree<TextMeasure>, style: &Style, table: BuiltNode) -> BuiltNode {
+fn shrink_table(tree: &mut CalcTree<TextMeasure>, style: &Style, table: BuiltNode) -> BuiltNode {
     if !table_wraps(style) {
         return table;
     }
@@ -851,7 +830,7 @@ fn shrink_table(tree: &mut TaffyTree<TextMeasure>, style: &Style, table: BuiltNo
 /// A `display: table` box with no table cells is a block that shrinks to its content, so a clearfix or a
 /// centring wrapper takes no more space than its content needs.
 fn block_table(
-    tree: &mut TaffyTree<TextMeasure>,
+    tree: &mut CalcTree<TextMeasure>,
     style: &Style,
     hover_style: &Option<Style>,
     on_click: &Option<ClickHandler>,
@@ -881,7 +860,7 @@ fn block_table(
 /// boxes they paint are grid items spanning them, placed before the cells. Every row shares the column tracks, as
 /// table columns do.
 fn build_table<'a>(
-    tree: &mut TaffyTree<TextMeasure>,
+    tree: &mut CalcTree<TextMeasure>,
     style: &Style,
     hover_style: &Option<Style>,
     on_click: &Option<ClickHandler>,
@@ -1101,7 +1080,7 @@ mod table_tests {
         Element::div(Style { display: DisplayMode::Table, ..style }, None, parts)
     }
 
-    fn layout(el: &Element) -> (TaffyTree<TextMeasure>, BuiltNode) {
+    fn layout(el: &Element) -> (CalcTree<TextMeasure>, BuiltNode) {
         layout_frame(el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: Option<f32>| measure(t))
             .expect("the element has content")
     }
@@ -1118,13 +1097,13 @@ mod table_tests {
         }
     }
 
-    fn rect_of(taffy: &TaffyTree<TextMeasure>, node: &BuiltNode) -> (f32, f32, f32, f32) {
+    fn rect_of(taffy: &CalcTree<TextMeasure>, node: &BuiltNode) -> (f32, f32, f32, f32) {
         let l = taffy.layout(node.taffy_id).unwrap();
         (l.location.x, l.location.y, l.size.width, l.size.height)
     }
 
     /// The table's laid out root, and the (x, y, width, height) of each of its direct children in order.
-    fn laid_out(el: &Element) -> (TaffyTree<TextMeasure>, BuiltNode, Vec<(f32, f32, f32, f32)>) {
+    fn laid_out(el: &Element) -> (CalcTree<TextMeasure>, BuiltNode, Vec<(f32, f32, f32, f32)>) {
         let (taffy, root) = layout(el);
         let root = table_of(root);
         let rects = root.children.iter().map(|c| rect_of(&taffy, c)).collect();
@@ -1160,7 +1139,7 @@ mod table_tests {
     }
 
     /// The y of a node's first child, relative to the node.
-    fn first_child_y(taffy: &TaffyTree<TextMeasure>, node: &BuiltNode) -> f32 {
+    fn first_child_y(taffy: &CalcTree<TextMeasure>, node: &BuiltNode) -> f32 {
         taffy.layout(node.children[0].taffy_id).unwrap().location.y
     }
 
