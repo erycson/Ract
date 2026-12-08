@@ -1037,10 +1037,13 @@ fn native_node_release(context: f64, node: f64) {
     });
 }
 
-/// Reads a whole local file for an Audio source. fetch's local-asset lookup is confined to the
-/// public roots, which cannot name an absolute path, and MCI accepted any path, so this reads
-/// the path as given. Returns null when the file cannot be read.
-/// shortcut: the read is synchronous on the JS thread; a large file blocks until it is read.
+/// Reads a whole local file for an Audio source, at the path as given. fetch's local-asset lookup
+/// is confined to the public roots and cannot name an absolute path. audio.js removes this global
+/// once it holds the function, so page scripts cannot call it. Returns null when the file cannot
+/// be read.
+/// shortcut: any readable path is accepted, and a page can tell from the error code whether a file
+/// exists (4 when it cannot be read, 3 when it is not audio); the read is synchronous on the JS
+/// thread, so a large file blocks until it is read.
 fn native_read_file<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<Value<'js>> {
     match std::fs::read(&path) {
         Ok(bytes) => Ok(TypedArray::<u8>::new(ctx, bytes)?.into_value()),

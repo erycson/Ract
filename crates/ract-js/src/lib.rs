@@ -2545,11 +2545,15 @@ mod tests {
 
     impl TempFile {
         fn with_bytes(name: &str, bytes: &[u8]) -> TempFile {
+            TempFile::in_dir(&std::env::temp_dir(), name, bytes)
+        }
+
+        fn in_dir(dir: &std::path::Path, name: &str, bytes: &[u8]) -> TempFile {
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!("ract-audio-{}-{stamp}-{name}", std::process::id()));
+            let path = dir.join(format!("ract-audio-{}-{stamp}-{name}", std::process::id()));
             std::fs::write(&path, bytes).unwrap();
             TempFile(path)
         }
@@ -2792,6 +2796,17 @@ mod tests {
             try { a.buffered.start(0); } catch (e) { indexError = e.name; }
             if (indexError !== "IndexSizeError") throw Error("TimeRanges index: " + indexError);
             if (a.error !== null) throw Error("error before any load");
+            if (typeof WeakRef !== "function") throw Error("WeakRef is missing, so the source cache would hold buffers strongly");
+            if (typeof globalThis.__ract_audio_read_file !== "undefined") throw Error("the file read is visible to page scripts");
+            const blobA = new Audio();
+            blobA.preload = "none";
+            blobA.src = "blob:http://localhost/a";
+            const blobB = new Audio();
+            blobB.preload = "none";
+            blobB.src = "blob:http://localhost/b";
+            if (blobA.currentSrc !== "blob:http://localhost/a" || blobB.currentSrc !== "blob:http://localhost/b") {
+                throw Error("blob currentSrc " + blobA.currentSrc + " " + blobB.currentSrc);
+            }
             const bad = new Audio("data:audio/wav,not-audio");
             globalThis.__surface = { error: null };
             bad.addEventListener("error", () => { globalThis.__surface.error = bad.error; });
@@ -2805,5 +2820,58 @@ mod tests {
             if (MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED !== 4) throw Error("MediaError source constant");
             "##,
         );
+    }
+
+    #[test]
+    fn audio_gain_nodes_are_released_on_each_pause() {
+        let base = start_media_fixture(1, silent_wav(0.2));
+        let js = r##"
+            const a = new Audio("__BASE__/tone.wav");
+            globalThis.__pauses = { done: 0, max: 0 };
+            const rec = globalThis.__pauses;
+            a.addEventListener("canplaythrough", () => { a.play(); });
+            a.addEventListener("playing", () => {
+                a.pause();
+                rec.done++;
+                rec.max = Math.max(rec.max, globalThis.__ract_audio_node_count());
+                if (rec.done < 50) a.play();
+            });
+        "##;
+        // A pause releases its source and gain at once; only the destination should remain. Without
+        // the releases the count would reach 51.
+        let check = r##"
+            const rec = globalThis.__pauses;
+            if (rec.done < 50) throw Error("PENDING");
+            if (rec.max > 2) throw Error("node count reached " + rec.max + " over 50 pauses");
+            if (globalThis.__ract_audio_node_count() > 2) throw Error("nodes left after 50 pauses");
+        "##;
+        run_audio_js_for(&js.replace("__BASE__", &base), check, 4000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn audio_rooted_path_falls_back_to_the_disk_after_fetch() {
+        // A rooted path names the current drive, so the file is written there and the path is taken
+        // without its drive letter. fetch cannot serve it, so the element reads the disk.
+        let dir = std::env::current_dir().unwrap();
+        let file = TempFile::in_dir(&dir, "rooted.wav", &silent_wav(0.1));
+        let full = file.0.to_string_lossy().to_string();
+        assert_eq!(full.as_bytes()[1], b':', "expected a drive letter in {full}");
+        let rooted = full[2..].replace('\\', "/");
+        let js = r##"
+            const a = new Audio(__ROOTED__);
+            globalThis.__rooted = { duration: null, code: null };
+            const rec = globalThis.__rooted;
+            a.addEventListener("canplaythrough", () => { rec.duration = a.duration; });
+            a.addEventListener("error", () => { rec.code = a.error.code; });
+        "##
+        .replace("__ROOTED__", &format!("{rooted:?}"));
+        let check = r##"
+            const rec = globalThis.__rooted;
+            if (rec.duration === null && rec.code === null) throw Error("PENDING " + JSON.stringify(rec));
+            if (rec.code !== null) throw Error("rooted path error code " + rec.code);
+            if (Math.abs(rec.duration - 0.1) > 0.005) throw Error("rooted path duration " + rec.duration);
+        "##;
+        run_audio_js_for(&js, check, 1200);
     }
 }

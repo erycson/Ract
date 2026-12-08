@@ -49,6 +49,8 @@
     nodeRelease: globalThis.__ract_audio_node_release,
     readFile: globalThis.__ract_audio_read_file,
   };
+  // Only this file reaches the filesystem read; page scripts do not get the global.
+  delete globalThis.__ract_audio_read_file;
 
   // Loaded before runtime.js, so DOMException is looked up when an error is made, not here.
   function domError(name, message) {
@@ -802,10 +804,20 @@
     ensurePump();
   }
 
-  // data: sources and filesystem paths are their own URL. The runtime's URL parser needs a "//" and
-  // maps every other string to one href, which would make all such sources share one cache entry.
+  // A source with a scheme (data:, blob:, file:, a drive letter) or a UNC path is already its own
+  // URL. The runtime's URL parser needs a "//" and maps every other string to one href, so without
+  // this such sources would all share one cache entry.
+  // Drops a source the element has stopped, from the engine and from the bookkeeping here. The engine
+  // removes a stopped source only when it renders past the stop, which may not happen before the
+  // next play, so the element cannot wait for an ended event.
+  function releaseSource(source) {
+    liveNodes.delete(source._id);
+    activeNodes.delete(source);
+    native.nodeRelease(source._ctxId, source._id);
+  }
+
   function resolveMediaUrl(src) {
-    if (/^data:/i.test(src) || localFilePath(src) !== null) return src;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(src) || src.startsWith("\\\\")) return src;
     try {
       return new URL(src, globalThis.location?.href || "http://localhost/").href;
     } catch (_) {
@@ -949,7 +961,7 @@
   }
 
   // The bytes behind a source. data: URLs and filesystem paths are read here; everything else goes
-  // through fetch. A "/..." path that fetch cannot serve is read from the filesystem, as MCI did.
+  // through fetch. A "/..." path that fetch cannot serve is read from the filesystem.
   function readSourceBytes(src) {
     if (/^data:/i.test(src)) return new Promise((resolve) => resolve(dataUrlBuffer(src)));
     const path = localFilePath(src);
@@ -1406,6 +1418,7 @@
       this._source = null;
       this._stopTimer();
       source.stop(0);
+      releaseSource(source);
       this._releaseGain();
     }
 
