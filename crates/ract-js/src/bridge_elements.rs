@@ -326,6 +326,7 @@ impl RenderState {
         // inherit and currentColor resolve as they do normally. Only Div and Button carry it. The inline flag is read
         // here, after the adjustments above: an inline box takes none, because a paragraph's runs need hover_style None,
         // and a blockified flex child keeps its hover style.
+        // shortcut: an inline box (a link in running text, for one) gets no hover paint, because a paragraph's runs need hover_style None; upgrade when runs carry hover regions.
         // shortcut: the hover style is cut from the cascade alone, so layout-only adjustments (grid fill, spans) are absent from it; paint reads only paint fields from it, upgrade when paint reads layout fields.
         if let Element::Div { style: final_style, hover_style: slot, .. }
         | Element::Button { style: final_style, hover_style: slot, .. } = &mut element
