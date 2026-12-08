@@ -353,23 +353,77 @@
     global.RegExp = SafeRegExp;
   }
 
+  // Bytes of one body or Blob part: strings are UTF-8, a view contributes only its own byte range.
+  function partBytes(part) {
+    if (part instanceof global.Blob) return part._bytes.slice();
+    if (part instanceof ArrayBuffer) return new Uint8Array(part.slice(0));
+    if (ArrayBuffer.isView(part)) {
+      return new Uint8Array(part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength));
+    }
+    return new global.TextEncoder().encode(String(part));
+  }
+  function joinBytes(list) {
+    let total = 0;
+    for (const bytes of list) total += bytes.length;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const bytes of list) {
+      out.set(bytes, offset);
+      offset += bytes.length;
+    }
+    return out;
+  }
+  // multipart/form-data body with a random boundary, as a browser sends a FormData.
+  function formDataInit(form) {
+    const random = new Uint8Array(12);
+    global.crypto.getRandomValues(random);
+    const boundary = "----RactFormBoundary" + Array.from(random, byte => byte.toString(16).padStart(2, "0")).join("");
+    const escapeName = text => String(text).replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+    const chunks = [];
+    for (const [name, value] of form._entries) {
+      if (value instanceof global.Blob) {
+        const filename = typeof value.name === "string" ? value.name : "blob";
+        chunks.push(partBytes("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + escapeName(name) +
+          "\"; filename=\"" + escapeName(filename) + "\"\r\nContent-Type: " + (value.type || "application/octet-stream") + "\r\n\r\n"));
+        chunks.push(partBytes(value));
+      } else {
+        chunks.push(partBytes("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + escapeName(name) + "\"\r\n\r\n"));
+        chunks.push(partBytes(String(value)));
+      }
+      chunks.push(partBytes("\r\n"));
+    }
+    chunks.push(partBytes("--" + boundary + "--\r\n"));
+    return { bytes: joinBytes(chunks), type: "multipart/form-data; boundary=" + boundary };
+  }
+  // A request or Response body as bytes, plus the content-type a browser gives it by default.
+  function bodyInit(body) {
+    if (body == null) return { bytes: null, type: null };
+    if (body instanceof global.Blob) return { bytes: partBytes(body), type: body.type || null };
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return { bytes: partBytes(body), type: null };
+    if (global.URLSearchParams && body instanceof global.URLSearchParams) {
+      return { bytes: partBytes(body.toString()), type: "application/x-www-form-urlencoded;charset=UTF-8" };
+    }
+    if (global.FormData && body instanceof global.FormData) return formDataInit(body);
+    return { bytes: partBytes(String(body)), type: "text/plain;charset=UTF-8" };
+  }
+  // The rejection a fetch gives when its signal aborts.
+  function abortError() {
+    return new global.DOMException("The operation was aborted.", "AbortError");
+  }
+
   if (typeof global.Blob !== "function") {
+    // Blob keeps its bytes, so binary parts, blob() and responseType "blob" are byte-exact.
     global.Blob = function Blob(parts, opts) {
       const o = opts || {};
       this.type = o.type || "";
-      this._parts = Array.isArray(parts) ? parts : [];
-      let sz = 0;
-      for (let i = 0; i < this._parts.length; i++) {
-        const p = this._parts[i];
-        sz += typeof p === "string" ? p.length : (p && p.byteLength ? p.byteLength : 0);
-      }
-      this.size = sz;
+      this._bytes = joinBytes(Array.isArray(parts) ? parts.map(part => partBytes(part)) : []);
+      this.size = this._bytes.length;
     };
     global.Blob.prototype.text = function () {
-      return Promise.resolve(this._parts.map(function (p) { return String(p); }).join(""));
+      return Promise.resolve(new global.TextDecoder().decode(this._bytes));
     };
     global.Blob.prototype.arrayBuffer = function () {
-      return this.text().then(function (t) { return new global.TextEncoder().encode(t).buffer; });
+      return Promise.resolve(this._bytes.slice().buffer);
     };
   }
   if (typeof global.File !== "function") {
@@ -547,16 +601,25 @@
   if (typeof global.Headers !== "function") {
     global.Headers = function Headers(init) {
       this._map = new Map();
-      if (init && typeof init === "object") {
-        const entries = typeof init.forEach === "function" ? null : Object.entries(init);
-        if (entries) {
-          for (let i = 0; i < entries.length; i++) {
-            this._map.set(String(entries[i][0]).toLowerCase(), String(entries[i][1]));
-          }
-        }
+      if (init == null) return;
+      if (Array.isArray(init)) {
+        for (const pair of init) this.append(pair[0], pair[1]);
+      } else if (typeof init.forEach === "function") {
+        init.forEach((value, key) => this.append(key, value));
+      } else {
+        for (const key of Object.keys(init)) this.append(key, init[key]);
       }
     };
-    global.Headers.prototype.get = function (k) { return this._map.get(String(k).toLowerCase()) || null; };
+    // Repeated names are combined with ", " as the Fetch spec requires.
+    global.Headers.prototype.append = function (k, v) {
+      const key = String(k).toLowerCase();
+      const value = String(v);
+      this._map.set(key, this._map.has(key) ? this._map.get(key) + ", " + value : value);
+    };
+    global.Headers.prototype.get = function (k) {
+      const key = String(k).toLowerCase();
+      return this._map.has(key) ? this._map.get(key) : null;
+    };
     global.Headers.prototype.set = function (k, v) { this._map.set(String(k).toLowerCase(), String(v)); };
     global.Headers.prototype.has = function (k) { return this._map.has(String(k).toLowerCase()); };
     global.Headers.prototype.delete = function (k) { this._map.delete(String(k).toLowerCase()); };
@@ -572,45 +635,94 @@
       this.body = opts.body || null;
     };
   }
+  // In-flight fetches by request id. fetch and ractOAuth both register here.
+  const fetchCbs = new Map();
+  let nextFetchId = 1;
+
   if (typeof global.Response !== "function") {
+    // shortcut: the body is read whole, so response.body is always null and streaming reads are unsupported; upgrade when fetch exposes a byte stream.
     global.Response = function Response(body, init) {
       const opts = init || {};
-      this.status = opts.status || 200;
-      this.statusText = opts.statusText || "OK";
+      this.status = opts.status !== undefined ? Number(opts.status) : 200;
+      this.statusText = opts.statusText !== undefined ? String(opts.statusText) : "";
       this.ok = this.status >= 200 && this.status < 300;
       this.headers = new global.Headers(opts.headers);
-      this._body = ArrayBuffer.isView(body)
-        ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice()
-        : body instanceof ArrayBuffer
-          ? new Uint8Array(body.slice(0))
-          : new global.TextEncoder().encode(body == null ? "" : String(body));
+      this.url = "";
+      this.redirected = false;
+      this.type = "basic";
+      this.body = null;
+      this.bodyUsed = false;
+      const encoded = bodyInit(body);
+      if (encoded.type && !this.headers.has("content-type")) this.headers.set("content-type", encoded.type);
+      this._body = encoded.bytes || new Uint8Array(0);
     };
-    global.Response.prototype.text = function () { return Promise.resolve(new global.TextDecoder().decode(this._body)); };
-    global.Response.prototype.json = function () { return this.text().then(JSON.parse); };
-    global.Response.prototype.arrayBuffer = function () { return Promise.resolve(this._body.slice().buffer); };
-    global.Response.prototype.clone = function () { return new global.Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers }); };
+    // One read takes the body; a second read of the same body rejects, as in browsers.
+    global.Response.prototype._takeBody = function () {
+      if (this.bodyUsed) return Promise.reject(new TypeError("Body has already been consumed."));
+      this.bodyUsed = true;
+      return Promise.resolve(this._body);
+    };
+    global.Response.prototype.text = function () {
+      return this._takeBody().then(bytes => new global.TextDecoder().decode(bytes));
+    };
+    global.Response.prototype.json = function () {
+      return this._takeBody().then(bytes => JSON.parse(new global.TextDecoder().decode(bytes)));
+    };
+    global.Response.prototype.arrayBuffer = function () {
+      return this._takeBody().then(bytes => bytes.slice().buffer);
+    };
+    global.Response.prototype.blob = function () {
+      const type = this.headers.get("content-type") || "";
+      return this._takeBody().then(bytes => new global.Blob([bytes], { type }));
+    };
+    global.Response.prototype.clone = function () {
+      if (this.bodyUsed) throw new TypeError("Cannot clone a Response whose body is already used.");
+      const copy = new global.Response(this._body.slice(), { status: this.status, statusText: this.statusText, headers: this.headers });
+      copy.url = this.url;
+      copy.redirected = this.redirected;
+      copy.type = this.type;
+      return copy;
+    };
+    // Response.json(data, init): a JSON body, with a JSON content-type unless init sets one.
+    global.Response.json = function (data, init) {
+      const opts = init || {};
+      const headers = new global.Headers(opts.headers);
+      if (!headers.has("content-type")) headers.set("content-type", "application/json");
+      return new global.Response(JSON.stringify(data), Object.assign({}, opts, { headers }));
+    };
+    // Response.error(): the network-error response, status 0 and type "error".
+    global.Response.error = function () {
+      const response = new global.Response(null, { status: 0 });
+      response.ok = false;
+      response.type = "error";
+      return response;
+    };
   }
 
   if (typeof global.fetch !== "function") {
-    const fetchCbs = new Map();
-    let nextFetchId = 1;
-    global.__ract_invoke_fetch_cb = function (id, ok, status, bodyOrErr) {
+    global.__ract_invoke_fetch_cb = function (id, reply) {
       const entry = fetchCbs.get(id);
       if (!entry) return;
       fetchCbs.delete(id);
-      if (!ok) {
-        if (global.__ract_debug) console.log("[RACT_DEBUG][FETCH_ERR]", entry.url, bodyOrErr);
-        entry.reject(new Error(bodyOrErr || "Network error"));
+      if (entry.detach) entry.detach();
+      if (!reply.ok) {
+        if (global.__ract_debug) console.log("[RACT_DEBUG][FETCH_ERR]", entry.url, reply.error);
+        entry.reject(new TypeError("Failed to fetch: " + reply.error));
         return;
       }
-      if (global.__ract_debug) console.log("[RACT_DEBUG][FETCH_OK]", entry.url, status, String(bodyOrErr || "").length);
-      const resp = new global.Response(bodyOrErr, { status: status });
-      resp.url = entry.url;
+      if (global.__ract_debug) console.log("[RACT_DEBUG][FETCH_OK]", entry.url, reply.status, reply.body.length);
+      const pairs = [];
+      for (let i = 0; i + 1 < reply.headers.length; i += 2) pairs.push([reply.headers[i], reply.headers[i + 1]]);
+      const resp = new global.Response(reply.body, { status: reply.status, statusText: reply.statusText, headers: pairs });
+      resp.url = reply.url || entry.url || "";
+      resp.redirected = reply.redirected;
       entry.resolve(resp);
     };
     global.fetch = function fetch(input, init) {
+      // shortcut: a Request passed as input contributes only its url and method; its headers, body and signal are ignored. Upgrade when fetch reads a Request in full.
       const url = typeof input === "string" ? input : (input && input.url ? input.url : String(input || ""));
-      const method = String(init?.method || input?.method || "GET").toUpperCase();
+      const opts = init || {};
+      const method = String(opts.method || (input && input.method) || "GET").toUpperCase();
       const page = global.location?.href || "http://localhost/";
       const resolved = new global.URL(url, page);
       const isHttpUrl = /^(?:https?:)?\/\//i.test(url);
@@ -627,22 +739,33 @@
         }
       }
       if (/^https?:\/\//i.test(url) && typeof global.__ract_http_fetch === "function") {
-        const opts = init || {};
-        const hdrs = [];
-        if (opts.headers) {
-          if (typeof opts.headers.forEach === "function") {
-            opts.headers.forEach(function (v, k) { hdrs.push([k, v]); });
-          } else if (typeof opts.headers === "object") {
-            const keys = Object.keys(opts.headers);
-            for (let i = 0; i < keys.length; i++) hdrs.push([keys[i], String(opts.headers[keys[i]])]);
-          }
+        const signal = opts.signal;
+        if (signal && signal.aborted) return Promise.reject(abortError());
+        if (opts.body != null && (method === "GET" || method === "HEAD")) {
+          return Promise.reject(new TypeError("Request with GET/HEAD method cannot have body."));
         }
-        const body = opts.body != null ? String(opts.body) : null;
+        const encoded = bodyInit(opts.body);
+        const headers = new global.Headers(opts.headers);
+        if (encoded.type && !headers.has("content-type")) headers.set("content-type", encoded.type);
+        // Native takes the headers as one flat [name, value, name, value, ...] array.
+        const flat = [];
+        headers.forEach((value, key) => { flat.push(key, value); });
         if (global.__ract_debug) console.log("[RACT_DEBUG][FETCH_START]", method, url);
         return new Promise(function (resolve, reject) {
           const id = nextFetchId++;
-          fetchCbs.set(id, { resolve, reject, url });
-          global.__ract_http_fetch(url, method, JSON.stringify(hdrs), body, id);
+          const entry = { resolve, reject, url, detach: null };
+          if (signal) {
+            const onAbort = function () {
+              if (!fetchCbs.delete(id)) return;
+              if (entry.detach) entry.detach();
+              global.__ract_http_abort(id);
+              reject(abortError());
+            };
+            signal.addEventListener("abort", onAbort);
+            entry.detach = function () { signal.removeEventListener("abort", onAbort); };
+          }
+          fetchCbs.set(id, entry);
+          global.__ract_http_fetch(url, method, flat, encoded.bytes, id);
         });
       }
       const resp404 = new global.Response("", { status: 404, statusText: "Not Found" });
@@ -773,8 +896,7 @@
           try { return JSON.parse(this._text); } catch (_) { return null; }
         }
         if (type === "arraybuffer") return this._body.slice().buffer;
-        // shortcut: the Blob is built from decoded text, so binary bodies are not byte-exact; upgrade when Blob parts keep bytes.
-        return new global.Blob([this._text], { type: this.getResponseHeader("content-type") || "" });
+        return new global.Blob([this._body], { type: this.getResponseHeader("content-type") || "" });
       }
 
       overrideMimeType(mime) {
@@ -831,13 +953,8 @@
         if (this._readyState !== 1 || this._sending) {
           throw invalidStateError("send() needs an opened request that has not been sent");
         }
-        if (body != null && (body instanceof global.Blob || body instanceof global.FormData ||
-            body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
-          // shortcut: native_http_fetch passes bodies as curl --data-raw text, so binary and multipart bodies are refused; upgrade when it can send bytes.
-          throw new global.DOMException("XMLHttpRequest send() supports string bodies only in Ract", "NotSupportedError");
-        }
         const method = this._method;
-        const payload = method === "GET" || method === "HEAD" || body == null ? null : String(body);
+        const payload = method === "GET" || method === "HEAD" || body == null ? null : body;
         const token = {};
         this._active = token;
         this._sending = true;
@@ -854,7 +971,6 @@
             this._fail(token, "timeout");
           }, timeout);
         }
-        // shortcut: fetch ignores the AbortSignal, so an aborted or timed-out curl process keeps running and its result is dropped; upgrade when native_http_fetch accepts cancellation.
         // The raw URL goes to fetch, not the resolved one: fetch then answers a missing local file with 404 instead of a network request.
         global.fetch(this._rawUrl, { method, headers, body: payload, signal: controller ? controller.signal : undefined })
           .then(response => this._onResponse(token, response))
@@ -889,8 +1005,7 @@
         if (this._active !== token) return;
         this._status = response.status;
         this._statusText = response.statusText;
-        // shortcut: fetch reports no redirect target, so responseURL is the requested URL; native_http_fetch also returns no headers, so only local responses have any.
-        this._responseURL = this._url;
+        this._responseURL = response.url || this._url;
         this._headers = [];
         if (response.headers) {
           response.headers.forEach((value, key) => this._headers.push([String(key).toLowerCase(), String(value)]));
@@ -1229,7 +1344,7 @@
   global.ractOAuth = function (authUrlTemplate, timeoutMs) {
     return new Promise(function (resolve, reject) {
       const id = nextFetchId++;
-      fetchCallbacks.set(id, {
+      fetchCbs.set(id, {
         resolve: function (resp) { resp.text().then(resolve, reject); },
         reject: reject,
       });

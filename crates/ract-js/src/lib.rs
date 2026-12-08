@@ -589,6 +589,207 @@ mod tests {
         outcome.unwrap();
     }
 
+    /// Writes one HTTP/1.1 reply that closes the connection, the way the fetch fixture answers.
+    fn write_fetch_reply(stream: &mut std::net::TcpStream, status: &str, headers: &[(&str, String)], payload: &[u8]) {
+        use std::io::Write;
+        let mut head = format!("HTTP/1.1 {status}\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", payload.len()));
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(payload);
+    }
+
+    /// Tiny HTTP/1.1 server on 127.0.0.1 for the fetch test. It accepts exactly `connections` connections
+    /// (one thread each), then its accept thread ends. The returned base URL has no trailing slash.
+    fn start_fetch_fixture(connections: usize) -> String {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let base = origin.clone();
+        std::thread::spawn(move || {
+            for accepted in listener.incoming().take(connections) {
+                let Ok(mut stream) = accepted else { continue };
+                let origin = origin.clone();
+                std::thread::spawn(move || {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let path = lines
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let mut length = 0usize;
+                    let mut content_type = String::new();
+                    for line in lines {
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap_or(0);
+                            } else if name.eq_ignore_ascii_case("content-type") {
+                                content_type = value.trim().to_string();
+                            }
+                        }
+                    }
+                    let mut body = raw[head_end..].to_vec();
+                    while body.len() < length {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    match path.as_str() {
+                        "/bin" => write_fetch_reply(
+                            &mut stream,
+                            "200 OK",
+                            &[("X-Test", "a".to_string()), ("Content-Type", "application/octet-stream".to_string())],
+                            &[0, 1, 2, 255, 254],
+                        ),
+                        "/echo" => write_fetch_reply(&mut stream, "200 OK", &[("X-Echo-Content-Type", content_type)], &body),
+                        "/redirect" => write_fetch_reply(&mut stream, "302 Found", &[("Location", format!("{origin}/bin"))], b""),
+                        "/missing" => write_fetch_reply(&mut stream, "404 Not Found", &[], b"nope"),
+                        "/slow" => {
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            write_fetch_reply(&mut stream, "200 OK", &[], b"slow");
+                        }
+                        _ => write_fetch_reply(&mut stream, "404 Not Found", &[], b""),
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn fetch_and_xhr_move_exact_bytes_over_http() {
+        // Connections the script opens: /bin, two /echo, /redirect plus its /bin hop, /missing, /slow, XHR /bin twice.
+        let base = start_fetch_fixture(9);
+        let closed_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let script = r#"
+            const problems = [];
+            const check = (condition, message) => { if (!condition) problems.push(message); };
+            const base = "__BASE__";
+            const bytesOf = buffer => Array.from(new Uint8Array(buffer)).join(",");
+            (async () => {
+                // Blob and FormData bodies are checked locally, without a server.
+                check(bytesOf(await new Blob([new Uint8Array([0, 255]), "é"]).arrayBuffer()) === "0,255,195,169", "Blob bytes");
+                const form = new FormData();
+                form.append("f", new File([new Uint8Array([1, 2])], "a.bin", { type: "application/octet-stream" }));
+                const formResponse = new Response(form);
+                const formType = formResponse.headers.get("content-type");
+                check(formType.indexOf("multipart/form-data; boundary=") === 0, "FormData content-type was " + formType);
+                const formText = await formResponse.text();
+                check(formText.indexOf('name="f"; filename="a.bin"') !== -1, "FormData part headers were lost");
+                const once = new Response("x");
+                await once.text();
+                let secondRead = null;
+                try { await once.text(); } catch (error) { secondRead = error; }
+                check(secondRead instanceof TypeError && once.bodyUsed === true, "second body read was not rejected");
+                check(new Headers([["a", "1"], ["a", "2"]]).get("a") === "1, 2", "repeated headers were not combined");
+                check(Response.json({ n: 7 }).headers.get("content-type") === "application/json" &&
+                    (await Response.json({ n: 7 }).json()).n === 7, "Response.json did not encode JSON");
+                check(Response.error().type === "error" && Response.error().status === 0, "Response.error is wrong");
+
+                const bin = await fetch(base + "/bin");
+                check(bin.status === 200 && bin.ok === true, "bin status was " + bin.status);
+                check(bin.headers.get("x-test") === "a", "bin x-test header was " + bin.headers.get("x-test"));
+                const binBytes = bytesOf(await bin.arrayBuffer());
+                check(binBytes === "0,1,2,255,254", "bin bytes were " + binBytes);
+
+                const echoed = await fetch(base + "/echo", { method: "POST", body: new Uint8Array([0, 128, 255, 10]) });
+                check(bytesOf(await echoed.arrayBuffer()) === "0,128,255,10", "Uint8Array body was not echoed exactly");
+
+                const typed = await fetch(base + "/echo", { method: "POST", body: "héllo" });
+                check(typed.headers.get("x-echo-content-type") === "text/plain;charset=UTF-8",
+                    "string body content-type was " + typed.headers.get("x-echo-content-type"));
+                check(await typed.text() === "héllo", "string body was not echoed");
+
+                const moved = await fetch(base + "/redirect");
+                check(moved.redirected === true && moved.url.endsWith("/bin"), "redirect: redirected=" + moved.redirected + " url=" + moved.url);
+
+                const missing = await fetch(base + "/missing");
+                check(missing.ok === false && missing.status === 404, "missing status was " + missing.status);
+
+                const controller = new AbortController();
+                const started = performance.now();
+                const slow = fetch(base + "/slow", { signal: controller.signal });
+                setTimeout(() => controller.abort(), 50);
+                try {
+                    await slow;
+                    check(false, "aborted fetch resolved");
+                } catch (error) {
+                    check(error.name === "AbortError", "abort rejected with " + error.name);
+                    // The server answers after 300 ms, so a prompt rejection finishes well before that.
+                    check(performance.now() - started < 250, "abort settled after " + (performance.now() - started) + " ms");
+                }
+
+                try {
+                    await fetch("http://127.0.0.1:__CLOSED_PORT__/");
+                    check(false, "closed port resolved");
+                } catch (error) {
+                    check(error instanceof TypeError, "closed port rejected with " + error);
+                }
+
+                const xhr = await new Promise((resolve, reject) => {
+                    const request = new XMLHttpRequest();
+                    request.responseType = "arraybuffer";
+                    request.onload = () => resolve(request);
+                    request.onerror = () => reject(new Error("XHR network error"));
+                    request.open("GET", base + "/bin");
+                    request.send();
+                });
+                check(bytesOf(xhr.response) === "0,1,2,255,254", "XHR arraybuffer bytes were " + bytesOf(xhr.response));
+                check(xhr.getResponseHeader("X-Test") === "a", "XHR header was " + xhr.getResponseHeader("X-Test"));
+                check(xhr.responseURL === base + "/bin", "XHR responseURL was " + xhr.responseURL);
+
+                const blobXhr = await new Promise((resolve, reject) => {
+                    const request = new XMLHttpRequest();
+                    request.responseType = "blob";
+                    request.onload = () => resolve(request);
+                    request.onerror = () => reject(new Error("XHR network error"));
+                    request.open("GET", base + "/bin");
+                    request.send();
+                });
+                const blobBin = bytesOf(await blobXhr.response.arrayBuffer());
+                check(blobBin === "0,1,2,255,254", "XHR blob bytes were " + blobBin);
+            })().catch(error => problems.push("threw: " + error)).then(() => { globalThis.__net_report = problems; });
+        "#
+        .replace("__BASE__", &base)
+        .replace("__CLOSED_PORT__", &closed_port.to_string());
+
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(&script).unwrap();
+        for _ in 0..2000 {
+            engine.tick();
+            if engine
+                .eval_script("if (globalThis.__net_report === undefined) throw Error('pending');")
+                .is_ok()
+            {
+                return engine
+                    .eval_script("if (globalThis.__net_report.length) throw Error(globalThis.__net_report.join('; '));")
+                    .unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("fetch checks timed out");
+    }
+
     #[test]
     fn native_command_bridge_supports_sync_async_and_bytes() {
         let mut engine = JsEngine::new("").unwrap();

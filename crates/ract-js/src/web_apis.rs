@@ -3,11 +3,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rquickjs::{Ctx, Function, Object, Result as QjsResult, TypedArray, Value};
-use crate::qjs::{format_error, throw_err, throw_range};
+use crate::qjs::{format_error, throw_err, throw_range, throw_type};
 
 struct TimerEntry {
     id: u64,
@@ -16,7 +17,20 @@ struct TimerEntry {
     interval: Option<Duration>,
 }
 
-type FetchResult = (usize, Result<(u16, String), String>);
+/// A finished fetch (or OAuth callback), queued by its worker thread for `tick_timers` to deliver.
+struct FetchReply {
+    id: usize,
+    result: Result<HttpReply, String>,
+}
+
+struct HttpReply {
+    status: u16,
+    status_text: String,
+    url: String,
+    redirected: bool,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
 
 /// A stylesheet change queued by JS, applied by the engine at its next render.
 pub enum CssOp {
@@ -29,7 +43,9 @@ struct WebApiState {
     storage: HashMap<String, String>,
     timers: Vec<TimerEntry>,
     next_timer_id: u64,
-    pending_fetches: Arc<Mutex<Vec<FetchResult>>>,
+    pending_fetches: Arc<Mutex<Vec<FetchReply>>>,
+    /// Cancel flags of fetches still running; an entry is removed when its reply is delivered.
+    fetch_cancels: HashMap<usize, Arc<AtomicBool>>,
     css_ops: Vec<CssOp>,
     css_next_id: u32,
     base_css_hash: Option<u64>,
@@ -43,6 +59,7 @@ impl Default for WebApiState {
             timers: Vec::new(),
             next_timer_id: 1,
             pending_fetches: Arc::new(Mutex::new(Vec::new())),
+            fetch_cancels: HashMap::new(),
             css_ops: Vec::new(),
             css_next_id: 1,
             base_css_hash: None,
@@ -217,6 +234,7 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     reg("__ract_clear_timer", Function::new(ctx.clone(), native_clear_timer))?;
     reg("__ract_pick_image_file", Function::new(ctx.clone(), native_pick_image_file))?;
     reg("__ract_http_fetch", Function::new(ctx.clone(), native_http_fetch))?;
+    reg("__ract_http_abort", Function::new(ctx.clone(), native_http_abort))?;
     reg("__ract_inject_css", Function::new(ctx.clone(), native_inject_css))?;
     reg("__ract_remove_css", Function::new(ctx.clone(), native_remove_css))?;
     reg("__ract_eval_local_css", Function::new(ctx.clone(), native_eval_local_css))?;
@@ -269,10 +287,14 @@ pub fn tick_timers(ctx: &Ctx<'_>) -> bool {
         }
     }
 
-    let completed_fetches: Vec<FetchResult> = WEB_STATE.with(|s| {
-        let st = s.borrow();
-        let mut q = st.pending_fetches.lock().unwrap();
-        std::mem::take(&mut *q)
+    let completed_fetches: Vec<FetchReply> = WEB_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let done = std::mem::take(&mut *st.pending_fetches.lock().unwrap());
+        let cancels = &mut st.fetch_cancels;
+        // Replies of aborted fetches are dropped; OAuth replies have no cancel flag and always pass.
+        done.into_iter()
+            .filter(|reply| !cancels.remove(&reply.id).is_some_and(|flag| flag.load(Ordering::SeqCst)))
+            .collect()
     });
     if !completed_fetches.is_empty() {
         if std::env::var_os("RACT_DEBUG").is_some() {
@@ -280,12 +302,13 @@ pub fn tick_timers(ctx: &Ctx<'_>) -> bool {
         }
         fired_any = true;
         if let Ok(func) = ctx.globals().get::<_, Function<'_>>("__ract_invoke_fetch_cb") {
-            for (id, res) in completed_fetches {
-                let (ok, status, body) = match res {
-                    Ok((st, b)) => (true, st as i32, b),
-                    Err(e) => (false, 0, e),
-                };
-                let _ = func.call::<_, Value<'_>>((id as i32, ok, status, body));
+            for reply in completed_fetches {
+                match fetch_reply_object(ctx, reply.result) {
+                    Ok(payload) => {
+                        let _ = func.call::<_, Value<'_>>((reply.id as i32, payload));
+                    }
+                    Err(err) => eprintln!("[ract] fetch reply {} could not be built: {}", reply.id, format_error(ctx, err)),
+                }
             }
             crate::qjs::run_jobs(ctx);
         }
@@ -462,19 +485,128 @@ fn native_eval_local_script<'js>(ctx: Ctx<'js>, url: String) -> bool {
     false
 }
 
+/// Bytes of a JS `Uint8Array` argument. The JS side always passes fresh, zero-offset arrays.
+fn body_bytes<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> QjsResult<Vec<u8>> {
+    let ta = TypedArray::<u8>::from_value(val.clone()).map_err(|_| throw_type(ctx, "fetch body must be bytes"))?;
+    Ok(unsafe { ta.as_bytes() }
+        .ok_or_else(|| throw_err(ctx, "Detached Uint8Array"))?
+        .to_vec())
+}
+
+/// Builds the object `__ract_invoke_fetch_cb` receives: `{ ok, error }` or the full response.
+fn fetch_reply_object<'js>(ctx: &Ctx<'js>, result: Result<HttpReply, String>) -> QjsResult<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    match result {
+        Ok(reply) => {
+            obj.set("ok", true)?;
+            obj.set("status", i32::from(reply.status))?;
+            obj.set("statusText", reply.status_text)?;
+            obj.set("url", reply.url)?;
+            obj.set("redirected", reply.redirected)?;
+            let flat: Vec<String> = reply.headers.into_iter().flat_map(|(k, v)| [k, v]).collect();
+            obj.set("headers", flat)?;
+            obj.set("body", TypedArray::<u8>::new_copy(ctx.clone(), &reply.body)?.into_value())?;
+        }
+        Err(message) => {
+            obj.set("ok", false)?;
+            obj.set("error", message)?;
+        }
+    }
+    Ok(obj)
+}
+
+/// One agent for all fetches: connect timeout only, so long polls are not cut off.
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .timeout_global(None)
+                .timeout_recv_response(None)
+                .timeout_recv_body(None)
+                .max_redirects(10)
+                .save_redirect_history(true)
+                .http_status_as_error(false)
+                .allow_non_standard_methods(true)
+                .build(),
+        )
+    })
+}
+
+/// Runs one request on the calling thread. Error statuses are normal replies; only transport failures are `Err`.
+fn perform_http_request(
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    cancel: &AtomicBool,
+) -> Result<HttpReply, String> {
+    use std::io::Read;
+    use ureq::ResponseExt;
+
+    let mut builder = ureq::http::Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    let agent = http_agent();
+    let mut response = match body {
+        Some(bytes) => agent.run(builder.body(bytes).map_err(|e| e.to_string())?),
+        None => agent.run(builder.body(()).map_err(|e| e.to_string())?),
+    }
+    .map_err(|e| e.to_string())?;
+
+    let status = response.status();
+    // shortcut: ureq does not expose the server's reason phrase, so this is the canonical phrase for the code; upgrade if ureq exposes the raw status line.
+    let status_text = status.canonical_reason().unwrap_or("").to_string();
+    let final_url = response.get_uri().to_string();
+    let redirected = response.get_redirect_history().is_some_and(|hops| hops.len() > 1);
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+        .collect();
+
+    let mut body = Vec::new();
+    let mut reader = response.body_mut().as_reader();
+    let mut chunk = vec![0u8; 16 * 1024];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("fetch was aborted".to_string());
+        }
+        let read = reader.read(&mut chunk).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    Ok(HttpReply {
+        status: status.as_u16(),
+        status_text,
+        url: final_url,
+        redirected,
+        headers,
+        body,
+    })
+}
+
+/// `__ract_http_fetch(url, method, flatHeaders, body, id)`: starts a request; its reply is queued by id.
+/// `flatHeaders` is `[name, value, name, value, ...]`; `body` is a `Uint8Array` or `null`.
 fn native_http_fetch<'js>(
+    ctx: Ctx<'js>,
     url: String,
     method: String,
-    headers_json: String,
+    headers: Vec<String>,
     body: Value<'js>,
     cb_id: i32,
-) {
-    let body_str = if body.is_null() || body.is_undefined() {
+) -> QjsResult<()> {
+    let request_body = if body.is_null() || body.is_undefined() {
         None
     } else {
-        crate::qjs::val_to_str(&body)
+        Some(body_bytes(&ctx, &body)?)
     };
-    let cb_id = cb_id as usize;
+    let headers: Vec<(String, String)> = headers.chunks_exact(2).map(|pair| (pair[0].clone(), pair[1].clone())).collect();
+    let id = cb_id as usize;
 
     let queue = WEB_STATE.with(|s| s.borrow().pending_fetches.clone());
     if !url.starts_with("http://") && !url.starts_with("https://") || url.starts_with("http://localhost/") {
@@ -498,71 +630,48 @@ fn native_http_fetch<'js>(
             for root in roots {
                 if let (Ok(r), Ok(f)) = (root.canonicalize(), root.join(rel).canonicalize()) {
                     if f.starts_with(&r) {
-                        if let Ok(text) = std::fs::read_to_string(&f) {
+                        if let Ok(bytes) = std::fs::read(&f) {
+                            let reply = HttpReply {
+                                status: 200,
+                                status_text: "OK".to_string(),
+                                url: url.clone(),
+                                redirected: false,
+                                headers: Vec::new(),
+                                body: bytes,
+                            };
                             if let Ok(mut q) = queue.lock() {
-                                q.push((cb_id, Ok((200, text))));
+                                q.push(FetchReply { id, result: Ok(reply) });
                             }
-                            return;
+                            return Ok(());
                         }
                     }
                 }
             }
         }
     }
-    std::thread::spawn(move || {
-        let mut cmd = if cfg!(windows) {
-            std::process::Command::new("C:\\Windows\\System32\\curl.exe")
-        } else {
-            std::process::Command::new("curl")
-        };
-        cmd.arg("-sS").arg("-L").arg("--connect-timeout").arg("3").arg("-m").arg("6");
-        if !method.is_empty() && method != "GET" {
-            cmd.arg("-X").arg(&method);
-        }
-        if headers_json.starts_with('[') {
-            let trimmed = headers_json.trim_matches(|c| c == '[' || c == ']');
-            for pair in trimmed.split("],[") {
-                let p = pair.trim_matches(|c| c == '[' || c == ']');
-                if let Some((k, v)) = p.split_once("\",\"") {
-                    let hk = k.trim_matches('"');
-                    let hv = v.trim_matches('"');
-                    if !hk.is_empty() {
-                        cmd.arg("-H").arg(format!("{hk}: {hv}"));
-                    }
-                }
-            }
-        }
-        if let Some(b) = body_str {
-            cmd.arg("--data-raw").arg(b);
-        }
-        cmd.arg("-w").arg("\n__RACT_STATUS__:%{http_code}").arg("--url").arg(&url);
 
-        let res = match cmd.output() {
-            Ok(out) => {
-                if !out.status.success() {
-                    let message = String::from_utf8_lossy(&out.stderr);
-                    Err(message.trim().to_string())
-                } else {
-                    let text = String::from_utf8_lossy(&out.stdout).to_string();
-                    if let Some((body_part, code_part)) = text.rsplit_once("\n__RACT_STATUS__:") {
-                        let status = code_part.trim().parse::<u16>().unwrap_or(0);
-                        if status == 0 {
-                            Err("Network error".to_string())
-                        } else {
-                            Ok((status, body_part.to_string()))
-                        }
-                    } else {
-                        Ok((200, text))
-                    }
-                }
-            }
-            Err(e) => Err(format!("{e}")),
-        };
+    let cancel = Arc::new(AtomicBool::new(false));
+    WEB_STATE.with(|s| {
+        s.borrow_mut().fetch_cancels.insert(id, Arc::clone(&cancel));
+    });
+    std::thread::spawn(move || {
+        let result = perform_http_request(&url, &method, &headers, request_body, &cancel);
         if std::env::var_os("RACT_DEBUG").is_some() {
-            eprintln!("[RACT_DEBUG][HTTP_DONE] id={cb_id} ok={}", res.is_ok());
+            eprintln!("[RACT_DEBUG][HTTP_DONE] id={id} ok={}", result.is_ok());
         }
         if let Ok(mut q) = queue.lock() {
-            q.push((cb_id, res));
+            q.push(FetchReply { id, result });
+        }
+    });
+    Ok(())
+}
+
+/// `__ract_http_abort(id)`: marks a running fetch cancelled, so its reply is dropped when it finishes.
+fn native_http_abort(id: i32) {
+    // shortcut: a worker blocked connecting or waiting for response headers cannot be interrupted, so its socket stays open until the server answers; upgrade with a client whose blocking calls can be cancelled.
+    WEB_STATE.with(|s| {
+        if let Some(flag) = s.borrow().fetch_cancels.get(&(id as usize)) {
+            flag.store(true, Ordering::SeqCst);
         }
     });
 }
@@ -735,8 +844,17 @@ fn native_oauth_loopback(auth_url_template: String, timeout_ms: i32, cb_id: i32)
                 }
             }
         })();
+        // The callback URL travels as the body text, so the JS side reads it with response.text().
+        let result = res.map(|(status, text)| HttpReply {
+            status,
+            status_text: "OK".to_string(),
+            url: String::new(),
+            redirected: false,
+            headers: Vec::new(),
+            body: text.into_bytes(),
+        });
         if let Ok(mut q) = queue.lock() {
-            q.push((cb_id, res));
+            q.push(FetchReply { id: cb_id, result });
         }
     });
 }
