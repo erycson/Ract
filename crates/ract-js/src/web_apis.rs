@@ -410,7 +410,6 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     reg("__ract_eval_local_script", Function::new(ctx.clone(), native_eval_local_script))?;
     reg("__ract_open_external", Function::new(ctx.clone(), native_open_external))?;
     reg("__ract_oauth_loopback", Function::new(ctx.clone(), native_oauth_loopback))?;
-    reg("__ract_media_cmd", Function::new(ctx.clone(), native_media_cmd))?;
     reg("__ract_cache_open", Function::new(ctx.clone(), crate::service_worker::cache_open))?;
     reg("__ract_cache_has", Function::new(ctx.clone(), crate::service_worker::cache_has))?;
     reg("__ract_cache_drop", Function::new(ctx.clone(), crate::service_worker::cache_drop))?;
@@ -1038,67 +1037,4 @@ fn native_oauth_loopback<'js>(ctx: Ctx<'js>, auth_url_template: String, timeout_
             q.push(FetchReply { id: cb_id, result });
         }
     });
-}
-
-fn resolve_local_media_path(src: &str) -> Option<std::path::PathBuf> {
-    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
-        return None;
-    }
-    let rel = src.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
-    if rel.is_empty() || rel.contains("..") {
-        return None;
-    }
-    let mut roots = Vec::new();
-    if let Ok(base) = std::env::var("RACT_PUBLIC_DIR") {
-        roots.push(std::path::PathBuf::from(base));
-    }
-    roots.push(std::path::PathBuf::from("."));
-    for r in roots {
-        let p = r.join(rel);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn native_media_cmd(id: i32, action: String, arg: String) -> bool {
-    #[cfg(windows)]
-    {
-        #[link(name = "winmm")]
-        extern "system" {
-            fn mciSendStringW(
-                lpszCommand: *const u16,
-                lpszReturnString: *mut u16,
-                cchReturn: u32,
-                hwndCallback: *mut core::ffi::c_void,
-            ) -> u32;
-        }
-        let alias = format!("ract_media_{id}");
-        let cmd = match action.as_str() {
-            "open" => {
-                let path = resolve_local_media_path(&arg)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or(arg);
-                format!("open \"{path}\" alias {alias}")
-            }
-            "play" => format!("play {alias}"),
-            "pause" => format!("pause {alias}"),
-            "stop" => format!("stop {alias}"),
-            "close" => format!("close {alias}"),
-            "volume" => {
-                let vol = arg.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
-                format!("setaudio {alias} volume to {}", (vol * 1000.0) as u32)
-            }
-            _ => return false,
-        };
-        let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-        let rc = unsafe { mciSendStringW(wide.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut()) };
-        rc == 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (id, action, arg);
-        false
-    }
 }

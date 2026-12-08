@@ -1373,44 +1373,5 @@
     });
   };
 
-  let nextMediaId = 1;
-  global.Audio = function Audio(src) {
-    const id = nextMediaId++;
-    this._mediaId = id;
-    this._src = "";
-    this._volume = 1.0;
-    this.paused = true;
-    this.muted = false;
-    this.currentTime = 0;
-    if (src) {
-      this._src = String(src);
-      global.__ract_media_cmd(id, "open", this._src);
-    }
-  };
-  global.Audio.prototype.play = function () {
-    this.paused = false;
-    global.__ract_media_cmd(this._mediaId, "play", "");
-    return Promise.resolve();
-  };
-  global.Audio.prototype.pause = function () {
-    this.paused = true;
-    global.__ract_media_cmd(this._mediaId, "pause", "");
-  };
-  global.Audio.prototype.load = function () {
-    if (this._src) global.__ract_media_cmd(this._mediaId, "open", this._src);
-  };
-  Object.defineProperty(global.Audio.prototype, "src", {
-    get: function () { return this._src; },
-    set: function (v) {
-      this._src = String(v || "");
-      if (this._src) global.__ract_media_cmd(this._mediaId, "open", this._src);
-    },
-  });
-  Object.defineProperty(global.Audio.prototype, "volume", {
-    get: function () { return this._volume; },
-    set: function (v) {
-      this._volume = Math.max(0, Math.min(1, Number(v) || 0));
-      global.__ract_media_cmd(this._mediaId, "volume", String(this._volume));
-    },
-  });
+  // Audio (HTMLAudioElement) is implemented in audio.js on the audio engine.
 })(globalThis);

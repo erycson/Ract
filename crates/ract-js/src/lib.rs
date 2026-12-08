@@ -2252,4 +2252,259 @@ mod tests {
         let frames = crate::audio::clock_driver_frames_for_test();
         assert!(frames > 1000, "clock driver rendered only {frames} frames");
     }
+
+    /// A mono 16-bit WAV of `seconds` of silence at 44.1 kHz. It is the Rust twin of the JS `wav()`
+    /// helper above, which builds the same header; the HTTP fixture needs the bytes in Rust. Silence
+    /// keeps the test quiet on a machine with speakers.
+    fn silent_wav(seconds: f64) -> Vec<u8> {
+        let rate = 44_100u32;
+        let data_len = (seconds * f64::from(rate)).round() as u32 * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(44 + data_len as usize, 0);
+        out
+    }
+
+    /// Tiny 127.0.0.1 server for the audio element tests, in the style of the fetch fixture. It
+    /// answers exactly `connections` connections: `/tone.wav` gets `wav`, anything else a 404.
+    fn start_media_fixture(connections: usize, wav: Vec<u8>) -> String {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for accepted in listener.incoming().take(connections) {
+                let Ok(mut stream) = accepted else { continue };
+                let wav = wav.clone();
+                std::thread::spawn(move || {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&raw);
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    if path == "/tone.wav" {
+                        let headers = [("Content-Type", "audio/wav".to_string())];
+                        write_fetch_reply(&mut stream, "200 OK", &headers, &wav);
+                    } else {
+                        write_fetch_reply(&mut stream, "404 Not Found", &[], b"");
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    /// Runs `js` with `__BASE__` replaced by the fixture URL, then `check` as in `run_audio_js`.
+    fn run_media_js(base: &str, js: &str, check: &str) {
+        run_audio_js(&js.replace("__BASE__", base), check);
+    }
+
+    #[test]
+    fn audio_element_loads_metadata_then_plays_to_the_end() {
+        let base = start_media_fixture(1, silent_wav(0.2));
+        run_media_js(
+            &base,
+            r##"
+            const a = new Audio("__BASE__/tone.wav");
+            const rec = { events: [], duration: NaN, readyAtThrough: 0, pausedAfterPlay: null, resolved: false, pausedAtEnd: null, endedFlag: false, currentAtEnd: NaN };
+            globalThis.__rec = rec;
+            for (const type of ["loadstart", "durationchange", "loadedmetadata", "canplay", "canplaythrough", "play", "playing", "timeupdate", "pause", "ended"]) {
+                a.addEventListener(type, () => rec.events.push(type));
+            }
+            a.addEventListener("loadedmetadata", () => { rec.duration = a.duration; });
+            a.addEventListener("canplaythrough", () => {
+                rec.readyAtThrough = a.readyState;
+                a.play().then(() => { rec.resolved = true; });
+                rec.pausedAfterPlay = a.paused;
+            });
+            a.addEventListener("ended", () => {
+                rec.pausedAtEnd = a.paused;
+                rec.endedFlag = a.ended;
+                rec.currentAtEnd = a.currentTime;
+            });
+            "##,
+            r##"
+            const r = globalThis.__rec;
+            if (!r.events.includes("ended")) throw Error("PENDING");
+            const at = (type) => r.events.indexOf(type);
+            if (!(at("loadstart") < at("loadedmetadata") && at("loadedmetadata") < at("canplaythrough"))) {
+                throw Error("event order " + r.events.join(","));
+            }
+            if (Math.abs(r.duration - 0.2) > 0.005) throw Error("duration " + r.duration);
+            if (r.readyAtThrough !== 4) throw Error("readyState at canplaythrough " + r.readyAtThrough);
+            if (r.pausedAfterPlay !== false) throw Error("paused right after play()");
+            if (!r.resolved) throw Error("play() did not resolve");
+            for (const type of ["play", "playing", "timeupdate", "pause"]) {
+                if (at(type) < 0) throw Error("missing " + type + ": " + r.events.join(","));
+            }
+            if (r.pausedAtEnd !== true || !r.endedFlag) throw Error("state at end");
+            if (Math.abs(r.currentAtEnd - r.duration) > 1e-9) throw Error("currentTime at end " + r.currentAtEnd);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_element_seek_fires_seeked_and_volume_out_of_range_throws() {
+        let base = start_media_fixture(1, silent_wav(0.2));
+        run_media_js(
+            &base,
+            r##"
+            const a = new Audio("__BASE__/tone.wav");
+            const rec = { seeking: false, seeked: false, at: NaN, volumeError: null, volume: NaN };
+            globalThis.__seek = rec;
+            a.addEventListener("seeking", () => { rec.seeking = true; });
+            a.addEventListener("seeked", () => { rec.seeked = true; rec.at = a.currentTime; });
+            a.addEventListener("canplaythrough", () => { a.currentTime = 0.1; });
+            try {
+                a.volume = 2;
+            } catch (error) {
+                rec.volumeError = error.name;
+            }
+            rec.volume = a.volume;
+            "##,
+            r##"
+            const r = globalThis.__seek;
+            if (!r.seeked) throw Error("PENDING");
+            if (!r.seeking) throw Error("seeking event missing");
+            if (Math.abs(r.at - 0.1) > 1e-9) throw Error("currentTime after seek " + r.at);
+            if (r.volumeError !== "IndexSizeError") throw Error("volume = 2 threw " + r.volumeError);
+            if (r.volume !== 1) throw Error("volume changed to " + r.volume);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_element_pause_and_resume_keep_the_playhead() {
+        let base = start_media_fixture(1, silent_wav(0.6));
+        run_media_js(
+            &base,
+            r##"
+            const a = new Audio("__BASE__/tone.wav");
+            const rec = { ended: 0, pausedAt: NaN, beforeResume: NaN, afterResume: NaN, endedWhilePaused: null, restartAt: NaN };
+            globalThis.__pr = rec;
+            a.addEventListener("ended", () => {
+                rec.ended++;
+                if (rec.ended === 1) {
+                    // Play after the end restarts from zero; the pause that follows stops the replay silently.
+                    a.play();
+                    rec.restartAt = a.currentTime;
+                    a.pause();
+                }
+            });
+            a.addEventListener("canplaythrough", () => {
+                a.play();
+                // The playhead follows the output clock, which can start late under load, so wait for it to move.
+                const pauseWhenMoving = () => {
+                    if (a.currentTime < 0.03) {
+                        setTimeout(pauseWhenMoving, 10);
+                        return;
+                    }
+                    a.pause();
+                    rec.pausedAt = a.currentTime;
+                    setTimeout(() => {
+                        rec.endedWhilePaused = rec.ended;
+                        rec.beforeResume = a.currentTime;
+                        a.play();
+                        rec.afterResume = a.currentTime;
+                    }, 120);
+                };
+                pauseWhenMoving();
+            });
+            "##,
+            r##"
+            const r = globalThis.__pr;
+            if (r.ended < 1) throw Error("PENDING");
+            if (!(r.pausedAt >= 0.03 && r.pausedAt < 0.5)) throw Error("paused at " + r.pausedAt);
+            if (r.endedWhilePaused !== 0) throw Error("ended fired while paused: " + r.endedWhilePaused);
+            if (r.beforeResume !== r.pausedAt) throw Error("playhead moved while paused: " + r.beforeResume);
+            if (Math.abs(r.afterResume - r.pausedAt) > 0.02) throw Error("resume jumped to " + r.afterResume);
+            if (!(r.restartAt < 0.02)) throw Error("play after end started at " + r.restartAt);
+            if (r.ended !== 1) throw Error("ended fired " + r.ended + " times");
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_element_preload_none_waits_for_play() {
+        let base = start_media_fixture(1, silent_wav(0.2));
+        run_media_js(
+            &base,
+            r##"
+            const a = new Audio();
+            a.preload = "none";
+            a.src = "__BASE__/tone.wav";
+            const rec = { loadstart: 0, idle: null, resolved: false, duration: NaN };
+            globalThis.__pre = rec;
+            a.addEventListener("loadstart", () => rec.loadstart++);
+            a.addEventListener("loadedmetadata", () => { rec.duration = a.duration; });
+            setTimeout(() => {
+                rec.idle = { loadstart: rec.loadstart, networkState: a.networkState, readyState: a.readyState };
+                a.play().then(() => { rec.resolved = true; });
+            }, 100);
+            "##,
+            r##"
+            const r = globalThis.__pre;
+            if (!r.resolved || Number.isNaN(r.duration)) throw Error("PENDING");
+            const i = r.idle;
+            if (i === null) throw Error("PENDING");
+            if (i.loadstart !== 0 || i.networkState !== 1 || i.readyState !== 0) throw Error("loaded before play(): " + JSON.stringify(i));
+            if (Math.abs(r.duration - 0.2) > 0.005) throw Error("duration " + r.duration);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_element_404_fires_error_and_play_rejects() {
+        let base = start_media_fixture(1, silent_wav(0.2));
+        run_media_js(
+            &base,
+            r##"
+            const a = new Audio("__BASE__/missing.wav");
+            const rec = { error: null, rejected: null };
+            globalThis.__missing = rec;
+            a.addEventListener("error", () => { rec.error = a.error ? a.error.code : -1; });
+            a.play().then(() => {}, (error) => { rec.rejected = error.name; });
+            "##,
+            r##"
+            const r = globalThis.__missing;
+            if (r.error === null || r.rejected === null) throw Error("PENDING");
+            if (r.error !== 4) throw Error("error code " + r.error);
+            if (r.rejected !== "NotSupportedError") throw Error("play() rejected with " + r.rejected);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_element_can_play_type_answers() {
+        run_audio_js(
+            r##"
+            const a = new Audio();
+            globalThis.__types = [
+                a.canPlayType("audio/mpeg"), a.canPlayType("audio/wav"), a.canPlayType("audio/flac"),
+                a.canPlayType("audio/mp4"), a.canPlayType("audio/aac"), a.canPlayType('audio/ogg; codecs="vorbis"'),
+                a.canPlayType("audio/ogg; codecs=opus"), a.canPlayType("audio/opus"), a.canPlayType("audio/webm"),
+            ];
+            "##,
+            r##"
+            const want = ["probably", "probably", "probably", "probably", "probably", "maybe", "", "", ""];
+            const got = globalThis.__types;
+            if (JSON.stringify(got) !== JSON.stringify(want)) throw Error("canPlayType " + JSON.stringify(got));
+            "##,
+        );
+    }
 }

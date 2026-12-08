@@ -742,6 +742,482 @@
     if (pumpTimer === null) pumpTimer = setInterval(pump, 10);
   }
 
+  // ---- HTMLAudioElement: `new Audio(src)` -----------------------------------------------------
+  //
+  // The element fetches its source, decodes it with decodeAudioData, and plays it as a buffer
+  // source into one GainNode. Its playhead is tracked on the context clock.
+  // shortcut: the whole file is fetched and decoded before readyState leaves 0. There is no
+  // streaming decode, so readyState jumps 0 to 4 at once, buffered/seekable/played are absent,
+  // and preload "metadata" also loads the whole file.
+  // shortcut: data: and blob: sources are not fetched by this runtime, so they fail with code 4.
+  // shortcut: a negative playbackRate is not reversed by the engine (see audio.rs); playback
+  // stops at the start of the buffer.
+  // shortcut: each element that plays keeps one GainNode in the Rust graph until the shared
+  // context closes. It is disconnected while idle, so it costs no CPU, but it is never freed.
+  // shortcut: media events are queued with setTimeout(0), not the media task source; error is a
+  // plain {code, message} object, not a MediaError. autoplay, controls, crossOrigin, <source>
+  // children, setSinkId and captureStream are absent.
+
+  const NETWORK_EMPTY = 0;
+  const NETWORK_IDLE = 1;
+  const NETWORK_LOADING = 2;
+  const NETWORK_NO_SOURCE = 3;
+  const MEDIA_ERR_NETWORK = 2;
+  const MEDIA_ERR_DECODE = 3;
+  const MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+  const TIMEUPDATE_MS = 250;
+
+  // One realtime context serves every element. It is created on the first load or play, so an
+  // element that is never played, and canPlayType, create nothing.
+  let mediaContext = null;
+  function sharedMediaContext() {
+    if (mediaContext === null) mediaContext = new AudioContext();
+    return mediaContext;
+  }
+
+  // Load steps and events run as queued tasks, so a handler attached just after a call still sees them.
+  function queueTask(task) {
+    globalThis.setTimeout(() => {
+      try {
+        task();
+      } catch (error) {
+        reportError(error);
+      }
+    }, 0);
+  }
+
+  function queueMediaEvent(element, type) {
+    queueTask(() => element._dispatch(type, {}));
+  }
+
+  // Starts a source like AudioBufferSourceNode.start(), minus the upload start() makes of the
+  // buffer's samples. The element never writes its buffer, so that upload only copies data again.
+  function startSourceNow(source, offset) {
+    source._started = true;
+    native.start(source._ctxId, source._id, 0, offset, -1);
+    liveNodes.set(source._id, source);
+    activeNodes.add(source);
+    ensurePump();
+  }
+
+  function resolveMediaUrl(src) {
+    try {
+      return new URL(src, globalThis.location?.href || "http://localhost/").href;
+    } catch (_) {
+      return src;
+    }
+  }
+
+  // Starts the automatic load on a microtask, so a preload set right after construction applies.
+  function scheduleAutoLoad(element) {
+    const token = element._loadToken;
+    Promise.resolve().then(() => {
+      if (token === element._loadToken && element._preload !== "none") element._startLoad();
+    });
+  }
+
+  // opus is never supported; vorbis is supported only inside ogg.
+  function mediaCanPlayType(type) {
+    const parts = String(type).split(";").map((part) => part.trim().toLowerCase());
+    const codecPart = parts.find((part) => part.startsWith("codecs="));
+    const codecs = codecPart === undefined ? null : codecPart.slice(7).replace(/["'\s]/g, "");
+    if (codecs !== null && codecs.includes("opus")) return "";
+    switch (parts[0]) {
+      case "audio/ogg":
+        return codecs === null || codecs === "vorbis" ? "maybe" : "";
+      case "audio/mpeg":
+      case "audio/wav":
+      case "audio/wave":
+      case "audio/x-wav":
+      case "audio/flac":
+      case "audio/mp4":
+      case "audio/aac":
+        return "probably";
+      default:
+        return "";
+    }
+  }
+
+  class Audio extends EventSource {
+    constructor(src) {
+      super();
+      this._src = "";
+      this._currentSrc = "";
+      this._preload = "auto";
+      this._networkState = NETWORK_EMPTY;
+      this._readyState = 0;
+      this._buffer = null;
+      this._duration = NaN;
+      this._paused = true;
+      this._ended = false;
+      this._loop = false;
+      this._volume = 1;
+      this._muted = false;
+      this._playbackRate = 1;
+      // Media time at the last anchor (the start position before the source loads), and the
+      // context time of that anchor.
+      this._offset = 0;
+      this._anchor = 0;
+      this._source = null;
+      this._gain = null;
+      this._error = null;
+      this._loading = false;
+      this._loadToken = 0;
+      this._waiters = [];
+      this._timer = null;
+      if (src !== undefined) this.src = src;
+    }
+
+    get src() {
+      return this._src;
+    }
+
+    set src(value) {
+      this._resetLoad();
+      this._src = String(value);
+      if (this._src === "") return;
+      this._currentSrc = resolveMediaUrl(this._src);
+      this._networkState = NETWORK_IDLE;
+      scheduleAutoLoad(this);
+    }
+
+    get currentSrc() {
+      return this._currentSrc;
+    }
+
+    get preload() {
+      return this._preload;
+    }
+
+    set preload(value) {
+      const text = String(value);
+      this._preload = text === "none" || text === "metadata" ? text : "auto";
+    }
+
+    get networkState() {
+      return this._networkState;
+    }
+
+    get readyState() {
+      return this._readyState;
+    }
+
+    get duration() {
+      return this._duration;
+    }
+
+    get paused() {
+      return this._paused;
+    }
+
+    get ended() {
+      return this._ended;
+    }
+
+    get error() {
+      return this._error;
+    }
+
+    get currentTime() {
+      return this._buffer === null ? this._offset : this._position();
+    }
+
+    set currentTime(value) {
+      const at = requireNumber(value, "currentTime");
+      if (this._buffer === null) {
+        this._offset = Math.max(0, at);
+        return;
+      }
+      this._seek(Math.min(Math.max(at, 0), this._duration));
+    }
+
+    get loop() {
+      return this._loop;
+    }
+
+    set loop(value) {
+      this._loop = Boolean(value);
+      if (this._source !== null) this._source.loop = this._loop;
+    }
+
+    get volume() {
+      return this._volume;
+    }
+
+    set volume(value) {
+      const next = requireNumber(value, "volume");
+      if (next < 0 || next > 1) throw domError("IndexSizeError", "volume must be between 0 and 1");
+      if (next === this._volume) return;
+      this._volume = next;
+      this._applyGain();
+      queueMediaEvent(this, "volumechange");
+    }
+
+    get muted() {
+      return this._muted;
+    }
+
+    set muted(value) {
+      const next = Boolean(value);
+      if (next === this._muted) return;
+      this._muted = next;
+      this._applyGain();
+      queueMediaEvent(this, "volumechange");
+    }
+
+    get playbackRate() {
+      return this._playbackRate;
+    }
+
+    set playbackRate(value) {
+      const next = requireNumber(value, "playbackRate");
+      if (next === this._playbackRate) return;
+      if (this._source !== null) {
+        // Re-anchor so the playhead keeps its place while the rate changes.
+        this._offset = this._position();
+        this._anchor = mediaContext.currentTime;
+        this._source.playbackRate.value = next;
+      }
+      this._playbackRate = next;
+      queueMediaEvent(this, "ratechange");
+    }
+
+    load() {
+      this._resetLoad();
+      if (this._src === "") return;
+      this._currentSrc = resolveMediaUrl(this._src);
+      this._startLoad();
+    }
+
+    canPlayType(type) {
+      return mediaCanPlayType(type);
+    }
+
+    play() {
+      if (this._src === "" || this._networkState === NETWORK_NO_SOURCE) {
+        return Promise.reject(domError("NotSupportedError", "The element has no supported sources."));
+      }
+      return new Promise((resolve, reject) => {
+        this._waiters.push({ resolve, reject });
+        if (this._paused) {
+          this._paused = false;
+          if (this._ended) {
+            this._ended = false;
+            this._offset = 0;
+          }
+          queueMediaEvent(this, "play");
+        }
+        if (this._buffer === null) this._startLoad();
+        else this._begin(true);
+      });
+    }
+
+    pause() {
+      if (this._paused) return;
+      this._paused = true;
+      this._stopSource();
+      this._rejectWaiters(domError("AbortError", "The play() request was interrupted by a call to pause()."));
+      queueMediaEvent(this, "timeupdate");
+      queueMediaEvent(this, "pause");
+    }
+
+    _startLoad() {
+      if (this._loading || this._buffer !== null || this._src === "") return;
+      const token = this._loadToken;
+      const current = () => token === this._loadToken;
+      const fail = (code, message) => {
+        if (current()) this._failLoad(code, message);
+      };
+      const context = sharedMediaContext();
+      this._loading = true;
+      this._networkState = NETWORK_LOADING;
+      queueMediaEvent(this, "loadstart");
+      globalThis.fetch(this._src).then(
+        (response) => {
+          if (!current()) return;
+          if (!response.ok) {
+            fail(MEDIA_ERR_SRC_NOT_SUPPORTED, "The server answered HTTP " + response.status + ".");
+            return;
+          }
+          response.arrayBuffer().then(
+            (bytes) => context.decodeAudioData(bytes).then(
+              (buffer) => {
+                if (current()) this._finishLoad(buffer);
+              },
+              () => fail(MEDIA_ERR_DECODE, "The audio data could not be decoded."),
+            ),
+            () => fail(MEDIA_ERR_NETWORK, "The response body could not be read."),
+          );
+        },
+        () => fail(MEDIA_ERR_NETWORK, "The media could not be fetched."),
+      );
+    }
+
+    _finishLoad(buffer) {
+      const token = this._loadToken;
+      this._loading = false;
+      this._buffer = buffer;
+      this._duration = buffer.duration;
+      this._networkState = NETWORK_IDLE;
+      if (this._offset > this._duration) this._offset = this._duration;
+      const steps = [
+        ["durationchange", 0],
+        ["loadedmetadata", 1],
+        ["loadeddata", 2],
+        ["canplay", 3],
+        ["canplaythrough", 4],
+      ];
+      for (const [type, state] of steps) {
+        queueTask(() => {
+          if (token !== this._loadToken) return;
+          if (state > 0) this._readyState = state;
+          this._dispatch(type, {});
+        });
+      }
+      if (!this._paused) this._begin(true);
+    }
+
+    _failLoad(code, message) {
+      this._loading = false;
+      this._networkState = NETWORK_NO_SOURCE;
+      this._error = { code, message };
+      this._paused = true;
+      this._rejectWaiters(domError("NotSupportedError", message));
+      queueMediaEvent(this, "error");
+    }
+
+    // The media element load algorithm: drops the current source and playback state.
+    _resetLoad() {
+      this._loadToken++;
+      this._loading = false;
+      this._stopSource();
+      this._paused = true;
+      this._rejectWaiters(domError("AbortError", "The play() request was interrupted by a new load request."));
+      this._buffer = null;
+      this._duration = NaN;
+      this._readyState = 0;
+      this._networkState = NETWORK_EMPTY;
+      this._error = null;
+      this._ended = false;
+      this._offset = 0;
+      this._currentSrc = "";
+    }
+
+    _begin(announce) {
+      if (this._source !== null) {
+        this._resolveWaiters();
+        return;
+      }
+      if (this._paused || this._buffer === null) return;
+      const context = sharedMediaContext();
+      if (this._gain === null) this._gain = context.createGain();
+      this._gain.connect(context.destination);
+      this._applyGain();
+      const source = context.createBufferSource();
+      source.buffer = this._buffer;
+      source.loop = this._loop;
+      source.playbackRate.value = this._playbackRate;
+      source.connect(this._gain);
+      source.addEventListener("ended", () => this._sourceEnded(source));
+      this._anchor = context.currentTime;
+      this._source = source;
+      startSourceNow(source, this._offset);
+      this._startTimer();
+      if (announce) queueMediaEvent(this, "playing");
+      this._resolveWaiters();
+    }
+
+    // Stops the current source. The ended event that the engine sends for it is ignored by
+    // _sourceEnded, because _source is already cleared here.
+    _stopSource() {
+      const source = this._source;
+      if (source === null) return;
+      this._offset = this._position();
+      this._source = null;
+      this._stopTimer();
+      source.stop(0);
+      this._gain.disconnect();
+    }
+
+    _sourceEnded(source) {
+      if (source !== this._source) return;
+      this._source = null;
+      this._stopTimer();
+      this._gain.disconnect();
+      this._offset = this._duration;
+      this._ended = true;
+      this._paused = true;
+      queueMediaEvent(this, "timeupdate");
+      queueMediaEvent(this, "pause");
+      queueMediaEvent(this, "ended");
+    }
+
+    _position() {
+      if (this._source === null) return this._offset;
+      let at = this._offset + (mediaContext.currentTime - this._anchor) * this._playbackRate;
+      if (this._loop) at = ((at % this._duration) + this._duration) % this._duration;
+      return Math.min(Math.max(at, 0), this._duration);
+    }
+
+    _seek(at) {
+      const playing = this._source !== null;
+      queueMediaEvent(this, "seeking");
+      this._stopSource();
+      this._offset = at;
+      this._ended = false;
+      if (playing) this._begin(false);
+      queueMediaEvent(this, "timeupdate");
+      queueMediaEvent(this, "seeked");
+    }
+
+    _applyGain() {
+      if (this._gain !== null) this._gain.gain.value = this._muted ? 0 : this._volume;
+    }
+
+    _resolveWaiters() {
+      const waiters = this._waiters;
+      this._waiters = [];
+      for (const waiter of waiters) waiter.resolve();
+    }
+
+    _rejectWaiters(error) {
+      const waiters = this._waiters;
+      this._waiters = [];
+      for (const waiter of waiters) waiter.reject(error);
+    }
+
+    _startTimer() {
+      if (this._timer === null) {
+        this._timer = setInterval(() => {
+          try {
+            this._dispatch("timeupdate", {});
+          } catch (error) {
+            reportError(error);
+          }
+        }, TIMEUPDATE_MS);
+      }
+    }
+
+    _stopTimer() {
+      if (this._timer !== null) {
+        clearInterval(this._timer);
+        this._timer = null;
+      }
+    }
+  }
+
+  Object.assign(Audio, {
+    NETWORK_EMPTY,
+    NETWORK_IDLE,
+    NETWORK_LOADING,
+    NETWORK_NO_SOURCE,
+    HAVE_NOTHING: 0,
+    HAVE_METADATA: 1,
+    HAVE_CURRENT_DATA: 2,
+    HAVE_FUTURE_DATA: 3,
+    HAVE_ENOUGH_DATA: 4,
+  });
+
   // ---- Globals --------------------------------------------------------------------------------
 
   const exported = {
@@ -754,6 +1230,7 @@
     GainNode,
     AudioBufferSourceNode,
     OscillatorNode,
+    Audio,
   };
   for (const name of Object.keys(exported)) globalThis[name] = exported[name];
   globalThis.webkitAudioContext = AudioContext;
