@@ -406,4 +406,14 @@
     });
     return decodeMessage(encoded.json, blobs, encoded.shared);
   };
+
+  // service_worker.js sends its envelopes through the same clone codec and thread channel, and it
+  // registers its own endpoints under the id that __ract_worker_dispatch looks up.
+  global.__ract_worker_internals = {
+    addListeners,
+    encodeMessage,
+    decodeMessage,
+    attach(id, endpoint) { workers.set(id, endpoint); },
+    detach(id) { workers.delete(id); },
+  };
 })(globalThis);

@@ -11,6 +11,7 @@ pub mod native_bridge;
 pub mod node_compat;
 mod qjs;
 mod segmenter;
+mod service_worker;
 mod subtle;
 pub mod web_apis;
 mod wasm;
@@ -817,6 +818,7 @@ mod tests {
                     let mut length = 0usize;
                     let mut content_type = String::new();
                     let mut seen_a = String::new();
+                    let mut seen_authorization = String::new();
                     for line in lines {
                         if let Some((name, value)) = line.split_once(':') {
                             if name.eq_ignore_ascii_case("content-length") {
@@ -825,6 +827,8 @@ mod tests {
                                 content_type = value.trim().to_string();
                             } else if name.eq_ignore_ascii_case("x-a") {
                                 seen_a = value.trim().to_string();
+                            } else if name.eq_ignore_ascii_case("authorization") {
+                                seen_authorization = value.trim().to_string();
                             }
                         }
                     }
@@ -850,6 +854,9 @@ mod tests {
                         ),
                         "/redirect" => write_fetch_reply(&mut stream, "302 Found", &[("Location", format!("{origin}/bin"))], b""),
                         "/missing" => write_fetch_reply(&mut stream, "404 Not Found", &[], b"nope"),
+                        "/net" => write_fetch_reply(&mut stream, "200 OK", &[], b"net"),
+                        // Echoes the Authorization header it received, so a worker's rewrite is visible to the test.
+                        "/auth" => write_fetch_reply(&mut stream, "200 OK", &[], seen_authorization.as_bytes()),
                         "/slow" => {
                             std::thread::sleep(std::time::Duration::from_millis(300));
                             write_fetch_reply(&mut stream, "200 OK", &[], b"slow");
@@ -1020,6 +1027,291 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("HTTPS fetch timed out");
+    }
+
+    /// Ticks the engine until a service worker test stores its problem list in `globalThis.__sw_report`,
+    /// then fails with the problems it recorded.
+    fn pump_service_worker_report(engine: &mut JsEngine) {
+        for _ in 0..3000 {
+            engine.tick();
+            if engine
+                .eval_script("if (globalThis.__sw_report === undefined) throw Error('pending');")
+                .is_ok()
+            {
+                return engine
+                    .eval_script("if (globalThis.__sw_report.length) throw Error(globalThis.__sw_report.join('; '));")
+                    .unwrap_or_else(|error| panic!("{error}"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("service worker checks timed out");
+    }
+
+    #[test]
+    fn service_worker_registers_activates_claims_and_unregisters() {
+        let mut engine = JsEngine::new("").unwrap();
+        // ract-dom's shim supplies navigator in apps; the bare engine needs one to hang serviceWorker from.
+        engine.eval_script(r#"
+            globalThis.navigator = {};
+            const problems = [];
+            const check = (condition, message) => { if (!condition) problems.push(message); };
+            (async () => {
+                const container = navigator.serviceWorker;
+                check(container !== undefined, "navigator.serviceWorker is missing");
+                let controllerChanges = 0;
+                container.addEventListener("controllerchange", () => { controllerChanges++; });
+                const reg = await container.register("/tests/fixtures/sw-main.js", { scope: "/" });
+                check(reg.scope === "http://localhost/", "scope was " + reg.scope);
+                const again = await container.register("/tests/fixtures/sw-main.js", { scope: "/" });
+                check(again === reg, "the same script returned another registration");
+                check(await container.ready === reg, "ready did not resolve to the registration");
+                check(reg.active !== null && reg.active.state === "activated", "active state was " + (reg.active && reg.active.state));
+                check(container.controller === null, "a controller was set before clients.claim()");
+                const claimed = new Promise(resolve => container.addEventListener("message", event => {
+                    if (event.data.op === "claimed") resolve(event.source);
+                }));
+                reg.active.postMessage({ op: "claim" });
+                const source = await claimed;
+                check(container.controller === reg.active && source === reg.active, "clients.claim() did not set the controller");
+                check(controllerChanges === 1, "controllerchange fired " + controllerChanges + " times");
+                await reg.update();
+                check(reg.installing === null && reg.active.state === "activated", "update() with the same bytes reinstalled");
+                check(await reg.unregister() === true, "unregister() was not true");
+                check(await container.getRegistration() === undefined, "the registration survived unregister()");
+            })().catch(error => problems.push("threw: " + error)).then(() => { globalThis.__sw_report = problems; });
+        "#).unwrap();
+        pump_service_worker_report(&mut engine);
+    }
+
+    #[test]
+    fn service_worker_controls_page_fetches_with_pass_through_and_errors() {
+        // Each page fetch that reaches the network is one connection: /net, /auth, and the fetch the worker makes.
+        let base = start_fetch_fixture(8);
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(&r#"
+            globalThis.navigator = {};
+            const problems = [];
+            const check = (condition, message) => { if (!condition) problems.push(message); };
+            const base = "__BASE__";
+            (async () => {
+                const container = navigator.serviceWorker;
+                const reg = await container.register("/tests/fixtures/sw-main.js", { scope: "/" });
+                await container.ready;
+                const claimed = new Promise(resolve => container.addEventListener("message", event => {
+                    if (event.data.op === "claimed") resolve();
+                }));
+                reg.active.postMessage({ op: "claim" });
+                await claimed;
+
+                const hello = await fetch("/sw-hello");
+                check(await hello.text() === "from-sw", "sw-hello body was not served by the worker");
+                check(hello.headers.get("x-sw") === "1", "sw-hello header was " + hello.headers.get("x-sw"));
+
+                // Cross-origin requests are controlled too: the page is in scope, so its subresources go to the worker.
+                const net = await fetch(base + "/net");
+                check(await net.text() === "net", "pass-through did not reach the test server");
+                const auth = await fetch(base + "/auth");
+                check(await auth.text() === "Bearer t", "the worker did not add the Authorization header");
+
+                for (const path of ["/reject", "/throw"]) {
+                    try {
+                        await fetch(path);
+                        problems.push(path + " resolved");
+                    } catch (error) {
+                        check(error instanceof TypeError, path + " rejected with " + error);
+                    }
+                }
+
+                const xhrText = await new Promise((resolve, reject) => {
+                    const xhr = new XMLHttpRequest();
+                    xhr.onload = () => resolve(xhr.responseText);
+                    xhr.onerror = () => reject(new Error("XHR failed"));
+                    xhr.open("GET", "/sw-hello");
+                    xhr.send();
+                });
+                check(xhrText === "from-sw", "XHR was not served by the worker");
+            })().catch(error => problems.push("threw: " + error)).then(() => { globalThis.__sw_report = problems; });
+        "#.replace("__BASE__", &base)).unwrap();
+        pump_service_worker_report(&mut engine);
+    }
+
+    #[test]
+    fn service_worker_pending_fetches_settle_on_abort_and_unregister() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.navigator = {};
+            const problems = [];
+            const check = (condition, message) => { if (!condition) problems.push(message); };
+            (async () => {
+                const container = navigator.serviceWorker;
+                const reg = await container.register("/tests/fixtures/sw-main.js", { scope: "/" });
+                await container.ready;
+                const claimed = new Promise(resolve => container.addEventListener("message", event => {
+                    if (event.data.op === "claimed") resolve();
+                }));
+                reg.active.postMessage({ op: "claim" });
+                await claimed;
+
+                // The worker never answers /hang, so only the abort or the unregister can settle these.
+                const controller = new AbortController();
+                const aborted = fetch("/hang", { signal: controller.signal });
+                controller.abort();
+                try {
+                    await aborted;
+                    problems.push("aborted fetch resolved");
+                } catch (error) {
+                    check(error.name === "AbortError", "abort rejected with " + error.name);
+                }
+
+                const pending = fetch("/hang");
+                check(await reg.unregister() === true, "unregister() was not true");
+                try {
+                    await pending;
+                    problems.push("a fetch pending on the stopped worker resolved");
+                } catch (error) {
+                    check(error instanceof TypeError, "pending fetch rejected with " + error);
+                }
+            })().catch(error => problems.push("threw: " + error)).then(() => { globalThis.__sw_report = problems; });
+        "#).unwrap();
+        pump_service_worker_report(&mut engine);
+    }
+
+    #[test]
+    fn service_worker_messages_flow_both_ways_with_transfer_and_clients() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.navigator = {};
+            const problems = [];
+            const check = (condition, message) => { if (!condition) problems.push(message); };
+            (async () => {
+                const container = navigator.serviceWorker;
+                const reg = await container.register("/tests/fixtures/sw-main.js", { scope: "/" });
+                await container.ready;
+                const next = op => new Promise(resolve => {
+                    const listener = event => {
+                        if (event.data.op !== op) return;
+                        container.removeEventListener("message", listener);
+                        resolve(event);
+                    };
+                    container.addEventListener("message", listener);
+                });
+
+                const pong = next("pong");
+                reg.active.postMessage({ op: "ping", value: 7 });
+                const pongEvent = await pong;
+                check(pongEvent.data.value === 7 && pongEvent.source === reg.active, "pong lost its payload or its source");
+
+                // The buffer is transferred: the worker gets its bytes and the sender's buffer is detached.
+                const buffer = Uint8Array.of(9, 8).buffer;
+                const echoed = next("pong");
+                reg.active.postMessage({ op: "ping", value: 2, bytes: new Uint8Array(buffer) }, [buffer]);
+                check(buffer.byteLength === 0, "the transferred buffer was not detached");
+                const echoedEvent = await echoed;
+                check(new Uint8Array(echoedEvent.data.bytes).join(",") === "9,8", "transferred bytes arrived as " + new Uint8Array(echoedEvent.data.bytes).join(","));
+
+                const listed = next("listed");
+                reg.active.postMessage({ op: "list" });
+                const listedEvent = await listed;
+                const data = listedEvent.data;
+                check(data.count === 1 && data.type === "window" && data.url === "http://localhost/",
+                    "clients.matchAll returned " + JSON.stringify(data));
+            })().catch(error => problems.push("threw: " + error)).then(() => { globalThis.__sw_report = problems; });
+        "#).unwrap();
+        pump_service_worker_report(&mut engine);
+    }
+
+    #[test]
+    fn cache_api_matches_deletes_and_shares_entries_with_the_worker() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.navigator = {};
+            const problems = [];
+            const check = (condition, message) => { if (!condition) problems.push(message); };
+            (async () => {
+                const cache = await caches.open("lib-test-page");
+                await cache.put("https://example.test/a?x=1#frag", new Response(Uint8Array.of(0, 255, 10)));
+                const hit = await cache.match("https://example.test/a?x=1");
+                check(new Uint8Array(await hit.arrayBuffer()).join(",") === "0,255,10", "match lost the body bytes");
+                check(await cache.match("https://example.test/a?x=2") === undefined, "match found another query");
+                check(await cache.match("https://example.test/a?x=2", { ignoreSearch: true }) !== undefined, "ignoreSearch did not match");
+                const keys = await cache.keys();
+                check(keys.length === 1 && keys[0].url === "https://example.test/a?x=1", "keys were " + keys.map(request => request.url).join(","));
+                check(await caches.has("lib-test-page") === true, "caches.has was false");
+                try {
+                    await cache.put(new Request("https://example.test/p", { method: "POST", body: "x" }), new Response("y"));
+                    problems.push("a POST put resolved");
+                } catch (error) {
+                    check(error instanceof TypeError, "a POST put rejected with " + error);
+                }
+                check(await cache.delete("https://example.test/a?x=1") === true, "delete removed nothing");
+                check(await cache.match("https://example.test/a?x=1") === undefined, "delete left the entry behind");
+
+                const container = navigator.serviceWorker;
+                const reg = await container.register("/tests/fixtures/sw-main.js", { scope: "/" });
+                await container.ready;
+                const cached = new Promise(resolve => container.addEventListener("message", event => {
+                    if (event.data.op === "cached") resolve();
+                }));
+                reg.active.postMessage({ op: "cache" });
+                await cached;
+                const shared = await caches.match("http://localhost/shared");
+                check(shared !== undefined && await shared.text() === "shared-body", "the worker's cache entry was not visible to the page");
+                check(await caches.delete("lib-test-page") === true, "caches.delete was not true");
+                check(await caches.has("lib-test-page") === false, "caches.has still sees the deleted cache");
+            })().catch(error => problems.push("threw: " + error)).then(() => { globalThis.__sw_report = problems; });
+        "#).unwrap();
+        pump_service_worker_report(&mut engine);
+    }
+
+    #[test]
+    fn cache_store_round_trips_through_its_file_format_and_disk() {
+        use crate::service_worker::{decode_bucket, encode_bucket, CacheBucket, CacheEntry, CacheStore};
+
+        let entry = |url: &str, body: Vec<u8>| CacheEntry {
+            url: url.to_string(),
+            status: 201,
+            status_text: "Created".to_string(),
+            headers: vec![("content-type".to_string(), "text/plain".to_string()), ("x-empty".to_string(), String::new())],
+            body,
+        };
+        let bucket = CacheBucket {
+            name: "codec".to_string(),
+            entries: vec![entry("http://localhost/a", vec![0, 255, 10]), entry("http://localhost/b", Vec::new())],
+        };
+        let bytes = encode_bucket(&bucket);
+        assert_eq!(decode_bucket(&bytes), Some(bucket));
+        assert!(decode_bucket(&bytes[..bytes.len() - 1]).is_none(), "a truncated file must not decode");
+        let mut padded = bytes.clone();
+        padded.push(0);
+        assert!(decode_bucket(&padded).is_none(), "trailing bytes must not decode");
+        assert!(decode_bucket(b"RCS0junk").is_none(), "a wrong magic must not decode");
+
+        // Persisted writes survive a reopen, and a deletion removes the file as well.
+        let dir = std::env::temp_dir().join(format!("ract_cache_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_dir = dir.join("cache-storage");
+        {
+            let mut store = CacheStore::open(Some(cache_dir.clone()));
+            store.put("app", entry("http://localhost/a", vec![1, 2, 3])).unwrap();
+            store.put("app", entry("http://localhost/a", vec![4, 5])).unwrap();
+            store.put("other", entry("http://localhost/z", vec![9])).unwrap();
+        }
+        {
+            let reopened = CacheStore::open(Some(cache_dir.clone()));
+            let found = reopened.find(Some("app"), Some("http://localhost/a"), false, false);
+            assert_eq!(found.len(), 1, "a PUT for the same URL must replace the entry");
+            assert_eq!(found[0].body, vec![4, 5]);
+            assert_eq!(reopened.keys("other", None, false), vec!["http://localhost/z".to_string()]);
+        }
+        {
+            let mut store = CacheStore::open(Some(cache_dir.clone()));
+            assert!(store.drop_bucket("other").unwrap());
+            assert!(store.remove("app", "http://localhost/a", false).unwrap());
+        }
+        let reopened = CacheStore::open(Some(cache_dir.clone()));
+        assert_eq!(reopened.names(), vec!["app".to_string()]);
+        assert!(reopened.find(Some("app"), None, false, true).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

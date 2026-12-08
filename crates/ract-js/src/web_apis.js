@@ -728,7 +728,7 @@
       resp.redirected = reply.redirected;
       entry.resolve(resp);
     };
-    global.fetch = function fetch(input, init) {
+    const networkFetch = function fetch(input, init) {
       const url = typeof input === "string" ? input : (input && input.url ? input.url : String(input || ""));
       const opts = init || {};
       // A Request supplies headers, body and signal; each init member, when present, wins over it.
@@ -783,6 +783,14 @@
       const resp404 = new global.Response("", { status: 404, statusText: "Not Found" });
       resp404.url = url;
       return Promise.resolve(resp404);
+    };
+    // service_worker.js sets __ract_sw_route while a service worker controls this page. It returns null
+    // when no controller applies, else a promise of the worker's Response, or undefined to fall through.
+    global.__ract_network_fetch = networkFetch;
+    global.fetch = function fetch(input, init) {
+      const routed = global.__ract_sw_route ? global.__ract_sw_route(input, init) : null;
+      if (!routed) return networkFetch(input, init);
+      return routed.then(response => response || networkFetch(input, init));
     };
   }
 

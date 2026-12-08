@@ -411,12 +411,21 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     reg("__ract_open_external", Function::new(ctx.clone(), native_open_external))?;
     reg("__ract_oauth_loopback", Function::new(ctx.clone(), native_oauth_loopback))?;
     reg("__ract_media_cmd", Function::new(ctx.clone(), native_media_cmd))?;
+    reg("__ract_cache_open", Function::new(ctx.clone(), crate::service_worker::cache_open))?;
+    reg("__ract_cache_has", Function::new(ctx.clone(), crate::service_worker::cache_has))?;
+    reg("__ract_cache_drop", Function::new(ctx.clone(), crate::service_worker::cache_drop))?;
+    reg("__ract_cache_names", Function::new(ctx.clone(), crate::service_worker::cache_names))?;
+    reg("__ract_cache_put", Function::new(ctx.clone(), crate::service_worker::cache_put))?;
+    reg("__ract_cache_find", Function::new(ctx.clone(), crate::service_worker::cache_find))?;
+    reg("__ract_cache_keys", Function::new(ctx.clone(), crate::service_worker::cache_keys))?;
+    reg("__ract_cache_remove", Function::new(ctx.clone(), crate::service_worker::cache_remove))?;
 
     ctx.eval::<(), _>(include_str!("web_apis.js"))
         .map_err(|e| format!("Failed to load web_apis.js: {}", format_error(ctx, e)))?;
     crate::segmenter::install(ctx)?;
     crate::subtle::install(ctx)?;
     crate::audio::install(ctx)?;
+    crate::service_worker::install(ctx)?;
     Ok(())
 }
 

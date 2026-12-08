@@ -246,6 +246,7 @@ fn worker_main(
     root: PathBuf,
     script: PathBuf,
     url: String,
+    scope: Option<String>,
     input: Receiver<WorkerMessage>,
     output: Sender<Result<WorkerMessage, String>>,
 ) {
@@ -270,8 +271,11 @@ fn worker_main(
                     .map_err(|e| format_error(&qctx, e))?;
             }
             crate::web_apis::install(&qctx)?;
-            call_global(&qctx, "__ract_enter_worker", (url,))
-                .map_err(|e| format_error(&qctx, e))?;
+            match scope {
+                Some(scope) => call_global(&qctx, "__ract_enter_service_worker", (url, scope)),
+                None => call_global(&qctx, "__ract_enter_worker", (url,)),
+            }
+            .map_err(|e| format_error(&qctx, e))?;
             let bytes = std::fs::read(&script).map_err(|e| e.to_string())?;
             eval_sloppy(&qctx, bytes).map_err(|e| format_error(&qctx, e))?;
             if debug {
@@ -369,13 +373,23 @@ fn native_worker_main(
 }
 
 fn spawn<'js>(ctx: Ctx<'js>, path: String, url: String) -> QjsResult<u32> {
+    start_thread(&ctx, path, url, None)
+}
+
+/// `__ract_service_worker_start(path, url, scope)`: a service worker runs on its own thread, through the
+/// same channel as a Worker, with the service worker entry point and no native host.
+fn spawn_service<'js>(ctx: Ctx<'js>, path: String, url: String, scope: String) -> QjsResult<u32> {
+    start_thread(&ctx, path, url, Some(scope))
+}
+
+fn start_thread(ctx: &Ctx<'_>, path: String, url: String, scope: Option<String>) -> QjsResult<u32> {
     let root = std::env::var_os("RACT_PUBLIC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .canonicalize()
-        .map_err(|error| script_error(&ctx, error.to_string()))?;
-    let script = local_script(&ctx, &root, &root, &path)?;
-    let host = if std::env::var("RACT_NATIVE_WORKER_SCRIPT").as_deref() == Ok(path.as_str()) {
+        .map_err(|error| script_error(ctx, error.to_string()))?;
+    let script = local_script(ctx, &root, &root, &path)?;
+    let host = if scope.is_none() && std::env::var("RACT_NATIVE_WORKER_SCRIPT").as_deref() == Ok(path.as_str()) {
         std::env::var_os("RACT_NATIVE_WORKER_ENTRY").map(PathBuf::from)
     } else {
         None
@@ -388,7 +402,7 @@ fn spawn<'js>(ctx: Ctx<'js>, path: String, url: String) -> QjsResult<u32> {
         .stack_size(16 * 1024 * 1024)
         .spawn(move || match host {
             Some(entry) => native_worker_main(entry, input, output),
-            None => worker_main(root, script, url, input, output),
+            None => worker_main(root, script, url, scope, input, output),
         })
         .map_err(|error| script_error(&ctx, error.to_string()))?;
     let id = WORKERS.with(|w| {
@@ -490,6 +504,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         globals.set(name, func).map_err(|e| format_error(ctx, e))
     };
     reg("__ract_worker_start", Function::new(ctx.clone(), spawn))?;
+    reg("__ract_service_worker_start", Function::new(ctx.clone(), spawn_service))?;
     reg("__ract_worker_native", Function::new(ctx.clone(), is_native))?;
     reg("__ract_worker_send", Function::new(ctx.clone(), send))?;
     reg("__ract_worker_terminate", Function::new(ctx.clone(), terminate))?;
