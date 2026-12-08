@@ -1417,18 +1417,18 @@
 
   // Boolean reflection (disabled, checked): the value stays a real boolean for the native tree.
   function readBool(record, name) {
-    if (record.attributes?.has(name)) {
-      // A string written by setAttribute is the attribute being present, so "" reads as true.
-      const stored = record.attributes.get(name);
-      return stored === true || typeof stored === "string";
-    }
-    const value = ownProp(record.props, name);
+    const value = record.attributes?.has(name) ? record.attributes.get(name) : ownProp(record.props, name);
     return value === true || value === "true";
   }
+
+  // Boolean attributes are present or absent. A string written to one is stored as true, because the
+  // native tree reads props with as_bool and would miss "" (see mergeOverrides).
+  const BOOLEAN_ATTRS = new Set(["disabled", "checked"]);
 
   // value is a string, a boolean (reflected booleans), or null for removeAttribute.
   function writeAttribute(record, name, value) {
     name = attrName(name);
+    if (typeof value === "string" && BOOLEAN_ATTRS.has(name)) value = true;
     if (name === "className") return setClassValue(record, value);
     if (name === "style") return setCssText(record, value ?? "");
     if ((typeof value === "boolean" ? readBool(record, name) : readAttribute(record, name)) === value) return;
@@ -2120,7 +2120,11 @@
       return old;
     },
     remove() {
-      if (this.parentElement) removeImp(this.parentElement, this);
+      const parent = this.parentElement;
+      if (!parent) return;
+      if (hostGeometry.has(parent)) removeImp(parent, this);
+      // A plain parent such as document.head removes its own child.
+      else if (typeof parent.removeChild === "function") parent.removeChild(this);
     },
     focus() {},
     addEventListener(type, listener, options) { addListener(this, type, listener, options); },

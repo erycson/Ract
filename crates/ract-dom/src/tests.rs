@@ -1646,8 +1646,20 @@ fn head_links_are_queryable_and_listed_in_style_sheets_after_load() {
         if (sheet.disabled !== true) throw Error("disabled is not mirrored");
         link.removeAttribute("disabled");
         if (sheet.disabled !== false) throw Error("re-enabling is not mirrored");
-        document.head.removeChild(link);
+        link.setAttribute("disabled", "");
+        if (link.disabled !== true || sheet.disabled !== true || link.getAttribute("disabled") !== "")
+            throw Error("a boolean attribute written as a string must read as present");
+        link.removeAttribute("disabled");
+        link.remove();
         if (document.styleSheets.length !== 0 || document.querySelector("[data-mx-theme]") !== null)
-            throw Error("removal must drop the entry");
+            throw Error("link.remove() must drop the entry");
+    "#).unwrap();
+    // A link removed before its load microtask runs gets no sheet entry.
+    engine.borrow_mut().eval_script(r#"
+        document.head.appendChild(link);
+        document.head.removeChild(link);
+    "#).unwrap();
+    engine.borrow_mut().eval_script(r#"
+        if (document.styleSheets.length !== 0) throw Error("a link removed before load got a sheet entry");
     "#).unwrap();
 }

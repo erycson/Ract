@@ -380,7 +380,9 @@
           return el;
         },
         removeChild: function (el) {
+          if (this.childNodes.indexOf(el) === -1) return el;
           this.childNodes = this.childNodes.filter(function (c) { return c !== el; });
+          el.parentNode = null;
           const sheets = global.document.styleSheets;
           for (let i = sheets.length - 1; i >= 0; i--) {
             if (sheets[i].ownerNode === el) sheets.splice(i, 1);
