@@ -517,6 +517,27 @@ mod tests {
     }
 
     #[test]
+    fn an_author_px_size_beats_the_ua_em_size() {
+        let sheet = CssStylesheet::parse("h1.big { font-size: 1.5rem }");
+        let parent = Some(Style { font_size: 15.0, ..Style::default() });
+        assert_eq!(sheet.resolve("h1", Some("big"), parent).font_size, 24.0);
+    }
+
+    #[test]
+    fn a_descendant_px_size_beats_the_ua_em_size() {
+        let sheet = CssStylesheet::parse(".wrap h1 { font-size: 1.5rem }");
+        let parent = Some(Style { font_size: 15.0, ..Style::default() });
+        let ancestors = ["wrap".to_string()];
+        assert_eq!(sheet.resolve_with_ancestors("h1", None, &ancestors, parent).font_size, 24.0);
+        let real = CssStylesheet::parse(
+            ".mx_AuthBody h1{color:var(--c);font-size:1.5rem;font-weight:var(--w);margin-top:var(--m)}",
+        );
+        let parent = Some(Style { font_size: 15.0, ..Style::default() });
+        let ancestors = ["mx_AuthBody".to_string()];
+        assert_eq!(real.resolve_with_ancestors("h1", None, &ancestors, parent).font_size, 24.0);
+    }
+
+    #[test]
     fn ua_rules_apply_only_where_no_author_rule_speaks() {
         let none = CssStylesheet::parse("");
         let h1 = none.resolve("h1", None, None);
