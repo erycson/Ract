@@ -161,7 +161,7 @@ pub(crate) fn collect_commands(
         BuiltKind::Scroll { id, style } => {
             ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
             paint_background(ctx.commands, rect, node);
-            let scroll_y = ctx.interaction.scroll_offsets.get(id).copied().unwrap_or(0.0);
+            let scroll_y = ctx.interaction.scroll_offsets.borrow().get(id).copied().unwrap_or(0.0);
             let mut max_bottom = layout.content_size.height;
             for child in &node.children {
                 let cl = ctx.tree.layout(child.taffy_id).unwrap();

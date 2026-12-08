@@ -5,10 +5,10 @@ use std::rc::Rc;
 use aura_core::{ClickHandler, Element, Style, TextChangeHandler, TextInputProps};
 use rquickjs::{Ctx, Object, Value};
 
-use crate::bridge::{propagate_text_style, JsEngine};
+use crate::bridge::{propagate_text_style, RenderState};
 use crate::qjs::{arr_get, arr_len, get_bool, get_str, val_to_bool};
 
-impl JsEngine {
+impl RenderState {
     pub(crate) fn build_input_element<'js>(
         &mut self,
         ctx: &Ctx<'js>,

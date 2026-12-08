@@ -3,8 +3,10 @@
 //! Zero GPU (`wgpu`/`naga`), zero `cosmic-text` — renders directly into a Win32 GDI
 //! double-buffered 32bpp DIBSection and presents via `BitBlt`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use aura_layout::Color;
 use aura_pal::PlatformWindow;
@@ -20,13 +22,15 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 use crate::gdi_media::{to_colorref, to_wide_vec, to_wide_z};
-use crate::DisplayCommand;
+use crate::{DisplayCommand, TextMeasurer};
 
 pub struct Renderer {
     hwnd: HWND,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) scale_factor: f32,
+    /// Mirrors `scale_factor` for the measurer, which outlives any borrow of the renderer.
+    scale: Rc<Cell<f32>>,
     pub(crate) mem_dc: HDC,
     dib: HBITMAP,
     pub(crate) bits: *mut u8,
@@ -54,6 +58,7 @@ impl Renderer {
             width: 0,
             height: 0,
             scale_factor,
+            scale: Rc::new(Cell::new(scale_factor)),
             mem_dc: HDC::default(),
             dib: HBITMAP::default(),
             bits: std::ptr::null_mut(),
@@ -145,6 +150,7 @@ impl Renderer {
             return;
         }
         self.scale_factor = scale_factor;
+        self.scale.set(scale_factor);
         if width != self.width || height != self.height {
             self.recreate_backbuffer(width, height);
         }
@@ -155,25 +161,7 @@ impl Renderer {
         if let Some(&hf) = self.font_cache.get(&(font_h, font_weight, italic, underline, strikeout)) {
             return hf;
         }
-        let face = to_wide_z(&self.sans_family);
-        let hf = unsafe {
-            CreateFontW(
-                font_h,
-                0,
-                0,
-                0,
-                font_weight as i32,
-                u32::from(italic),
-                u32::from(underline),
-                u32::from(strikeout),
-                DEFAULT_CHARSET.0 as u32,
-                OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                CLEARTYPE_QUALITY.0 as u32,
-                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                windows::core::PCWSTR(face.as_ptr()),
-            )
-        };
+        let hf = create_font(&self.sans_family, font_h, font_weight, italic, underline, strikeout);
         self.font_cache.insert((font_h, font_weight, italic, underline, strikeout), hf);
         hf
     }
@@ -186,35 +174,24 @@ impl Renderer {
         line_height_ratio: f32,
         max_width: Option<f32>,
     ) -> (f32, f32) {
-        let min_lh = font_size * line_height_ratio.max(0.85);
         if text.is_empty() {
-            return (0.0, min_lh.ceil());
+            return (0.0, (font_size * line_height_ratio.max(0.85)).ceil());
         }
-        unsafe {
-            let font = self.get_or_create_font(font_size, font_weight, false, false, false);
-            let old = SelectObject(self.mem_dc, HGDIOBJ(font.0));
-            let mut wide = to_wide_vec(text);
-            let right_px = max_width
-                .map(|mw| (mw * self.scale_factor).ceil().max(1.0) as i32)
-                .unwrap_or(100_000);
-            let mut rc = RECT { left: 0, top: 0, right: right_px, bottom: 0 };
-            let flags = if max_width.is_some() {
-                DT_CALCRECT | DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX
-            } else {
-                DT_CALCRECT | DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX
-            };
-            DrawTextW(self.mem_dc, &mut wide, &mut rc, flags);
-            let mut metrics = TEXTMETRICW::default();
-            let measured = GetTextMetricsW(self.mem_dc, &mut metrics).as_bool();
-            SelectObject(self.mem_dc, old);
-            let w = (rc.right as f32 / self.scale_factor).ceil();
-            let h = if measured && metrics.tmHeight > 0 && rc.bottom == metrics.tmHeight {
-                min_lh.ceil()
-            } else {
-                (rc.bottom as f32 / self.scale_factor).max(min_lh).ceil()
-            };
-            (w, h)
-        }
+        let font = self.get_or_create_font(font_size, font_weight, false, false, false);
+        measure_drawn_text(self.mem_dc, font, self.scale_factor, text, font_size, line_height_ratio, max_width)
+    }
+
+    /// A text measure for the engine's synchronous layouts. It owns a memory DC and font cache, so it
+    /// never borrows the renderer. shortcut: it keeps the family the renderer had at creation, and DPI changes
+    /// reach it through the shared scale cell; upgrade when the family can change after creation.
+    pub fn measurer(&self) -> TextMeasurer {
+        let mut text = GdiText {
+            dc: unsafe { CreateCompatibleDC(None) },
+            fonts: HashMap::new(),
+            family: self.sans_family.clone(),
+            scale: Rc::clone(&self.scale),
+        };
+        Box::new(move |t, fs, fw, lh, mw| text.measure(t, fs, fw, lh, mw))
     }
 
     pub fn render(&mut self, commands: &[DisplayCommand], clear_color: Color) {
@@ -361,6 +338,101 @@ impl Drop for Renderer {
             }
             if !self.mem_dc.is_invalid() {
                 let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
+/// Creates the sans font at a pixel height, the same font the renderer draws with.
+fn create_font(family: &str, font_h: i32, weight: u16, italic: bool, underline: bool, strikeout: bool) -> HFONT {
+    let face = to_wide_z(family);
+    unsafe {
+        CreateFontW(
+            font_h,
+            0,
+            0,
+            0,
+            weight as i32,
+            u32::from(italic),
+            u32::from(underline),
+            u32::from(strikeout),
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            windows::core::PCWSTR(face.as_ptr()),
+        )
+    }
+}
+
+/// Measures `text` drawn with `font` on `dc`, in logical units at `scale`. Shared by the renderer and its measure.
+fn measure_drawn_text(
+    dc: HDC,
+    font: HFONT,
+    scale: f32,
+    text: &str,
+    font_size: f32,
+    line_height_ratio: f32,
+    max_width: Option<f32>,
+) -> (f32, f32) {
+    let min_lh = font_size * line_height_ratio.max(0.85);
+    unsafe {
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        let mut wide = to_wide_vec(text);
+        let right_px = max_width.map(|mw| (mw * scale).ceil().max(1.0) as i32).unwrap_or(100_000);
+        let mut rc = RECT { left: 0, top: 0, right: right_px, bottom: 0 };
+        let flags = if max_width.is_some() {
+            DT_CALCRECT | DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX
+        } else {
+            DT_CALCRECT | DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX
+        };
+        DrawTextW(dc, &mut wide, &mut rc, flags);
+        let mut metrics = TEXTMETRICW::default();
+        let measured = GetTextMetricsW(dc, &mut metrics).as_bool();
+        SelectObject(dc, old);
+        let w = (rc.right as f32 / scale).ceil();
+        let h = if measured && metrics.tmHeight > 0 && rc.bottom == metrics.tmHeight {
+            min_lh.ceil()
+        } else {
+            (rc.bottom as f32 / scale).max(min_lh).ceil()
+        };
+        (w, h)
+    }
+}
+
+/// The measurer's own DC and fonts, which `Renderer::measurer` hands to the engine.
+struct GdiText {
+    dc: HDC,
+    fonts: HashMap<(i32, u16), HFONT>,
+    family: String,
+    scale: Rc<Cell<f32>>,
+}
+
+impl GdiText {
+    fn measure(&mut self, text: &str, font_size: f32, font_weight: u16, line_height_ratio: f32, max_width: Option<f32>) -> (f32, f32) {
+        let scale = self.scale.get();
+        if text.is_empty() {
+            return (0.0, (font_size * line_height_ratio.max(0.85)).ceil());
+        }
+        let font_h = -(font_size * scale).round() as i32;
+        if !self.fonts.contains_key(&(font_h, font_weight)) {
+            let font = create_font(&self.family, font_h, font_weight, false, false, false);
+            self.fonts.insert((font_h, font_weight), font);
+        }
+        let font = self.fonts[&(font_h, font_weight)];
+        measure_drawn_text(self.dc, font, scale, text, font_size, line_height_ratio, max_width)
+    }
+}
+
+impl Drop for GdiText {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, hf) in self.fonts.drain() {
+                let _ = DeleteObject(HGDIOBJ(hf.0));
+            }
+            if !self.dc.is_invalid() {
+                let _ = DeleteDC(self.dc);
             }
         }
     }

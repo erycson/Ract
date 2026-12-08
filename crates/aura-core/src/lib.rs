@@ -13,7 +13,7 @@ pub use aura_layout::{
     Style, Val,
 };
 pub use aura_pal::{Backdrop, WindowConfig};
-pub use aura_render::{decode_image_bytes, rasterize_svg, rasterize_svg_intrinsic};
+pub use aura_render::{decode_image_bytes, rasterize_svg, rasterize_svg_intrinsic, TextMeasurer};
 pub use element::{ClickHandler, Element, ImageProps, InlineRun, ScrollViewProps, TextChangeHandler, TextInputProps};
 pub use hooks::{use_effect, use_memo, use_ref, use_state, HookContext, StateSetter};
 pub use runner::{run_app, run_app_with_tick};

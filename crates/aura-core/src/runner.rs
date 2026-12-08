@@ -5,11 +5,11 @@ use std::rc::Rc;
 
 use aura_layout::{Color, ComputedRect, Style, Val};
 use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
-use aura_render::{DisplayCommand, Renderer};
+use aura_render::{DisplayCommand, Renderer, TextMeasurer};
 use taffy::prelude::*;
 
 use crate::element::Element;
-use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
+use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
 use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
 use crate::layout_tree::{build_taffy_node, BuiltKind, BuiltNode, TextMeasure};
@@ -31,17 +31,20 @@ where
     T: FnMut() -> bool + 'static,
     F: FnMut(&mut HookContext) -> Element + 'static,
 {
-    run_app_with_viewport(config, on_tick, move |cx, _, _, _| root_component(cx))
+    run_app_with_viewport(config, on_tick, move |cx, _, _, _| root_component(cx), |_, _| {})
 }
 
-pub fn run_app_with_viewport<T, F>(
+/// `on_measurer` receives the window's text measure and scroll offsets once the renderer exists, before the first frame.
+pub fn run_app_with_viewport<T, F, M>(
     config: WindowConfig,
     mut on_tick: T,
     mut root_component: F,
+    on_measurer: M,
 ) -> Result<(), String>
 where
     T: FnMut() -> bool + 'static,
     F: FnMut(&mut HookContext, f64, f64, f64) -> Element + 'static,
+    M: FnOnce(TextMeasurer, ScrollOffsets) + 'static,
 {
     #[cfg(feature = "backend-win32-gdi")]
     let config = {
@@ -68,6 +71,7 @@ where
         let dirty = Rc::new(Cell::new(true));
         let mut cx = HookContext::new(Rc::clone(&dirty));
         let mut interaction = InteractionState::default();
+        on_measurer(renderer.measurer(), Rc::clone(&interaction.scroll_offsets));
         let mut hits: Vec<HitTarget> = Vec::new();
         let mut scrolls: Vec<ScrollTarget> = Vec::new();
         let mut inputs: Vec<TextInputTarget> = Vec::new();
@@ -245,8 +249,20 @@ where
 /// Lays out `root` in a `width` x `height` window and returns each painted text run with its box.
 /// Text is measured by `measure_text`, the same measure the window uses through the renderer.
 pub fn layout_text_boxes(root: &Element, width: f32, height: f32, measure_text: &mut Measure<'_>) -> Vec<(String, ComputedRect)> {
+    layout_text_boxes_scrolled(root, width, height, measure_text, &ScrollOffsets::default())
+}
+
+/// `layout_text_boxes` at the window's scroll offsets, so a box inside a scrolled container lands where the frame paints it.
+pub fn layout_text_boxes_scrolled(
+    root: &Element,
+    width: f32,
+    height: f32,
+    measure_text: &mut Measure<'_>,
+    scroll_offsets: &ScrollOffsets,
+) -> Vec<(String, ComputedRect)> {
     let Some((taffy, root_node)) = layout_frame(root, width, height, measure_text) else { return Vec::new() };
-    let interaction = InteractionState::default();
+    let mut interaction = InteractionState::default();
+    interaction.scroll_offsets = Rc::clone(scroll_offsets);
     let (mut commands, mut deferred, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut cctx = CollectCtx {
         tree: &taffy,

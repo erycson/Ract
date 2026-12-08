@@ -20,7 +20,7 @@ mod worker;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use aura_core::{run_app_with_tick, WindowConfig};
+use aura_core::{runner::run_app_with_viewport, WindowConfig};
 pub use bridge::JsEngine;
 pub use devtools::{DevToolsMemory, DevToolsSnapshot};
 pub use native_bridge::NativeValue;
@@ -37,22 +37,30 @@ pub fn run_tsx_app(
     filename: &str,
 ) -> Result<(), String> {
     let mut engine = JsEngine::new(css_source)?;
+    engine.set_layout_viewport(f64::from(config.width), f64::from(config.height));
     engine.eval_source(source, filename)?;
     let engine_rc = Rc::new(RefCell::new(engine));
     let tick_eng = Rc::clone(&engine_rc);
+    let measure_eng = Rc::clone(&engine_rc);
 
-    run_app_with_tick(
+    run_app_with_viewport(
         config,
         move || tick_eng.borrow_mut().tick(),
-        move |_cx| {
+        move |_cx, width, height, _scale| {
             let eng = Rc::clone(&engine_rc);
             let mut borrowed = eng.borrow_mut();
+            borrowed.set_layout_viewport(width, height);
             borrowed
                 .render_element(&engine_rc)
                 .unwrap_or_else(|err| {
                     eprintln!("Ract JS render error: {err}");
                     aura_core::Element::Fragment(Vec::new())
                 })
+        },
+        move |measure, scroll| {
+            let mut eng = measure_eng.borrow_mut();
+            eng.set_text_measurer(measure);
+            eng.set_scroll_offsets(scroll);
         },
     )
 }
@@ -3451,7 +3459,7 @@ mod tests {
         let dir = public_test_dir("public_img");
         std::fs::write(dir.join("pic.png"), test_png()).unwrap();
         let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
-        engine.borrow_mut().public_dir = Some(dir.clone());
+        engine.borrow_mut().state.borrow_mut().public_dir = Some(dir.clone());
         engine
             .borrow_mut()
             .eval_script(r#"globalThis.__src = "/pic.png"; __ract_set_root(function Pic() { return Ract.createElement("img", { src: globalThis.__src, style: { width: 16, height: 16 } }); });"#)
@@ -3494,7 +3502,7 @@ mod tests {
         let dir = public_test_dir("public_img_fetch");
         std::fs::write(dir.join("pic.png"), test_png()).unwrap();
         let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
-        engine.borrow_mut().public_dir = Some(dir.clone());
+        engine.borrow_mut().state.borrow_mut().public_dir = Some(dir.clone());
         // The loader calls global fetch for each source it does not hold, so the wrapper counts those calls.
         engine
             .borrow_mut()
@@ -3538,7 +3546,7 @@ mod tests {
         let dir = public_test_dir("public_img_broken");
         std::fs::write(dir.join("broken.png"), b"not an image").unwrap();
         let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
-        engine.borrow_mut().public_dir = Some(dir.clone());
+        engine.borrow_mut().state.borrow_mut().public_dir = Some(dir.clone());
         engine
             .borrow_mut()
             .eval_script(

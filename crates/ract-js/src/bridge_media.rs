@@ -10,10 +10,10 @@ use aura_core::{decode_image_bytes, rasterize_svg, ClickHandler, Element, ImageP
 use rquickjs::function::IntoArgs;
 use rquickjs::{Ctx, Function, JsLifetime, Object, Result as QjsResult, TypedArray, Value};
 
-use crate::bridge::JsEngine;
+use crate::bridge::RenderState;
 use crate::qjs::{arr_get, arr_len, format_error, get_str, throw_err, throw_type, val_to_f64, val_to_str};
 
-impl JsEngine {
+impl RenderState {
     /// `mount` is the element's mount id (0 for none), which `remote_image` asks to load a missing image. A background
     /// draws at the bitmap size itself (paint_background), so an SVG keeps its intrinsic size.
     pub(crate) fn background_image(&self, ctx: &Ctx<'_>, src: &str, style: &Style, mount: u32) -> Option<ImageProps> {

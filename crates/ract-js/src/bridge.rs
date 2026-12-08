@@ -1,13 +1,13 @@
 //! Native Rust <-> QuickJS (`rquickjs`) bridge: converts JS VDOM into `aura_core::Element`
 //! and dispatches native UI events back into JS callbacks.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-use aura_core::{Color, Element, Style};
+use aura_core::{Color, Element, Style, TextMeasurer};
 use rquickjs::context::EvalOptions;
-use rquickjs::{Array, Context, Ctx, Function, Runtime, Value};
+use rquickjs::{Array, Context, Ctx, Function, JsLifetime, Runtime, Value};
 use ract_css::{apply_property, CssStylesheet};
 
 use crate::bridge_media::{camel_to_kebab, parse_flat_json_str_map};
@@ -17,16 +17,41 @@ use crate::web_apis::CssOp;
 pub struct JsEngine {
     pub ctx: Context,
     pub rt: Runtime,
-    pub stylesheet: CssStylesheet,
+    /// The ctx userdata holds the other handle, so `__ract_layout_now` reaches it while the engine is borrowed.
+    pub(crate) state: Rc<RefCell<RenderState>>,
+    devtools: std::sync::Arc<crate::devtools::DevToolsState>,
+}
+
+/// What a render and a synchronous layout need: the stylesheet, the caches that conversion fills, the
+/// viewport and the measure. It is apart from `JsEngine`, so a geometry read made inside a click handler
+/// can lay out while the engine itself is borrowed.
+pub(crate) struct RenderState {
+    pub(crate) stylesheet: CssStylesheet,
     base_css_len: usize,
     rendered_css: String,
     /// Injected sheets in insertion order, applied after the base CSS and before the rendered tail.
     sheets: Vec<(u32, String)>,
     /// Full stylesheet rebuilds so far. Add-only frames merge in place and do not count.
-    pub css_full_rebuilds: usize,
+    pub(crate) css_full_rebuilds: usize,
     /// The directory `<img>` srcs resolve against: RACT_PUBLIC_DIR at startup. A test points an engine at its own directory.
     pub(crate) public_dir: Option<std::path::PathBuf>,
-    devtools: std::sync::Arc<crate::devtools::DevToolsState>,
+    /// The engine that frame closures dispatch into. `render_element` keeps it current.
+    pub(crate) engine: Weak<RefCell<JsEngine>>,
+    /// Set only while a synchronous layout runs. Measured boxes land here instead of in the engine.
+    pub(crate) bounds_sink: Rc<RefCell<Option<Vec<(usize, [f64; 12])>>>>,
+    viewport: (f64, f64),
+    measurer: TextMeasurer,
+    /// The window's scroll offsets, which synchronous layouts apply.
+    scroll_offsets: aura_core::events::ScrollOffsets,
+    /// Synchronous layouts run so far.
+    sync_layouts: usize,
+}
+
+/// The ctx userdata handle to the render state.
+struct RenderHandle(Rc<RefCell<RenderState>>);
+
+unsafe impl<'js> JsLifetime<'js> for RenderHandle {
+    type Changed<'to> = RenderHandle;
 }
 
 thread_local! {
@@ -83,20 +108,20 @@ impl JsEngine {
 
         let (stylesheet, css_hit) = CssStylesheet::parse_cached(css_source, css_cache_path);
         let base_css_len = stylesheet.raw_css_len();
-        Ok((
-            Self {
-                ctx,
-                rt,
-                stylesheet,
-                base_css_len,
-                rendered_css: String::new(),
-                sheets: Vec::new(),
-                css_full_rebuilds: 0,
-                public_dir: std::env::var("RACT_PUBLIC_DIR").ok().map(std::path::PathBuf::from),
-                devtools,
-            },
-            css_hit,
-        ))
+        let state = Rc::new(RefCell::new(RenderState::new(stylesheet, base_css_len)));
+        ctx.with(|qctx| -> Result<(), String> {
+            qctx.store_userdata(RenderHandle(Rc::clone(&state)))
+                .map_err(|_| "render state could not be stored".to_string())?;
+            let native = Function::new(qctx.clone(), layout_now).map_err(|e| format_error(&qctx, e))?;
+            qctx.globals()
+                .set("__ract_layout_now", native)
+                .map_err(|e| format_error(&qctx, e))?;
+            let stamp = Function::new(qctx.clone(), scroll_stamp).map_err(|e| format_error(&qctx, e))?;
+            qctx.globals()
+                .set("__ract_scroll_stamp", stamp)
+                .map_err(|e| format_error(&qctx, e))
+        })?;
+        Ok((Self { ctx, rt, state, devtools }, css_hit))
     }
 
     pub fn register_command<F>(&mut self, name: impl Into<String>, handler: F)
@@ -294,16 +319,141 @@ impl JsEngine {
         Ok(false)
     }
 
+    /// Renders the React tree. `engine_rc` is the handle that frame closures dispatch through.
     pub fn render_element(&mut self, engine_rc: &Rc<RefCell<JsEngine>>) -> Result<Element, String> {
         let ctx = self.ctx.clone();
-        ctx.with(|qctx| self.render_element_in(&qctx, engine_rc))
+        let state = Rc::clone(&self.state);
+        let mut st = state.borrow_mut();
+        st.engine = Rc::downgrade(engine_rc);
+        ctx.with(|qctx| st.render_root(&qctx))
     }
 
-    fn render_element_in<'js>(
-        &mut self,
-        qctx: &Ctx<'js>,
-        engine_rc: &Rc<RefCell<JsEngine>>,
-    ) -> Result<Element, String> {
+    /// Installs the window's text measure, which synchronous layouts use. Without one they use a fixed fallback.
+    pub fn set_text_measurer(&mut self, measurer: TextMeasurer) {
+        self.state.borrow_mut().measurer = measurer;
+    }
+
+    /// Installs the window's scroll offsets, which synchronous layouts apply.
+    pub fn set_scroll_offsets(&mut self, scroll_offsets: aura_core::events::ScrollOffsets) {
+        self.state.borrow_mut().scroll_offsets = scroll_offsets;
+    }
+
+    /// Records the viewport that layouts use. Engines without the DOM shim call this alone.
+    pub fn set_layout_viewport(&mut self, width: f64, height: f64) {
+        let previous = std::mem::replace(&mut self.state.borrow_mut().viewport, (width, height));
+        if previous != (width, height) {
+            // The runtime's resize event does not dirty the frame, but cached bounds belong to the old size.
+            self.ctx.with(|qctx| {
+                let _ = qctx.globals().set("__ract_dirty", true);
+            });
+        }
+    }
+
+    /// Records the viewport that layouts use, then applies it to the DOM shim's window globals.
+    pub fn set_viewport(&mut self, width: f64, height: f64, scale: f64) -> Result<(), String> {
+        self.set_layout_viewport(width, height);
+        self.eval_script(&format!("__ract_set_viewport({width}, {height}, {scale})"))
+    }
+
+    /// The stylesheet that rendering uses.
+    pub fn stylesheet(&self) -> Ref<'_, CssStylesheet> {
+        Ref::map(self.state.borrow(), |st| &st.stylesheet)
+    }
+
+    /// Full stylesheet rebuilds so far.
+    pub fn css_full_rebuilds(&self) -> usize {
+        self.state.borrow().css_full_rebuilds
+    }
+
+    /// Synchronous layouts run so far, for geometry reads.
+    pub fn sync_layout_count(&self) -> usize {
+        self.state.borrow().sync_layouts
+    }
+
+    pub fn invoke_callback_unit(&mut self, id: usize) {
+        self.ctx.with(|qctx| {
+            let v = Value::new_undefined(qctx.clone());
+            self.dispatch_callback_in(&qctx, id, v, true);
+        });
+    }
+
+    pub fn invoke_callback_str(&mut self, id: usize, s: &str) {
+        self.ctx.with(|qctx| {
+            let v = rquickjs::String::from_str(qctx.clone(), s)
+                .map(Value::from)
+                .unwrap_or_else(|_| Value::new_undefined(qctx.clone()));
+            self.dispatch_callback_in(&qctx, id, v, true);
+        });
+    }
+
+    pub fn invoke_callback_f64_slice(&mut self, id: usize, nums: &[f64]) {
+        self.dispatch_callback_f64_slice(id, nums, true);
+    }
+
+    pub fn dispatch_callback_f64_slice(&mut self, id: usize, nums: &[f64], redraw: bool) {
+        self.ctx.with(|qctx| {
+            let arg = if let Ok(arr) = Array::new(qctx.clone()) {
+                for (i, n) in nums.iter().enumerate() {
+                    let _ = arr.set(i, *n);
+                }
+                arr.into_value()
+            } else {
+                Value::new_undefined(qctx.clone())
+            };
+            self.dispatch_callback_in(&qctx, id, arg, redraw);
+        });
+    }
+
+    fn dispatch_callback_in<'js>(&self, qctx: &Ctx<'js>, id: usize, arg: Value<'js>, redraw: bool) {
+        if let Ok(func) = qctx.globals().get::<_, Function<'js>>("__ract_invoke_cb") {
+            if let Err(error) = func.call::<_, Value<'js>>((id as i32, arg, redraw)) {
+                eprintln!("Ract JS callback error: {}", format_error(qctx, error));
+            }
+            if redraw {
+                Self::run_jobs_in(qctx);
+            }
+        }
+    }
+}
+
+impl RenderState {
+    fn new(stylesheet: CssStylesheet, base_css_len: usize) -> Self {
+        Self {
+            stylesheet,
+            base_css_len,
+            rendered_css: String::new(),
+            sheets: Vec::new(),
+            css_full_rebuilds: 0,
+            public_dir: std::env::var("RACT_PUBLIC_DIR").ok().map(std::path::PathBuf::from),
+            engine: Weak::new(),
+            bounds_sink: Rc::new(RefCell::new(None)),
+            // Headless default: window engines set their size with set_viewport before any script runs.
+            viewport: (800.0, 600.0),
+            measurer: Box::new(fallback_measure),
+            scroll_offsets: Rc::default(),
+            sync_layouts: 0,
+        }
+    }
+
+    /// Lays the tree out now, for a geometry read: a render as a frame does it, then every measured host's
+    /// box. The boxes are returned for the caller to deliver, so no engine borrow happens here.
+    fn sync_layout<'js>(&mut self, qctx: &Ctx<'js>) -> Vec<(usize, [f64; 12])> {
+        self.sync_layouts += 1;
+        let root = match self.render_root(qctx) {
+            Ok(root) => root,
+            Err(err) => {
+                eprintln!("Ract layout error: {err}");
+                return Vec::new();
+            }
+        };
+        let (width, height) = self.viewport;
+        *self.bounds_sink.borrow_mut() = Some(Vec::new());
+        aura_core::runner::layout_text_boxes_scrolled(&root, width as f32, height as f32, &mut *self.measurer, &self.scroll_offsets);
+        self.bounds_sink.borrow_mut().take().unwrap_or_default()
+    }
+
+    /// One render: the runtime state, the React frame, the CSS it produced, then conversion to elements.
+    pub(crate) fn render_root<'js>(&mut self, qctx: &Ctx<'js>) -> Result<Element, String> {
         let vars_map = qctx
             .eval::<Value<'js>, _>("JSON.stringify(document.documentElement.style._vars || {})")
             .ok()
@@ -412,7 +562,7 @@ impl JsEngine {
             .and_then(|props| props.get::<_, Value<'js>>("__ract_document_mount").ok())
             .is_some_and(|value| val_to_bool(&value));
         body_style.color = base_color;
-        let mut root_el = self.js_to_element(qctx, &vdom, engine_rc, &body_style, &[], 0, "0", None);
+        let mut root_el = self.js_to_element(qctx, &vdom, &body_style, &[], 0, "0", None);
         ensure_root_fills_width(&mut root_el);
         if document_mount {
             if body_style.display == aura_core::DisplayMode::Unspecified {
@@ -427,51 +577,6 @@ impl JsEngine {
             return Ok(Element::div(viewport, None, vec![body]));
         }
         Ok(root_el)
-    }
-
-    pub fn invoke_callback_unit(&mut self, id: usize) {
-        self.ctx.with(|qctx| {
-            let v = Value::new_undefined(qctx.clone());
-            self.dispatch_callback_in(&qctx, id, v, true);
-        });
-    }
-
-    pub fn invoke_callback_str(&mut self, id: usize, s: &str) {
-        self.ctx.with(|qctx| {
-            let v = rquickjs::String::from_str(qctx.clone(), s)
-                .map(Value::from)
-                .unwrap_or_else(|_| Value::new_undefined(qctx.clone()));
-            self.dispatch_callback_in(&qctx, id, v, true);
-        });
-    }
-
-    pub fn invoke_callback_f64_slice(&mut self, id: usize, nums: &[f64]) {
-        self.dispatch_callback_f64_slice(id, nums, true);
-    }
-
-    pub fn dispatch_callback_f64_slice(&mut self, id: usize, nums: &[f64], redraw: bool) {
-        self.ctx.with(|qctx| {
-            let arg = if let Ok(arr) = Array::new(qctx.clone()) {
-                for (i, n) in nums.iter().enumerate() {
-                    let _ = arr.set(i, *n);
-                }
-                arr.into_value()
-            } else {
-                Value::new_undefined(qctx.clone())
-            };
-            self.dispatch_callback_in(&qctx, id, arg, redraw);
-        });
-    }
-
-    fn dispatch_callback_in<'js>(&self, qctx: &Ctx<'js>, id: usize, arg: Value<'js>, redraw: bool) {
-        if let Ok(func) = qctx.globals().get::<_, Function<'js>>("__ract_invoke_cb") {
-            if let Err(error) = func.call::<_, Value<'js>>((id as i32, arg, redraw)) {
-                eprintln!("Ract JS callback error: {}", format_error(qctx, error));
-            }
-            if redraw {
-                Self::run_jobs_in(qctx);
-            }
-        }
     }
 
     pub(crate) fn default_tag_style(
@@ -549,6 +654,71 @@ impl JsEngine {
             );
         }
     }
+}
+
+/// `__ract_layout_now()`: the synchronous layout behind a geometry read. Returns `[id, box...]` per measured
+/// host. It returns nothing while the render state is in use, as during a render, and the read then gets the
+/// bounds it last had.
+/// Identifies the window's scroll offsets, so a geometry read knows its cached bounds are for the current ones. The
+/// sum of per-entry hashes ignores map order, and any scroll change moves it. 0 while the render state is borrowed.
+fn scroll_stamp<'js>(ctx: Ctx<'js>) -> f64 {
+    use std::hash::{Hash, Hasher};
+    let Some(handle) = ctx.userdata::<RenderHandle>().map(|h| Rc::clone(&h.0)) else {
+        return 0.0;
+    };
+    let Ok(state) = handle.try_borrow() else {
+        return 0.0;
+    };
+    let offsets = state.scroll_offsets.borrow();
+    let sum = offsets.iter().fold(0u64, |acc, (id, value)| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut hasher);
+        value.to_bits().hash(&mut hasher);
+        acc.wrapping_add(hasher.finish())
+    });
+    (sum & ((1u64 << 52) - 1)) as f64
+}
+
+fn layout_now<'js>(ctx: Ctx<'js>) -> rquickjs::Result<Array<'js>> {
+    let out = Array::new(ctx.clone())?;
+    let Some(handle) = ctx.userdata::<RenderHandle>().map(|h| Rc::clone(&h.0)) else {
+        return Ok(out);
+    };
+    let Ok(mut state) = handle.try_borrow_mut() else {
+        return Ok(out);
+    };
+    let boxes = state.sync_layout(&ctx);
+    drop(state);
+    for (index, (id, nums)) in boxes.iter().enumerate() {
+        let entry = Array::new(ctx.clone())?;
+        let _ = entry.set(0, *id as f64);
+        for (slot, value) in nums.iter().enumerate() {
+            let _ = entry.set(slot + 1, *value);
+        }
+        let _ = out.set(index, entry);
+    }
+    Ok(out)
+}
+
+/// The six numbers a measured host receives: the border box, then padding and border per side.
+pub(crate) fn layout_nums(layout: &aura_core::element::LayoutBox) -> [f64; 12] {
+    let r = layout.rect;
+    let [pt, pr, pb, pl] = layout.padding;
+    let [bt, br, bb, bl] = layout.border;
+    [r.x, r.y, r.width, r.height, pt, pr, pb, pl, bt, br, bb, bl].map(f64::from)
+}
+
+/// Stand-in measure for unit tests and headless runs without a window: 0.55em per character, 1.2em lines,
+/// wrapped at `max_width`. shortcut: real glyph widths need a renderer; upgrade by installing its measure.
+fn fallback_measure(text: &str, font_size: f32, _weight: u16, _line_height: f32, max_width: Option<f32>) -> (f32, f32) {
+    let char_w = font_size * 0.55;
+    let chars = text.chars().count();
+    let per_line = match max_width {
+        Some(mw) if mw > 0.0 => ((mw / char_w).floor() as usize).max(1),
+        _ => usize::MAX,
+    };
+    let lines = chars.div_ceil(per_line).max(1);
+    ((chars.min(per_line) as f32) * char_w, lines as f32 * font_size * 1.2)
 }
 
 /// Evaluates a classic script in sloppy mode, like a browser `<script>`. rquickjs defaults to strict.

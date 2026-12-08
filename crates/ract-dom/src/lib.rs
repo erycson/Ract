@@ -73,7 +73,8 @@ fn create_engine_with_setup(
     // The runner's CSS is applied already, so a link naming the same bytes must not inject it again.
     engine.ctx.with(|qctx| ract_js::web_apis::set_base_css_hash(&qctx, ract_js::fnv1a64(css_source.as_bytes())));
     engine.eval_script(include_str!("dom_shim.js"))?;
-    set_viewport(&mut engine, f64::from(config.width), f64::from(config.height), 1.0)?;
+    // Before setup and the app script, so the first geometry read already sees the window's size.
+    engine.set_viewport(f64::from(config.width), f64::from(config.height), 1.0)?;
     setup(&mut engine)?;
     let debug = std::env::var_os("RACT_DEBUG").is_some();
     if debug {
@@ -92,10 +93,6 @@ fn create_engine_with_setup(
         );
     }
     Ok(Rc::new(RefCell::new(engine)))
-}
-
-fn set_viewport(engine: &mut JsEngine, width: f64, height: f64, scale: f64) -> Result<(), String> {
-    engine.eval_script(&format!("__ract_set_viewport({width}, {height}, {scale})"))
 }
 
 fn compact_heap() {
@@ -209,7 +206,7 @@ fn run_engine_loop(
         let eng = engine_rc.borrow();
         let mut seen_fonts = std::collections::HashSet::new();
         let mut seen_faces = std::collections::HashSet::new();
-        for ff in &eng.stylesheet.font_faces {
+        for ff in &eng.stylesheet().font_faces {
             if !seen_fonts.insert(ff.src.clone()) {
                 continue;
             }
@@ -234,10 +231,11 @@ fn run_engine_loop(
             }
         }
         if config.sans_serif_family.is_none() {
-            config.sans_serif_family = eng.stylesheet.primary_font_family.clone();
+            config.sans_serif_family = eng.stylesheet().primary_font_family.clone();
         }
     }
     let tick_eng = Rc::clone(&engine_rc);
+    let measure_eng = Rc::clone(&engine_rc);
 
     let mut viewport = (f64::from(config.width), f64::from(config.height), 1.0);
     let mut cached_element: Option<Element> = None;
@@ -250,7 +248,7 @@ fn run_engine_loop(
             let vp_changed = viewport != (width, height, scale);
             if vp_changed {
                 viewport = (width, height, scale);
-                if let Err(err) = set_viewport(&mut borrowed, width, height, scale) {
+                if let Err(err) = borrowed.set_viewport(width, height, scale) {
                     eprintln!("Ract viewport error: {err}");
                 }
             }
@@ -267,6 +265,12 @@ fn run_engine_loop(
                 });
             cached_element = Some(el.clone());
             el
+        },
+        // The window's measure and scroll offsets serve synchronous layouts. They are set before the first frame.
+        move |measure, scroll| {
+            let mut eng = measure_eng.borrow_mut();
+            eng.set_text_measurer(measure);
+            eng.set_scroll_offsets(scroll);
         },
     )
 }

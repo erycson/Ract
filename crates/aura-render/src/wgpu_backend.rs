@@ -1,5 +1,8 @@
 //! `wgpu` GPU SDF renderer backend.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use aura_layout::Color;
 use aura_pal::PlatformWindow;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
@@ -7,7 +10,7 @@ use wgpu::util::DeviceExt;
 
 use crate::wgpu_atlas::{GlobalsUniform, GlyphAtlas, QuadInstance};
 use crate::wgpu_commands::{build_draw_batches, DrawBatch};
-use crate::DisplayCommand;
+use crate::{DisplayCommand, TextMeasurer};
 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -18,7 +21,8 @@ pub struct Renderer {
     globals_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     atlas: GlyphAtlas,
-    font_system: FontSystem,
+    /// Shared with `measurer`, so a synchronous layout measures with the same fonts.
+    font_system: Rc<RefCell<FontSystem>>,
     swash_cache: SwashCache,
     scale_factor: f32,
 }
@@ -212,7 +216,7 @@ impl Renderer {
             globals_buffer,
             bind_group,
             atlas,
-            font_system,
+            font_system: Rc::new(RefCell::new(font_system)),
             swash_cache: SwashCache::new(),
             scale_factor,
         })
@@ -220,12 +224,12 @@ impl Renderer {
 
     pub fn register_font_bytes(&mut self, data: Vec<u8>) {
         if let Some(ttf) = crate::decode_font_bytes(data) {
-            let before = self.font_system.db().len();
-            self.font_system.db_mut().load_font_data(ttf);
+            let mut fonts = self.font_system.borrow_mut();
+            let before = fonts.db().len();
+            fonts.db_mut().load_font_data(ttf);
             if std::env::var_os("RACT_DEBUG").is_some() {
-                let after = self.font_system.db().len();
-                let fams: Vec<String> = self
-                    .font_system
+                let after = fonts.db().len();
+                let fams: Vec<String> = fonts
                     .db()
                     .faces()
                     .skip(before)
@@ -252,7 +256,7 @@ impl Renderer {
                 if cand.is_empty() {
                     continue;
                 }
-                let exists = self.font_system.db().faces().any(|face| {
+                let exists = self.font_system.borrow().db().faces().any(|face| {
                     face.families
                         .iter()
                         .any(|(name, _)| name.eq_ignore_ascii_case(cand))
@@ -264,7 +268,7 @@ impl Renderer {
             None
         });
         if let Some(fam) = chosen {
-            self.font_system.db_mut().set_sans_serif_family(fam);
+            self.font_system.borrow_mut().db_mut().set_sans_serif_family(fam);
         }
     }
 
@@ -286,33 +290,15 @@ impl Renderer {
         line_height_ratio: f32,
         max_width: Option<f32>,
     ) -> (f32, f32) {
-        let line_height = font_size * line_height_ratio.max(0.85);
-        let resolved_weight = if (401..=599).contains(&font_weight) {
-            let ss = self.font_system.db().family_name(&Family::SansSerif).to_string();
-            let has_exact = self.font_system.db().faces().any(|f| {
-                f.weight.0 == font_weight && f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(&ss))
-            });
-            if has_exact { font_weight } else { 400 }
-        } else {
-            font_weight
-        };
-        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
-        buffer.set_size(&mut self.font_system, max_width, None);
-        buffer.set_text(
-            &mut self.font_system,
-            text,
-            Attrs::new().family(Family::SansSerif).weight(Weight(resolved_weight)),
-            Shaping::Advanced,
-        );
-        buffer.shape_until_scroll(&mut self.font_system, false);
+        measure_with(&mut self.font_system.borrow_mut(), text, font_size, font_weight, line_height_ratio, max_width)
+    }
 
-        let mut w = 0.0f32;
-        let mut h = 0.0f32;
-        for run in buffer.layout_runs() {
-            w = w.max(run.line_w);
-            h += line_height;
-        }
-        (w.ceil(), h.max(line_height).ceil())
+    /// A text measure for the engine's synchronous layouts. It shares this renderer's font system.
+    pub fn measurer(&self) -> TextMeasurer {
+        let fonts = Rc::clone(&self.font_system);
+        Box::new(move |text, size, weight, line_height_ratio, max_width| {
+            measure_with(&mut fonts.borrow_mut(), text, size, weight, line_height_ratio, max_width)
+        })
     }
 
     pub fn render(&mut self, commands: &[DisplayCommand], clear_color: Color) {
@@ -384,7 +370,7 @@ impl Renderer {
             self.scale_factor,
             &self.queue,
             &mut self.atlas,
-            &mut self.font_system,
+            &mut self.font_system.borrow_mut(),
             &mut self.swash_cache,
         );
 
@@ -471,4 +457,42 @@ impl Renderer {
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
     }
+}
+
+/// Measures `text` in `fonts`, the font system that a renderer and its measurer share.
+fn measure_with(
+    fonts: &mut FontSystem,
+    text: &str,
+    font_size: f32,
+    font_weight: u16,
+    line_height_ratio: f32,
+    max_width: Option<f32>,
+) -> (f32, f32) {
+    let line_height = font_size * line_height_ratio.max(0.85);
+    let resolved_weight = if (401..=599).contains(&font_weight) {
+        let ss = fonts.db().family_name(&Family::SansSerif).to_string();
+        let has_exact = fonts.db().faces().any(|f| {
+            f.weight.0 == font_weight && f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(&ss))
+        });
+        if has_exact { font_weight } else { 400 }
+    } else {
+        font_weight
+    };
+    let mut buffer = Buffer::new(fonts, Metrics::new(font_size, line_height));
+    buffer.set_size(fonts, max_width, None);
+    buffer.set_text(
+        fonts,
+        text,
+        Attrs::new().family(Family::SansSerif).weight(Weight(resolved_weight)),
+        Shaping::Advanced,
+    );
+    buffer.shape_until_scroll(fonts, false);
+
+    let mut w = 0.0f32;
+    let mut h = 0.0f32;
+    for run in buffer.layout_runs() {
+        w = w.max(run.line_w);
+        h += line_height;
+    }
+    (w.ceil(), h.max(line_height).ceil())
 }

@@ -1,6 +1,5 @@
 //! VDOM-to-Element conversion and CSS attribute/style resolution.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use aura_core::{
@@ -9,15 +8,14 @@ use aura_core::{
 };
 use rquickjs::{Ctx, Object, Value};
 
-use crate::bridge::{propagate_text_style, JsEngine};
+use crate::bridge::{layout_nums, propagate_text_style, RenderState};
 use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_bool, val_to_f64, val_to_str};
 
-impl JsEngine {
+impl RenderState {
     pub(crate) fn js_to_element<'js>(
         &mut self,
         ctx: &Ctx<'js>,
         val: &Value<'js>,
-        engine_rc: &Rc<RefCell<JsEngine>>,
         inherited_style: &Style,
         ancestor_classes: &[String],
         child_idx: usize,
@@ -113,7 +111,6 @@ impl JsEngine {
         let mut children = self.collect_children(
             ctx,
             obj,
-            engine_rc,
             &style,
             &next_ancestors,
             &grid_frs,
@@ -175,8 +172,9 @@ impl JsEngine {
         let on_click = props.as_ref().and_then(|p| {
             let id = get_num(p, "__onClickId")?;
             let id_usize = id as usize;
-            let eng = Rc::clone(engine_rc);
+            let eng = self.engine.clone();
             Some(Rc::new(move || {
+                let Some(eng) = eng.upgrade() else { return };
                 let mut engine = eng.borrow_mut();
                 let arg = aura_core::events::current_click_rect()
                     .map(|rect| vec![f64::from(rect.x), f64::from(rect.y), f64::from(rect.width), f64::from(rect.height)]);
@@ -190,9 +188,11 @@ impl JsEngine {
         let text_callback = |name: &str| props.as_ref().and_then(|p| {
             let id = get_num(p, name)?;
             let id_usize = id as usize;
-            let eng = Rc::clone(engine_rc);
+            let eng = self.engine.clone();
             Some(Rc::new(move |new_val: String| {
-                eng.borrow_mut().invoke_callback_str(id_usize, &new_val);
+                if let Some(eng) = eng.upgrade() {
+                    eng.borrow_mut().invoke_callback_str(id_usize, &new_val);
+                }
             }) as TextChangeHandler)
         });
         let on_change = text_callback("__onChangeId");
@@ -318,17 +318,18 @@ impl JsEngine {
         }
         let on_layout = props.as_ref().and_then(|props| get_num(props, "__onLayoutId"));
         if let Some(id) = on_layout {
-            let engine = Rc::clone(engine_rc);
+            let engine = self.engine.clone();
+            let sink = Rc::clone(&self.bounds_sink);
             Element::Measured(Box::new(element), Rc::new(move |layout| {
-                let mut engine = engine.borrow_mut();
-                let rect = layout.rect;
-                let nums: Vec<f64> = [rect.x, rect.y, rect.width, rect.height]
-                    .into_iter()
-                    .chain(layout.padding)
-                    .chain(layout.border)
-                    .map(f64::from)
-                    .collect();
-                engine.dispatch_callback_f64_slice(id as usize, &nums, false);
+                let nums = layout_nums(&layout);
+                // During a synchronous layout the box is kept for the caller, which delivers it without a borrow.
+                if let Some(batch) = sink.borrow_mut().as_mut() {
+                    batch.push((id as usize, nums));
+                    return;
+                }
+                if let Some(eng) = engine.upgrade() {
+                    eng.borrow_mut().dispatch_callback_f64_slice(id as usize, &nums, false);
+                }
             }))
         } else {
             element
@@ -436,7 +437,6 @@ impl JsEngine {
         &mut self,
         ctx: &Ctx<'js>,
         obj: &Object<'js>,
-        engine_rc: &Rc<RefCell<JsEngine>>,
         inherited_style: &Style,
         next_ancestors: &[String],
         grid_frs: &[f32],
@@ -458,7 +458,6 @@ impl JsEngine {
                 let mut child_el = self.js_to_element(
                     ctx,
                     &item,
-                    engine_rc,
                     inherited_style,
                     next_ancestors,
                     i + 1,

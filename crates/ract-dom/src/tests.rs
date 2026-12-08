@@ -316,8 +316,8 @@ fn viewport_is_available_at_startup_and_updates_on_resize() {
     "#;
     let engine = create_engine("", source, "app.js", &config).unwrap();
     let mut engine = engine.borrow_mut();
-    set_viewport(&mut engine, 800.0, 600.0, 1.5).unwrap();
-    set_viewport(&mut engine, 800.0, 600.0, 1.5).unwrap();
+    engine.set_viewport(800.0, 600.0, 1.5).unwrap();
+    engine.set_viewport(800.0, 600.0, 1.5).unwrap();
     engine.eval_script(r#"
         if (resizeCount !== 1 || !wide.matches || visualViewport.width !== 800 ||
             document.documentElement.clientHeight !== 600 || devicePixelRatio !== 1.5)
@@ -1056,8 +1056,9 @@ fn geometry_is_measured_only_for_hosts_that_were_read() {
     let el = engine.borrow_mut().render_element(&engine).unwrap();
     let Element::Div { children, .. } = &el else { panic!("Expected root div without a measurement") };
     assert!(!matches!(children[0], Element::Measured(..)), "an unread host must not be measured");
+    // A read lays out now, so the text is measured in the same turn.
     engine.borrow_mut().eval_script(r#"
-        if (document.querySelector("p").offsetWidth !== 0) throw Error("unmeasured width must read as 0");
+        if (!(document.querySelector("p").offsetWidth > 0)) throw Error("a read must lay out synchronously");
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
     let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the measured root div") };
@@ -2006,10 +2007,10 @@ fn injected_style_applies_until_its_host_is_removed() {
         document.body.appendChild(sheet);
     "#).unwrap();
     assert_eq!(probe_color(&engine), aura_core::Color::hex("#ff0000"));
-    let raw_len = engine.borrow().stylesheet.raw_css_len();
+    let raw_len = engine.borrow().stylesheet().raw_css_len();
     engine.borrow_mut().eval_script(r#"sheet.textContent = ".probe { color: #ff0000; }";"#).unwrap();
     assert_eq!(probe_color(&engine), aura_core::Color::hex("#ff0000"));
-    assert_eq!(engine.borrow().stylesheet.raw_css_len(), raw_len, "the same text must not inject again");
+    assert_eq!(engine.borrow().stylesheet().raw_css_len(), raw_len, "the same text must not inject again");
     engine.borrow_mut().eval_script(r#"sheet.textContent = ".probe { color: #00ff00; }";"#).unwrap();
     assert_eq!(probe_color(&engine), aura_core::Color::hex("#00ff00"));
     engine.borrow_mut().eval_script("sheet.remove();").unwrap();
@@ -2101,7 +2102,7 @@ fn link_to_the_initial_stylesheet_is_not_injected_again() {
     let engine = probe_engine(css);
     let initial = aura_core::Color::hex("#123456");
     assert_eq!(probe_color(&engine), initial);
-    let raw_len = engine.borrow().stylesheet.raw_css_len();
+    let raw_len = engine.borrow().stylesheet().raw_css_len();
     engine.borrow_mut().eval_script(r#"
         globalThis.link = document.createElement("link");
         link.rel = "stylesheet";
@@ -2109,7 +2110,7 @@ fn link_to_the_initial_stylesheet_is_not_injected_again() {
         document.head.appendChild(link);
     "#).unwrap();
     assert_eq!(probe_color(&engine), initial);
-    assert_eq!(engine.borrow().stylesheet.raw_css_len(), raw_len, "the initial CSS must not be injected again");
+    assert_eq!(engine.borrow().stylesheet().raw_css_len(), raw_len, "the initial CSS must not be injected again");
     engine.borrow_mut().eval_script(r#"
         if (document.styleSheets.length !== 1) throw Error("the link needs its entry");
         if (__ract_eval_local_css("/initial-theme.css") !== 0) throw Error("the initial CSS must map to id 0");
@@ -2122,26 +2123,26 @@ fn link_to_the_initial_stylesheet_is_not_injected_again() {
 fn add_only_frames_merge_each_sheet_without_a_full_rebuild() {
     let engine = probe_engine("");
     probe_color(&engine);
-    let rebuilds = engine.borrow().css_full_rebuilds;
+    let rebuilds = engine.borrow().css_full_rebuilds();
     for i in 0..200 {
         engine.borrow_mut().eval_script(&format!(
             r#"globalThis.lastSheet = __ract_inject_css(".n{i} {{ padding-top: {i}px; }}");"#
         )).unwrap();
         probe_color(&engine);
     }
-    assert_eq!(engine.borrow().css_full_rebuilds, rebuilds, "add-only frames must merge in place");
-    let padding_top = |class: &str| engine.borrow().stylesheet.resolve("div", Some(class), None).padding.top;
+    assert_eq!(engine.borrow().css_full_rebuilds(), rebuilds, "add-only frames must merge in place");
+    let padding_top = |class: &str| engine.borrow().stylesheet().resolve("div", Some(class), None).padding.top;
     assert_eq!(padding_top("n0"), aura_core::Val::Px(0.0));
     assert_eq!(padding_top("n199"), aura_core::Val::Px(199.0));
 
     engine.borrow_mut().eval_script("__ract_remove_css(globalThis.lastSheet);").unwrap();
     probe_color(&engine);
-    assert_eq!(engine.borrow().css_full_rebuilds, rebuilds + 1, "a removal is a full rebuild");
+    assert_eq!(engine.borrow().css_full_rebuilds(), rebuilds + 1, "a removal is a full rebuild");
     assert_eq!(padding_top("n198"), aura_core::Val::Px(198.0));
 
     engine.borrow_mut().eval_script(r#"__ract_inject_css(":root { --gap: 9px; } .vs { padding-top: var(--gap); }");"#).unwrap();
     probe_color(&engine);
-    assert_eq!(engine.borrow().css_full_rebuilds, rebuilds + 2, "a new variable is a full rebuild");
+    assert_eq!(engine.borrow().css_full_rebuilds(), rebuilds + 2, "a new variable is a full rebuild");
     assert_eq!(padding_top("vs"), aura_core::Val::Px(9.0));
 }
 
@@ -2355,4 +2356,191 @@ fn table_without_a_width_shrinks_to_its_columns_in_a_flex_parent() {
     let b = boxes.iter().find(|(text, _)| text == "b").map(|(_, rect)| *rect).expect("b is painted");
     // The table is as wide as its columns: "a" is 10px, then the 2px spacing, so "b" starts at 12px, not at the 400px edge.
     assert_eq!(b.x, 12.0, "the table shrinks to fit its content");
+}
+
+/// Modernizr's testStyles: a probe with two child divs, styled and read in the same turn, before any frame.
+/// The style joins document.head, the only place this runtime applies injected CSS.
+fn modernizr_probe_js(style: &str) -> String {
+    format!(
+        r#"
+        const probe = document.createElement("div");
+        probe.id = "modernizr";
+        const first = document.createElement("div");
+        const second = document.createElement("div");
+        probe.appendChild(first);
+        probe.appendChild(second);
+        document.body.appendChild(probe);
+        const sheet = document.createElement("style");
+        sheet.textContent = {style:?};
+        document.head.appendChild(sheet);
+        const left = first.offsetLeft;
+        const right = second.offsetLeft;
+        document.head.removeChild(sheet);
+        document.body.removeChild(probe);
+        if (!(left < right)) throw Error("probe children must lay out left to right: " + left + " " + right);
+        "#
+    )
+}
+
+#[test]
+fn modernizr_probe_reads_layout_in_the_same_turn() {
+    let engine = create_react_engine("", &modernizr_probe_js(r#"#modernizr{display:flex;direction:ltr}#modernizr div{padding:10px}"#));
+    assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
+}
+
+#[test]
+fn modernizr_probe_with_display_table_reads_layout_in_the_same_turn() {
+    let engine = create_react_engine("", &modernizr_probe_js(r#"#modernizr{display: table; direction: ltr}#modernizr div{display: table-cell; padding: 10px}"#));
+    assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
+}
+
+#[test]
+fn text_span_offset_width_is_measured_synchronously() {
+    let engine = create_react_engine("", r#"
+        const wrap = document.createElement("div");
+        const span = document.createElement("span");
+        span.textContent = "hello";
+        wrap.appendChild(span);
+        wrap.appendChild(document.createElement("span"));
+        document.body.appendChild(wrap);
+        const width = span.offsetWidth;
+        document.body.removeChild(wrap);
+        if (!(width > 0)) throw Error("a text span must measure in the same turn: " + width);
+    "#);
+    assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
+}
+
+#[test]
+fn installed_text_measure_drives_synchronous_widths() {
+    let engine = create_react_engine("", r#"
+        const wrap = document.createElement("div");
+        globalThis.probe = document.createElement("span");
+        probe.textContent = "hello";
+        wrap.appendChild(probe);
+        wrap.appendChild(document.createElement("span"));
+        document.body.appendChild(wrap);
+    "#).unwrap();
+    engine.borrow_mut().set_text_measurer(Box::new(|text, font_size, _, _, _| (text.len() as f32 * 100.0, font_size)));
+    engine.borrow_mut().eval_script(r#"
+        if (probe.offsetWidth !== 500) throw Error("the window measure must size the read: " + probe.offsetWidth);
+    "#).unwrap();
+}
+
+#[test]
+fn geometry_read_inside_a_render_returns_the_last_known_bounds() {
+    let engine = create_react_engine("", r##"
+        globalThis.seen = [];
+        globalThis.readNow = false;
+        function App() {
+            if (readNow) seen.push(document.querySelector("#probe").offsetWidth);
+            return React.createElement("div", { id: "probe" }, "text");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "##).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r##"
+        globalThis.before = document.querySelector("#probe").offsetWidth;
+        if (!(before > 0)) throw Error("the first read lays out: " + before);
+        readNow = true;
+    "##).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r##"
+        if (seen.length !== 1 || seen[0] !== before) throw Error("a read during render gets the last known bounds: " + JSON.stringify(seen));
+    "##).unwrap();
+}
+
+#[test]
+fn geometry_reads_share_one_layout_until_a_mutation() {
+    let engine = create_react_engine("", r#"
+        globalThis.probe = document.createElement("div");
+        probe.textContent = "measure me";
+        document.body.appendChild(probe);
+    "#).unwrap();
+    let base = engine.borrow().sync_layout_count();
+    engine.borrow_mut().eval_script("for (let i = 0; i < 10; i++) probe.offsetWidth;").unwrap();
+    assert_eq!(engine.borrow().sync_layout_count(), base + 1, "ten reads without a mutation lay out once");
+    engine.borrow_mut().eval_script(r#"probe.style.width = "120px"; probe.offsetWidth;"#).unwrap();
+    assert_eq!(engine.borrow().sync_layout_count(), base + 2, "a mutation followed by a read lays out once more");
+    assert!(engine.borrow_mut().is_dirty(), "the frame after a synchronous layout must still render");
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    assert!(has_measured(&el), "the frame after a read must measure the probe");
+}
+
+fn has_measured(el: &Element) -> bool {
+    match el {
+        Element::Measured(..) => true,
+        Element::Fragment(items) => items.iter().any(has_measured),
+        Element::Div { children, .. } => children.iter().any(has_measured),
+        Element::Background(inner, _) => has_measured(inner),
+        _ => false,
+    }
+}
+
+/// The click handler of the first element that has one, depth first.
+fn first_click(el: &Element) -> Option<aura_core::ClickHandler> {
+    match el {
+        Element::Div { on_click: Some(handler), .. } => Some(handler.clone()),
+        Element::Div { children, .. } => children.iter().find_map(first_click),
+        Element::Fragment(items) => items.iter().find_map(first_click),
+        Element::Measured(inner, _) | Element::Background(inner, _) => first_click(inner),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_click_from_the_last_frame_still_runs_after_a_sync_layout() {
+    // The read renders again with a keyed sibling first, so the callback ids shift; the button keeps its host by key.
+    let engine = create_react_engine("", r##"
+        globalThis.clicks = 0;
+        globalThis.others = 0;
+        globalThis.extra = false;
+        function App() {
+            const kids = [];
+            if (extra) kids.push(React.createElement("div", { key: "other", id: "other", onClick: () => { others += 1; } }, "other"));
+            kids.push(React.createElement("div", { key: "button", id: "button", onClick: () => { clicks += 1; } }, "press"));
+            return React.createElement("div", null, ...kids);
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "##).unwrap();
+    let frame = engine.borrow_mut().render_element(&engine).unwrap();
+    let click = first_click(&frame).expect("the frame has a click handler");
+    engine.borrow_mut().eval_script(r##"
+        extra = true;
+        if (!(document.querySelector("#button").offsetWidth > 0)) throw Error("the read lays out");
+    "##).unwrap();
+    click();
+    engine.borrow_mut().eval_script(r##"
+        if (clicks !== 1 || others !== 0) throw Error("the last frame's click reached its own closure: " + clicks + " " + others);
+    "##).unwrap();
+}
+
+#[test]
+fn a_sync_read_inside_a_scrolled_container_applies_the_window_scroll() {
+    let engine = create_react_engine("", r##"
+        function App() {
+            return React.createElement("div", { className: "list", style: { overflow: "scroll", height: 100 } },
+                React.createElement("div", { id: "item", style: { height: 300 } }, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "##).unwrap();
+    let scroll = aura_core::events::ScrollOffsets::default();
+    engine.borrow_mut().set_scroll_offsets(Rc::clone(&scroll));
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script(r##"globalThis.before = document.querySelector("#item").getBoundingClientRect().top;"##).unwrap();
+    scroll.borrow_mut().insert("list".to_string(), 40.0);
+    engine.borrow_mut().eval_script(r##"
+        const after = document.querySelector("#item").getBoundingClientRect().top;
+        if (after !== before - 40) throw Error("the child moved with the scroll: " + before + " -> " + after);
+    "##).unwrap();
+}
+
+#[test]
+fn the_window_size_is_in_place_before_the_first_script_runs() {
+    let config = WindowConfig { width: 1024, height: 700, ..WindowConfig::default() };
+    let engine = create_engine("", r##"
+        const probe = document.createElement("div");
+        document.body.appendChild(probe);
+        globalThis.width = probe.offsetWidth;
+    "##, "app.js", &config).unwrap();
+    engine.borrow_mut().eval_script(r##"if (width !== 1024) throw Error("the first read sees the window width: " + width);"##).unwrap();
 }

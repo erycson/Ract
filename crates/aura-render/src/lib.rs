@@ -20,6 +20,9 @@ mod wgpu_commands;
 #[cfg(feature = "backend-wgpu")]
 pub use wgpu_backend::Renderer;
 
+/// Text measure with the renderer's fonts, usable apart from the renderer. See `Renderer::measurer`.
+pub type TextMeasurer = Box<dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32)>;
+
 use aura_layout::{Align, Color, ComputedRect, Style};
 
 #[derive(Debug, Clone)]

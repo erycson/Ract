@@ -2,10 +2,14 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use aura_layout::ComputedRect;
 
 use crate::element::{ClickHandler, TextChangeHandler};
+
+/// Scroll offsets by ScrollView id. The window's frame and a synchronous layout share one map.
+pub type ScrollOffsets = Rc<RefCell<HashMap<String, f32>>>;
 
 pub struct HitTarget {
     pub index: usize,
@@ -51,7 +55,7 @@ pub struct TextInputTarget {
 pub struct InteractionState {
     pub hovered_index: Option<usize>,
     pub focused_input: Option<String>,
-    pub scroll_offsets: HashMap<String, f32>,
+    pub scroll_offsets: ScrollOffsets,
     pub cursor_pos: (f32, f32),
     mounted_inputs: HashSet<String>,
     // (quad index, rect) of every element with a hover style, in paint order. Filled by paint.
@@ -146,10 +150,10 @@ impl InteractionState {
         for s in scrolls.iter().rev() {
             if s.rect.contains(x, y) {
                 let max_scroll = (s.content_height - s.rect.height).max(0.0);
-                let cur = self.scroll_offsets.get(&s.id).copied().unwrap_or(0.0);
+                let cur = self.scroll_offsets.borrow().get(&s.id).copied().unwrap_or(0.0);
                 let next = (cur - delta_y).clamp(0.0, max_scroll);
                 if (next - cur).abs() > 0.01 {
-                    self.scroll_offsets.insert(s.id.clone(), next);
+                    self.scroll_offsets.borrow_mut().insert(s.id.clone(), next);
                     return true;
                 }
                 return false;
@@ -243,13 +247,13 @@ mod tests {
         }];
 
         assert!(state.handle_wheel(-40.0, &scrolls));
-        assert_eq!(state.scroll_offsets.get("list").copied(), Some(40.0));
+        assert_eq!(state.scroll_offsets.borrow().get("list").copied(), Some(40.0));
 
         assert!(state.handle_wheel(-500.0, &scrolls));
-        assert_eq!(state.scroll_offsets.get("list").copied(), Some(150.0));
+        assert_eq!(state.scroll_offsets.borrow().get("list").copied(), Some(150.0));
 
         assert!(state.handle_wheel(500.0, &scrolls));
-        assert_eq!(state.scroll_offsets.get("list").copied(), Some(0.0));
+        assert_eq!(state.scroll_offsets.borrow().get("list").copied(), Some(0.0));
     }
 
     #[test]

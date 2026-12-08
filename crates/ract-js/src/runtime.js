@@ -13,6 +13,23 @@
   // Bumped per frame; components not reached in the latest frame are unmounted (see pruneComponents).
   let renderGen = 0;
 
+  // Frame dirtiness is an accessor, so a write that means the tree changed also bumps mutationGen, which geometry
+  // reads compare against. Repaint-only writes use markFrameDirty, and a commit's own bookkeeping does not count.
+  let dirtyFlag = false;
+  let mutationGen = 0;
+  let committing = false;
+  let lastCommitGen = 0;
+  let rendering = false;
+  Object.defineProperty(global, "__ract_dirty", {
+    configurable: true,
+    enumerable: true,
+    get() { return dirtyFlag; },
+    set(value) {
+      dirtyFlag = Boolean(value);
+      if (dirtyFlag && !committing) mutationGen++;
+    },
+  });
+  const markFrameDirty = () => { dirtyFlag = true; };
   global.__ract_dirty = true;
 
   function registerCallback(fn) {
@@ -1019,7 +1036,7 @@
       this.targets.set(target, { box, size: null });
       if (!geometry.observers) geometry.observers = new Set();
       geometry.observers.add(this);
-      global.__ract_dirty = true;
+      markFrameDirty();
       this.schedule();
     }
     unobserve(target) {
@@ -1056,8 +1073,7 @@
   global.__ract_layout_edges = element => {
     const record = hostGeometry.get(element);
     if (!record) return undefined;
-    requestBounds(record);
-    return record.bounds?.slice(4);
+    return boundsOf(record)?.slice(4);
   };
 
   function setHostRef(ref, value) {
@@ -2040,7 +2056,9 @@
     const record = hostGeometry.get(item);
     if (!record) return { type: "__text__", props: { value: String(item.data) }, children: [], imp: item };
     if (record.tag === "style" || record.tag === "script") return null;
-    return { type: record.tag, props: record.props, children: [], imp: record };
+    // Imperative attributes such as id reach CSS only through the merged props, as React hosts get them.
+    const props = hasOverrides(record) ? mergeOverrides(record, record.props) : record.props;
+    return { type: record.tag, props, children: [], imp: record };
   }
 
 
@@ -2062,7 +2080,32 @@
   function requestBounds(record) {
     if (record.wantsBounds) return;
     record.wantsBounds = true;
-    global.__ract_dirty = true;
+    markFrameDirty();
+  }
+
+  // Bounds are current while no tree mutation has happened since the commit that measured them. A stale read
+  // lays out now. A read made during a render gets the bounds it last had, because a render is not re-entered.
+  function boundsOf(record) {
+    requestBounds(record);
+    const scroll = global.__ract_scroll_stamp();
+    if (!rendering && (record.measuredGen !== mutationGen || record.measuredScroll !== scroll)) {
+      syncLayout();
+      record.measuredGen = lastCommitGen;
+      record.measuredScroll = scroll;
+    }
+    return record.bounds ?? null;
+  }
+
+  // The native renders and lays the tree out, then returns each measured host's box. The frame's callbacks are
+  // restored afterwards, so the ids that the frame on screen holds still reach their own closures.
+  function syncLayout() {
+    const frameCallbacks = callbacks;
+    for (const box of global.__ract_layout_now() ?? []) {
+      const fn = callbacks[box[0]];
+      if (typeof fn === "function") fn(box.slice(1));
+    }
+    callbacks = frameCallbacks;
+    markFrameDirty();
   }
 
   const recordOf = host => hostGeometry.get(host);
@@ -2147,8 +2190,7 @@
     },
     getBoundingClientRect() {
       const record = recordOf(this);
-      requestBounds(record);
-      return rectFromBounds(record.bounds ?? record.clickRect ?? [0, 0, 0, 0]);
+      return rectFromBounds(boundsOf(record) ?? record.clickRect ?? [0, 0, 0, 0]);
     },
     contains(candidate) {
       for (let current = candidate; current; current = current.parentElement) {
@@ -2213,10 +2255,10 @@
     get previousSibling() { return siblingOf(this, -1, false); },
     get nextElementSibling() { return siblingOf(this, 1, true); },
     get previousElementSibling() { return siblingOf(this, -1, true); },
-    get offsetLeft() { const r = recordOf(this); requestBounds(r); return r.bounds?.[0] ?? 0; },
-    get offsetTop() { const r = recordOf(this); requestBounds(r); return r.bounds?.[1] ?? 0; },
-    get offsetWidth() { const r = recordOf(this); requestBounds(r); return r.bounds?.[2] ?? 0; },
-    get offsetHeight() { const r = recordOf(this); requestBounds(r); return r.bounds?.[3] ?? 0; },
+    get offsetLeft() { return boundsOf(recordOf(this))?.[0] ?? 0; },
+    get offsetTop() { return boundsOf(recordOf(this))?.[1] ?? 0; },
+    get offsetWidth() { return boundsOf(recordOf(this))?.[2] ?? 0; },
+    get offsetHeight() { return boundsOf(recordOf(this))?.[3] ?? 0; },
     get classList() {
       const record = recordOf(this);
       if (!record.classList) record.classList = makeHostClassList(record);
@@ -2439,10 +2481,13 @@
     }
     function measure(node, record) {
       if (node.props.__onLayoutId != null) return;
+      const gen = mutationGen;
       node.props = { ...node.props, __onLayoutId: registerCallback(bounds => {
+        record.measuredGen = gen;
+        record.measuredScroll = global.__ract_scroll_stamp();
         if (record.bounds?.every((value, index) => value === bounds[index])) return;
         record.bounds = bounds;
-        global.__ract_dirty = true;
+        markFrameDirty();
         if (record.observers) for (const observer of record.observers) observer.schedule();
       }) };
     }
@@ -2485,7 +2530,16 @@
   }
 
   global.__ract_render_frame = function () {
-    if (!rootComponent) return null;
+    const wasRendering = rendering;
+    rendering = true;
+    try {
+      return renderFrame();
+    } finally {
+      rendering = wasRendering;
+    }
+  };
+
+  function renderFrame() {
     renderGen++;
     activeHooks = [];
     hookCursor = 0;
@@ -2493,11 +2547,13 @@
     renderedInputs = new Set();
     renderedStyles = [];
     pendingEffects = [];
-    const rootVnode = typeof rootComponent === "function" ? { type: rootComponent, props: {}, children: [] } : rootComponent;
     global.__ract_dirty = false;
-    let tree;
+    let tree = null;
     try {
-      tree = expandNode(rootVnode, "root");
+      if (rootComponent) {
+        const rootVnode = typeof rootComponent === "function" ? { type: rootComponent, props: {}, children: [] } : rootComponent;
+        tree = expandNode(rootVnode, "root");
+      }
     } catch (error) {
       if (!error || typeof error.then !== "function") throw error;
       trackSuspensePromise(error);
@@ -2508,7 +2564,14 @@
       if (!renderedInputs.has(key)) inputValues.delete(key);
     }
     const root = withBodyItems(tree);
-    commitHostNodes(root);
+    if (!root) return null;
+    committing = true;
+    try {
+      commitHostNodes(root);
+    } finally {
+      committing = false;
+    }
+    lastCommitGen = mutationGen;
     global.__ract_rendered_styles = renderedStyles.join("\n");
     for (let i = 0; i < pendingEffects.length; i++) {
       const item = pendingEffects[i];
