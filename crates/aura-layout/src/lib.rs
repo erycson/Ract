@@ -32,6 +32,8 @@ pub struct Style {
     pub overflow: OverflowMode,
     pub inline: bool,
     pub position_absolute: bool,
+    /// position: fixed. Laid out against the window, see `layout_frame`.
+    pub position_fixed: bool,
     pub inset: Edges,
     pub grid_cols_fr: Vec<f32>,
     pub grid_template_columns: Vec<GridTrack>,
@@ -114,6 +116,7 @@ impl Default for Style {
             overflow: OverflowMode::Visible,
             inline: false,
             position_absolute: false,
+            position_fixed: false,
             inset: Edges::all(Val::Auto),
             grid_cols_fr: Vec::new(),
             grid_template_columns: Vec::new(),

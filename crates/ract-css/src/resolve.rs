@@ -12,7 +12,7 @@ use crate::{
     BIT_FLEX_DIR, BIT_FONT_WEIGHT, BIT_MARGIN, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
     BIT_MARGIN_RIGHT, BIT_MARGIN_TOP, BIT_MAX_WIDTH, BIT_PADDING, BIT_PADDING_BOTTOM,
     BIT_PADDING_LEFT, BIT_PADDING_RIGHT, BIT_PADDING_TOP,
-    BIT_CLEAR_BACKGROUND_IMAGE, BIT_CLEAR_SHADOW, BIT_COLOR_INHERIT,
+    BIT_CLEAR_BACKGROUND_IMAGE, BIT_CLEAR_SHADOW, BIT_COLOR_INHERIT, BIT_POSITION,
 };
 
 pub fn apply_declarations(style: &mut Style, decls: &str) {
@@ -114,6 +114,7 @@ pub fn apply_declarations_with_vars(
             "color" => {}
             "max-width" => mask |= BIT_MAX_WIDTH,
             "font-weight" => mask |= BIT_FONT_WEIGHT,
+            "position" => mask |= BIT_POSITION,
             _ => {}
         }
         let raw_clean = raw_val.trim();
@@ -234,6 +235,7 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
         target.inline = false;
     }
     if src.position_absolute { target.position_absolute = true; }
+    if (m & BIT_POSITION) != 0 { target.position_fixed = src.position_fixed; }
     if src.inset != def.inset { target.inset = src.inset; }
     if (m & BIT_BG) != 0 || src.background_color != def.background_color { target.background_color = src.background_color; }
     if !src.gradients.is_empty() { target.gradients = src.gradients.clone(); }

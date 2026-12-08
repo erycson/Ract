@@ -67,7 +67,10 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
             "content-box" | "initial" => style.content_box = Some(true),
             _ => {}
         },
-        "position" => style.position_absolute = matches!(val, "absolute" | "fixed"),
+        "position" => {
+            style.position_absolute = matches!(val, "absolute" | "fixed");
+            style.position_fixed = val == "fixed";
+        }
         "top" => style.inset.top = parse_val(val),
         "right" => style.inset.right = parse_val(val),
         "bottom" => style.inset.bottom = parse_val(val),

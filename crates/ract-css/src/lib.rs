@@ -52,6 +52,7 @@ pub(crate) const BIT_FLEX_DIR: u32 = 1 << 4;
 pub(crate) const BIT_BG: u32 = 1 << 5;
 pub(crate) const BIT_COLOR: u32 = 1 << 6;
 pub(crate) const BIT_MAX_WIDTH: u32 = 1 << 7;
+pub(crate) const BIT_POSITION: u32 = 1 << 19;
 
 pub(crate) fn debug_log_missing(category: &str, item: &str) {
     if std::env::var_os("RACT_DEBUG").is_none() {
@@ -270,6 +271,14 @@ mod tests {
     fn display_contents_is_its_own_display_mode() {
         let sheet = CssStylesheet::parse(".w { display: contents; }");
         assert_eq!(sheet.resolve("div", Some("w"), None).display, aura_layout::DisplayMode::Contents);
+    }
+
+    #[test]
+    fn position_fixed_is_cleared_by_a_later_position() {
+        assert!(CssStylesheet::parse(".f { position: fixed; }").resolve("div", Some("f"), None).position_fixed);
+        // The more specific rule comes later and sets position: relative, so the element is no longer fixed.
+        let sheet = CssStylesheet::parse(".f { position: fixed; } div.f { position: relative; }");
+        assert!(!sheet.resolve("div", Some("f"), None).position_fixed);
     }
 
     #[test]

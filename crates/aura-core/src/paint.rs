@@ -872,6 +872,55 @@ mod tests {
         assert_eq!((x(0), x(1)), (0.0, 100.0));
     }
 
+    #[test]
+    fn fixed_box_is_placed_against_the_window_not_its_positioned_parent() {
+        // The fixed box has inset 0 in a 200x100 parent that sits 100px in. Against that parent it would paint at
+        // (100, 100), against the window at (0, 0), and the 400x300 root fills the window.
+        let blue = Color::rgba(0, 0, 255, 1.0);
+        let red = Color::rgba(255, 0, 0, 1.0);
+        let fixed = Element::div(
+            Style {
+                position_absolute: true,
+                position_fixed: true,
+                inset: aura_layout::Edges::all(Val::Px(0.0)),
+                background_color: red,
+                ..Default::default()
+            },
+            None,
+            Vec::new(),
+        );
+        let parent = Element::div(
+            Style {
+                width: Val::Px(200.0),
+                height: Val::Px(100.0),
+                margin: aura_layout::Edges { left: Val::Px(100.0), top: Val::Px(100.0), ..Default::default() },
+                padding: aura_layout::Edges::all(Val::Px(20.0)),
+                ..Default::default()
+            },
+            None,
+            vec![fixed],
+        );
+        let el = Element::div(Style { background_color: blue, ..Default::default() }, None, vec![parent]);
+        let (tree, root) = crate::runner::layout_frame(&el, 400.0, 300.0, &mut fake_measure).unwrap();
+        let (commands, _) = paint(&root, &tree, &InteractionState::default());
+        let quads: Vec<(f32, f32, f32, f32)> = commands
+            .iter()
+            .filter_map(|c| match c {
+                DisplayCommand::Quad { rect, .. } => Some((rect.x, rect.y, rect.width, rect.height)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            quads,
+            vec![
+                (0.0, 0.0, 400.0, 300.0),     // the window wrapper
+                (0.0, 0.0, 400.0, 300.0),     // the root fills the window
+                (100.0, 100.0, 200.0, 100.0), // its parent
+                (0.0, 0.0, 400.0, 300.0),     // the fixed box, against the window and not the parent
+            ]
+        );
+    }
+
     /// 50 rows of 20 cells, each cell a div around one span: 2,050 nodes. `calc` gives every cell a calc() width.
     fn bench_tree(calc: bool) -> Element {
         let cell = |i: usize| {

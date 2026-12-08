@@ -361,7 +361,7 @@ fn row_track(height: Option<f32>) -> TrackSizingFunction {
     height.map_or_else(track_auto, track_at_least)
 }
 
-fn built_style(kind: &BuiltKind) -> &Style {
+pub(crate) fn built_style(kind: &BuiltKind) -> &Style {
     match kind {
         BuiltKind::Quad { style, .. } | BuiltKind::Text { style, .. }
         | BuiltKind::Paragraph { style, .. } | BuiltKind::Scroll { style, .. }

@@ -13,7 +13,7 @@ use crate::element::Element;
 use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
 use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
-use crate::layout_tree::{build_taffy_node, resolve_calc, BuiltKind, BuiltNode, TextMeasure};
+use crate::layout_tree::{build_taffy_node, built_style, resolve_calc, BuiltKind, BuiltNode, TextMeasure};
 use crate::paint::{collect_commands, find_hit_by_label, CollectCtx};
 
 pub fn run_app<F>(config: WindowConfig, root_component: F) -> Result<(), String>
@@ -300,9 +300,16 @@ pub(crate) fn layout_frame(
 ) -> Option<(TaffyTree<TextMeasure>, BuiltNode)> {
     let mut taffy: TaffyTree<TextMeasure> = TaffyTree::new();
     let mut roots = build_taffy_node(&mut taffy, root_el, (width, height));
-    let root_node = if roots.len() == 1 {
+    // position:fixed boxes are placed against the window, so they leave their parents for a window-sized wrapper.
+    let mut fixed = Vec::new();
+    detach_fixed(&mut taffy, &mut roots, &mut fixed);
+    if roots.len() == 1 {
+        fill_window(&mut taffy, roots[0].taffy_id, width, height);
+    }
+    let root_node = if roots.len() == 1 && fixed.is_empty() {
         roots.pop()
-    } else if !roots.is_empty() {
+    } else if !roots.is_empty() || !fixed.is_empty() {
+        roots.append(&mut fixed);
         let child_ids: Vec<NodeId> = roots.iter().map(|c| c.taffy_id).collect();
         let root_style = Style {
             width: Val::Percent(100.0),
@@ -324,14 +331,6 @@ pub(crate) fn layout_frame(
     } else {
         None
     }?;
-    let mut root_taffy_style = taffy.style(root_node.taffy_id).unwrap().clone();
-    if root_taffy_style.size.width.is_auto() {
-        root_taffy_style.size.width = Dimension::length(width);
-    }
-    if root_taffy_style.size.height.is_auto() {
-        root_taffy_style.size.height = Dimension::length(height);
-    }
-    let _ = taffy.set_style(root_node.taffy_id, root_taffy_style);
     // Each pass resolves the calc() lengths from the boxes the previous pass laid out, then lays out again.
     for pass in 0..=CALC_PASSES {
         let _ = taffy.compute_layout_with_measure(
@@ -352,6 +351,37 @@ pub(crate) fn layout_frame(
         }
     }
     Some((taffy, root_node))
+}
+
+/// A root with auto size fills the window.
+fn fill_window(taffy: &mut TaffyTree<TextMeasure>, id: NodeId, width: f32, height: f32) {
+    let mut style = taffy.style(id).unwrap().clone();
+    if style.size.width.is_auto() {
+        style.size.width = Dimension::length(width);
+    }
+    if style.size.height.is_auto() {
+        style.size.height = Dimension::length(height);
+    }
+    let _ = taffy.set_style(id, style);
+}
+
+/// Moves every position:fixed box out of its parent into `out`, so it is placed against the window.
+// shortcut: a fixed box with auto insets sits at the window's top left, not at its place in the flow, upgrade when a static position is needed.
+fn detach_fixed(taffy: &mut TaffyTree<TextMeasure>, nodes: &mut Vec<BuiltNode>, out: &mut Vec<BuiltNode>) {
+    let mut i = 0;
+    while i < nodes.len() {
+        if built_style(&nodes[i].kind).position_fixed {
+            let mut node = nodes.remove(i);
+            detach_fixed(taffy, &mut node.children, out);
+            if let Some(parent) = taffy.parent(node.taffy_id) {
+                let _ = taffy.remove_child(parent, node.taffy_id);
+            }
+            out.push(node);
+        } else {
+            detach_fixed(taffy, &mut nodes[i].children, out);
+            i += 1;
+        }
+    }
 }
 
 /// Taffy's measure for a text leaf. A paragraph lays out its runs. A single run wraps at the width
