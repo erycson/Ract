@@ -158,7 +158,8 @@ where
             let (display, has_children) = (node.style.display, !node.children.is_empty());
             let mut output = match (display, has_children) {
                 (Display::None, _) => compute_hidden_layout(view, node_id),
-                (Display::Block | Display::FlowRoot, true) => compute_block_layout(view, node_id, inputs, block_ctx),
+                (Display::Block, true) => compute_block_layout(view, node_id, inputs, block_ctx),
+                (Display::FlowRoot, true) => compute_block_layout(view, node_id, inputs, None),
                 (Display::Flex, true) => compute_flexbox_layout(view, node_id, inputs),
                 (Display::Grid, true) => compute_grid_layout(view, node_id, inputs),
                 (_, false) => {
