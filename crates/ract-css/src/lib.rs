@@ -509,6 +509,14 @@ mod tests {
     }
 
     #[test]
+    fn a_font_size_it_cannot_read_keeps_the_inherited_size() {
+        let sheet = CssStylesheet::parse(".pct { font-size: 100% } .kw { font-size: larger }");
+        let parent = || Some(Style { font_size: 13.0, ..Style::default() });
+        assert_eq!(sheet.resolve("button", Some("pct"), parent()).font_size, 13.0);
+        assert_eq!(sheet.resolve("button", Some("kw"), parent()).font_size, 13.0);
+    }
+
+    #[test]
     fn ua_rules_apply_only_where_no_author_rule_speaks() {
         let none = CssStylesheet::parse("");
         let h1 = none.resolve("h1", None, None);

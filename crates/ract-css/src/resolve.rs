@@ -115,7 +115,6 @@ pub fn apply_declarations_with_vars(
             "color" => {}
             "max-width" => mask |= BIT_MAX_WIDTH,
             "font-weight" => mask |= BIT_FONT_WEIGHT,
-            "font-size" => mask |= BIT_FONT_SIZE,
             "font-style" => mask |= BIT_FONT_STYLE,
             "text-decoration" => mask |= BIT_TEXT_DECORATION,
             "position" => mask |= BIT_POSITION,
@@ -136,6 +135,11 @@ pub fn apply_declarations_with_vars(
             } else if parse_color(resolved.trim()).is_some() {
                 mask |= BIT_COLOR;
             }
+        }
+        // Only a size the apply step can read owns the font size; one it cannot read (100%, larger) keeps the
+        // inherited size instead of resetting it to the default.
+        if prop == "font-size" && (resolved.trim() == "inherit" || parse_px(resolved.trim()).is_some()) {
+            mask |= BIT_FONT_SIZE;
         }
         if prop == "display" && matches!(resolved.trim(), "flex" | "inline-flex" | "grid") {
             is_flex_display = true;
