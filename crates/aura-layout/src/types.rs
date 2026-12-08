@@ -216,6 +216,23 @@ pub enum DisplayMode {
     Block,
     Grid,
     None,
+    /// `display: table` and `inline-table`: a grid of cells whose rows and row groups have no box.
+    Table,
+    /// A table part. Its layout is decided by the table that holds it.
+    TableRole(TableRole),
+}
+
+/// Which table part a `DisplayMode::TableRole` box is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TableRole {
+    Row,
+    RowGroup,
+    HeaderGroup,
+    FooterGroup,
+    Cell,
+    Caption,
+    Column,
+    ColumnGroup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]

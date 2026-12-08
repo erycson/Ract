@@ -40,6 +40,15 @@ pub struct Style {
     pub grid_row: Option<GridLine>,
     pub row_gap: Option<f32>,
     pub column_gap: Option<f32>,
+    /// `vertical-align` of a table cell. None is the baseline, which lays out as top.
+    pub vertical_align: Option<Align>,
+    /// `border-spacing` of a table. None is the browser default of 2px.
+    pub border_spacing: Option<f32>,
+    pub border_collapse: bool,
+    /// `table-layout: fixed`.
+    pub table_fixed: bool,
+    /// `caption-side: bottom`.
+    pub caption_bottom: bool,
 
     // Visual properties
     pub background_color: Color,
@@ -113,6 +122,11 @@ impl Default for Style {
             grid_row: None,
             row_gap: None,
             column_gap: None,
+            vertical_align: None,
+            border_spacing: None,
+            border_collapse: false,
+            table_fixed: false,
+            caption_bottom: false,
             background_color: Color::TRANSPARENT,
             background_image: None,
             background_position: None,
@@ -169,6 +183,10 @@ impl Style {
                 DisplayMode::Block => Display::Block,
                 DisplayMode::Grid => Display::Grid,
                 DisplayMode::None => Display::None,
+                // A table is laid out by the layout tree, which turns its cells into grid items.
+                DisplayMode::Table => Display::Grid,
+                // shortcut: a table part outside a table lays out as a plain flex box, not inside an anonymous table, upgrade when anonymous table boxes are generated.
+                DisplayMode::TableRole(_) => Display::Flex,
             },
             position: if self.position_absolute { Position::Absolute } else { Position::Relative },
             inset: Rect {

@@ -2144,3 +2144,163 @@ fn add_only_frames_merge_each_sheet_without_a_full_rebuild() {
     assert_eq!(engine.borrow().css_full_rebuilds, rebuilds + 2, "a new variable is a full rebuild");
     assert_eq!(padding_top("vs"), aura_core::Val::Px(9.0));
 }
+
+/// The first box in the tree whose style matches, looking through wrappers.
+fn find_box_style<'a>(el: &'a Element, matches: &dyn Fn(&aura_core::Style) -> bool) -> Option<&'a aura_core::Style> {
+    match el {
+        Element::Div { style, children, .. } | Element::Button { style, children, .. } => {
+            if matches(style) {
+                return Some(style);
+            }
+            children.iter().find_map(|child| find_box_style(child, matches))
+        }
+        Element::Measured(inner, _) | Element::Background(inner, _) => find_box_style(inner, matches),
+        Element::Fragment(items) => items.iter().find_map(|item| find_box_style(item, matches)),
+        _ => None,
+    }
+}
+
+#[test]
+fn modernizr_display_table_probe_lays_out_cells_side_by_side() {
+    // Element Web's displaytable probe: two table-cell children of a table are two columns in one row.
+    let engine = create_react_engine(
+        ".modernizr { display: table } .modernizr div { display: table-cell; padding: 10px }",
+        r#"
+            function App() {
+                return React.createElement("div", { className: "modernizr" },
+                    React.createElement("div", null, "A"),
+                    React.createElement("div", null, "B"));
+            }
+            ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+        "#,
+    ).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
+    let (first, second) = (rect_of("A"), rect_of("B"));
+    assert!(second.x > first.x, "the second cell must be to the right of the first ({} <= {})", second.x, first.x);
+    assert_eq!(second.y, first.y, "the cells share one row");
+    assert_eq!(first.x, 10.0, "the padding of the first cell");
+}
+
+#[test]
+fn table_rows_share_their_column_widths() {
+    let engine = create_react_engine("", r#"
+        function App() {
+            return React.createElement("table", null,
+                React.createElement("tr", null,
+                    React.createElement("td", null, "a"), React.createElement("td", null, "longer text")),
+                React.createElement("tr", null,
+                    React.createElement("td", null, "xxxxxxxx"), React.createElement("td", null, "b")));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
+    let (a, longer, wide, b) = (rect_of("a"), rect_of("longer text"), rect_of("xxxxxxxx"), rect_of("b"));
+    assert_eq!(a.x, wide.x, "column 1 starts at the same x in both rows");
+    assert_eq!(longer.x, b.x, "column 2 starts at the same x in both rows");
+    assert!(b.x >= wide.x + 80.0, "column 2 starts after the 80px first column ({} < {})", b.x, wide.x + 80.0);
+    assert_eq!(longer.y, a.y, "the first row's cells share a line");
+    assert!(wide.y > a.y, "the second row is below the first");
+}
+
+#[test]
+fn colspan_attribute_makes_the_cell_span_its_columns() {
+    let engine = create_react_engine("", r#"
+        function App() {
+            return React.createElement("table", null,
+                React.createElement("tr", null, React.createElement("td", { colSpan: 2 }, "wide")),
+                React.createElement("tr", null,
+                    React.createElement("td", null, "a"), React.createElement("td", null, "b")));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let span_style = find_box_style(&el, &|style| style.grid_column.is_some()).expect("the colspan cell has a grid span");
+    assert_eq!(span_style.grid_column.map(|line| line.span), Some(2), "colSpan={{2}} is a two-column span");
+}
+
+#[test]
+fn clearfix_before_display_table_adds_no_height() {
+    let engine = create_react_engine(".clearfix::before { content: \"\"; display: table; clear: both }", r#"
+        function App() {
+            return React.createElement("div", { className: "clearfix" },
+                React.createElement("span", null, "Hello"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let hello = boxes.iter().find(|(text, _)| text == "Hello").map(|(_, rect)| *rect).expect("Hello is painted");
+    assert_eq!(hello.y, 0.0, "the empty clearfix table above it takes no height");
+}
+
+/// The first paragraph in the tree, looking through wrappers.
+fn find_paragraph(el: &Element) -> Option<&Element> {
+    match el {
+        Element::Paragraph { .. } => Some(el),
+        Element::Div { children, .. } | Element::Button { children, .. } => children.iter().find_map(find_paragraph),
+        Element::Measured(inner, _) | Element::Background(inner, _) => find_paragraph(inner),
+        Element::Fragment(items) => items.iter().find_map(find_paragraph),
+        _ => None,
+    }
+}
+
+#[test]
+fn unsupported_browser_links_share_one_paragraph_and_baseline() {
+    // Element Web's unsupported-browser line: text and links in a span inside a paragraph. The links have no
+    // colour of their own (its :link rule does not apply here), so their runs merge into the text.
+    let engine = create_react_engine("", r#"
+        function Link({ href, children }) {
+            return React.createElement("a", { href, target: "_blank", rel: "noreferrer noopener" }, children);
+        }
+        function App() {
+            return React.createElement("p", { style: { fontSize: 16, lineHeight: 1.5 } },
+                React.createElement("span", null,
+                    "For the best experience, use ",
+                    React.createElement(Link, { href: "https://google.com/chrome" }, "Chrome"),
+                    ", ",
+                    React.createElement(Link, { href: "https://firefox.com" }, "Firefox"),
+                    ", or ",
+                    React.createElement(Link, { href: "https://apple.com/safari" }, "Safari"),
+                    "."));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Some(Element::Paragraph { runs, .. }) = find_paragraph(&el) else {
+        panic!("The line with links must lay out as one paragraph, not a row of separate items")
+    };
+    let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+    assert_eq!(text, "For the best experience, use Chrome, Firefox, or Safari.");
+    let boxes = aura_core::runner::layout_text_boxes(&el, 600.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    assert!(!boxes.is_empty(), "the line is painted");
+    let top = boxes[0].1.y;
+    assert!(boxes.iter().all(|(_, rect)| rect.y == top), "every segment of the line sits on one baseline: {boxes:?}");
+}
+
+#[test]
+fn table_cell_with_inline_text_and_a_link_is_one_paragraph_in_its_column() {
+    let engine = create_react_engine("", r#"
+        function App() {
+            return React.createElement("table", null,
+                React.createElement("tr", null,
+                    React.createElement("td", null, "Hello ", React.createElement("a", { href: "https://example.com" }, "world")),
+                    React.createElement("td", null, "b")));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Some(Element::Paragraph { runs, .. }) = find_paragraph(&el) else {
+        panic!("A cell with inline text and a link lays out as one paragraph")
+    };
+    let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+    assert_eq!(text, "Hello world");
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
+    let (line, b) = (rect_of("Hello world"), rect_of("b"));
+    assert!(b.x >= 110.0, "the second column starts after the 110px paragraph cell ({})", b.x);
+    assert_eq!(b.y, line.y, "the second cell is on the same row as the paragraph: {boxes:?}");
+}

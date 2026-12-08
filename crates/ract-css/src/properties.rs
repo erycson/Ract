@@ -1,6 +1,6 @@
 //! CSS property application onto `aura_layout::Style`.
 
-use aura_layout::{Align, DisplayMode, FlexDir, Justify, OverflowMode, Style};
+use aura_layout::{Align, DisplayMode, FlexDir, Justify, OverflowMode, Style, TableRole};
 
 use crate::debug_log_missing;
 use crate::values::{
@@ -17,7 +17,6 @@ pub fn apply_property(style: &mut Style, prop: &str, val: &str) {
         | "text-decoration-color"
         | "text-underline-offset"
         | "overflow-wrap"
-        | "vertical-align"
         | "-webkit-line-clamp"
         | "-webkit-box-orient"
         | "-webkit-font-smoothing"
@@ -80,10 +79,35 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
                 "none" => DisplayMode::None,
                 "block" => DisplayMode::Block,
                 "grid" | "inline-grid" => DisplayMode::Grid,
+                "table" | "inline-table" => DisplayMode::Table,
+                "table-row" => DisplayMode::TableRole(TableRole::Row),
+                "table-row-group" => DisplayMode::TableRole(TableRole::RowGroup),
+                "table-header-group" => DisplayMode::TableRole(TableRole::HeaderGroup),
+                "table-footer-group" => DisplayMode::TableRole(TableRole::FooterGroup),
+                "table-cell" => DisplayMode::TableRole(TableRole::Cell),
+                "table-caption" => DisplayMode::TableRole(TableRole::Caption),
+                "table-column" => DisplayMode::TableRole(TableRole::Column),
+                "table-column-group" => DisplayMode::TableRole(TableRole::ColumnGroup),
                 _ => DisplayMode::Flex,
             };
-            style.inline = matches!(val, "inline-flex" | "inline-block" | "inline" | "inline-grid");
+            style.inline = matches!(val, "inline-flex" | "inline-block" | "inline" | "inline-grid" | "inline-table");
         }
+        "vertical-align" => {
+            style.vertical_align = match val {
+                "top" | "text-top" | "baseline" | "sub" | "super" => Some(Align::Start),
+                "middle" => Some(Align::Center),
+                "bottom" | "text-bottom" => Some(Align::End),
+                _ => style.vertical_align,
+            };
+        }
+        "border-spacing" => {
+            if let Some(px) = val.split_whitespace().next().and_then(parse_px) {
+                style.border_spacing = Some(px);
+            }
+        }
+        "border-collapse" => style.border_collapse = val == "collapse",
+        "table-layout" => style.table_fixed = val == "fixed",
+        "caption-side" => style.caption_bottom = val == "bottom",
         "grid-template-columns" => {
             let tracks = crate::values::parse_grid_tracks(val);
             if !tracks.is_empty() {

@@ -194,6 +194,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_table_display_roles_and_table_properties() {
+        use aura_layout::{DisplayMode, TableRole};
+        let css = r#"
+            .t { display: inline-table; border-spacing: 4px 2px; table-layout: fixed; }
+            .c { display: table-cell; vertical-align: middle; }
+            .r { display: table-row; }
+            .g { display: table-column-group; }
+            .k { display: table-caption; caption-side: bottom; }
+            .l { border-collapse: collapse; }
+        "#;
+        let sheet = CssStylesheet::parse(css);
+        let t = sheet.resolve("div", Some("t"), None);
+        assert_eq!(t.display, DisplayMode::Table);
+        assert!(t.inline, "inline-table is inline");
+        assert_eq!(t.border_spacing, Some(4.0));
+        assert!(t.table_fixed);
+        assert_eq!(sheet.resolve("div", Some("c"), None).display, DisplayMode::TableRole(TableRole::Cell));
+        assert_eq!(sheet.resolve("div", Some("c"), None).vertical_align, Some(aura_layout::Align::Center));
+        assert_eq!(sheet.resolve("div", Some("r"), None).display, DisplayMode::TableRole(TableRole::Row));
+        assert_eq!(sheet.resolve("div", Some("g"), None).display, DisplayMode::TableRole(TableRole::ColumnGroup));
+        let k = sheet.resolve("div", Some("k"), None);
+        assert_eq!(k.display, DisplayMode::TableRole(TableRole::Caption));
+        assert!(k.caption_bottom);
+        assert!(sheet.resolve("div", Some("l"), None).border_collapse);
+    }
+
+    #[test]
     fn supports_tailwind_v3_escaped_selectors_color4_and_borders() {
         let css = r#"
             .bg-\[\#1c2128\] {

@@ -274,6 +274,11 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     if src.grid_row.is_some() { target.grid_row = src.grid_row; }
     if src.row_gap.is_some() { target.row_gap = src.row_gap; }
     if src.column_gap.is_some() { target.column_gap = src.column_gap; }
+    if src.vertical_align.is_some() { target.vertical_align = src.vertical_align; }
+    if src.border_spacing.is_some() { target.border_spacing = src.border_spacing; }
+    if src.border_collapse { target.border_collapse = true; }
+    if src.table_fixed { target.table_fixed = true; }
+    if src.caption_bottom { target.caption_bottom = true; }
     if (m & BIT_CLEAR_SHADOW) != 0 || src.box_shadow.is_some() {
         target.box_shadow = src.box_shadow;
         target.additional_shadows.clone_from(&src.additional_shadows);

@@ -70,11 +70,34 @@ impl JsEngine {
             "mark" => style.inline = true,
             _ => {}
         }
+        // colspan and rowspan on a cell become its grid spans, which the table layout places by.
+        if matches!(tag.as_str(), "td" | "th") {
+            if let Some(p) = props.as_ref() {
+                if let Some(span) = table_span(p, "colSpan", "colspan") {
+                    style.grid_column = Some(aura_layout::GridLine { start: 0, end: 0, span });
+                }
+                if let Some(span) = table_span(p, "rowSpan", "rowspan") {
+                    style.grid_row = Some(aura_layout::GridLine { start: 0, end: 0, span });
+                }
+            }
+        }
         // Children of a flex or grid box are blockified (css-display-3): inline, inline-block and
         // inline-flex become block-level items. The inline flag decides wrapping and paragraph
         // eligibility, so it is cleared before this node builds its own children and element.
         // shortcut: ract-css maps inline-block and other unknown display values to DisplayMode::Flex, so they blockify their children as flex boxes, upgrade when DisplayMode has those values.
-        let blockified = matches!(inherited_style.display, aura_layout::DisplayMode::Flex | aura_layout::DisplayMode::Grid);
+        // Table rows and row groups blockify their children, but a cell keeps its inline content inline.
+        let blockified = matches!(
+            inherited_style.display,
+            aura_layout::DisplayMode::Flex
+                | aura_layout::DisplayMode::Grid
+                | aura_layout::DisplayMode::Table
+                | aura_layout::DisplayMode::TableRole(
+                    aura_layout::TableRole::Row
+                        | aura_layout::TableRole::RowGroup
+                        | aura_layout::TableRole::HeaderGroup
+                        | aura_layout::TableRole::FooterGroup
+                )
+        );
         if blockified {
             style.inline = false;
             if tag == "__fragment__" {
@@ -121,7 +144,7 @@ impl JsEngine {
             .unwrap_or(false);
         // Block containers whose children are all text-only inline content lay out as one paragraph.
         let paragraph = if !children.is_empty()
-            && matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Block)
+            && is_block_container(style.display)
             && paragraph_allowed(&tag, &style, is_ce)
         {
             paragraph_runs(&style, &children)
@@ -133,10 +156,13 @@ impl JsEngine {
         // shortcut: atom children (img, button, inputs, boxed or hovered inline elements) keep this atomic row, upgrade when paragraph runs can hold atoms.
         if paragraph.is_none()
             && children.len() > 1
-            && matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Block)
+            && is_block_container(style.display)
             && children.iter().all(is_inline_element)
         {
-            style.display = aura_layout::DisplayMode::Flex;
+            // A table cell keeps its role, and its flex row comes from flex_direction alone.
+            if matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Block) {
+                style.display = aura_layout::DisplayMode::Flex;
+            }
             style.flex_direction = aura_layout::FlexDir::Row;
             style.flex_wrap = !style.white_space_nowrap;
             style.justify_content = match style.text_align {
@@ -321,6 +347,26 @@ impl JsEngine {
     ) -> (Style, Vec<String>) {
         let mut style = self.default_tag_style(tag, inherited_style.color, inherited_style.font_size);
         style.text_align = inherited_style.text_align;
+        // The browser's display roles for table parts. Author CSS overrides them in the cascade below.
+        let table_display = match tag {
+            "table" => Some(aura_layout::DisplayMode::Table),
+            "tr" => Some(aura_layout::DisplayMode::TableRole(aura_layout::TableRole::Row)),
+            "thead" => Some(aura_layout::DisplayMode::TableRole(aura_layout::TableRole::HeaderGroup)),
+            "tbody" => Some(aura_layout::DisplayMode::TableRole(aura_layout::TableRole::RowGroup)),
+            "tfoot" => Some(aura_layout::DisplayMode::TableRole(aura_layout::TableRole::FooterGroup)),
+            "td" | "th" => Some(aura_layout::DisplayMode::TableRole(aura_layout::TableRole::Cell)),
+            "caption" => Some(aura_layout::DisplayMode::TableRole(aura_layout::TableRole::Caption)),
+            "col" => Some(aura_layout::DisplayMode::TableRole(aura_layout::TableRole::Column)),
+            "colgroup" => Some(aura_layout::DisplayMode::TableRole(aura_layout::TableRole::ColumnGroup)),
+            _ => None,
+        };
+        if let Some(display) = table_display {
+            style.display = display;
+        }
+        // shortcut: vertical-align is not inherited from a row or a row group, so a cell uses its own default, upgrade when Style inherits it.
+        if matches!(tag, "td" | "th") {
+            style.vertical_align = Some(aura_layout::Align::Center);
+        }
         let mut next_ancestors = ancestor_classes.to_vec();
         if tag != "__fragment__" {
             next_ancestors.push(format!("<{tag}>"));
@@ -450,6 +496,23 @@ impl JsEngine {
     }
 }
 
+/// Boxes whose children are inline content: blocks, and table cells and captions.
+fn is_block_container(display: aura_layout::DisplayMode) -> bool {
+    matches!(
+        display,
+        aura_layout::DisplayMode::Unspecified
+            | aura_layout::DisplayMode::Block
+            | aura_layout::DisplayMode::TableRole(aura_layout::TableRole::Cell | aura_layout::TableRole::Caption)
+    )
+}
+
+/// A colspan or rowspan attribute: React's camelCase prop, or the lowercase HTML name. Less than 1 is no span.
+fn table_span(props: &Object<'_>, camel: &str, lower: &str) -> Option<u16> {
+    let n = get_num(props, camel)
+        .or_else(|| get_str(props, lower).and_then(|s| s.trim().parse::<f64>().ok()))?;
+    (n >= 1.0).then(|| n.min(f64::from(u16::MAX)) as u16)
+}
+
 /// Block containers that lay their text-only content out as one paragraph.
 fn paragraph_allowed(tag: &str, style: &Style, is_ce: bool) -> bool {
     // shortcut: containers with transforms, clipping, opacity or an ::after box keep the atomic row, upgrade when Paragraph paints them.
@@ -480,18 +543,21 @@ fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>>
     let mut runs = Vec::new();
     let text_only = children.iter().all(|child| collect_runs(child, &ctx, &mut runs));
     // shortcut: a run has no white-space mode, so a CSS nowrap span inside a paragraph wraps with it, upgrade when InlineRun carries one.
-    // Text around a link stays one paragraph even when the link has no handler and its runs merge.
-    let flat = flatten_fragments(children);
-    let linked = flat.len() > 1 && flat.iter().any(|child| matches!(child, Element::Button { .. }));
+    // Text around a link stays one paragraph even when the link has no handler and its runs merge, and the links
+    // of an inline wrapper such as a span count as the block's own.
+    let leaves = inline_leaves(children);
+    let linked = leaves.len() > 1 && leaves.iter().any(|leaf| matches!(leaf, Element::Button { .. }));
     (text_only && !runs.is_empty() && (runs.len() > 1 || linked)).then_some(runs)
 }
 
-/// The children with fragments expanded, since a fragment has no box of its own.
-fn flatten_fragments(children: &[Element]) -> Vec<&Element> {
+/// The inline leaves of a block's children, with fragments and inline wrappers expanded: neither has a
+/// box of its own, so their children are the block's.
+fn inline_leaves(children: &[Element]) -> Vec<&Element> {
     let mut out = Vec::new();
     for child in children {
         match child {
-            Element::Fragment(items) => out.extend(flatten_fragments(items)),
+            Element::Fragment(items) => out.extend(inline_leaves(items)),
+            Element::Div { style, children: inner, .. } if style.inline => out.extend(inline_leaves(inner)),
             other => out.push(other),
         }
     }
