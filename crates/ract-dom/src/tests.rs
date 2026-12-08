@@ -2224,7 +2224,7 @@ fn colspan_attribute_makes_the_cell_span_its_columns() {
 
 #[test]
 fn clearfix_before_display_table_adds_no_height() {
-    let engine = create_react_engine(".clearfix::before { content: \"\"; display: table; clear: both }", r#"
+    let engine = create_react_engine(".clearfix::before { content: \"\"; display: table; clear: both } .clearfix::after { content: \"\"; display: table; clear: both }", r#"
         function App() {
             return React.createElement("div", { className: "clearfix" },
                 React.createElement("span", null, "Hello"));
@@ -2303,4 +2303,56 @@ fn table_cell_with_inline_text_and_a_link_is_one_paragraph_in_its_column() {
     let (line, b) = (rect_of("Hello world"), rect_of("b"));
     assert!(b.x >= 110.0, "the second column starts after the 110px paragraph cell ({})", b.x);
     assert_eq!(b.y, line.y, "the second cell is on the same row as the paragraph: {boxes:?}");
+}
+
+#[test]
+fn modernizr_id_selectors_match_a_react_id_and_an_imperative_probe() {
+    // Modernizr styles its probe by id and builds it from script, so both an id prop and a DOM id must match.
+    const CSS: &str = "#modernizr{display: table} #modernizr div{display: table-cell; padding: 10px}";
+    let engine = create_react_engine(CSS, r#"
+        function App() {
+            return React.createElement("div", { id: "modernizr" },
+                React.createElement("div", null, "A"),
+                React.createElement("div", null, "B"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    assert!(find_box_style(&el, &|style| style.display == aura_core::DisplayMode::Table).is_some(), "the id prop matches #modernizr");
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
+    assert!(rect_of("B").x > rect_of("A").x, "the id-styled probe lays its cells side by side");
+
+    let engine = create_react_engine(CSS, r#"
+        const probe = document.createElement("div");
+        probe.id = "modernizr";
+        const first = document.createElement("div");
+        first.textContent = "A";
+        const second = document.createElement("div");
+        second.textContent = "B";
+        probe.appendChild(first);
+        probe.appendChild(second);
+        document.body.appendChild(probe);
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement("span", null, "root"));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    assert!(find_box_style(&el, &|style| style.display == aura_core::DisplayMode::Table).is_some(), "the DOM id matches #modernizr");
+}
+
+#[test]
+fn table_without_a_width_shrinks_to_its_columns_in_a_flex_parent() {
+    let engine = create_react_engine("", r#"
+        function App() {
+            return React.createElement("div", { style: { width: 400 } },
+                React.createElement("table", null,
+                    React.createElement("tr", null,
+                        React.createElement("td", null, "a"), React.createElement("td", null, "b"))));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let b = boxes.iter().find(|(text, _)| text == "b").map(|(_, rect)| *rect).expect("b is painted");
+    // The table is as wide as its columns: "a" is 10px, then the 2px spacing, so "b" starts at 12px, not at the 400px edge.
+    assert_eq!(b.x, 12.0, "the table shrinks to fit its content");
 }

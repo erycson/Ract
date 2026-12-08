@@ -9,8 +9,8 @@ use crate::resolve::{
     resolve_css_vars,
 };
 use crate::selector::{
-    extract_attr_keys, find_matching_brace, split_adjacent_selector, strip_css_comments,
-    unescape_css_selector, unwrap_css_blocks,
+    extract_attr_keys, find_matching_brace, id_selectors_as_attributes, split_adjacent_selector,
+    strip_css_comments, unescape_css_selector, unwrap_css_blocks,
 };
 use crate::{debug_log_missing, CssRule, CssStylesheet};
 
@@ -241,7 +241,7 @@ impl CssStylesheet {
             if !selector.starts_with('@') {
                 let body = &cleaned[open + 1..close];
                 for sel in selector.split(',') {
-                    let key = unescape_css_selector(sel.trim())
+                    let key = id_selectors_as_attributes(&unescape_css_selector(sel.trim()))
                         .replace("::-webkit-input-placeholder", "::placeholder")
                         .replace("::-moz-placeholder", "::placeholder");
                     if key.is_empty() {

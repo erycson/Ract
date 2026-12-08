@@ -195,6 +195,43 @@ pub(crate) fn unwrap_css_blocks(css: &str, vp_w: f32) -> String {
     out
 }
 
+/// Rewrites id selectors (`#name`, `div#name`) to the attribute selector `[id=name]`, which matches the
+/// element's id attribute. Text inside an attribute selector is left alone.
+pub(crate) fn id_selectors_as_attributes(sel: &str) -> String {
+    let mut out = String::with_capacity(sel.len() + 8);
+    let mut chars = sel.chars().peekable();
+    let mut in_brackets = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '[' => {
+                in_brackets = true;
+                out.push(c);
+            }
+            ']' => {
+                in_brackets = false;
+                out.push(c);
+            }
+            '#' if !in_brackets => {
+                let mut name = String::new();
+                while let Some(&next) = chars.peek() {
+                    if !(next.is_alphanumeric() || next == '-' || next == '_') {
+                        break;
+                    }
+                    name.push(next);
+                    chars.next();
+                }
+                if name.is_empty() {
+                    out.push(c);
+                } else {
+                    out.push_str(&format!("[id={name}]"));
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn unescape_css_selector(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_string();
