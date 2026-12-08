@@ -872,6 +872,41 @@ mod tests {
         assert_eq!((x(0), x(1)), (0.0, 100.0));
     }
 
+    /// 50 rows of 20 cells, each cell a div around one span: 2,050 nodes. `calc` gives every cell a calc() width.
+    fn bench_tree(calc: bool) -> Element {
+        let cell = |i: usize| {
+            let width = if calc { Val::Calc(100.0, -4.0) } else { Val::Px(40.0 + (i % 3) as f32) };
+            Element::div(
+                Style { width, height: Val::Px(20.0), ..Default::default() },
+                None,
+                vec![Element::span(Style::default(), "cell")],
+            )
+        };
+        let rows = (0..50)
+            .map(|_| {
+                let row = Style { flex_direction: aura_layout::FlexDir::Row, ..Default::default() };
+                Element::div(row, None, (0..20).map(cell).collect())
+            })
+            .collect();
+        Element::div(Style { width: Val::Px(1000.0), ..Default::default() }, None, rows)
+    }
+
+    /// Timing only: `cargo test --release bench_layout -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_layout_2050_nodes() {
+        for (name, calc) in [("plain", false), ("calc", true)] {
+            let el = bench_tree(calc);
+            let _ = crate::runner::layout_frame(&el, 1000.0, 800.0, &mut fake_measure);
+            let runs = 20;
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                let _ = crate::runner::layout_frame(&el, 1000.0, 800.0, &mut fake_measure);
+            }
+            println!("bench {name}: {:.3} ms per layout_frame over {runs} runs", start.elapsed().as_secs_f64() * 1000.0 / runs as f64);
+        }
+    }
+
     #[test]
     fn nowrap_text_paints_the_one_line_it_measured() {
         let el = column_with_span(Style { white_space_nowrap: true, flex_shrink: 0.0, inline: true, ..Default::default() });
