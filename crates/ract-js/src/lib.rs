@@ -10,6 +10,7 @@ pub mod native_bridge;
 pub mod node_compat;
 mod qjs;
 mod segmenter;
+mod subtle;
 pub mod web_apis;
 mod wasm;
 mod worker;
@@ -690,4 +691,138 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("RangeError"), "err={err}");
     }
+
+    #[test]
+    fn subtle_known_answer_vectors_round_trips_and_errors() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(SUBTLE_TESTS_JS).unwrap();
+        engine
+            .eval_script("if (globalThis.__subtle_res !== 'ok') throw Error(String(globalThis.__subtle_res));")
+            .unwrap();
+    }
+
+    const SUBTLE_TESTS_JS: &str = r##"
+    (async () => {
+      const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
+      const unhex = (h) => {
+        const a = new Uint8Array(h.length / 2);
+        for (let i = 0; i < a.length; i++) a[i] = parseInt(h.substr(i * 2, 2), 16);
+        return a;
+      };
+      const ascii = (t) => Uint8Array.from(t, (c) => c.charCodeAt(0));
+      const eq = (label, got, want) => {
+        if (got !== want) throw new Error(`${label}: got ${got}, want ${want}`);
+      };
+      const rejects = async (label, name, p) => {
+        try {
+          await p;
+        } catch (e) {
+          return eq(label, e.name, name);
+        }
+        throw new Error(`${label}: expected ${name}`);
+      };
+      const s = crypto.subtle;
+      const KEY128 = "2b7e151628aed2a6abf7158809cf4f3c";
+
+      // digest, including a view with a non-zero byteOffset (only its own bytes are hashed)
+      eq("sha256", hex(await s.digest("SHA-256", ascii("abc"))), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+      eq("sha1", hex(await s.digest({ name: "sha-1" }, ascii("abc"))), "a9993e364706816aba3e25717850c26c9cd0d89d");
+      const buf = ascii("xabcx").buffer;
+      eq("view", hex(await s.digest("SHA-256", new Uint8Array(buf, 1, 3))), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+      // HMAC-SHA-256, RFC 4231 test case 2, plus constant-time verify
+      const hk = await s.importKey("raw", ascii("Jefe"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+      const mac = await s.sign("HMAC", hk, ascii("what do ya want for nothing?"));
+      eq("hmac", hex(mac), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+      eq("hmac verify", await s.verify("HMAC", hk, mac, ascii("what do ya want for nothing?")), true);
+      eq("hmac verify short", await s.verify("HMAC", hk, mac.slice(0, 31), ascii("what do ya want for nothing?")), false);
+
+      // PBKDF2-HMAC-SHA-256 and HKDF-SHA-256 (RFC 5869 test case 1)
+      const pb = await s.importKey("raw", ascii("password"), "PBKDF2", false, ["deriveBits"]);
+      eq("pbkdf2", hex(await s.deriveBits({ name: "PBKDF2", salt: ascii("salt"), iterations: 1, hash: "SHA-256" }, pb, 256)),
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+      const hkb = await s.importKey("raw", new Uint8Array(22).fill(0x0b), "HKDF", false, ["deriveBits"]);
+      eq("hkdf", hex(await s.deriveBits({ name: "HKDF", hash: "SHA-256", salt: unhex("000102030405060708090a0b0c"), info: unhex("f0f1f2f3f4f5f6f7f8f9") }, hkb, 42 * 8)),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+
+      // AES-128-CTR, NIST SP 800-38A F.5.1
+      const ctrKey = await s.importKey("raw", unhex(KEY128), "AES-CTR", false, ["encrypt", "decrypt"]);
+      eq("ctr", hex(await s.encrypt({ name: "AES-CTR", counter: unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"), length: 128 }, ctrKey, unhex("6bc1bee22e409f96e93d7e117393172a"))),
+        "874d6191b620e3261bef6864990db6ce");
+      // length=64: only the low 64 bits advance and wrap; the high bits stay fixed (Node reference)
+      eq("ctr64 wrap", hex(await s.encrypt({ name: "AES-CTR", counter: unhex("0000000000000000ffffffffffffffff"), length: 64 }, ctrKey, new Uint8Array(48))),
+        "ef8737b783c4fa88e687ee9467073f6e7df76b0c1ab899b33e42f047b91b546f57127d4034b1bebfaef466b9c7726fc6");
+
+      // AES-128-CBC, NIST SP 800-38A F.2.1 first block; PKCS#7 pads the output to 32 bytes
+      const cbcKey = await s.importKey("raw", unhex(KEY128), "AES-CBC", false, ["encrypt", "decrypt"]);
+      const cbcIv = unhex("000102030405060708090a0b0c0d0e0f");
+      const cbcCt = new Uint8Array(await s.encrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey, unhex("6bc1bee22e409f96e93d7e117393172a")));
+      eq("cbc len", cbcCt.length, 32);
+      eq("cbc block", hex(cbcCt.slice(0, 16)), "7649abac8119b246cee98e9b12e9197d");
+      eq("cbc round trip", hex(await s.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey, cbcCt)), "6bc1bee22e409f96e93d7e117393172a");
+      eq("cbc multi block", hex(await s.encrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey,
+        unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"))),
+        "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b255e21d7100b988ffec32feeafaf23538");
+
+      // AES-256-GCM: empty plaintext gives the tag only; tampered tag is an OperationError
+      const gcmKey = await s.importKey("raw", new Uint8Array(32), "AES-GCM", false, ["encrypt", "decrypt"]);
+      const gcmIv = new Uint8Array(12);
+      const tagOnly = new Uint8Array(await s.encrypt({ name: "AES-GCM", iv: gcmIv }, gcmKey, new Uint8Array(0)));
+      eq("gcm tag", hex(tagOnly), "530f8afbc74536b9a963b4f1c4cb738b");
+      eq("gcm empty decrypt", (await s.decrypt({ name: "AES-GCM", iv: gcmIv }, gcmKey, tagOnly)).byteLength, 0);
+      const tampered = tagOnly.slice();
+      tampered[0] ^= 1;
+      await rejects("gcm tampered tag", "OperationError", s.decrypt({ name: "AES-GCM", iv: gcmIv }, gcmKey, tampered));
+
+      // AES-128-GCM with a 16-byte IV (non-96-bit path), AAD and a 96-bit tag (Node reference)
+      const gcm16 = await s.importKey("raw", unhex(KEY128), "AES-GCM", false, ["encrypt", "decrypt"]);
+      const g16 = { name: "AES-GCM", iv: unhex("cafebabefacedbaddecaf888cafebabe"), additionalData: unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2"), tagLength: 96 };
+      const g16pt = unhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+      const g16ct = await s.encrypt(g16, gcm16, g16pt);
+      eq("gcm16 vector", hex(g16ct), "23489246cfa6975df43e0f0504a9540a1edfc69375fd946b129a8b1965eec54bbc51e5df755e3b6e4936d427a2ac20b08f0ac6c92d47f57946b03e1f4a6fadc778ae2ec4b7e3a06b");
+      eq("gcm16 round trip", hex(await s.decrypt(g16, gcm16, g16ct)), hex(g16pt));
+
+      // generateKey + round trip, then JWK export/import
+      const gen = await s.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+      eq("gen type", gen.type, "secret");
+      eq("gen length", gen.algorithm.length, 256);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const msg = ascii("secret storage backup");
+      const boxed = await s.encrypt({ name: "AES-GCM", iv }, gen, msg);
+      eq("gen round trip", hex(await s.decrypt({ name: "AES-GCM", iv }, gen, boxed)), hex(msg));
+      const jwk = await s.exportKey("jwk", gen);
+      eq("jwk kty", jwk.kty, "oct");
+      eq("jwk alg", jwk.alg, "A256GCM");
+      const back = await s.importKey("jwk", jwk, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
+      eq("jwk round trip", hex(await s.decrypt({ name: "AES-GCM", iv }, back, boxed)), hex(msg));
+      const hmacGen = await s.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["sign", "verify"]);
+      eq("hmac default length", hmacGen.algorithm.length, 512);
+      const hmacJwk = await s.exportKey("jwk", hmacGen);
+      eq("hmac jwk alg", hmacJwk.alg, "HS256");
+      const hmacBack = await s.importKey("jwk", hmacJwk, { name: "HMAC", hash: "SHA-256" }, true, ["sign", "verify"]);
+      const hmacSig = await s.sign("HMAC", hmacGen, msg);
+      eq("hmac jwk round trip", await s.verify("HMAC", hmacBack, hmacSig, msg), true);
+
+      // Usage, extractability and algorithm errors
+      const decryptOnly = await s.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["decrypt"]);
+      await rejects("encrypt without usage", "InvalidAccessError", s.encrypt({ name: "AES-GCM", iv }, decryptOnly, msg));
+      const nonExtractable = await s.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["encrypt"]);
+      await rejects("export non-extractable", "InvalidAccessError", s.exportKey("raw", nonExtractable));
+      await rejects("cross-algorithm key", "InvalidAccessError", s.encrypt({ name: "AES-CBC", iv: cbcIv }, nonExtractable, msg));
+      await rejects("sign with AES key", "NotSupportedError", s.sign("AES-GCM", nonExtractable, msg));
+      await rejects("sha usages on AES", "SyntaxError", s.importKey("raw", new Uint8Array(16), "AES-GCM", true, ["sign"]));
+      await rejects("empty usages", "SyntaxError", s.importKey("raw", new Uint8Array(16), "AES-GCM", true, []));
+      await rejects("bad usage string", "TypeError", s.importKey("raw", new Uint8Array(16), "AES-GCM", true, ["bogus"]));
+      await rejects("bad AES length", "DataError", s.importKey("raw", new Uint8Array(5), "AES-GCM", true, ["encrypt"]));
+      await rejects("pbkdf2 extractable", "SyntaxError", s.importKey("raw", ascii("pw"), "PBKDF2", true, ["deriveBits"]));
+      await rejects("rsa-oaep generate", "NotSupportedError", s.generateKey({ name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["encrypt", "decrypt"]));
+      await rejects("ecdsa", "NotSupportedError", s.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]));
+      await rejects("unknown hash", "NotSupportedError", s.digest("MD5", ascii("x")));
+      await rejects("wrapKey", "NotSupportedError", s.wrapKey("raw", gen, gen, { name: "AES-KW" }));
+
+      globalThis.__subtle_res = "ok";
+    })().catch((e) => {
+      globalThis.__subtle_res = `${e && e.name}: ${e && e.message}`;
+    });
+    "##;
 }

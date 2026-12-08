@@ -13,4 +13,12 @@ image.workspace = true
 getrandom = "0.4"
 tiny-skia = "0.12"
 unicode-segmentation = "1.13"
+sha1 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+pbkdf2 = "0.13"
+aes = "0.9"
+ghash = "0.6"
+subtle = "2.6"
 wasmtime = { version = "36.0.20", default-features = false, features = ["cranelift", "runtime", "std"] }
