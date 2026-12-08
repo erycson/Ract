@@ -83,14 +83,6 @@ pub(crate) fn collect_commands(
                 ctx.active_z = z;
             }
 
-            let mut rect = rect;
-            if let Val::Calc(_, px_off) = effective_style.inset.left {
-                rect.x += px_off;
-            }
-            if let Val::Calc(_, px_off) = effective_style.inset.top {
-                rect.y += px_off;
-            }
-
             let clipped = effective_style.overflow != OverflowMode::Visible;
             let after_box = effective_style.after_box;
             if !effective_style.visibility_hidden {
@@ -805,6 +797,25 @@ mod tests {
         collect_commands(&mut ctx, &root, 0.0, 0.0);
         assert_eq!(scrolls.len(), 1);
         assert_eq!(scrolls[0].content_height, 72.0, "50px child, 10px end padding, 12px tail");
+    }
+
+    #[test]
+    fn calc_takes_its_px_offset_from_the_parent_box() {
+        // calc(100% - 64px) of the 1000px parent is 936px; calc(10% + 4px) of it is 104px from the left.
+        let child = Element::div(
+            Style {
+                width: Val::Calc(100.0, -64.0),
+                margin: aura_layout::Edges { left: Val::Calc(10.0, 4.0), ..Default::default() },
+                ..Default::default()
+            },
+            None,
+            Vec::new(),
+        );
+        let el = Element::div(Style { width: Val::Px(1000.0), ..Default::default() }, None, vec![child]);
+        let (tree, root) = crate::runner::layout_frame(&el, 1000.0, 800.0, &mut fake_measure).unwrap();
+        let child = tree.layout(root.children[0].taffy_id).unwrap();
+        assert_eq!(child.size.width, 936.0);
+        assert_eq!(child.location.x, 104.0);
     }
 
     #[test]

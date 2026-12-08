@@ -13,7 +13,7 @@ use crate::element::Element;
 use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
 use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
-use crate::layout_tree::{build_taffy_node, BuiltKind, BuiltNode, TextMeasure};
+use crate::layout_tree::{build_taffy_node, resolve_calc, BuiltKind, BuiltNode, TextMeasure};
 use crate::paint::{collect_commands, find_hit_by_label, CollectCtx};
 
 pub fn run_app<F>(config: WindowConfig, root_component: F) -> Result<(), String>
@@ -287,6 +287,9 @@ pub fn layout_text_boxes_scrolled(
         .collect()
 }
 
+/// Extra layout passes after the first, for calc() chains that resolve one level per pass.
+const CALC_PASSES: usize = 4;
+
 /// Builds the Taffy tree of `root_el` in a `width` x `height` window and computes its layout.
 /// None when the root has nothing to lay out.
 pub(crate) fn layout_frame(
@@ -329,19 +332,25 @@ pub(crate) fn layout_frame(
         root_taffy_style.size.height = Dimension::length(height);
     }
     let _ = taffy.set_style(root_node.taffy_id, root_taffy_style);
-    let _ = taffy.compute_layout_with_measure(
-        root_node.taffy_id,
-        Size {
-            width: AvailableSpace::Definite(width),
-            height: AvailableSpace::Definite(height),
-        },
-        |inputs, _node_id, node_context, style| match node_context {
-            Some(tm) => compute_leaf_layout(inputs, style, |_, _| 0.0, |known, available| {
-                measure_text_leaf(tm, known, available, &mut *measure_text)
-            }),
-            None => compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
-        },
-    );
+    // Each pass resolves the calc() lengths from the boxes the previous pass laid out, then lays out again.
+    for pass in 0..=CALC_PASSES {
+        let _ = taffy.compute_layout_with_measure(
+            root_node.taffy_id,
+            Size {
+                width: AvailableSpace::Definite(width),
+                height: AvailableSpace::Definite(height),
+            },
+            |inputs, _node_id, node_context, style| match node_context {
+                Some(tm) => compute_leaf_layout(inputs, style, |_, _| 0.0, |known, available| {
+                    measure_text_leaf(tm, known, available, &mut *measure_text)
+                }),
+                None => compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
+            },
+        );
+        if pass == CALC_PASSES || !resolve_calc(&mut taffy, &root_node, (width, height)) {
+            break;
+        }
+    }
     Some((taffy, root_node))
 }
 

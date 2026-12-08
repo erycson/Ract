@@ -361,6 +361,74 @@ fn built_style(kind: &BuiltKind) -> &Style {
     }
 }
 
+/// Taffy resolves calc() to 0 in a TaffyTree, so each calc() is written back as a length against the content box
+/// its parent laid out in the last pass. Returns whether a style changed, so the caller lays out again.
+// shortcut: calc() reads its parent's box from the previous pass, so a calc() in a shrink-to-fit parent can take a
+// different size each pass, and the caller stops after a fixed number of passes, upgrade when TaffyTree resolves calc().
+pub(crate) fn resolve_calc(tree: &mut TaffyTree<TextMeasure>, node: &BuiltNode, viewport: (f32, f32)) -> bool {
+    let style = built_style(&node.kind);
+    let (bw, bh) = match tree.parent(node.taffy_id) {
+        None => viewport,
+        Some(parent) => {
+            let layout = tree.layout(parent).unwrap();
+            let (p, b) = (layout.padding, layout.border);
+            (
+                layout.size.width - p.left - p.right - b.left - b.right,
+                layout.size.height - p.top - p.bottom - b.top - b.bottom,
+            )
+        }
+    };
+    let mut ts = tree.style(node.taffy_id).unwrap().clone();
+    let before = ts.clone();
+    let calc = |v: Val, basis: f32| match v {
+        Val::Calc(pct, px) => Some(pct / 100.0 * basis + px),
+        _ => None,
+    };
+    if let Some(w) = calc(style.width, bw) {
+        ts.size.width = Dimension::length(w);
+    }
+    if let Some(h) = calc(style.height, bh) {
+        ts.size.height = Dimension::length(h);
+    }
+    if let Some(w) = calc(style.min_width, bw) {
+        ts.min_size.width = LengthPercentageAuto::length(w);
+    }
+    if let Some(h) = calc(style.min_height, bh) {
+        ts.min_size.height = LengthPercentageAuto::length(h);
+    }
+    if let Some(w) = calc(style.max_width, bw) {
+        ts.max_size.width = LengthPercentageAuto::length(w);
+    }
+    if let Some(h) = calc(style.max_height, bh) {
+        ts.max_size.height = LengthPercentageAuto::length(h);
+    }
+    let (m, p, i) = (style.margin, style.padding, style.inset);
+    // Margins and padding take their percentages from the width, on every side.
+    for (slot, v) in [(&mut ts.margin.top, m.top), (&mut ts.margin.right, m.right), (&mut ts.margin.bottom, m.bottom), (&mut ts.margin.left, m.left)] {
+        if let Some(l) = calc(v, bw) {
+            *slot = LengthPercentageAuto::length(l);
+        }
+    }
+    for (slot, v) in [(&mut ts.padding.top, p.top), (&mut ts.padding.right, p.right), (&mut ts.padding.bottom, p.bottom), (&mut ts.padding.left, p.left)] {
+        if let Some(l) = calc(v, bw) {
+            *slot = LengthPercentage::length(l);
+        }
+    }
+    for (slot, v, basis) in [(&mut ts.inset.top, i.top, bh), (&mut ts.inset.right, i.right, bw), (&mut ts.inset.bottom, i.bottom, bh), (&mut ts.inset.left, i.left, bw)] {
+        if let Some(l) = calc(v, basis) {
+            *slot = LengthPercentageAuto::length(l);
+        }
+    }
+    let mut changed = ts != before;
+    if changed {
+        tree.set_style(node.taffy_id, ts).unwrap();
+    }
+    for child in &node.children {
+        changed |= resolve_calc(tree, child, viewport);
+    }
+    changed
+}
+
 /// The style of an element's box, looking through its wrappers. None for a fragment, which has no box.
 fn element_style(el: &Element) -> Option<&Style> {
     match el {
