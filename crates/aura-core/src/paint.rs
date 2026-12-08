@@ -379,7 +379,7 @@ pub(crate) fn collect_commands(
             }
         }
         BuiltKind::Paragraph { style, runs, on_click } => {
-            if style.background_color.a > 0.01 || style.border_width > 0.0 || style.box_shadow.is_some() {
+            if style.background_color.a > 0.01 || style.border_width > 0.0 || style.border_widths.iter().any(|w| *w > 0.0) || style.box_shadow.is_some() {
                 ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
             }
             paint_background(ctx.commands, rect, node);
@@ -451,6 +451,7 @@ pub(crate) fn collect_commands(
         BuiltKind::Text { text, style } => {
             if style.background_color.a > 0.01
                 || style.border_width > 0.0
+                || style.border_widths.iter().any(|w| *w > 0.0)
                 || style.box_shadow.is_some()
             {
                 ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
@@ -771,6 +772,39 @@ mod tests {
         assert_eq!(texts, vec![("Hello ".to_string(), 45.0), ("world".to_string(), 105.0)]);
         assert_eq!(hits.len(), 1, "only the link has a click target");
         assert_eq!(hits[0].rect.x, 105.0);
+    }
+
+    #[test]
+    fn a_paragraph_with_a_top_border_paints_its_border_quad() {
+        // A block with only a top border, holding text and a link: its runs make a paragraph that still paints the border.
+        let runs = vec![
+            InlineRun { text: "Have a backup? ".into(), style: Style::default(), on_click: None },
+            InlineRun { text: "Restore".into(), style: Style::default(), on_click: Some(Rc::new(|| {})) },
+        ];
+        let el = Element::Paragraph {
+            style: Style { width: Val::Px(200.0), border_widths: [1.0, 0.0, 0.0, 0.0], border_color: Color::BLACK, ..Default::default() },
+            runs,
+            on_click: None,
+        };
+        let (tree, root) = crate::runner::layout_frame(&el, 400.0, 400.0, &mut fake_measure).unwrap();
+        let (mut commands, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let interaction = InteractionState::default();
+        let mut ctx = CollectCtx {
+            tree: &tree,
+            interaction: &interaction,
+            commands: &mut commands,
+            hits: &mut hits,
+            scrolls: &mut scrolls,
+            inputs: &mut inputs,
+            measure_text: &mut fake_measure,
+            hit_counter: 0,
+            layers: Layers::default(),
+        };
+        paint_root(&mut ctx, &root);
+        assert!(
+            commands.iter().any(|cmd| matches!(cmd, DisplayCommand::Quad { style, .. } if style.border_widths == [1.0, 0.0, 0.0, 0.0])),
+            "the top border is painted: {commands:?}"
+        );
     }
 
     /// Every char is 10.2px wide, so line widths are fractional as they are with real fonts.

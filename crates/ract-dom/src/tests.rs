@@ -1454,6 +1454,23 @@ fn an_inline_block_link_beside_a_block_stays_an_atom() {
     assert!(matches!(children[1], Element::Button { .. }), "the inline-block link stays its own box between the text");
 }
 
+#[test]
+fn a_block_with_a_top_border_and_a_link_keeps_the_border_on_its_paragraph() {
+    let js = r#"
+        function App() {
+            return React.createElement("div", { style: { borderTop: "1px solid #ffffff", paddingTop: 16 } },
+                "Have a backup? ",
+                React.createElement("a", { onClick: () => {} }, "Restore"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Paragraph { style, runs, .. } = unwrap_measured(&el) else { panic!("Expected the text and link as one paragraph") };
+    assert_eq!(style.border_widths[0], 1.0, "the paragraph keeps the block's top border");
+    assert!(runs[1].on_click.is_some(), "the link run keeps its handler");
+}
+
 /// 10px glyphs and 20px lines, wrapped greedily at words, as the renderer wraps a single run.
 fn wrapped_text_size(text: &str, max: Option<f32>) -> (f32, f32) {
     let Some(max) = max else { return (text.chars().count() as f32 * 10.0, 20.0) };
