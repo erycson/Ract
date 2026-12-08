@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rquickjs::{Array, Ctx, Function, JsLifetime, Object, Result as QjsResult, TypedArray};
+use rquickjs::{Array, Ctx, Function, JsLifetime, Object, Result as QjsResult, TypedArray, Value};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
@@ -1025,6 +1025,29 @@ fn native_stop(context: f64, node: f64, when: f64) {
     });
 }
 
+/// Removes a node from the graph and every connection to or from it. The element releases its
+/// gain when playback stops, since nothing else would ever drop it. Sources and oscillators
+/// remove themselves when they finish, so JS never releases them.
+fn native_node_release(context: f64, node: f64) {
+    let node = node as u32;
+    with_graph(context as u32, |g| {
+        if node != g.destination && g.nodes.remove(&node).is_some() {
+            g.edges.retain(|(src, dst)| *src != node && *dst != node);
+        }
+    });
+}
+
+/// Reads a whole local file for an Audio source. fetch's local-asset lookup is confined to the
+/// public roots, which cannot name an absolute path, and MCI accepted any path, so this reads
+/// the path as given. Returns null when the file cannot be read.
+/// shortcut: the read is synchronous on the JS thread; a large file blocks until it is read.
+fn native_read_file<'js>(ctx: Ctx<'js>, path: String) -> QjsResult<Value<'js>> {
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(TypedArray::<u8>::new(ctx, bytes)?.into_value()),
+        Err(_) => Ok(Value::new_null(ctx)),
+    }
+}
+
 fn native_osc_type(context: f64, node: f64, kind: String) {
     let wave = match kind.as_str() {
         "sine" => Wave::Sine,
@@ -1186,6 +1209,20 @@ fn native_live_buffers<'js>(ctx: Ctx<'js>) -> f64 {
     buffers().values().filter(|s| s.owner == owner).count() as f64
 }
 
+/// Nodes in the graphs the calling engine owns (destination included), for checking that
+/// released and finished nodes leave the graph.
+#[cfg(test)]
+fn native_node_count<'js>(ctx: Ctx<'js>) -> f64 {
+    let owner = owner_of(&ctx);
+    let graphs: Vec<Arc<Mutex<Graph>>> = CONTEXTS.with(|contexts| {
+        contexts.borrow().values().filter(|c| c.owner == owner).map(|c| c.graph.clone()).collect()
+    });
+    graphs
+        .iter()
+        .map(|graph| graph.lock().unwrap_or_else(|e| e.into_inner()).nodes.len())
+        .sum::<usize>() as f64
+}
+
 pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     ctx.store_userdata(Owner(next_id()))
         .map_err(|_| "audio owner could not be stored".to_string())?;
@@ -1213,8 +1250,12 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     reg("__ract_audio_buffer_free", Function::new(ctx.clone(), native_buffer_free))?;
     reg("__ract_audio_decode", Function::new(ctx.clone(), native_decode))?;
     reg("__ract_audio_drain", Function::new(ctx.clone(), native_drain))?;
+    reg("__ract_audio_node_release", Function::new(ctx.clone(), native_node_release))?;
+    reg("__ract_audio_read_file", Function::new(ctx.clone(), native_read_file))?;
     #[cfg(test)]
     reg("__ract_audio_live_buffers", Function::new(ctx.clone(), native_live_buffers))?;
+    #[cfg(test)]
+    reg("__ract_audio_node_count", Function::new(ctx.clone(), native_node_count))?;
 
     ctx.eval::<(), _>(include_str!("audio.js"))
         .map_err(|e| format!("Failed to load audio.js: {}", format_error(ctx, e)))

@@ -1769,20 +1769,27 @@ mod tests {
     /// Runs `js` once, then pumps the engine until `check` stops throwing a PENDING error.
     /// Any other error from `check` fails the test at once.
     fn run_audio_js(js: &str, check: &str) {
+        run_audio_js_for(js, check, 800);
+    }
+
+    /// `run_audio_js` with a budget of `iterations` ticks (5 ms apart), for checks that wait on the
+    /// realtime clock across many play cycles.
+    fn run_audio_js_for(js: &str, check: &str, iterations: usize) {
         let mut engine = JsEngine::new("").unwrap();
         engine.eval_script(js).unwrap();
         // Wrapped in a function so `const` declarations do not collide across retries.
         let check = format!("(() => {{\n{check}\n}})()");
-        for _ in 0..800 {
+        let mut last = String::new();
+        for _ in 0..iterations {
             engine.tick();
             match engine.eval_script(&check) {
                 Ok(()) => return,
-                Err(err) if err.contains("PENDING") => {}
+                Err(err) if err.contains("PENDING") => last = err,
                 Err(err) => panic!("{err}"),
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        panic!("audio check timed out");
+        panic!("audio check timed out; last state: {last}");
     }
 
     #[test]
@@ -2504,6 +2511,298 @@ mod tests {
             const want = ["probably", "probably", "probably", "probably", "probably", "maybe", "", "", ""];
             const got = globalThis.__types;
             if (JSON.stringify(got) !== JSON.stringify(want)) throw Error("canPlayType " + JSON.stringify(got));
+            "##,
+        );
+    }
+
+    /// Standard base64 with padding, for the data: URL tests.
+    fn base64_encode(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(char::from(DIGITS[((n >> (18 - 6 * i)) & 63) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// Every byte as %XX, which a non-base64 data: URL may carry.
+    fn percent_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("%{b:02X}")).collect()
+    }
+
+    /// A file in the temp directory, removed when the guard drops.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn with_bytes(name: &str, bytes: &[u8]) -> TempFile {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("ract-audio-{}-{stamp}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            TempFile(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn audio_clone_copies_settings_and_plays_alongside_the_original() {
+        let base = start_media_fixture(1, silent_wav(0.2));
+        let js = r##"
+            const a = new Audio("__BASE__/tone.wav");
+            a.loop = true;
+            a.volume = 0.5;
+            a.defaultPlaybackRate = 1.25;
+            a.playbackRate = 1.5;
+            globalThis.__clone = { made: false, original: a, copies: [], playing: 0 };
+            a.addEventListener("canplaythrough", () => {
+                const rec = globalThis.__clone;
+                if (rec.made) return;
+                rec.made = true;
+                rec.copies = [a.cloneNode(false), a.cloneNode(true)];
+                for (const copy of rec.copies) {
+                    copy.addEventListener("playing", () => { rec.playing++; });
+                    copy.play();
+                }
+            });
+        "##;
+        let check = r##"
+            const rec = globalThis.__clone;
+            if (rec.playing < 2) throw Error("PENDING");
+            const a = rec.original;
+            const [b, c] = rec.copies;
+            if (b.currentTime < 0.03 || c.currentTime < 0.03) throw Error("PENDING");
+            if (a.src !== b.src || b.src !== c.src) throw Error("clone src " + b.src);
+            if (!b.loop || !c.loop) throw Error("clone loop");
+            if (b.volume !== 0.5 || c.volume !== 0.5) throw Error("clone volume " + b.volume);
+            if (b.playbackRate !== 1.5 || c.playbackRate !== 1.5) throw Error("clone playbackRate " + b.playbackRate);
+            if (b.defaultPlaybackRate !== 1.25 || c.defaultPlaybackRate !== 1.25) throw Error("clone defaultPlaybackRate");
+            if (b._buffer === null || b._buffer !== a._buffer || c._buffer !== a._buffer) {
+                throw Error("clones did not share the decoded buffer");
+            }
+            if (a.paused !== true) throw Error("original is playing");
+            if (b.paused || c.paused) throw Error("a clone is paused while the other plays");
+            b.pause();
+            c.pause();
+            if (!b.paused || !c.paused) throw Error("pause() did not stop the clones");
+        "##;
+        run_audio_js_for(&js.replace("__BASE__", &base), check, 2400);
+    }
+
+    #[test]
+    fn audio_source_cache_fetches_once_and_shares_one_buffer() {
+        // One connection only: a second fetch would never be answered and the check would time out.
+        let base = start_media_fixture(1, silent_wav(0.1));
+        let js = r##"
+            const url = "__BASE__/tone.wav";
+            const a = new Audio(url);
+            const b = new Audio(url);
+            globalThis.__cache = { ready: 0, same: false, late: null, lateReady: false, lateSame: false };
+            const rec = globalThis.__cache;
+            const onReady = () => {
+                rec.ready++;
+                if (rec.ready !== 2) return;
+                rec.same = a._buffer !== null && a._buffer === b._buffer;
+                rec.late = new Audio(url);
+                rec.late.addEventListener("canplaythrough", () => {
+                    rec.lateReady = true;
+                    rec.lateSame = rec.late._buffer === a._buffer;
+                });
+            };
+            a.addEventListener("canplaythrough", onReady);
+            b.addEventListener("canplaythrough", onReady);
+        "##;
+        let check = r##"
+            const rec = globalThis.__cache;
+            if (!rec.lateReady) throw Error("PENDING");
+            if (!rec.same) throw Error("in-flight loads did not share one decode");
+            if (!rec.lateSame) throw Error("a later load did not use the cached buffer");
+        "##;
+        run_audio_js(&js.replace("__BASE__", &base), check);
+    }
+
+    #[test]
+    fn audio_gain_nodes_are_released_on_each_segment_end() {
+        let base = start_media_fixture(1, silent_wav(0.01));
+        let js = r##"
+            const a = new Audio("__BASE__/tone.wav");
+            globalThis.__cycles = { done: 0, max: 0 };
+            a.addEventListener("canplaythrough", () => { a.play(); });
+            a.addEventListener("ended", () => {
+                const rec = globalThis.__cycles;
+                rec.done++;
+                rec.max = Math.max(rec.max, globalThis.__ract_audio_node_count());
+                if (rec.done < 50) a.play();
+            });
+        "##;
+        // Only the destination should remain between segments. Without the release, one gain per
+        // play would leave 51 nodes.
+        let check = r##"
+            const rec = globalThis.__cycles;
+            if (rec.done < 50) throw Error("PENDING");
+            if (rec.max > 2) throw Error("node count reached " + rec.max + " over 50 plays");
+            if (globalThis.__ract_audio_node_count() > 2) throw Error("nodes left after 50 plays");
+        "##;
+        run_audio_js_for(&js.replace("__BASE__", &base), check, 4000);
+    }
+
+    #[test]
+    fn audio_data_urls_decode_base64_and_percent_encoded_wav() {
+        let wav = silent_wav(0.1);
+        let base64_url = format!("data:audio/wav;base64,{}", base64_encode(&wav));
+        let percent_url = format!("data:audio/wav,{}", percent_encode(&wav));
+        let js = r##"
+            const b64 = new Audio("__B64__");
+            const pct = new Audio("__PCT__");
+            const bad = new Audio("data:audio/wav;base64,!!!");
+            const noComma = new Audio("data:audio/wav");
+            globalThis.__data = { b64: null, pct: null, badCode: null, commaCode: null };
+            const rec = globalThis.__data;
+            b64.addEventListener("canplaythrough", () => { rec.b64 = b64.duration; });
+            pct.addEventListener("canplaythrough", () => { rec.pct = pct.duration; });
+            bad.addEventListener("error", () => { rec.badCode = bad.error.code; });
+            noComma.addEventListener("error", () => { rec.commaCode = noComma.error.code; });
+        "##;
+        let check = r##"
+            const rec = globalThis.__data;
+            if (rec.b64 === null || rec.pct === null || rec.badCode === null || rec.commaCode === null) {
+                throw Error("PENDING " + JSON.stringify(rec));
+            }
+            if (Math.abs(rec.b64 - 0.1) > 0.005) throw Error("base64 duration " + rec.b64);
+            if (Math.abs(rec.pct - 0.1) > 0.005) throw Error("percent duration " + rec.pct);
+            if (rec.badCode !== 3) throw Error("bad base64 error code " + rec.badCode);
+            if (rec.commaCode !== 3) throw Error("data URL without a comma error code " + rec.commaCode);
+        "##;
+        run_audio_js(
+            &js.replace("__B64__", &base64_url).replace("__PCT__", &percent_url),
+            check,
+        );
+    }
+
+    #[test]
+    fn audio_absolute_paths_and_file_urls_read_from_disk() {
+        let file = TempFile::with_bytes("tone.wav", &silent_wav(0.1));
+        let plain = file.0.to_string_lossy().to_string();
+        let forward = plain.replace('\\', "/");
+        let file_url = if forward.starts_with('/') {
+            format!("file://{forward}")
+        } else {
+            format!("file:///{forward}")
+        };
+        let missing = std::env::temp_dir().join("ract-audio-no-such-file.wav");
+        let missing = missing.to_string_lossy().to_string();
+        let js = r##"
+            const plain = new Audio(__PLAIN__);
+            const url = new Audio(__URL__);
+            const missing = new Audio(__MISSING__);
+            globalThis.__files = { plain: null, url: null, missing: null };
+            const rec = globalThis.__files;
+            plain.addEventListener("canplaythrough", () => { rec.plain = plain.duration; });
+            url.addEventListener("canplaythrough", () => { rec.url = url.duration; });
+            missing.addEventListener("error", () => { rec.missing = missing.error.code; });
+        "##
+        .replace("__PLAIN__", &format!("{plain:?}"))
+        .replace("__URL__", &format!("{file_url:?}"))
+        .replace("__MISSING__", &format!("{missing:?}"));
+        let check = r##"
+            const rec = globalThis.__files;
+            if (rec.plain === null || rec.url === null || rec.missing === null) {
+                throw Error("PENDING " + JSON.stringify(rec));
+            }
+            if (Math.abs(rec.plain - 0.1) > 0.005) throw Error("plain path duration " + rec.plain);
+            if (Math.abs(rec.url - 0.1) > 0.005) throw Error("file URL duration " + rec.url);
+            if (rec.missing !== 4) throw Error("missing file error code " + rec.missing);
+        "##;
+        run_audio_js(&js, check);
+    }
+
+    #[test]
+    fn audio_element_autoplay_and_time_ranges() {
+        let url = format!("data:audio/wav;base64,{}", base64_encode(&silent_wav(0.1)));
+        let js = r##"
+            const a = new Audio();
+            a.preload = "none";
+            a.autoplay = true;
+            a.src = "__DATA__";
+            globalThis.__auto = { playing: false, ended: false, buffered: null, seekable: null, played: null };
+            const rec = globalThis.__auto;
+            a.addEventListener("playing", () => { rec.playing = true; });
+            a.addEventListener("ended", () => {
+                rec.ended = true;
+                rec.buffered = [a.buffered.length, a.buffered.start(0), a.buffered.end(0)];
+                rec.seekable = [a.seekable.length, a.seekable.end(0)];
+                rec.played = [a.played.length, a.played.start(0), a.played.end(0)];
+            });
+        "##
+        .replace("__DATA__", &url);
+        let check = r##"
+            const rec = globalThis.__auto;
+            if (!rec.ended) throw Error("PENDING");
+            if (!rec.playing) throw Error("autoplay did not start without play()");
+            if (rec.buffered[0] !== 1 || rec.buffered[1] !== 0 || Math.abs(rec.buffered[2] - 0.1) > 0.005) {
+                throw Error("buffered " + JSON.stringify(rec.buffered));
+            }
+            if (rec.seekable[0] !== 1 || Math.abs(rec.seekable[1] - 0.1) > 0.005) {
+                throw Error("seekable " + JSON.stringify(rec.seekable));
+            }
+            if (rec.played[0] !== 1 || rec.played[1] !== 0 || Math.abs(rec.played[2] - 0.1) > 0.005) {
+                throw Error("played " + JSON.stringify(rec.played));
+            }
+        "##;
+        run_audio_js(&js, check);
+    }
+
+    #[test]
+    fn audio_media_element_surface_matches_browsers() {
+        run_audio_js(
+            r##"
+            const a = new Audio();
+            if (!(a instanceof HTMLAudioElement) || !(a instanceof HTMLMediaElement)) throw Error("prototype chain");
+            if (Object.getPrototypeOf(Audio) !== HTMLAudioElement) throw Error("Audio does not extend HTMLAudioElement");
+            if (Object.getPrototypeOf(HTMLAudioElement) !== HTMLMediaElement) throw Error("HTMLAudioElement does not extend HTMLMediaElement");
+            if (HTMLMediaElement.NETWORK_NO_SOURCE !== 3 || HTMLMediaElement.HAVE_ENOUGH_DATA !== 4) throw Error("media constants");
+            if (a.HAVE_METADATA !== 1 || Audio.NETWORK_IDLE !== 1) throw Error("inherited media constants");
+            let direct = false;
+            try { new HTMLMediaElement(); } catch (e) { direct = e instanceof TypeError; }
+            if (!direct) throw Error("HTMLMediaElement can be constructed directly");
+            let rateError = null;
+            try { a.playbackRate = -1; } catch (e) { rateError = e.name; }
+            if (rateError !== "NotSupportedError") throw Error("negative playbackRate: " + rateError);
+            a.defaultPlaybackRate = 1.25;
+            if (a.defaultPlaybackRate !== 1.25) throw Error("defaultPlaybackRate did not stick");
+            if (a.autoplay !== false) throw Error("autoplay should default to false");
+            if (a.buffered.length !== 0 || a.seekable.length !== 0 || a.played.length !== 0) throw Error("ranges before load");
+            let indexError = null;
+            try { a.buffered.start(0); } catch (e) { indexError = e.name; }
+            if (indexError !== "IndexSizeError") throw Error("TimeRanges index: " + indexError);
+            if (a.error !== null) throw Error("error before any load");
+            const bad = new Audio("data:audio/wav,not-audio");
+            globalThis.__surface = { error: null };
+            bad.addEventListener("error", () => { globalThis.__surface.error = bad.error; });
+            "##,
+            r##"
+            const err = globalThis.__surface.error;
+            if (err === null) throw Error("PENDING");
+            if (!(err instanceof MediaError)) throw Error("error is not a MediaError");
+            if (err.code !== 3 || err.MEDIA_ERR_DECODE !== 3) throw Error("decode error code " + err.code);
+            if (MediaError.MEDIA_ERR_ABORTED !== 1 || MediaError.MEDIA_ERR_NETWORK !== 2) throw Error("MediaError constants");
+            if (MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED !== 4) throw Error("MediaError source constant");
             "##,
         );
     }

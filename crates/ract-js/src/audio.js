@@ -46,6 +46,8 @@
     bufferFree: globalThis.__ract_audio_buffer_free,
     decode: globalThis.__ract_audio_decode,
     drain: globalThis.__ract_audio_drain,
+    nodeRelease: globalThis.__ract_audio_node_release,
+    readFile: globalThis.__ract_audio_read_file,
   };
 
   // Loaded before runtime.js, so DOMException is looked up when an error is made, not here.
@@ -742,21 +744,21 @@
     if (pumpTimer === null) pumpTimer = setInterval(pump, 10);
   }
 
-  // ---- HTMLAudioElement: `new Audio(src)` -----------------------------------------------------
+  // ---- HTMLMediaElement, HTMLAudioElement and Audio ------------------------------------------
   //
-  // The element fetches its source, decodes it with decodeAudioData, and plays it as a buffer
-  // source into one GainNode. Its playhead is tracked on the context clock.
+  // The element gets its bytes (fetch, a data: URL, or a filesystem path), decodes them with
+  // decodeAudioData, and plays the buffer as a buffer source into one GainNode created on each
+  // play. Its playhead is tracked on the context clock. Decoded buffers are cached by URL.
   // shortcut: the whole file is fetched and decoded before readyState leaves 0. There is no
-  // streaming decode, so the readyState steps 1 to 4 fire back to back after the decode,
-  // buffered/seekable/played are absent, and preload "metadata" also loads the whole file.
-  // shortcut: data: and blob: sources are not fetched by this runtime, so they fail with code 4.
-  // shortcut: a negative playbackRate is not reversed by the engine (see audio.rs); playback
-  // stops at the start of the buffer.
-  // shortcut: each element that plays keeps one GainNode in the Rust graph until the shared
-  // context closes. It is disconnected while idle, so it costs no CPU, but it is never freed.
-  // shortcut: media events are queued with setTimeout(0), not the media task source; error is a
-  // plain {code, message} object, not a MediaError. autoplay, controls, crossOrigin, <source>
-  // children, setSinkId and captureStream are absent.
+  // streaming decode, so the readyState steps 1 to 4 fire back to back after the decode, and
+  // preload "metadata" also loads the whole file.
+  // blob: URLs are read through fetch like any other URL, so they work where fetch supports them.
+  // shortcut: a negative playbackRate throws NotSupportedError, because the engine plays
+  // buffers forwards only (see audio.rs).
+  // shortcut: a looping play segment is split at the wrap, but one that runs past a whole loop is
+  // recorded short. Media events are queued with setTimeout(0), not the media task source.
+  // shortcut: controls, crossOrigin, <source> children, setSinkId and captureStream are absent,
+  // and MEDIA_ERR_ABORTED is defined but never reported.
 
   const NETWORK_EMPTY = 0;
   const NETWORK_IDLE = 1;
@@ -800,7 +802,10 @@
     ensurePump();
   }
 
+  // data: sources and filesystem paths are their own URL. The runtime's URL parser needs a "//" and
+  // maps every other string to one href, which would make all such sources share one cache entry.
   function resolveMediaUrl(src) {
+    if (/^data:/i.test(src) || localFilePath(src) !== null) return src;
     try {
       return new URL(src, globalThis.location?.href || "http://localhost/").href;
     } catch (_) {
@@ -812,7 +817,7 @@
   function scheduleAutoLoad(element) {
     const token = element._loadToken;
     Promise.resolve().then(() => {
-      if (token === element._loadToken && element._preload !== "none") element._startLoad();
+      if (token === element._loadToken && (element._preload !== "none" || element._autoplay)) element._startLoad();
     });
   }
 
@@ -838,9 +843,217 @@
     }
   }
 
-  class Audio extends EventSource {
-    constructor(src) {
+  // Failures are plain {code, message} objects; the element turns them into a MediaError.
+  function mediaFailure(code, message) {
+    return { code, message };
+  }
+
+  // Adds [start, end] to a list of ranges kept sorted and disjoint, merging any range it touches.
+  function addRange(ranges, start, end) {
+    if (!(end > start)) return;
+    ranges.push([start, end]);
+    ranges.sort((a, b) => a[0] - b[0]);
+    for (let i = 0; i + 1 < ranges.length; ) {
+      if (ranges[i + 1][0] <= ranges[i][1]) {
+        ranges[i][1] = Math.max(ranges[i][1], ranges[i + 1][1]);
+        ranges.splice(i + 1, 1);
+      } else {
+        i++;
+      }
+    }
+  }
+
+  function defineConstants(target, values) {
+    for (const name of Object.keys(values)) {
+      Object.defineProperty(target, name, { value: values[name], enumerable: true });
+    }
+  }
+
+  const BASE64_DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+  // Decodes base64 text to bytes, or returns null when the text is not base64.
+  function base64Bytes(text) {
+    const digits = text.replace(/[\t\n\f\r ]/g, "").replace(/=+$/, "");
+    const out = new Uint8Array(Math.floor((digits.length * 3) / 4));
+    let value = 0;
+    let bits = 0;
+    let count = 0;
+    for (let i = 0; i < digits.length; i++) {
+      const digit = BASE64_DIGITS.indexOf(digits.charAt(i));
+      if (digit < 0) return null;
+      value = ((value << 6) | digit) & 0xffffff;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out[count++] = (value >> bits) & 0xff;
+      }
+    }
+    return out.subarray(0, count);
+  }
+
+  // Percent-decodes a data: URL payload to bytes; characters outside ASCII are UTF-8 encoded.
+  function percentBytes(text) {
+    const out = [];
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      const hex = text.slice(i + 1, i + 3);
+      if (code === 0x25 && /^[0-9A-Fa-f]{2}$/.test(hex)) {
+        out.push(parseInt(hex, 16));
+        i += 2;
+      } else if (code < 0x80) {
+        out.push(code);
+      } else {
+        const ch = String.fromCodePoint(text.codePointAt(i));
+        if (ch.length === 2) i++;
+        for (const byte of new TextEncoder().encode(ch)) out.push(byte);
+      }
+    }
+    return Uint8Array.from(out);
+  }
+
+  function ownBuffer(bytes) {
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  }
+
+  // The bytes of a data: URL, base64 or percent-encoded. Malformed data is a decode failure.
+  function dataUrlBuffer(src) {
+    const comma = src.indexOf(",");
+    if (comma < 0) throw mediaFailure(MEDIA_ERR_DECODE, "The data URL has no data.");
+    const payload = src.slice(comma + 1);
+    const bytes = /;base64$/i.test(src.slice(5, comma))
+      ? base64Bytes(payload.replace(/%([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))))
+      : percentBytes(payload);
+    if (bytes === null) throw mediaFailure(MEDIA_ERR_DECODE, "The data URL is not valid base64.");
+    return ownBuffer(bytes);
+  }
+
+  // Filesystem paths named by file: URLs, drive-letter paths and UNC paths. Returns null otherwise.
+  function localFilePath(src) {
+    if (/^file:/i.test(src)) {
+      let path = src.replace(/^file:(\/\/(localhost)?)?/i, "");
+      try {
+        path = decodeURIComponent(path);
+      } catch (_) {
+        // not valid percent-encoding: keep the path as written
+      }
+      return /^\/[A-Za-z]:/.test(path) ? path.slice(1) : path;
+    }
+    if (/^[A-Za-z]:[\\/]/.test(src) || src.startsWith("\\\\")) return src;
+    return null;
+  }
+
+  function readLocalFile(path) {
+    const bytes = native.readFile(path);
+    if (bytes === null) throw mediaFailure(MEDIA_ERR_SRC_NOT_SUPPORTED, "No file at " + path + ".");
+    return ownBuffer(bytes);
+  }
+
+  // The bytes behind a source. data: URLs and filesystem paths are read here; everything else goes
+  // through fetch. A "/..." path that fetch cannot serve is read from the filesystem, as MCI did.
+  function readSourceBytes(src) {
+    if (/^data:/i.test(src)) return new Promise((resolve) => resolve(dataUrlBuffer(src)));
+    const path = localFilePath(src);
+    if (path !== null) return new Promise((resolve) => resolve(readLocalFile(path)));
+    const absolute = src.charAt(0) === "/";
+    return globalThis.fetch(src).then(
+      (response) => {
+        if (response.ok) {
+          return response.arrayBuffer().catch(() => {
+            throw mediaFailure(MEDIA_ERR_NETWORK, "The response body could not be read.");
+          });
+        }
+        if (absolute) return readLocalFile(src);
+        throw mediaFailure(MEDIA_ERR_SRC_NOT_SUPPORTED, "The server answered HTTP " + response.status + ".");
+      },
+      () => {
+        if (absolute) return readLocalFile(src);
+        throw mediaFailure(MEDIA_ERR_NETWORK, "The media could not be fetched.");
+      },
+    );
+  }
+
+  // Decoded buffers by resolved URL. An entry holds its buffer weakly, so the buffer is freed with
+  // its last user, as a decodeAudioData buffer is. A load still in flight is shared by every element
+  // that asks for the same URL.
+  // shortcut: keys of collected buffers stay in the map until their URL is asked for again.
+  const sourceCache = new Map();
+
+  function loadSource(src) {
+    const key = resolveMediaUrl(src);
+    const known = sourceCache.get(key);
+    if (known !== undefined) {
+      const kept = known.ref === null ? undefined : known.ref.deref();
+      if (kept !== undefined) return Promise.resolve(kept);
+      if (known.pending !== null) return known.pending;
+    }
+    const entry = { pending: null, ref: null };
+    entry.pending = readSourceBytes(src)
+      .then((bytes) => sharedMediaContext().decodeAudioData(bytes).catch(() => {
+        throw mediaFailure(MEDIA_ERR_DECODE, "The audio data could not be decoded.");
+      }))
+      .then(
+        (buffer) => {
+          entry.pending = null;
+          entry.ref = typeof WeakRef === "function" ? new WeakRef(buffer) : { deref: () => buffer };
+          return buffer;
+        },
+        (failure) => {
+          if (sourceCache.get(key) === entry) sourceCache.delete(key);
+          throw failure;
+        },
+      );
+    sourceCache.set(key, entry);
+    return entry.pending;
+  }
+
+  // MediaError and TimeRanges are created by the element only, as in browsers.
+  class MediaError {
+    constructor(token, code, message) {
+      if (token !== kCreate) throw new TypeError("Illegal constructor");
+      this.code = code;
+      this.message = message;
+    }
+  }
+
+  const MEDIA_ERROR_CODES = {
+    MEDIA_ERR_ABORTED: 1,
+    MEDIA_ERR_NETWORK: 2,
+    MEDIA_ERR_DECODE: 3,
+    MEDIA_ERR_SRC_NOT_SUPPORTED: 4,
+  };
+  defineConstants(MediaError, MEDIA_ERROR_CODES);
+  defineConstants(MediaError.prototype, MEDIA_ERROR_CODES);
+
+  class TimeRanges {
+    constructor(token, ranges) {
+      if (token !== kCreate) throw new TypeError("Illegal constructor");
+      this._ranges = ranges;
+    }
+
+    get length() {
+      return this._ranges.length;
+    }
+
+    start(index) {
+      return this._range(index)[0];
+    }
+
+    end(index) {
+      return this._range(index)[1];
+    }
+
+    _range(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= this._ranges.length) {
+        throw domError("IndexSizeError", "TimeRanges index is out of range");
+      }
+      return this._ranges[index];
+    }
+  }
+
+  class HTMLMediaElement extends EventSource {
+    constructor(token) {
       super();
+      if (token !== kCreate) throw new TypeError("Illegal constructor");
       this._src = "";
       this._currentSrc = "";
       this._preload = "auto";
@@ -854,10 +1067,16 @@
       this._volume = 1;
       this._muted = false;
       this._playbackRate = 1;
+      this._defaultPlaybackRate = 1;
+      this._autoplay = false;
+      this._autoplayingFlag = false;
       // Media time at the last anchor (the start position before the source loads), and the
       // context time of that anchor.
       this._offset = 0;
       this._anchor = 0;
+      // Media time where the current play segment began, and the ranges played so far.
+      this._segmentStart = 0;
+      this._played = [];
       this._source = null;
       this._gain = null;
       this._error = null;
@@ -865,7 +1084,6 @@
       this._loadToken = 0;
       this._waiters = [];
       this._timer = null;
-      if (src !== undefined) this.src = src;
     }
 
     get src() {
@@ -971,6 +1189,7 @@
 
     set playbackRate(value) {
       const next = requireNumber(value, "playbackRate");
+      if (next < 0) throw domError("NotSupportedError", "negative playback rates are not supported");
       if (next === this._playbackRate) return;
       if (this._source !== null) {
         // Re-anchor so the playhead keeps its place while the rate changes.
@@ -980,6 +1199,59 @@
       }
       this._playbackRate = next;
       queueMediaEvent(this, "ratechange");
+    }
+
+    get defaultPlaybackRate() {
+      return this._defaultPlaybackRate;
+    }
+
+    set defaultPlaybackRate(value) {
+      const next = requireNumber(value, "defaultPlaybackRate");
+      if (next < 0) throw domError("NotSupportedError", "negative playback rates are not supported");
+      if (next === this._defaultPlaybackRate) return;
+      this._defaultPlaybackRate = next;
+      queueMediaEvent(this, "ratechange");
+    }
+
+    get autoplay() {
+      return this._autoplay;
+    }
+
+    set autoplay(value) {
+      this._autoplay = Boolean(value);
+    }
+
+    get buffered() {
+      const ranges = [];
+      if (this._buffer !== null) addRange(ranges, 0, this._duration);
+      return new TimeRanges(kCreate, ranges);
+    }
+
+    // A loaded file can be seeked anywhere in it, so seekable covers the same range as buffered.
+    get seekable() {
+      return this.buffered;
+    }
+
+    get played() {
+      const ranges = this._played.map((range) => range.slice());
+      if (this._source !== null) this._addPlayed(ranges, this._segmentStart, this._position());
+      return new TimeRanges(kCreate, ranges);
+    }
+
+    // Copies the settings and the source. The clone's load takes the decoded buffer from the
+    // source cache, so the file is not decoded again. deep has no effect: a media element has no
+    // child nodes.
+    cloneNode(deep) {
+      const copy = new this.constructor();
+      copy._defaultPlaybackRate = this._defaultPlaybackRate;
+      copy._autoplay = this._autoplay;
+      copy._preload = this._preload;
+      copy.src = this._src;
+      copy._loop = this._loop;
+      copy._volume = this._volume;
+      copy._muted = this._muted;
+      copy._playbackRate = this._playbackRate;
+      return copy;
     }
 
     load() {
@@ -994,6 +1266,7 @@
     }
 
     play() {
+      this._autoplayingFlag = false;
       if (this._src === "" || this._networkState === NETWORK_NO_SOURCE) {
         return Promise.reject(domError("NotSupportedError", "The element has no supported sources."));
       }
@@ -1013,6 +1286,7 @@
     }
 
     pause() {
+      this._autoplayingFlag = false;
       if (this._paused) return;
       this._paused = true;
       this._stopSource();
@@ -1024,32 +1298,17 @@
     _startLoad() {
       if (this._loading || this._buffer !== null || this._src === "") return;
       const token = this._loadToken;
-      const current = () => token === this._loadToken;
-      const fail = (code, message) => {
-        if (current()) this._failLoad(code, message);
-      };
-      const context = sharedMediaContext();
       this._loading = true;
       this._networkState = NETWORK_LOADING;
       queueMediaEvent(this, "loadstart");
-      globalThis.fetch(this._src).then(
-        (response) => {
-          if (!current()) return;
-          if (!response.ok) {
-            fail(MEDIA_ERR_SRC_NOT_SUPPORTED, "The server answered HTTP " + response.status + ".");
-            return;
-          }
-          response.arrayBuffer().then(
-            (bytes) => context.decodeAudioData(bytes).then(
-              (buffer) => {
-                if (current()) this._finishLoad(buffer);
-              },
-              () => fail(MEDIA_ERR_DECODE, "The audio data could not be decoded."),
-            ),
-            () => fail(MEDIA_ERR_NETWORK, "The response body could not be read."),
-          );
+      loadSource(this._src).then(
+        (buffer) => {
+          if (token === this._loadToken) this._finishLoad(buffer);
         },
-        () => fail(MEDIA_ERR_NETWORK, "The media could not be fetched."),
+        (failure) => {
+          if (token !== this._loadToken) return;
+          this._failLoad(failure.code ?? MEDIA_ERR_NETWORK, failure.message ?? "The media could not be loaded.");
+        },
       );
     }
 
@@ -1072,6 +1331,11 @@
           if (token !== this._loadToken) return;
           if (state > 0) this._readyState = state;
           this._dispatch(type, {});
+          if (type === "canplaythrough" && this._autoplayingFlag) {
+            this._autoplayingFlag = false;
+            // A play() rejected here was interrupted by pause() or a new load, as in browsers.
+            if (this._autoplay && this._paused) this.play().catch(() => {});
+          }
         });
       }
       if (!this._paused) this._begin(true);
@@ -1080,7 +1344,7 @@
     _failLoad(code, message) {
       this._loading = false;
       this._networkState = NETWORK_NO_SOURCE;
-      this._error = { code, message };
+      this._error = new MediaError(kCreate, code, message);
       this._paused = true;
       this._rejectWaiters(domError("NotSupportedError", message));
       queueMediaEvent(this, "error");
@@ -1101,6 +1365,9 @@
       this._ended = false;
       this._offset = 0;
       this._currentSrc = "";
+      this._played = [];
+      this._playbackRate = this._defaultPlaybackRate;
+      this._autoplayingFlag = true;
     }
 
     _begin(announce) {
@@ -1110,8 +1377,10 @@
       }
       if (this._paused || this._buffer === null) return;
       const context = sharedMediaContext();
-      if (this._gain === null) this._gain = context.createGain();
+      // One gain node per play segment, released when the segment stops (see _releaseGain).
+      this._gain = context.createGain();
       this._gain.connect(context.destination);
+      this._segmentStart = this._offset;
       this._applyGain();
       const source = context.createBufferSource();
       source.buffer = this._buffer;
@@ -1133,23 +1402,46 @@
       const source = this._source;
       if (source === null) return;
       this._offset = this._position();
+      this._addPlayed(this._played, this._segmentStart, this._offset);
       this._source = null;
       this._stopTimer();
       source.stop(0);
-      this._gain.disconnect();
+      this._releaseGain();
     }
 
     _sourceEnded(source) {
       if (source !== this._source) return;
       this._source = null;
       this._stopTimer();
-      this._gain.disconnect();
       this._offset = this._duration;
+      this._addPlayed(this._played, this._segmentStart, this._duration);
+      this._releaseGain();
       this._ended = true;
       this._paused = true;
       queueMediaEvent(this, "timeupdate");
       queueMediaEvent(this, "pause");
       queueMediaEvent(this, "ended");
+    }
+
+    // Records a play segment that began at start and ended at end. A segment that wraps a loop is
+    // split at the wrap.
+    _addPlayed(ranges, start, end) {
+      if (end >= start) {
+        addRange(ranges, start, end);
+        return;
+      }
+      addRange(ranges, start, this._duration);
+      addRange(ranges, 0, end);
+    }
+
+    // Releases the gain node of the segment that stopped, in JS and in the engine, so that a play
+    // does not leave a node behind.
+    _releaseGain() {
+      const gain = this._gain;
+      if (gain === null) return;
+      this._gain = null;
+      gain.disconnect();
+      native.nodeRelease(gain._ctxId, gain._id);
     }
 
     _position() {
@@ -1206,7 +1498,7 @@
     }
   }
 
-  Object.assign(Audio, {
+  const MEDIA_CONSTANTS = {
     NETWORK_EMPTY,
     NETWORK_IDLE,
     NETWORK_LOADING,
@@ -1216,7 +1508,19 @@
     HAVE_CURRENT_DATA: 2,
     HAVE_FUTURE_DATA: 3,
     HAVE_ENOUGH_DATA: 4,
-  });
+  };
+  defineConstants(HTMLMediaElement, MEDIA_CONSTANTS);
+  defineConstants(HTMLMediaElement.prototype, MEDIA_CONSTANTS);
+
+  // Audio is the named constructor of HTMLAudioElement, as in browsers.
+  class HTMLAudioElement extends HTMLMediaElement {
+    constructor(src) {
+      super(kCreate);
+      if (src !== undefined) this.src = src;
+    }
+  }
+
+  class Audio extends HTMLAudioElement {}
 
   // ---- Globals --------------------------------------------------------------------------------
 
@@ -1230,6 +1534,10 @@
     GainNode,
     AudioBufferSourceNode,
     OscillatorNode,
+    MediaError,
+    TimeRanges,
+    HTMLMediaElement,
+    HTMLAudioElement,
     Audio,
   };
   for (const name of Object.keys(exported)) globalThis[name] = exported[name];
