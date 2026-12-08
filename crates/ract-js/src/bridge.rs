@@ -63,12 +63,14 @@ thread_local! {
 
 impl JsEngine {
     pub fn new(css_source: &str) -> Result<Self, String> {
-        Self::new_with_css_cache(css_source, None).map(|(engine, _)| engine)
+        // The headless default is the size of the render state's viewport below.
+        Self::new_with_css_cache(css_source, None, (800.0, 600.0)).map(|(engine, _)| engine)
     }
 
     pub fn new_with_css_cache(
         css_source: &str,
         css_cache_path: Option<&std::path::Path>,
+        viewport: (f64, f64),
     ) -> Result<(Self, bool), String> {
         let rt = Runtime::new().map_err(|e| format!("Failed to create QuickJS runtime: {e}"))?;
         rt.set_max_stack_size(8 * 1024 * 1024);
@@ -109,7 +111,8 @@ impl JsEngine {
         }
         devtools.update_memory(&rt);
 
-        let (stylesheet, css_hit) = CssStylesheet::parse_cached(css_source, css_cache_path);
+        let (stylesheet, css_hit) =
+            CssStylesheet::parse_cached(css_source, css_cache_path, (viewport.0 as f32, viewport.1 as f32));
         let base_css_len = stylesheet.raw_css_len();
         let state = Rc::new(RefCell::new(RenderState::new(stylesheet, base_css_len)));
         ctx.with(|qctx| -> Result<(), String> {
@@ -343,6 +346,8 @@ impl JsEngine {
 
     /// Records the viewport that layouts use. Engines without the DOM shim call this alone.
     pub fn set_layout_viewport(&mut self, width: f64, height: f64) {
+        // The media queries follow the size; a resize that crosses no breakpoint leaves the sheet as it is.
+        self.state.borrow_mut().stylesheet.set_viewport((width as f32, height as f32));
         let previous = std::mem::replace(&mut self.state.borrow_mut().viewport, (width, height));
         if previous != (width, height) {
             // The runtime's resize event does not dirty the frame, but cached bounds belong to the old size.

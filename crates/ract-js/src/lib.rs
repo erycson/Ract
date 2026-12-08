@@ -37,7 +37,9 @@ pub fn run_tsx_app(
     source: &str,
     filename: &str,
 ) -> Result<(), String> {
-    let mut engine = JsEngine::new(css_source)?;
+    // The sheet's media queries are evaluated at the window's size from the start.
+    let (mut engine, _) =
+        JsEngine::new_with_css_cache(css_source, None, (f64::from(config.width), f64::from(config.height)))?;
     engine.set_layout_viewport(f64::from(config.width), f64::from(config.height));
     engine.eval_source(source, filename)?;
     let engine_rc = Rc::new(RefCell::new(engine));

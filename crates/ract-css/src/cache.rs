@@ -15,9 +15,9 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 impl CssStylesheet {
-    pub fn parse_cached(css: &str, cache_path: Option<&Path>) -> (Self, bool) {
+    pub fn parse_cached(css: &str, cache_path: Option<&Path>, vp: (f32, f32)) -> (Self, bool) {
         const MAGIC: &[u8; 4] = b"RCSS";
-        const VERSION: u32 = 3;
+        const VERSION: u32 = 4;
         let h = fnv1a64(css.as_bytes());
         let len = css.len() as u64;
 
@@ -30,14 +30,18 @@ impl CssStylesheet {
                     && u64::from_le_bytes(data[16..24].try_into().unwrap()) == h
                 {
                     if let Ok(mut sheet) = postcard::from_bytes::<Self>(&data[24..]) {
-                        sheet.index = crate::cascade::Index::build(&sheet.rules);
-                        return (sheet, true);
+                        // The cached answers hold for another viewport only when none of its media queries flips.
+                        if !sheet.media_stale(vp) {
+                            sheet.viewport = vp;
+                            sheet.index = crate::cascade::Index::build(&sheet.rules);
+                            return (sheet, true);
+                        }
                     }
                 }
             }
         }
 
-        let sheet = Self::parse(css);
+        let sheet = Self::parse_at(css, vp);
         if let Some(path) = cache_path {
             if let Ok(payload) = postcard::to_allocvec(&sheet) {
                 if let Some(parent) = path.parent() {

@@ -4,7 +4,7 @@ use aura_layout::Style;
 
 use crate::selector_match::{matches_complex, ElementState, MatchEnv, SelectorElement};
 use crate::selector_parse::{pack, parse_anb, parse_selector_list, unpack, Comb, Pseudo, PseudoKind, Simple};
-use crate::CssStylesheet;
+use crate::{matches_media_query, CssStylesheet};
 
 struct Node {
     tag: String,
@@ -418,9 +418,75 @@ fn a_rule_right_after_a_layer_statement_is_kept() {
 }
 
 #[test]
-fn media_queries_are_evaluated_at_the_fixed_viewport() {
+fn media_queries_follow_the_viewport_and_resizes() {
     let tree = page();
-    let sheet = CssStylesheet::parse("@media (max-width: 600px) { .bar { gap: 9px; } } @media (min-width: 600px) { .bar { gap: 5px; } }");
+    let css = ":root { --gap: 2px; } @media (max-width: 600px) { :root { --gap: 9px; } } .bar { gap: var(--gap); }";
+    let mut sheet = CssStylesheet::parse_at(css, (1280.0, 800.0));
+    assert_eq!(gap_of(&sheet, &tree, "nav"), 2.0);
+    sheet.set_viewport((500.0, 800.0));
+    assert_eq!(gap_of(&sheet, &tree, "nav"), 9.0, "a :root var inside a width query follows the resize");
+    // A resize that keeps the breakpoint on the same side keeps the answer.
+    sheet.set_viewport((420.0, 700.0));
+    assert_eq!(gap_of(&sheet, &tree, "nav"), 9.0);
+    sheet.set_viewport((1280.0, 800.0));
+    assert_eq!(gap_of(&sheet, &tree, "nav"), 2.0);
+}
+
+#[test]
+fn media_features_answer_for_a_desktop_with_a_mouse() {
+    let vp = (1280.0, 800.0);
+    let yes = [
+        "",
+        "all",
+        "screen",
+        "not print",
+        "only screen and (min-width: 768px)",
+        "(hover)",
+        "(hover: hover) and (pointer: fine)",
+        "(prefers-reduced-motion: no-preference)",
+        "not (forced-colors)",
+        "(prefers-color-scheme: light)",
+        "(orientation: landscape)",
+        "screen and (orientation: landscape)",
+        "(min-width:30em)",
+        "(max-height: 900px)",
+        "print, (min-width: 1px)",
+        "(-webkit-min-device-pixel-ratio:0)",
+        "not all and (monochrome)",
+    ];
+    for q in yes {
+        assert!(matches_media_query(q, vp), "should match: {q}");
+    }
+    let no = [
+        "print",
+        "not screen",
+        "tv",
+        "(unknown-feature: 1)",
+        "(prefers-reduced-motion: reduce)",
+        "(prefers-reduced-motion)",
+        "(prefers-contrast: more)",
+        "(forced-colors: active)",
+        "(forced-colors)",
+        "(hover: none)",
+        "(pointer: coarse)",
+        "(hover:none),(pointer:coarse)",
+        "(prefers-color-scheme: dark)",
+        "(max-width: 700px)",
+        "(max-height: 700px)",
+        "(orientation: portrait)",
+        "screen and (prefers-color-scheme:dark) and (prefers-contrast:more)",
+    ];
+    for q in no {
+        assert!(!matches_media_query(q, vp), "should not match: {q}");
+    }
+    assert!(matches_media_query("(orientation: portrait)", (600.0, 800.0)));
+    assert!(matches_media_query("(max-width: 900px)", (800.0, 600.0)));
+}
+
+#[test]
+fn reduced_motion_rule_does_not_apply_to_a_normal_desktop() {
+    let tree = page();
+    let sheet = CssStylesheet::parse("@media (prefers-reduced-motion: reduce) { .bar { gap: 9px !important; } } .bar { gap: 5px; }");
     assert_eq!(gap_of(&sheet, &tree, "nav"), 5.0);
 }
 

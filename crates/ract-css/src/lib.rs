@@ -80,6 +80,9 @@ pub struct FontFaceRule {
     pub src: String,
 }
 
+/// The viewport that `CssStylesheet::parse` evaluates `@media` queries at, in CSS pixels (width, height).
+pub const DEFAULT_VIEWPORT: (f32, f32) = (1280.0, 800.0);
+
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CssStylesheet {
     /// Every style rule, one per complex selector, in source order. Pseudo-element rules are in here too.
@@ -103,6 +106,10 @@ pub struct CssStylesheet {
     rule_keys: HashSet<String>,
     /// The next source-order number.
     next_order: u32,
+    /// The viewport the `@media` queries were last evaluated at.
+    viewport: (f32, f32),
+    /// Every `@media` query text the parse evaluated, so a viewport change can tell whether one of its answers flips.
+    media_seen: Vec<String>,
 }
 
 #[cfg(test)]
@@ -145,6 +152,30 @@ mod tests {
     }
 
     #[test]
+    fn binary_css_cache_reparses_for_a_viewport_that_changes_a_media_answer() {
+        let dir = std::env::temp_dir().join(format!("ract_rcss_vp_test_{}", std::process::id()));
+        let path = dir.join("test.rcss");
+        let _ = std::fs::remove_dir_all(&dir);
+        let css = ".card { border-radius: 8px; } @media (max-width: 600px) { .card { border-radius: 2px; } }";
+
+        let (wide, hit_wide) = CssStylesheet::parse_cached(css, Some(&path), (1280.0, 800.0));
+        assert!(!hit_wide);
+        assert_eq!(wide.resolve("div", Some("card"), None).border_radius, 8.0);
+
+        // Same breakpoint side: the cached sheet still holds.
+        let (wide_again, hit_again) = CssStylesheet::parse_cached(css, Some(&path), (1100.0, 700.0));
+        assert!(hit_again);
+        assert_eq!(wide_again.resolve("div", Some("card"), None).border_radius, 8.0);
+
+        // Across the breakpoint the cache is not used, and the narrow answer is what the sheet gives.
+        let (narrow, hit_narrow) = CssStylesheet::parse_cached(css, Some(&path), (500.0, 800.0));
+        assert!(!hit_narrow);
+        assert_eq!(narrow.resolve("div", Some("card"), None).border_radius, 2.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn resolves_css_custom_properties() {
         let css = r#"
             :root { --bg: #0f172a; --radius: 10px; }
@@ -163,18 +194,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let css1 = ".card { background-color: #1e293b; border-radius: 8px; }";
-        let (s1, hit1) = CssStylesheet::parse_cached(css1, Some(&path));
+        let (s1, hit1) = CssStylesheet::parse_cached(css1, Some(&path), DEFAULT_VIEWPORT);
         assert!(!hit1);
         assert!(path.exists());
         assert_eq!(s1.resolve("div", Some("card"), None).border_radius, 8.0);
 
-        let (s2, hit2) = CssStylesheet::parse_cached(css1, Some(&path));
+        let (s2, hit2) = CssStylesheet::parse_cached(css1, Some(&path), DEFAULT_VIEWPORT);
         assert!(hit2);
         assert_eq!(s2.resolve("div", Some("card"), None).border_radius, 8.0);
         assert_eq!(s2.resolve("div", Some("card"), None).background_color, Color::hex("#1e293b"));
 
         let css2 = ".card { background-color: #ef4444; border-radius: 16px; }";
-        let (s3, hit3) = CssStylesheet::parse_cached(css2, Some(&path));
+        let (s3, hit3) = CssStylesheet::parse_cached(css2, Some(&path), DEFAULT_VIEWPORT);
         assert!(!hit3);
         assert_eq!(s3.resolve("div", Some("card"), None).border_radius, 16.0);
 

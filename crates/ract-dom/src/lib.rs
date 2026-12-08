@@ -83,7 +83,8 @@ fn build_engine(
     setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
 ) -> Result<Rc<RefCell<JsEngine>>, String> {
     let css_cache = css_cache_path(css_source);
-    let (mut engine, css_hit) = JsEngine::new_with_css_cache(css_source, css_cache.as_deref())?;
+    let (mut engine, css_hit) =
+        JsEngine::new_with_css_cache(css_source, css_cache.as_deref(), (viewport.0, viewport.1))?;
     // The runner's CSS is applied already, so a link naming the same bytes must not inject it again.
     engine.ctx.with(|qctx| ract_js::web_apis::set_base_css_hash(&qctx, ract_js::fnv1a64(css_source.as_bytes())));
     if let Some(state) = reloaded {

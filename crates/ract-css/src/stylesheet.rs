@@ -10,11 +10,7 @@ use crate::resolve::{apply_declarations_with_vars, extract_vars_and_var_decls, p
 use crate::selector::{find_matching_brace, matches_media_query, strip_css_comments, unescape_css_selector};
 use crate::selector_parse::{parse_selector_list, state_deps, Complex, Pseudo, PseudoKind, Simple};
 use crate::values::split_top_level;
-use crate::{debug_log_missing, CssRule, CssStylesheet, FontFaceRule};
-
-/// The viewport width that `@media` queries are evaluated against when the sheet is parsed.
-// shortcut: media queries match a fixed 1280px viewport, as the old parser did; upgrade when the stylesheet takes the real window width.
-const VIEWPORT_WIDTH: f32 = 1280.0;
+use crate::{debug_log_missing, CssRule, CssStylesheet, FontFaceRule, DEFAULT_VIEWPORT};
 
 /// Attribute names that pseudo-classes read, so the bridge supplies them with each element.
 const STATE_ATTRS: [&str; 14] = [
@@ -112,7 +108,14 @@ fn find_prelude_end(css: &str, start: usize) -> Option<usize> {
 /// Splits a sheet into items. `@layer` blocks and `@media` blocks that match the viewport are entered; the rest are
 /// kept whole.
 // shortcut: a layer nested in a layer is ranked by its own name, not as `outer.inner`; upgrade when a sheet orders nested layers
-fn split_blocks<'a>(css: &'a str, layer: u32, names: &mut LayerNames, out: &mut Vec<Item<'a>>) {
+fn split_blocks<'a>(
+    css: &'a str,
+    layer: u32,
+    names: &mut LayerNames,
+    vp: (f32, f32),
+    seen: &mut Vec<String>,
+    out: &mut Vec<Item<'a>>,
+) {
     let mut pos = 0usize;
     while pos < css.len() {
         let Some(end) = find_prelude_end(css, pos) else {
@@ -135,10 +138,13 @@ fn split_blocks<'a>(css: &'a str, layer: u32, names: &mut LayerNames, out: &mut 
         pos = close + 1;
         if let Some(name) = at_rule_arg(prelude, "@layer") {
             let rank = if name.is_empty() { names.anonymous() } else { names.rank(name) };
-            split_blocks(body, rank, names, out);
+            split_blocks(body, rank, names, vp, seen, out);
         } else if let Some(query) = at_rule_arg(prelude, "@media") {
-            if matches_media_query(query, VIEWPORT_WIDTH) {
-                split_blocks(body, layer, names, out);
+            if !seen.iter().any(|q| q == query) {
+                seen.push(query.to_string());
+            }
+            if matches_media_query(query, vp) {
+                split_blocks(body, layer, names, vp, seen, out);
             }
         } else if let Some(name) = at_rule_arg(prelude, "@keyframes") {
             out.push(Item::Keyframes { name, body });
@@ -259,6 +265,7 @@ impl CssStylesheet {
             self.runtime_vars.clone(),
             self.runtime_theme.clone(),
             self.runtime_root_classes.clone(),
+            self.viewport,
         );
     }
 
@@ -267,7 +274,37 @@ impl CssStylesheet {
     }
 
     pub fn parse(css: &str) -> Self {
-        Self::parse_with_runtime_state(css, HashMap::new(), None, Vec::new())
+        Self::parse_at(css, DEFAULT_VIEWPORT)
+    }
+
+    /// Parses `css` with its `@media` queries evaluated at the viewport `vp`.
+    pub(crate) fn parse_at(css: &str, vp: (f32, f32)) -> Self {
+        Self::parse_with_runtime_state(css, HashMap::new(), None, Vec::new(), vp)
+    }
+
+    /// Moves the `@media` queries to the viewport `vp`. The sheet is parsed again only when a query it evaluated
+    /// gives another answer, so most resizes cost a few comparisons.
+    pub fn set_viewport(&mut self, vp: (f32, f32)) {
+        if vp == self.viewport {
+            return;
+        }
+        if self.media_stale(vp) {
+            let raw = std::mem::take(&mut self.raw_css);
+            *self = Self::parse_with_runtime_state(
+                &raw,
+                self.runtime_vars.clone(),
+                self.runtime_theme.clone(),
+                self.runtime_root_classes.clone(),
+                vp,
+            );
+        } else {
+            self.viewport = vp;
+        }
+    }
+
+    /// Whether a query this sheet evaluated gives another answer at `vp` than at the viewport it was parsed at.
+    pub(crate) fn media_stale(&self, vp: (f32, f32)) -> bool {
+        self.media_seen.iter().any(|q| matches_media_query(q, self.viewport) != matches_media_query(q, vp))
     }
 
     /// Adds one sheet after the current ones without reparsing them. Changes nothing and returns false when a full
@@ -286,6 +323,7 @@ impl CssStylesheet {
             self.runtime_root_classes.clone(),
             self.layer_names.clone(),
             self.next_order,
+            self.viewport,
         );
         if parsed.vars.iter().any(|(k, v)| self.vars.get(k) != Some(v))
             || parsed.rule_keys.iter().any(|key| self.rule_keys.contains(key))
@@ -310,6 +348,11 @@ impl CssStylesheet {
         if parsed.primary_font_family.is_some() {
             self.primary_font_family = parsed.primary_font_family;
         }
+        for query in parsed.media_seen {
+            if !self.media_seen.contains(&query) {
+                self.media_seen.push(query);
+            }
+        }
         self.layer_names = parsed.layer_names;
         self.next_order = parsed.next_order;
     }
@@ -325,7 +368,7 @@ impl CssStylesheet {
             || next_root_classes != self.runtime_root_classes
         {
             let raw = std::mem::take(&mut self.raw_css);
-            *self = Self::parse_with_runtime_state(&raw, next_vars, next_theme, next_root_classes);
+            *self = Self::parse_with_runtime_state(&raw, next_vars, next_theme, next_root_classes, self.viewport);
         }
     }
 
@@ -334,13 +377,15 @@ impl CssStylesheet {
         runtime_vars: HashMap<String, String>,
         runtime_theme: Option<String>,
         runtime_root_classes: Vec<String>,
+        vp: (f32, f32),
     ) -> Self {
-        Self::parse_seeded(css, HashMap::new(), runtime_vars, runtime_theme, runtime_root_classes, Vec::new(), 0)
+        Self::parse_seeded(css, HashMap::new(), runtime_vars, runtime_theme, runtime_root_classes, Vec::new(), 0, vp)
     }
 
     /// Parses `css` as if it followed sheets that already define `seed`: `var()` resolves against it, and a
     /// declaration of a seeded name follows the usual cascade rules for variables. Rules take their source order
     /// from `order_base` on, and layers keep the ranks in `layer_names`.
+    #[allow(clippy::too_many_arguments)]
     fn parse_seeded(
         css: &str,
         seed: HashMap<String, String>,
@@ -349,11 +394,13 @@ impl CssStylesheet {
         runtime_root_classes: Vec<String>,
         layer_names: Vec<String>,
         order_base: u32,
+        vp: (f32, f32),
     ) -> Self {
         let cleaned = strip_css_comments(css);
         let mut layers = LayerNames(layer_names);
         let mut items = Vec::new();
-        split_blocks(&cleaned, 0, &mut layers, &mut items);
+        let mut media_seen = Vec::new();
+        split_blocks(&cleaned, 0, &mut layers, vp, &mut media_seen, &mut items);
         let mut vars = seed;
         for (k, v) in &runtime_vars {
             vars.insert(k.clone(), v.clone());
@@ -570,6 +617,8 @@ impl CssStylesheet {
             layer_names: layers.0,
             rule_keys,
             next_order: order,
+            viewport: vp,
+            media_seen,
         };
         sheet.index = Index::build(&sheet.rules);
         sheet
