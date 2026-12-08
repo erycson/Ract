@@ -269,6 +269,35 @@ mod tests {
     }
 
     #[test]
+    fn worker_transfer_round_trip_detaches_buffers_received_from_the_host() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"
+            globalThis.__done = false;
+            const worker = new Worker("/tests/fixtures/clone-worker.js");
+            worker.onerror = event => { globalThis.__error = event.message; };
+            const replies = [];
+            worker.onmessage = event => {
+                replies.push(event.data);
+                if (replies.length === 2) {
+                    globalThis.__replies = replies;
+                    globalThis.__done = true;
+                    worker.terminate();
+                }
+            };
+            const first = Uint8Array.of(4, 5, 6).buffer;
+            worker.postMessage({ op: "bounce", buf: first }, { transfer: [first] });
+            globalThis.__mainLength = first.byteLength;
+        "#).unwrap();
+        pump_worker_until_done(&mut engine);
+        engine.eval_script(r#"
+            const [bounced, after] = globalThis.__replies;
+            if (globalThis.__mainLength !== 0) throw new Error("Options-form transfer did not detach the host buffer");
+            if (bounced.op !== "bounced" || new Uint8Array(bounced.buf).join(",") !== "4,5,6") throw new Error("Worker lost the bytes of a transferred buffer");
+            if (after.op !== "after" || after.len !== 0) throw new Error("Worker-side transfer did not detach the received buffer");
+        "#).unwrap();
+    }
+
+    #[test]
     fn worker_shared_array_buffer_shares_memory_and_wakes_atomics_wait() {
         let mut engine = JsEngine::new("").unwrap();
         engine.eval_script(r#"
