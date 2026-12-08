@@ -388,6 +388,8 @@ impl Parser {
         if !any {
             return Err(());
         }
+        // Pushed one at a time, so the list holds room for four; the sheet keeps every compound for its lifetime.
+        simples.shrink_to_fit();
         Ok((Compound { simples }, pseudo))
     }
 
