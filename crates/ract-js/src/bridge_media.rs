@@ -51,8 +51,8 @@ impl JsEngine {
         Some(ImageProps { key: hasher.finish(), rgba: Arc::new(rgba), width, height, style: Style::default(), on_click: None })
     }
 
-    /// The element for an `<img>` or a video poster: a data-URI image, or a remote one from the cache. `on_click` goes on
-    /// the image, so a click on the bitmap reaches the element's handler.
+    /// The element for an `<img>` or a video poster: a `data:` image from the LRU, a public file, or a remote one from
+    /// the cache. `on_click` goes on the image, so a click on the bitmap reaches the element's handler.
     pub(crate) fn image_element(
         &self,
         ctx: &Ctx<'_>,
@@ -61,70 +61,12 @@ impl JsEngine {
         on_click: Option<ClickHandler>,
         mount: u32,
     ) -> Option<Element> {
-        match self.render_data_uri_image(src, style) {
-            Some(Element::Image(image)) => Some(Element::Image(ImageProps { style: style.clone(), on_click, ..image })),
-            Some(other) => Some(other),
-            None => remote_image(ctx, src, drawn_size(style), mount)
-                .map(|image| Element::Image(ImageProps { style: style.clone(), on_click, ..image })),
-        }
-    }
-
-    pub(crate) fn render_data_uri_image(&self, src: &str, style: &Style) -> Option<Element> {
-        let (target_w, target_h) = match (style.width, style.height) {
-            (aura_core::Val::Px(w), aura_core::Val::Px(h)) => ((w * 2.0).clamp(16.0, 512.0) as u32, (h * 2.0).clamp(16.0, 512.0) as u32),
-            (aura_core::Val::Px(w), _) => {
-                let s = (w * 2.0).clamp(16.0, 512.0) as u32;
-                (s, s)
-            }
-            (_, aura_core::Val::Px(h)) => {
-                let s = (h * 2.0).clamp(16.0, 512.0) as u32;
-                (s, s)
-            }
-            _ => (64, 64),
-        };
-        let (w, h, rgba) = if let Some(rest) = src.strip_prefix("data:image/svg+xml") {
-            let svg_xml = if let Some(b64) = rest.split_once("base64,").map(|x| x.1) {
-                let bytes = decode_base64(b64)?;
-                String::from_utf8(bytes).ok()?
-            } else if let Some(raw) = rest.split_once(',').map(|x| x.1) {
-                percent_decode_utf8(raw)
-            } else {
-                return None;
-            };
-            rasterize_svg(&svg_xml, target_w, target_h)?
-        } else if let Some((_, b64)) = src.split_once("base64,") {
-            let bytes = decode_base64(b64)?;
-            decode_image_bytes(&bytes)?
-        } else if !src.starts_with("http://") && !src.starts_with("https://") && !src.starts_with("data:") {
-            let rel = src.split('?').next().unwrap_or("").trim_start_matches('/');
-            let base = std::env::var("RACT_PUBLIC_DIR").ok()?;
-            let base_path = std::path::Path::new(&base);
-            let candidates = [
-                base_path.join(rel),
-                base_path.join("public").join(rel),
-                base_path.join("dist").join(rel),
-                base_path.join("dist-ract").join(rel),
-            ];
-            let bytes = candidates.iter().find_map(|p| std::fs::read(p).ok())?;
-            if rel.ends_with(".svg") {
-                let svg_xml = String::from_utf8(bytes).ok()?;
-                rasterize_svg(&svg_xml, target_w, target_h)?
-            } else {
-                decode_image_bytes(&bytes)?
-            }
+        let image = if src.starts_with("data:") {
+            data_image(ctx, src, data_target(style))
         } else {
-            return None;
-        };
-        let mut hasher = DefaultHasher::new();
-        src.hash(&mut hasher);
-        Some(Element::Image(ImageProps {
-            key: hasher.finish(),
-            rgba: Arc::new(rgba),
-            width: w,
-            height: h,
-            style: style.clone(),
-            on_click: None,
-        }))
+            public_file_image(src, style).or_else(|| remote_image(ctx, src, drawn_size(style), mount))
+        }?;
+        Some(Element::Image(ImageProps { style: style.clone(), on_click, ..image }))
     }
 
     pub(crate) fn render_svg_element<'js>(
@@ -640,17 +582,18 @@ impl ImageCache {
     /// The cached bitmap for `url`, marked as drawn in this frame. An SVG with a `target` size is rasterized at it,
     /// once per size, so it stays sharp at the size it is drawn.
     fn get(&mut self, url: &str, target: Option<(u32, u32)>) -> Option<ImageProps> {
+        let key = cache_key(url);
         let stamp = self.next_stamp();
         let frame = self.frame;
-        let entry = self.entries.get_mut(url)?;
+        let entry = self.entries.get_mut(key.as_ref())?;
         let old = std::mem::replace(&mut entry.stamp, stamp);
         entry.used = frame;
         self.order.remove(&old);
-        self.order.insert(stamp, url.to_owned());
+        self.order.insert(stamp, key.to_string());
         if let (Some(svg), Some((w, h))) = (&entry.svg, target) {
             if entry.sized.as_ref().map(|(size, _)| *size) != Some((w, h)) {
                 let fresh = aura_core::rasterize_svg(svg, w, h).map(|(rw, rh, rgba)| {
-                    let image = ImageProps { key: image_key(url, Some((w, h))), rgba: Arc::new(rgba), width: rw, height: rh, style: Style::default(), on_click: None };
+                    let image = ImageProps { key: image_key(&key, Some((w, h))), rgba: Arc::new(rgba), width: rw, height: rh, style: Style::default(), on_click: None };
                     ((w, h), image)
                 });
                 let before = entry.sized.as_ref().map_or(0, |(_, s)| s.rgba.len());
@@ -668,22 +611,23 @@ impl ImageCache {
     /// Stores a finished fetch and returns the bitmap's size, or None when the fetch failed.
     fn settle(&mut self, url: String, decoded: Option<Decoded>) -> Option<(u32, u32)> {
         let Decoded { width, height, rgba, svg } = decoded?;
-        if let Some(old) = self.entries.remove(&url) {
+        let key = cache_key(&url).into_owned();
+        if let Some(old) = self.entries.remove(&key) {
             self.order.remove(&old.stamp);
             self.total -= old.bytes();
         }
         let stamp = self.next_stamp();
         // Stamped with the current frame, so the bitmap survives until the frame that draws it.
         let entry = Entry {
-            image: ImageProps { key: image_key(&url, None), rgba: Arc::new(rgba), width, height, style: Style::default(), on_click: None },
+            image: ImageProps { key: image_key(&key, None), rgba: Arc::new(rgba), width, height, style: Style::default(), on_click: None },
             svg: svg.map(Arc::from),
             sized: None,
             stamp,
             used: self.frame,
         };
         self.total += entry.bytes();
-        self.order.insert(stamp, url.clone());
-        self.entries.insert(url, entry);
+        self.order.insert(stamp, key.clone());
+        self.entries.insert(key, entry);
         self.evict();
         Some((width, height))
     }
@@ -711,6 +655,39 @@ impl ImageCache {
             }
         }
     }
+}
+
+/// The cache key for a URL. A data: URI can be megabytes, so it is keyed by a hash of it and its length.
+fn cache_key(url: &str) -> std::borrow::Cow<'_, str> {
+    if !url.starts_with("data:") {
+        return std::borrow::Cow::Borrowed(url);
+    }
+    let mut hasher = DefaultHasher::new();
+    url.hash(&mut hasher);
+    std::borrow::Cow::Owned(format!("data:{:016x}:{}", hasher.finish(), url.len()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Data: URI decodes on this thread. A test reads it to check that a cached image is not decoded again.
+    pub(crate) static DATA_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Decodes a `data:` image. An SVG keeps its source, so the cache can rasterize it again at the size it is drawn at.
+fn decode_data_uri(src: &str) -> Option<Decoded> {
+    #[cfg(test)]
+    DATA_DECODES.with(|count| count.set(count.get() + 1));
+    if let Some(rest) = src.strip_prefix("data:image/svg+xml") {
+        let svg = match rest.split_once("base64,") {
+            Some((_, b64)) => String::from_utf8(decode_base64(b64)?).ok()?,
+            None => percent_decode_utf8(rest.split_once(',')?.1),
+        };
+        let (width, height, rgba) = aura_core::rasterize_svg_intrinsic(&svg)?;
+        return Some(Decoded { width, height, rgba, svg: Some(svg) });
+    }
+    let (_, b64) = src.split_once("base64,")?;
+    let (width, height, rgba) = decode_image_bytes(&decode_base64(b64)?)?;
+    Some(Decoded { width, height, rgba, svg: None })
 }
 
 /// The renderer's cache key for a bitmap: its URL, plus the size an SVG was rasterized at.
@@ -774,9 +751,7 @@ fn native_image_size<'js>(ctx: Ctx<'js>, url: String) -> Option<Vec<u32>> {
     if !url.starts_with("data:") {
         return None;
     }
-    let image = JsEngine::decode_background_image(&url)?;
-    let rgba = Arc::try_unwrap(image.rgba).unwrap_or_else(|shared| (*shared).clone());
-    let decoded = Decoded { width: image.width, height: image.height, rgba, svg: None };
+    let decoded = decode_data_uri(&url)?;
     let (width, height) = with_images(&ctx, |c| c.settle(url, Some(decoded)))?;
     Some(vec![width, height])
 }
@@ -846,6 +821,62 @@ pub(crate) fn drawn_size(style: &Style) -> Option<(u32, u32)> {
         }
         _ => None,
     }
+}
+
+/// The pixel size an SVG rasterizes at: twice its box, clamped to 16..512, or 64 when the box is not in px.
+fn data_target(style: &Style) -> (u32, u32) {
+    match (style.width, style.height) {
+        (aura_core::Val::Px(w), aura_core::Val::Px(h)) => ((w * 2.0).clamp(16.0, 512.0) as u32, (h * 2.0).clamp(16.0, 512.0) as u32),
+        (aura_core::Val::Px(w), _) => {
+            let s = (w * 2.0).clamp(16.0, 512.0) as u32;
+            (s, s)
+        }
+        (_, aura_core::Val::Px(h)) => {
+            let s = (h * 2.0).clamp(16.0, 512.0) as u32;
+            (s, s)
+        }
+        _ => (64, 64),
+    }
+}
+
+/// A `data:` image from the LRU, keyed by a hash of its URI. The first render or commit that needs it decodes it, and
+/// later renders draw the cached bitmap.
+fn data_image(ctx: &Ctx<'_>, src: &str, target: (u32, u32)) -> Option<ImageProps> {
+    let target = Some(target);
+    if let Some(image) = with_images(ctx, |c| c.get(src, target)) {
+        return Some(image);
+    }
+    let decoded = decode_data_uri(src)?;
+    with_images(ctx, |c| c.settle(src.to_owned(), Some(decoded)))?;
+    with_images(ctx, |c| c.get(src, target))
+}
+
+/// A relative `src` read from RACT_PUBLIC_DIR, or None. It is read on every render, as before, so an edited file shows.
+// shortcut: a public file is read and decoded on every render; upgrade by caching it in the LRU and checking its mtime.
+fn public_file_image(src: &str, style: &Style) -> Option<ImageProps> {
+    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+        return None;
+    }
+    let rel = src.split('?').next().unwrap_or("").trim_start_matches('/');
+    let base = std::env::var("RACT_PUBLIC_DIR").ok()?;
+    let base_path = std::path::Path::new(&base);
+    let candidates = [
+        base_path.join(rel),
+        base_path.join("public").join(rel),
+        base_path.join("dist").join(rel),
+        base_path.join("dist-ract").join(rel),
+    ];
+    let bytes = candidates.iter().find_map(|p| std::fs::read(p).ok())?;
+    let (target_w, target_h) = data_target(style);
+    let (width, height, rgba) = if rel.ends_with(".svg") {
+        let svg_xml = String::from_utf8(bytes).ok()?;
+        rasterize_svg(&svg_xml, target_w, target_h)?
+    } else {
+        decode_image_bytes(&bytes)?
+    };
+    let mut hasher = DefaultHasher::new();
+    src.hash(&mut hasher);
+    Some(ImageProps { key: hasher.finish(), rgba: Arc::new(rgba), width, height, style: style.clone(), on_click: None })
 }
 
 /// Calls a global hook from web_apis.js. A runtime without the loader has no hooks, so a missing one is skipped.

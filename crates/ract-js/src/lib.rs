@@ -3415,6 +3415,99 @@ mod tests {
     }
 
     #[test]
+    fn data_uri_img_decodes_once_across_renders() {
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(
+                r##"
+                __ract_set_root(function Pic() {
+                    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#c81e1e"/></svg>';
+                    return Ract.createElement("img", { src: "data:image/svg+xml," + encodeURIComponent(svg), style: { width: 16, height: 16 } });
+                });
+                "##,
+            )
+            .unwrap();
+        // Other tests may share this thread, so the count is read before the first render, not assumed to start at 0.
+        let before = crate::bridge_media::DATA_DECODES.with(|count| count.get());
+        for _ in 0..5 {
+            let el = engine.borrow_mut().render_element(&engine).unwrap();
+            assert!(find_image(&el).is_some(), "the data image draws on every render");
+            engine.borrow_mut().tick();
+        }
+        assert_eq!(crate::bridge_media::DATA_DECODES.with(|count| count.get()) - before, 1);
+    }
+
+    #[test]
+    fn onerror_src_write_loads_the_fallback() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(&format!(
+                r#"
+                globalThis.__loads = 0;
+                globalThis.__errors = 0;
+                __ract_set_root(function Avatar() {{
+                    return Ract.createElement("img", {{
+                        src: "{base}/missing.png",
+                        style: {{ width: 16, height: 16 }},
+                        onLoad: () => {{ globalThis.__loads++; }},
+                        onError: (e) => {{
+                            globalThis.__errors++;
+                            // The avatar fallback: the first failure swaps in a good image.
+                            e.currentTarget.src = "{base}/a.png";
+                        }},
+                    }});
+                }});
+                "#
+            ))
+            .unwrap();
+        tick_until_js_with(&engine, "globalThis.__loads === 1", true);
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        assert!(find_image(&el).is_some(), "the fallback is drawn");
+        engine
+            .borrow_mut()
+            .eval_script("if (globalThis.__errors !== 1 || globalThis.__loads !== 1) throw Error('errors ' + globalThis.__errors + ' loads ' + globalThis.__loads)")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_fallback_that_also_fails_stops_after_two_errors() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(&format!(
+                r#"
+                globalThis.__errors = 0;
+                __ract_set_root(function Avatar() {{
+                    return Ract.createElement("img", {{
+                        src: "{base}/missing.png",
+                        style: {{ width: 16, height: 16 }},
+                        // No guard: every failure sets the same fallback, which is a no-op after the first swap.
+                        onError: (e) => {{ globalThis.__errors++; e.currentTarget.src = "{base}/missing2.png"; }},
+                    }});
+                }});
+                "#
+            ))
+            .unwrap();
+        tick_until_js_with(&engine, "globalThis.__errors === 2", true);
+        for _ in 0..20 {
+            engine.borrow_mut().render_element(&engine).unwrap();
+            engine.borrow_mut().tick();
+        }
+        engine
+            .borrow_mut()
+            .eval_script("if (globalThis.__errors !== 2) throw Error('errors ' + globalThis.__errors)")
+            .unwrap();
+        assert_eq!(fetches_of(&log, "/missing.png"), 1);
+        assert_eq!(fetches_of(&log, "/missing2.png"), 1);
+    }
+
+    #[test]
     fn remote_svg_background_draws_at_its_intrinsic_size() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let base = start_image_fixture(std::sync::Arc::clone(&log));

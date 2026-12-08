@@ -2358,7 +2358,6 @@
   }
 
   // The prop that carries an image's URL, for the element types that load one.
-  // shortcut: a write to e.currentTarget.src changes the src attribute, which the getter reads, but not the rendered image, which follows the src prop; upgrade by loading from the attribute on commit.
   const IMAGE_SRC_PROPS = new Map([["img", "src"], ["Image", "src"], ["video", "poster"]]);
 
   function commitHostNodes(tree) {
@@ -2408,7 +2407,8 @@
         if (record.mountId == null) record.mountId = global.__ract_image_mount(record);
         node.__mountId = record.mountId;
         if (IMAGE_SRC_PROPS.has(node.type)) {
-          const url = props[IMAGE_SRC_PROPS.get(node.type)];
+          // node.props holds a host write to src (an attribute override), which replaces the React value.
+          const url = node.props[IMAGE_SRC_PROPS.get(node.type)];
           imageOps.push(record.mountId, url == null ? "" : String(url));
         }
         const ref = props.ref;
