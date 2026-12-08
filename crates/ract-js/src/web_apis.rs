@@ -247,6 +247,7 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         .map_err(|e| format!("Failed to load web_apis.js: {}", format_error(ctx, e)))?;
     crate::segmenter::install(ctx)?;
     crate::subtle::install(ctx)?;
+    crate::audio::install(ctx)?;
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 //! Phase 2: Pure-Rust JS runtime (`rquickjs`) calling native Ract widgets without WebView.
 
+mod audio;
 pub mod bridge;
 mod bridge_controls;
 mod bridge_elements;
@@ -1292,4 +1293,336 @@ mod tests {
       globalThis.__subtle_res = `${e && e.name}: ${e && e.message}`;
     });
     "##;
+
+    /// Runs `js` once, then pumps the engine until `check` stops throwing a PENDING error.
+    /// Any other error from `check` fails the test at once.
+    fn run_audio_js(js: &str, check: &str) {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(js).unwrap();
+        // Wrapped in a function so `const` declarations do not collide across retries.
+        let check = format!("(() => {{\n{check}\n}})()");
+        for _ in 0..800 {
+            engine.tick();
+            match engine.eval_script(&check) {
+                Ok(()) => return,
+                Err(err) if err.contains("PENDING") => {}
+                Err(err) => panic!("{err}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("audio check timed out");
+    }
+
+    #[test]
+    fn audio_realtime_context_constructs_and_closes() {
+        run_audio_js(
+            r##"
+            if (typeof AudioContext !== "function") throw Error("AudioContext missing");
+            if (globalThis.webkitAudioContext !== AudioContext) throw Error("webkitAudioContext alias missing");
+            const ctx = new AudioContext();
+            if (ctx.state !== "running" && ctx.state !== "suspended") throw Error("bad state " + ctx.state);
+            if (!(ctx.sampleRate > 0) || !(ctx.destination instanceof AudioNode)) throw Error("bad context shape");
+            ctx.close().then(() => { globalThis.__audio_closed = ctx.state; });
+            "##,
+            r##"
+            if (globalThis.__audio_closed === undefined) throw Error("PENDING");
+            if (globalThis.__audio_closed !== "closed") throw Error("state after close: " + globalThis.__audio_closed);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_offline_gain_scales_constant_buffer() {
+        run_audio_js(
+            r##"
+            const ctx = new OfflineAudioContext(1, 4410, 44100);
+            const buffer = ctx.createBuffer(1, 4410, 44100);
+            buffer.getChannelData(0).fill(1.0);
+            const src = ctx.createBufferSource();
+            src.buffer = buffer;
+            const gain = ctx.createGain();
+            gain.gain.value = 0.5;
+            src.connect(gain).connect(ctx.destination);
+            src.start(0);
+            ctx.startRendering().then((out) => {
+                const d = out.getChannelData(0);
+                let min = Infinity, max = -Infinity;
+                for (let i = 0; i < d.length; i++) {
+                    if (d[i] < min) min = d[i];
+                    if (d[i] > max) max = d[i];
+                }
+                globalThis.__gain = { min, max, length: out.length };
+            });
+            "##,
+            r##"
+            const g = globalThis.__gain;
+            if (!g) throw Error("PENDING");
+            if (g.length !== 4410) throw Error("rendered length " + g.length);
+            if (Math.abs(g.min - 0.5) > 1e-6 || Math.abs(g.max - 0.5) > 1e-6) {
+                throw Error("gain output " + g.min + ".." + g.max);
+            }
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_oscillator_sine_period_is_100_samples_at_441hz() {
+        run_audio_js(
+            r##"
+            const ctx = new OfflineAudioContext(1, 200, 44100);
+            const osc = ctx.createOscillator();
+            osc.frequency.value = 441;
+            osc.connect(ctx.destination);
+            osc.start(0);
+            ctx.startRendering().then((out) => { globalThis.__osc = Array.from(out.getChannelData(0)); });
+            "##,
+            r##"
+            const s = globalThis.__osc;
+            if (!s) throw Error("PENDING");
+            if (Math.abs(s[25] - 1) > 1e-3) throw Error("sample[25] = " + s[25]);
+            if (Math.abs(s[50]) > 1e-3) throw Error("sample[50] = " + s[50]);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_linear_ramp_increases_over_render() {
+        run_audio_js(
+            r##"
+            const ctx = new OfflineAudioContext(1, 4410, 44100);
+            const buffer = ctx.createBuffer(1, 4410, 44100);
+            buffer.getChannelData(0).fill(1.0);
+            const src = ctx.createBufferSource();
+            src.buffer = buffer;
+            const gain = ctx.createGain();
+            gain.gain.setValueAtTime(0, 0);
+            gain.gain.linearRampToValueAtTime(1, 0.1);
+            src.connect(gain).connect(ctx.destination);
+            src.start(0);
+            ctx.startRendering().then((out) => { globalThis.__ramp = Array.from(out.getChannelData(0)); });
+            "##,
+            r##"
+            const s = globalThis.__ramp;
+            if (!s) throw Error("PENDING");
+            if (Math.abs(s[0]) > 1e-6) throw Error("ramp starts at " + s[0]);
+            if (Math.abs(s[2205] - 0.5) > 1e-3) throw Error("ramp midpoint " + s[2205]);
+            for (let i = 1; i < s.length; i++) {
+                if (s[i] < s[i - 1]) throw Error("ramp decreased at " + i);
+            }
+            if (s[s.length - 1] < 0.99) throw Error("ramp ends at " + s[s.length - 1]);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_start_offset_is_silent_before_start_time() {
+        run_audio_js(
+            r##"
+            const ctx = new OfflineAudioContext(1, 8820, 44100);
+            const osc = ctx.createOscillator();
+            osc.frequency.value = 441;
+            osc.connect(ctx.destination);
+            osc.start(0.05);
+            ctx.startRendering().then((out) => { globalThis.__delayed = Array.from(out.getChannelData(0)); });
+            "##,
+            r##"
+            const s = globalThis.__delayed;
+            if (!s) throw Error("PENDING");
+            for (let i = 0; i < 2205; i++) {
+                if (s[i] !== 0) throw Error("sound before start at " + i + ": " + s[i]);
+            }
+            let peak = 0;
+            for (let i = 2206; i < s.length; i++) peak = Math.max(peak, Math.abs(s[i]));
+            if (peak < 0.5) throw Error("no sound after start, peak " + peak);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_source_ended_event_fires() {
+        run_audio_js(
+            r##"
+            const ctx = new OfflineAudioContext(1, 4410, 44100);
+            const buffer = ctx.createBuffer(1, 441, 44100);
+            buffer.getChannelData(0).fill(0.25);
+            const src = ctx.createBufferSource();
+            src.buffer = buffer;
+            src.connect(ctx.destination);
+            let viaHandler = false, viaListener = false;
+            src.onended = () => { viaHandler = true; };
+            src.addEventListener("ended", () => { viaListener = true; });
+            src.start(0);
+            ctx.startRendering().then(() => { globalThis.__ended = { viaHandler, viaListener }; });
+            "##,
+            r##"
+            const e = globalThis.__ended;
+            if (!e) throw Error("PENDING");
+            if (!e.viaHandler || !e.viaListener) throw Error("ended handler " + JSON.stringify(e));
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_decode_wav_samples() {
+        run_audio_js(
+            r##"
+            function wav(samples) {
+                const n = samples.length;
+                const bytes = new ArrayBuffer(44 + n * 2);
+                const v = new DataView(bytes);
+                const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+                str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVE");
+                str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+                v.setUint32(24, 44100, true); v.setUint32(28, 88200, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+                str(36, "data"); v.setUint32(40, n * 2, true);
+                for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, samples[i], true);
+                return bytes;
+            }
+            const ctx = new OfflineAudioContext(1, 1, 44100);
+            ctx.decodeAudioData(wav([0, 16384, -16384, 32767])).then((buf) => {
+                globalThis.__wav = { length: buf.length, rate: buf.sampleRate, channels: buf.numberOfChannels, data: Array.from(buf.getChannelData(0)) };
+            });
+            "##,
+            r##"
+            const w = globalThis.__wav;
+            if (!w) throw Error("PENDING");
+            if (w.length !== 4 || w.rate !== 44100 || w.channels !== 1) throw Error("shape " + JSON.stringify(w));
+            if (Math.abs(w.data[0]) > 1e-6) throw Error("sample 0 = " + w.data[0]);
+            if (Math.abs(w.data[1] - 0.5) > 1e-4) throw Error("sample 1 = " + w.data[1]);
+            if (Math.abs(w.data[2] + 0.5) > 1e-4) throw Error("sample 2 = " + w.data[2]);
+            if (Math.abs(w.data[3] - 32767 / 32768) > 1e-4) throw Error("sample 3 = " + w.data[3]);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_decode_garbage_rejects_with_encoding_error() {
+        run_audio_js(
+            r##"
+            const ctx = new OfflineAudioContext(1, 1, 44100);
+            ctx.decodeAudioData(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]).buffer).then(
+                () => { globalThis.__garbage = "resolved"; },
+                (e) => { globalThis.__garbage = e.name; },
+            );
+            "##,
+            r##"
+            if (!globalThis.__garbage) throw Error("PENDING");
+            if (globalThis.__garbage !== "EncodingError") throw Error("rejected with " + globalThis.__garbage);
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_automation_stop_loop_rate_and_routing() {
+        run_audio_js(
+            r##"
+            const results = {};
+            const renders = [];
+            const render = (name, channels, frames, build) => {
+                const ctx = new OfflineAudioContext(channels, frames, 44100);
+                build(ctx);
+                renders.push(ctx.startRendering().then((out) => {
+                    results[name] = Array.from(out.getChannelData(0));
+                    if (channels === 2) results[name + ".right"] = Array.from(out.getChannelData(1));
+                }));
+            };
+            const constant = (ctx, frames, value) => {
+                const b = ctx.createBuffer(1, frames, 44100);
+                b.getChannelData(0).fill(value);
+                const s = ctx.createBufferSource();
+                s.buffer = b;
+                return s;
+            };
+            render("stop", 1, 4410, (ctx) => {
+                const osc = ctx.createOscillator();
+                osc.frequency.value = 441;
+                osc.connect(ctx.destination);
+                osc.start(0);
+                osc.stop(0.01);
+            });
+            render("loop", 1, 100, (ctx) => {
+                const s = constant(ctx, 10, 1);
+                s.loop = true;
+                s.connect(ctx.destination);
+                s.start(0);
+            });
+            render("target", 1, 4410, (ctx) => {
+                const s = constant(ctx, 4410, 1);
+                const g = ctx.createGain();
+                g.gain.setValueAtTime(1, 0);
+                g.gain.setTargetAtTime(0, 0, 0.01);
+                s.connect(g).connect(ctx.destination);
+                s.start(0);
+            });
+            render("exp", 1, 4410, (ctx) => {
+                const s = constant(ctx, 4410, 1);
+                const g = ctx.createGain();
+                g.gain.setValueAtTime(1, 0);
+                g.gain.exponentialRampToValueAtTime(0.1, 0.1);
+                s.connect(g).connect(ctx.destination);
+                s.start(0);
+            });
+            render("rate", 1, 20, (ctx) => {
+                const b = ctx.createBuffer(1, 100, 44100);
+                const d = b.getChannelData(0);
+                for (let i = 0; i < d.length; i++) d[i] = i;
+                const s = ctx.createBufferSource();
+                s.buffer = b;
+                s.playbackRate.value = 2;
+                s.connect(ctx.destination);
+                s.start(0);
+            });
+            render("disc", 1, 100, (ctx) => {
+                const osc = ctx.createOscillator();
+                osc.connect(ctx.destination);
+                osc.disconnect(ctx.destination);
+                osc.start(0);
+            });
+            render("stereo", 2, 100, (ctx) => {
+                const s = constant(ctx, 100, 0.5);
+                s.connect(ctx.destination);
+                s.start(0);
+            });
+            Promise.all(renders).then(() => { globalThis.__auto = results; });
+            "##,
+            r##"
+            const r = globalThis.__auto;
+            if (!r) throw Error("PENDING");
+            const near = (a, b, tol) => Math.abs(a - b) <= tol;
+            if (!near(r.stop[25], 1, 1e-3)) throw Error("stop: osc silent before stop, sample[25] = " + r.stop[25]);
+            for (let i = 441; i < r.stop.length; i++) {
+                if (r.stop[i] !== 0) throw Error("stop: sound after stop at " + i);
+            }
+            for (let i = 0; i < 100; i++) {
+                if (!near(r.loop[i], 1, 1e-6)) throw Error("loop: dropped out at " + i);
+            }
+            if (!near(r.target[0], 1, 1e-6)) throw Error("target: start value " + r.target[0]);
+            if (!near(r.target[441], Math.exp(-1), 1e-3)) throw Error("target: value at tau " + r.target[441]);
+            if (!near(r.exp[2205], Math.sqrt(0.1), 1e-3)) throw Error("exp: midpoint " + r.exp[2205]);
+            if (!near(r.rate[5], 10, 1e-4) || !near(r.rate[10], 20, 1e-4)) {
+                throw Error("rate: " + r.rate[5] + ", " + r.rate[10]);
+            }
+            for (let i = 0; i < r.disc.length; i++) {
+                if (r.disc[i] !== 0) throw Error("disconnect: still audible at " + i);
+            }
+            if (!near(r.stereo[50], 0.5, 1e-6) || !near(r["stereo.right"][50], 0.5, 1e-6)) {
+                throw Error("mono to stereo upmix: " + r.stereo[50] + ", " + r["stereo.right"][50]);
+            }
+            "##,
+        );
+    }
+
+    #[test]
+    fn audio_device_stream_pulls_frames_when_device_present() {
+        // Skips on machines without an output device, such as CI runners.
+        if let Some(frames) = crate::audio::device_stream_pulls_for_test() {
+            assert!(frames > 1000, "device callback pulled only {frames} frames");
+        }
+    }
+
+    #[test]
+    fn audio_clock_driver_advances_without_device() {
+        let frames = crate::audio::clock_driver_frames_for_test();
+        assert!(frames > 1000, "clock driver rendered only {frames} frames");
+    }
 }
