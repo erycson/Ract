@@ -292,4 +292,45 @@ mod tests {
         assert!((moved.rotate_deg - 30.0).abs() < 0.01);
         assert!((moved.transition_ms - 250.0).abs() < 0.01);
     }
+
+    #[test]
+    fn appended_layers_resolve_like_a_full_parse() {
+        let base = r#"
+            :root { --accent: #336699; }
+            .a { color: #111111; }
+            .c { margin: 4px; }
+            @keyframes spin { to { opacity: 0.5; } }
+        "#;
+        let layer = r#"
+            .z { color: var(--accent); }
+            .b > .z { padding: 2px; }
+            .q::before { content: "x"; }
+            .c:not(.d) { width: 7px; }
+            @keyframes spin { to { opacity: 0.25; } }
+            @keyframes pulse { to { opacity: 1; } }
+            body { font-family: Other, sans-serif; }
+            @font-face { font-family: Icons; src: url(icons.woff2); }
+        "#;
+        let mut fast = CssStylesheet::parse(base);
+        assert!(fast.append_layer(layer), "new keys and no new variables merge in place");
+        let full = CssStylesheet::parse(&format!("{base}\n{layer}"));
+
+        let same = |tag: &str, class: &str, ancestors: &[String]| {
+            fast.resolve_with_ancestors(tag, Some(class), ancestors, None)
+                == full.resolve_with_ancestors(tag, Some(class), ancestors, None)
+        };
+        assert!(same("div", "z", &["b".to_string()]));
+        assert!(same("div", "z", &[]));
+        assert!(same("div", "q", &[]));
+        assert!(same("div", "c", &[]));
+        assert!(same("div", "a", &[]));
+        assert_eq!(fast.keyframes["spin"].style.opacity, full.keyframes["spin"].style.opacity);
+        assert_eq!(fast.keyframes["pulse"].style.opacity, full.keyframes["pulse"].style.opacity);
+        assert_eq!(fast.font_faces.len(), full.font_faces.len());
+        assert_eq!(fast.primary_font_family, full.primary_font_family);
+
+        assert!(!fast.append_layer(".k { --fresh: 1px; }"), "a new variable needs a rebuild");
+        assert!(!fast.vars.contains_key("--fresh"), "a refused layer changes nothing");
+        assert!(!fast.append_layer(".a { margin: 9px; }"), "a shared rule key needs a rebuild");
+    }
 }

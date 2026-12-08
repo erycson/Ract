@@ -1824,3 +1824,30 @@ fn link_to_the_initial_stylesheet_is_not_injected_again() {
     "#).unwrap();
     assert_eq!(probe_color(&engine), initial, "the runner's own CSS cannot be removed");
 }
+
+#[test]
+fn add_only_frames_merge_each_sheet_without_a_full_rebuild() {
+    let engine = probe_engine("");
+    probe_color(&engine);
+    let rebuilds = engine.borrow().css_full_rebuilds;
+    for i in 0..200 {
+        engine.borrow_mut().eval_script(&format!(
+            r#"globalThis.lastSheet = __ract_inject_css(".n{i} {{ padding-top: {i}px; }}");"#
+        )).unwrap();
+        probe_color(&engine);
+    }
+    assert_eq!(engine.borrow().css_full_rebuilds, rebuilds, "add-only frames must merge in place");
+    let padding_top = |class: &str| engine.borrow().stylesheet.resolve("div", Some(class), None).padding.top;
+    assert_eq!(padding_top("n0"), aura_core::Val::Px(0.0));
+    assert_eq!(padding_top("n199"), aura_core::Val::Px(199.0));
+
+    engine.borrow_mut().eval_script("__ract_remove_css(globalThis.lastSheet);").unwrap();
+    probe_color(&engine);
+    assert_eq!(engine.borrow().css_full_rebuilds, rebuilds + 1, "a removal is a full rebuild");
+    assert_eq!(padding_top("n198"), aura_core::Val::Px(198.0));
+
+    engine.borrow_mut().eval_script(r#"__ract_inject_css(":root { --gap: 9px; } .vs { padding-top: var(--gap); }");"#).unwrap();
+    probe_color(&engine);
+    assert_eq!(engine.borrow().css_full_rebuilds, rebuilds + 2, "a new variable is a full rebuild");
+    assert_eq!(padding_top("vs"), aura_core::Val::Px(9.0));
+}

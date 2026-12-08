@@ -22,6 +22,8 @@ pub struct JsEngine {
     rendered_css: String,
     /// Injected sheets in insertion order, applied after the base CSS and before the rendered tail.
     sheets: Vec<(u32, String)>,
+    /// Full stylesheet rebuilds so far. Add-only frames merge in place and do not count.
+    pub css_full_rebuilds: usize,
     pub(crate) background_images: HashMap<String, Option<aura_core::ImageProps>>,
     devtools: std::sync::Arc<crate::devtools::DevToolsState>,
 }
@@ -86,6 +88,7 @@ impl JsEngine {
                 base_css_len,
                 rendered_css: String::new(),
                 sheets: Vec::new(),
+                css_full_rebuilds: 0,
                 background_images: HashMap::new(),
                 devtools,
             },
@@ -344,22 +347,35 @@ impl JsEngine {
             .and_then(|v| val_to_str(&v))
             .unwrap_or_default();
         if !css_ops.is_empty() || rendered_css != self.rendered_css {
+            // A frame that only adds sheets, with the rendered tail unchanged, merges each sheet in place. Any
+            // removal, tail change, or sheet that cannot merge (see append_layer) rebuilds from the base CSS.
+            let mut in_place = rendered_css == self.rendered_css && css_ops.iter().all(|op| matches!(op, CssOp::Add(..)));
             for op in css_ops {
                 match op {
-                    CssOp::Add(id, css) => self.sheets.push((id, css)),
+                    CssOp::Add(id, css) => {
+                        if in_place && !self.stylesheet.append_layer(&css) {
+                            in_place = false;
+                        }
+                        self.sheets.push((id, css));
+                    }
                     CssOp::Remove(id) => self.sheets.retain(|(sheet, _)| *sheet != id),
                 }
             }
+            // shortcut: a sheet merged in place lands after the rendered tail in the cascade, as the old append did; the next full rebuild restores base, sheets, tail order.
             self.rendered_css = rendered_css;
-            // shortcut: a sheet re-applied after removal joins the end of the cascade, not its DOM position; upgrade when sheets order by DOM position.
-            // shortcut: @font-face in an injected sheet is parsed but never loaded, because run_engine_loop registers fonts once at startup; upgrade when fonts load per sheet.
-            let layers: Vec<&str> = self
-                .sheets
-                .iter()
-                .map(|(_, css)| css.as_str())
-                .chain(std::iter::once(self.rendered_css.as_str()))
-                .collect();
-            self.stylesheet.replace_layers(self.base_css_len, &layers);
+            if !in_place {
+                self.css_full_rebuilds += 1;
+                // shortcut: a full rebuild reparses base, sheets and tail (once per frame that needs one); upgrade when removals merge in place too.
+                // shortcut: a re-applied sheet joins the end of the cascade, not its DOM position; upgrade when sheets order by DOM position.
+                // shortcut: @font-face in an injected sheet is parsed but never loaded, because run_engine_loop registers fonts once at startup; upgrade when fonts load per sheet.
+                let layers: Vec<&str> = self
+                    .sheets
+                    .iter()
+                    .map(|(_, css)| css.as_str())
+                    .chain(std::iter::once(self.rendered_css.as_str()))
+                    .collect();
+                self.stylesheet.replace_layers(self.base_css_len, &layers);
+            }
         }
 
         if vdom.is_null() || vdom.is_undefined() {

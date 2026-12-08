@@ -46,6 +46,59 @@ impl CssStylesheet {
         Self::parse_with_runtime_state(css, HashMap::new(), None, Vec::new())
     }
 
+    /// Adds one sheet after the current ones without reparsing them. Changes nothing and returns false when a full
+    /// rebuild is needed instead: the sheet sets a variable to a value not already in effect, or it re-declares a
+    /// rule key the sheets already have (merging that rule can drop an override to a default value).
+    pub fn append_layer(&mut self, css: &str) -> bool {
+        if css.trim().is_empty() {
+            return true;
+        }
+        let parsed = Self::parse_seeded(
+            css,
+            self.vars.clone(),
+            self.runtime_vars.clone(),
+            self.runtime_theme.clone(),
+            self.runtime_root_classes.clone(),
+        );
+        if parsed.vars.iter().any(|(k, v)| self.vars.get(k) != Some(v)) || self.shares_rule_key(&parsed) {
+            return false;
+        }
+        self.raw_css.push('\n');
+        self.raw_css.push_str(css);
+        self.merge_parsed(parsed);
+        // The ::before sheet resolves variables against the same map a full parse would give it.
+        if let Some(before) = self.before.as_mut() {
+            before.vars = self.vars.clone();
+        }
+        true
+    }
+
+    fn shares_rule_key(&self, parsed: &CssStylesheet) -> bool {
+        parsed.rules.keys().any(|key| self.rules.contains_key(key))
+            || match (&self.before, &parsed.before) {
+                (Some(mine), Some(theirs)) => mine.shares_rule_key(theirs),
+                _ => false,
+            }
+    }
+
+    /// Appends a parsed sheet's contents. Callers check there are no shared rule keys (see `append_layer`).
+    fn merge_parsed(&mut self, parsed: CssStylesheet) {
+        self.rules.extend(parsed.rules);
+        self.descendant_rules.extend(parsed.descendant_rules);
+        self.not_rules.extend(parsed.not_rules);
+        self.keyframes.extend(parsed.keyframes);
+        self.after_rules.extend(parsed.after_rules);
+        self.after_checked_rules.extend(parsed.after_checked_rules);
+        self.used_attr_keys.extend(parsed.used_attr_keys);
+        self.font_faces.extend(parsed.font_faces);
+        if parsed.primary_font_family.is_some() {
+            self.primary_font_family = parsed.primary_font_family;
+        }
+        if let Some(theirs) = parsed.before {
+            self.before.get_or_insert_with(Box::default).merge_parsed(*theirs);
+        }
+    }
+
     pub fn update_runtime_state(
         &mut self,
         next_vars: HashMap<String, String>,
@@ -67,8 +120,23 @@ impl CssStylesheet {
         runtime_theme: Option<String>,
         runtime_root_classes: Vec<String>,
     ) -> Self {
+        Self::parse_seeded(css, HashMap::new(), runtime_vars, runtime_theme, runtime_root_classes)
+    }
+
+    /// Parses `css` as if it followed sheets that already define `seed`: `var()` resolves against it, and a
+    /// declaration of a seeded name follows the usual cascade rules for variables.
+    fn parse_seeded(
+        css: &str,
+        seed: HashMap<String, String>,
+        runtime_vars: HashMap<String, String>,
+        runtime_theme: Option<String>,
+        runtime_root_classes: Vec<String>,
+    ) -> Self {
         let cleaned = unwrap_css_blocks(&strip_css_comments(css), 1280.0);
-        let mut vars = runtime_vars.clone();
+        let mut vars = seed;
+        for (k, v) in &runtime_vars {
+            vars.insert(k.clone(), v.clone());
+        }
         let is_dark = runtime_theme.as_deref() == Some("dark");
 
         let mut root_blocks: Vec<&str> = Vec::new();
