@@ -315,3 +315,35 @@ fn go_zero_and_go_without_a_delta_reload_but_a_traversal_does_not() {
     host.current().borrow_mut().eval_script("history.pushState(null, '', '/a'); history.back();").unwrap();
     assert!(!host.reload_if_requested(), "a traversal is not a reload");
 }
+
+#[test]
+fn reload_carries_the_session_stack_and_each_state_across() {
+    let host = start_app("");
+    host.current().borrow_mut().eval_script(r##"
+        history.pushState({ n: 1 }, "", "/a");
+        const shared = new SharedArrayBuffer(2);
+        new Uint8Array(shared)[1] = 6;
+        history.pushState({ n: 2, when: new Date(5), bytes: new Uint8Array([7, 8]), shared }, "", "/b");
+        location.reload();
+    "##).unwrap();
+    assert!(host.reload_if_requested(), "the script asked for a reload");
+    let engine = host.current();
+    engine.borrow_mut().eval_script(r##"
+        // The initial entry and the two pushes: a reload keeps all three.
+        if (history.length !== 3) throw Error("the reload changed the history length: " + history.length);
+        const state = history.state;
+        if (location.pathname !== "/b" || state.n !== 2) throw Error("the reload lost the current entry: " + location.href);
+        if (!(state.when instanceof Date) || state.when.getTime() !== 5) throw Error("the reload lost a Date");
+        if (!(state.bytes instanceof Uint8Array) || state.bytes[1] !== 8) throw Error("the reload lost a typed array");
+        if (!(state.shared instanceof SharedArrayBuffer) || new Uint8Array(state.shared)[1] !== 6) {
+            throw Error("the reload lost a SharedArrayBuffer");
+        }
+        addEventListener("popstate", event => globalThis.popped = event.state.n);
+        history.back();
+    "##).unwrap();
+    after_queued_tasks(&engine, r##"
+        if (location.pathname !== "/a" || popped !== 1 || history.state.n !== 1) {
+            throw Error("back after the reload failed: " + location.href);
+        }
+    "##);
+}

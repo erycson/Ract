@@ -72,22 +72,22 @@ fn create_engine_with_setup(
     build_engine(css_source, source, filename, viewport, None, setup)
 }
 
-/// Builds an engine with the shim, the window's viewport and the app. `initial_url` is where the page starts:
-/// a reload passes the URL it left, and the first engine takes the shim's default.
+/// Builds an engine with the shim, the window's viewport and the app. `reloaded` is the session a reload handed
+/// over, and the first engine has none, so it starts at the shim's default page.
 fn build_engine(
     css_source: &str,
     source: &str,
     filename: &str,
     viewport: (f64, f64, f64),
-    initial_url: Option<&str>,
+    reloaded: Option<&str>,
     setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
 ) -> Result<Rc<RefCell<JsEngine>>, String> {
     let css_cache = css_cache_path(css_source);
     let (mut engine, css_hit) = JsEngine::new_with_css_cache(css_source, css_cache.as_deref())?;
     // The runner's CSS is applied already, so a link naming the same bytes must not inject it again.
     engine.ctx.with(|qctx| ract_js::web_apis::set_base_css_hash(&qctx, ract_js::fnv1a64(css_source.as_bytes())));
-    if let Some(href) = initial_url {
-        engine.ctx.with(|qctx| ract_js::web_apis::seed_initial_url(&qctx, href))?;
+    if let Some(state) = reloaded {
+        engine.ctx.with(|qctx| ract_js::web_apis::seed_reload_state(&qctx, state))?;
     }
     engine.eval_script(include_str!("dom_shim.js"))?;
     // Before setup and the app script, so the first geometry read already sees the window's size.
@@ -122,8 +122,8 @@ struct AppSource {
 }
 
 impl AppSource {
-    fn build(&self, viewport: (f64, f64, f64), initial_url: Option<&str>) -> Result<Rc<RefCell<JsEngine>>, String> {
-        build_engine(&self.css, &self.source, &self.filename, viewport, initial_url, |engine| (self.setup)(engine))
+    fn build(&self, viewport: (f64, f64, f64), reloaded: Option<&str>) -> Result<Rc<RefCell<JsEngine>>, String> {
+        build_engine(&self.css, &self.source, &self.filename, viewport, reloaded, |engine| (self.setup)(engine))
     }
 }
 
@@ -176,15 +176,15 @@ impl AppHost {
         }
     }
 
-    /// Builds a new engine when the app's script asked for a reload. The new engine opens the URL the old one was
-    /// at, keeps the window's size and text measure, and replaces the old engine, which is dropped. Returns true
+    /// Builds a new engine when the app's script asked for a reload. The new engine resumes the session the old one
+    /// left, keeps the window's size and text measure, and replaces the old engine, which is dropped. Returns true
     /// when it did. Runs between frames, never inside a script call.
     fn reload_if_requested(&self) -> bool {
-        let Some(href) = pending_reload(&self.current()) else {
+        let Some(state) = pending_reload(&self.current()) else {
             return false;
         };
         let viewport = self.viewport.get();
-        match self.app.build(viewport, Some(href.as_str())) {
+        match self.app.build(viewport, Some(state.as_str())) {
             Ok(fresh) => {
                 self.apply_window(&fresh);
                 let old = self.engine.replace(fresh);

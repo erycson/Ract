@@ -752,11 +752,25 @@
   // session stack keeps one parsed URL and one state per entry. Fragment changes and traversals fire their
   // events from queued tasks, as the browser does; pushState and replaceState fire nothing.
   if (!global.location || !global.history) {
-    // The URL a reload handed over (see reloadPage), else the URL an existing location had, else the default.
-    const seeded = global.__ract_initial_url;
-    delete global.__ract_initial_url;
-    const entries = [{ url: new global.URL(seeded || (global.location && global.location.href) || "http://localhost/"), state: null }];
-    let index = 0;
+    // A reload hands over the session it left (see reloadPage). The first engine has none and starts at the default.
+    const handed = global.__ract_reload_state;
+    delete global.__ract_reload_state;
+    // Reads what snapshotSession wrote. Buffers travel as byte arrays and come back as their own kind.
+    const readSession = text => {
+      const saved = JSON.parse(text);
+      const session = global.__ract_worker_internals.decodeMessage(
+        saved.json,
+        saved.blobs.map(bytes => new global.Uint8Array(bytes).buffer),
+        saved.shared.map(bytes => {
+          const shared = new global.SharedArrayBuffer(bytes.length);
+          new global.Uint8Array(shared).set(bytes);
+          return shared;
+        }));
+      return { index: session.index, entries: session.entries.map(e => ({ url: new global.URL(e.href), state: e.state })) };
+    };
+    const restored = handed === undefined ? null : readSession(handed);
+    const entries = restored ? restored.entries : [{ url: new global.URL((global.location && global.location.href) || "http://localhost/"), state: null }];
+    let index = restored ? restored.index : 0;
     let scrollRestoration = "auto";
     const current = () => entries[index].url;
     const base = url => url.origin + url.pathname + url.search;
@@ -825,11 +839,16 @@
       queueTask(() => dispatchNavigation(from, next, null));
     }
 
-    // A reload asks the window to build the page again at this URL. The window does it between frames, never
-    // inside this call. shortcut: the reload keeps the URL but not the session stack or history.state, which a
-    // browser keeps; upgrade by handing the new engine the stack as well.
+    // The session as the worker codec writes it, so each state keeps its type and buffers travel as bytes.
+    function snapshotSession() {
+      const encoded = global.__ract_worker_internals.encodeMessage({ index, entries: entries.map(e => ({ href: e.url.href, state: e.state })) });
+      const bytes = list => list.map(buffer => Array.from(new global.Uint8Array(buffer)));
+      return JSON.stringify({ json: encoded.json, blobs: bytes(encoded.blobs), shared: bytes(encoded.shared) });
+    }
+    // A reload asks the window to build the page again with this session. The window does it between frames,
+    // never inside this call. shortcut: scrollRestoration resets to auto across a reload, upgrade when the window keeps scroll positions.
     function reloadPage() {
-      if (typeof global.__ract_reload === "function") global.__ract_reload(current().href);
+      if (typeof global.__ract_reload === "function") global.__ract_reload(snapshotSession());
     }
 
     // back, forward and go move the index inside a queued task, as the browser does. go() and go(0) reload.

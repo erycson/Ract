@@ -49,8 +49,9 @@ struct WebApiState {
     css_ops: Vec<CssOp>,
     css_next_id: u32,
     base_css_hash: Option<u64>,
-    /// The URL a reload asked for. The frame loop takes it between frames and builds the engine again.
-    reload_href: Option<String>,
+    /// The session a reload handed over (see dom_shim's snapshotSession). The frame loop takes it between frames
+    /// and builds the engine again.
+    reload_state: Option<String>,
 }
 
 impl Default for WebApiState {
@@ -64,7 +65,7 @@ impl Default for WebApiState {
             css_ops: Vec::new(),
             css_next_id: 1,
             base_css_hash: None,
-            reload_href: None,
+            reload_state: None,
         }
     }
 }
@@ -994,18 +995,18 @@ fn native_open_external(url: String) -> bool {
     external_url_allowed(&url) && shell_open(&url)
 }
 
-fn native_reload<'js>(ctx: Ctx<'js>, href: String) {
-    with_state(&ctx, |st| st.reload_href = Some(href));
+fn native_reload<'js>(ctx: Ctx<'js>, state: String) {
+    with_state(&ctx, |st| st.reload_state = Some(state));
 }
 
-/// The URL a reload asked for, if one did. The frame loop calls this between frames.
+/// The session a reload asked for, if one did. The frame loop calls this between frames.
 pub fn take_reload_request(ctx: &Ctx<'_>) -> Option<String> {
-    with_state(ctx, |st| st.reload_href.take())
+    with_state(ctx, |st| st.reload_state.take())
 }
 
-/// Stores the URL a new engine starts at, in a global that dom_shim reads once and deletes.
-pub fn seed_initial_url(ctx: &Ctx<'_>, href: &str) -> Result<(), String> {
-    ctx.globals().set("__ract_initial_url", href).map_err(|e| format_error(ctx, e))
+/// Stores the session a new engine starts with, in a global that dom_shim reads once and deletes.
+pub fn seed_reload_state(ctx: &Ctx<'_>, state: &str) -> Result<(), String> {
+    ctx.globals().set("__ract_reload_state", state).map_err(|e| format_error(ctx, e))
 }
 
 #[cfg(test)]
