@@ -522,10 +522,13 @@
     for (let k = 0; k < eventKeys.length; k++) {
       const key = eventKeys[k];
       const fn = safeProps[key];
-      const fragmentLink = key === "onClick" && type === "a" &&
-        typeof safeProps.href === "string" && safeProps.href.startsWith("#") &&
+      // A link the window navigates itself: a fragment, or a mail, phone or SMS link. Its click goes through
+      // location.assign, so its events arrive as they do for a script's assign.
+      const navLink = key === "onClick" && type === "a" &&
+        typeof safeProps.href === "string" &&
+        (safeProps.href.startsWith("#") || /^(mailto|tel|sms):/i.test(safeProps.href)) &&
         (!safeProps.target || safeProps.target === "_self") && safeProps.download == null;
-      if (typeof fn === "function" || fragmentLink) {
+      if (typeof fn === "function" || navLink) {
         if (key === "onChange") {
           safeProps.__onChangeId = registerCallback(function (val) {
             fn({ target: { value: val, checked: val === true || val === "true" } });
@@ -564,19 +567,7 @@
               trackStopPropagation(event);
               if (typeof fn === "function") fn(event);
             }
-            if (fragmentLink && !event.defaultPrevented) {
-              const oldURL = global.location.href;
-              const href = new global.URL(safeProps.href, oldURL).href;
-              if (href !== oldURL) {
-                global.history.pushState(null, "", href);
-                const popstate = new global.Event("popstate");
-                popstate.state = global.history.state;
-                global.dispatchEvent(popstate);
-                const hashchange = new global.Event("hashchange");
-                Object.assign(hashchange, { oldURL, newURL: href });
-                global.dispatchEvent(hashchange);
-              }
-            }
+            if (navLink && !event.defaultPrevented) global.location.assign(safeProps.href);
           };
           onClick.reactFn = typeof fn === "function" ? fn : null;
           safeProps.__onClickId = registerCallback(onClick);

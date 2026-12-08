@@ -752,7 +752,10 @@
   // session stack keeps one parsed URL and one state per entry. Fragment changes and traversals fire their
   // events from queued tasks, as the browser does; pushState and replaceState fire nothing.
   if (!global.location || !global.history) {
-    const entries = [{ url: new global.URL((global.location && global.location.href) || "http://localhost/"), state: null }];
+    // The URL a reload handed over (see reloadPage), else the URL an existing location had, else the default.
+    const seeded = global.__ract_initial_url;
+    delete global.__ract_initial_url;
+    const entries = [{ url: new global.URL(seeded || (global.location && global.location.href) || "http://localhost/"), state: null }];
     let index = 0;
     let scrollRestoration = "auto";
     const current = () => entries[index].url;
@@ -822,10 +825,19 @@
       queueTask(() => dispatchNavigation(from, next, null));
     }
 
-    // back, forward and go move the index inside a queued task, as the browser does.
-    // shortcut: go() and go(0) do nothing, where a browser reloads the page; upgrade together with Location.reload
+    // A reload asks the window to build the page again at this URL. The window does it between frames, never
+    // inside this call. shortcut: the reload keeps the URL but not the session stack or history.state, which a
+    // browser keeps; upgrade by handing the new engine the stack as well.
+    function reloadPage() {
+      if (typeof global.__ract_reload === "function") global.__ract_reload(current().href);
+    }
+
+    // back, forward and go move the index inside a queued task, as the browser does. go() and go(0) reload.
     function traverse(delta) {
-      if (!delta) return;
+      if (!delta) {
+        reloadPage();
+        return;
+      }
       queueTask(() => {
         const target = index + delta;
         if (target < 0 || target >= entries.length) return;
@@ -833,6 +845,18 @@
         index = target;
         dispatchNavigation(from, current(), entries[index].state);
       });
+    }
+
+    // assign and replace. A scheme with no "//" is not a page this window can load. mailto:, tel: and sms: go to the
+    // OS, as a browser hands them over. javascript: stays ignored because it would run script in this page, and
+    // blob: and data: stay ignored because they are page content, not a place to go.
+    // shortcut: only mailto:, tel: and sms: reach the OS; other schemes stay ignored until each is reviewed, since an OS protocol handler can run code
+    function navigateTo(raw, replaceEntry) {
+      if (!hasOpaqueScheme(raw)) {
+        navigate(new global.URL(raw, current().href), replaceEntry);
+      } else if (/^(mailto|tel|sms):/i.test(raw) && typeof global.__ract_open_external === "function") {
+        global.__ract_open_external(raw);
+      }
     }
 
     class Location {
@@ -859,12 +883,9 @@
       get hash() { return current().hash; }
       set hash(value) { const text = String(value); navigate(rebuild({ hash: text === "" || text[0] === "#" ? text : "#" + text })); }
       get ancestorOrigins() { return []; }
-      // shortcut: a URL with a scheme but no "//" (mailto:, tel:, javascript:, blob:, data:) is ignored, not handed to the system; upgrade when an app needs one, such as mailto: in the mail client
-      assign(url) { if (!hasOpaqueScheme(String(url))) navigate(new global.URL(String(url), current().href)); }
-      replace(url) { if (!hasOpaqueScheme(String(url))) navigate(new global.URL(String(url), current().href), true); }
-      reload() {
-        // shortcut: reload fires nothing and the app keeps running; a real reload needs a native that tears down and re-runs the app script, and none exists in the crates yet
-      }
+      assign(url) { navigateTo(String(url), false); }
+      replace(url) { navigateTo(String(url), true); }
+      reload() { reloadPage(); }
       toString() { return this.href; }
       valueOf() { return this.href; }
     }
@@ -882,14 +903,15 @@
       pushState(state, _title, url) {
         if (global.__ract_debug && typeof console !== "undefined") console.log("[RACT_DEBUG][HISTORY] pushState", url);
         const next = updateLoc(url, "pushState");
-        // shortcut: state is kept by reference, not structured-cloned, so a later edit to the object shows in history.state; upgrade when an app mutates its state
+        const copy = global.structuredClone(state); // throws DataCloneError before the stack changes
         entries.splice(index + 1);
-        entries.push({ url: next, state });
+        entries.push({ url: next, state: copy });
         index = entries.length - 1;
       }
       replaceState(state, _title, url) {
         if (global.__ract_debug && typeof console !== "undefined") console.log("[RACT_DEBUG][HISTORY] replaceState", url);
-        entries[index] = { url: updateLoc(url, "replaceState"), state };
+        const next = updateLoc(url, "replaceState");
+        entries[index] = { url: next, state: global.structuredClone(state) };
       }
       back() { traverse(-1); }
       forward() { traverse(1); }

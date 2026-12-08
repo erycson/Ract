@@ -49,6 +49,8 @@ struct WebApiState {
     css_ops: Vec<CssOp>,
     css_next_id: u32,
     base_css_hash: Option<u64>,
+    /// The URL a reload asked for. The frame loop takes it between frames and builds the engine again.
+    reload_href: Option<String>,
 }
 
 impl Default for WebApiState {
@@ -62,6 +64,7 @@ impl Default for WebApiState {
             css_ops: Vec::new(),
             css_next_id: 1,
             base_css_hash: None,
+            reload_href: None,
         }
     }
 }
@@ -409,6 +412,7 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     reg("__ract_eval_local_css", Function::new(ctx.clone(), native_eval_local_css))?;
     reg("__ract_eval_local_script", Function::new(ctx.clone(), native_eval_local_script))?;
     reg("__ract_open_external", Function::new(ctx.clone(), native_open_external))?;
+    reg("__ract_reload", Function::new(ctx.clone(), native_reload))?;
     reg("__ract_oauth_loopback", Function::new(ctx.clone(), native_oauth_loopback))?;
     reg("__ract_cache_open", Function::new(ctx.clone(), crate::service_worker::cache_open))?;
     reg("__ract_cache_has", Function::new(ctx.clone(), crate::service_worker::cache_has))?;
@@ -961,6 +965,17 @@ fn open_url_in_system_browser(url: &str) -> bool {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return false;
     }
+    shell_open(url)
+}
+
+/// The schemes a script may hand to the OS. An OS protocol handler can run code for other schemes (ms-msdt: and
+/// the like), so they stay refused until each one is reviewed.
+fn external_url_allowed(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    ["http://", "https://", "mailto:", "tel:", "sms:"].iter().any(|scheme| lower.starts_with(scheme))
+}
+
+fn shell_open(url: &str) -> bool {
     #[cfg(windows)]
     {
         std::process::Command::new("rundll32")
@@ -976,7 +991,36 @@ fn open_url_in_system_browser(url: &str) -> bool {
 }
 
 fn native_open_external(url: String) -> bool {
-    open_url_in_system_browser(&url)
+    external_url_allowed(&url) && shell_open(&url)
+}
+
+fn native_reload<'js>(ctx: Ctx<'js>, href: String) {
+    with_state(&ctx, |st| st.reload_href = Some(href));
+}
+
+/// The URL a reload asked for, if one did. The frame loop calls this between frames.
+pub fn take_reload_request(ctx: &Ctx<'_>) -> Option<String> {
+    with_state(ctx, |st| st.reload_href.take())
+}
+
+/// Stores the URL a new engine starts at, in a global that dom_shim reads once and deletes.
+pub fn seed_initial_url(ctx: &Ctx<'_>, href: &str) -> Result<(), String> {
+    ctx.globals().set("__ract_initial_url", href).map_err(|e| format_error(ctx, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external_url_allowed;
+
+    #[test]
+    fn scripts_reach_only_web_and_mail_phone_schemes_of_the_os() {
+        for url in ["https://example.com/", "HTTP://example.com", "mailto:a@b.c", "tel:+15550100", "sms:+15550100"] {
+            assert!(external_url_allowed(url), "{url} should open");
+        }
+        for url in ["javascript:void 0", "blob:http://localhost/a", "data:text/html,hi", "file:///C:/x", "ms-msdt:/id x"] {
+            assert!(!external_url_allowed(url), "{url} must stay refused");
+        }
+    }
 }
 
 fn native_oauth_loopback<'js>(ctx: Ctx<'js>, auth_url_template: String, timeout_ms: i32, cb_id: i32) {

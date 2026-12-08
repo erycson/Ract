@@ -1,9 +1,9 @@
 //! Phase 3: Pure React DOM compatibility layer for migrating React/Tauri apps to Ract without WebView.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use aura_core::{runner::run_app_with_viewport, Element, WindowConfig};
+use aura_core::{events::ScrollOffsets, runner::run_app_with_viewport, Element, TextMeasurer, WindowConfig};
 pub use ract_js::{JsEngine, NativeValue};
 
 pub fn create_react_engine(css_source: &str, js_source: &str) -> Result<Rc<RefCell<JsEngine>>, String> {
@@ -68,13 +68,30 @@ fn create_engine_with_setup(
     config: &WindowConfig,
     setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
 ) -> Result<Rc<RefCell<JsEngine>>, String> {
+    let viewport = (f64::from(config.width), f64::from(config.height), 1.0);
+    build_engine(css_source, source, filename, viewport, None, setup)
+}
+
+/// Builds an engine with the shim, the window's viewport and the app. `initial_url` is where the page starts:
+/// a reload passes the URL it left, and the first engine takes the shim's default.
+fn build_engine(
+    css_source: &str,
+    source: &str,
+    filename: &str,
+    viewport: (f64, f64, f64),
+    initial_url: Option<&str>,
+    setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
+) -> Result<Rc<RefCell<JsEngine>>, String> {
     let css_cache = css_cache_path(css_source);
     let (mut engine, css_hit) = JsEngine::new_with_css_cache(css_source, css_cache.as_deref())?;
     // The runner's CSS is applied already, so a link naming the same bytes must not inject it again.
     engine.ctx.with(|qctx| ract_js::web_apis::set_base_css_hash(&qctx, ract_js::fnv1a64(css_source.as_bytes())));
+    if let Some(href) = initial_url {
+        engine.ctx.with(|qctx| ract_js::web_apis::seed_initial_url(&qctx, href))?;
+    }
     engine.eval_script(include_str!("dom_shim.js"))?;
     // Before setup and the app script, so the first geometry read already sees the window's size.
-    engine.set_viewport(f64::from(config.width), f64::from(config.height), 1.0)?;
+    engine.set_viewport(viewport.0, viewport.1, viewport.2)?;
     setup(&mut engine)?;
     let debug = std::env::var_os("RACT_DEBUG").is_some();
     if debug {
@@ -93,6 +110,107 @@ fn create_engine_with_setup(
         );
     }
     Ok(Rc::new(RefCell::new(engine)))
+}
+
+/// The app as it was given: its CSS, its script and its setup. It is kept for the app's life, so a reload can
+/// build the engine again.
+struct AppSource {
+    css: String,
+    source: String,
+    filename: String,
+    setup: Box<dyn Fn(&mut JsEngine) -> Result<(), String>>,
+}
+
+impl AppSource {
+    fn build(&self, viewport: (f64, f64, f64), initial_url: Option<&str>) -> Result<Rc<RefCell<JsEngine>>, String> {
+        build_engine(&self.css, &self.source, &self.filename, viewport, initial_url, |engine| (self.setup)(engine))
+    }
+}
+
+/// The running app. It holds the engine that is live now, and a reload swaps that engine for a new one. The
+/// window's callbacks reach the engine through `current`, so they keep working across a reload.
+struct AppHost {
+    app: AppSource,
+    engine: RefCell<Rc<RefCell<JsEngine>>>,
+    /// The window's size and scale, as the live engine last saw them.
+    viewport: Cell<(f64, f64, f64)>,
+    /// The window's text measure, shared by every engine the app builds. Set once the window exists.
+    measurer: RefCell<Option<Rc<RefCell<TextMeasurer>>>>,
+    scroll: RefCell<Option<ScrollOffsets>>,
+    /// Bumped by each reload, so the frame cache from the old engine is not reused.
+    generation: Cell<u64>,
+}
+
+impl AppHost {
+    fn start(app: AppSource, config: &WindowConfig) -> Result<Rc<Self>, String> {
+        let viewport = (f64::from(config.width), f64::from(config.height), 1.0);
+        let engine = app.build(viewport, None)?;
+        Ok(Rc::new(Self {
+            app,
+            engine: RefCell::new(engine),
+            viewport: Cell::new(viewport),
+            measurer: RefCell::new(None),
+            scroll: RefCell::new(None),
+            generation: Cell::new(0),
+        }))
+    }
+
+    fn current(&self) -> Rc<RefCell<JsEngine>> {
+        Rc::clone(&self.engine.borrow())
+    }
+
+    /// Hands the window's text measure and scroll offsets to the live engine. Called once, before the first frame.
+    fn attach_window(&self, measure: TextMeasurer, scroll: ScrollOffsets) {
+        *self.measurer.borrow_mut() = Some(Rc::new(RefCell::new(measure)));
+        *self.scroll.borrow_mut() = Some(scroll);
+        self.apply_window(&self.current());
+    }
+
+    fn apply_window(&self, engine: &Rc<RefCell<JsEngine>>) {
+        let mut eng = engine.borrow_mut();
+        if let Some(shared) = self.measurer.borrow().as_ref() {
+            eng.set_text_measurer(shared_measurer(shared));
+        }
+        if let Some(scroll) = self.scroll.borrow().as_ref() {
+            eng.set_scroll_offsets(Rc::clone(scroll));
+        }
+    }
+
+    /// Builds a new engine when the app's script asked for a reload. The new engine opens the URL the old one was
+    /// at, keeps the window's size and text measure, and replaces the old engine, which is dropped. Returns true
+    /// when it did. Runs between frames, never inside a script call.
+    fn reload_if_requested(&self) -> bool {
+        let Some(href) = pending_reload(&self.current()) else {
+            return false;
+        };
+        let viewport = self.viewport.get();
+        match self.app.build(viewport, Some(href.as_str())) {
+            Ok(fresh) => {
+                self.apply_window(&fresh);
+                let old = self.engine.replace(fresh);
+                self.generation.set(self.generation.get() + 1);
+                drop(old);
+                true
+            }
+            Err(err) => {
+                eprintln!("Ract reload failed; the page stays as it was: {err}");
+                false
+            }
+        }
+    }
+}
+
+fn pending_reload(engine: &Rc<RefCell<JsEngine>>) -> Option<String> {
+    let eng = engine.borrow();
+    eng.ctx.with(|qctx| ract_js::web_apis::take_reload_request(&qctx))
+}
+
+/// A measure for one engine that calls the window's shared measure, so every engine the app builds measures alike.
+fn shared_measurer(shared: &Rc<RefCell<TextMeasurer>>) -> TextMeasurer {
+    let shared = Rc::clone(shared);
+    Box::new(move |text: &str, size: f32, weight: u16, line_height: f32, max_width: Option<f32>| {
+        (shared.borrow_mut())(text, size, weight, line_height, max_width)
+    })
 }
 
 fn compact_heap() {
@@ -156,11 +274,12 @@ pub fn run_react_app_owned(
     run_react_tsx_app_owned(config, css_source, js_source, "app.js")
 }
 
+/// `setup` runs on every engine the app builds, including the one after a reload, so it must be repeatable.
 pub fn run_react_app_with_setup(
     config: WindowConfig,
     css_source: String,
     js_source: String,
-    setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
+    setup: impl Fn(&mut JsEngine) -> Result<(), String> + 'static,
 ) -> Result<(), String> {
     run_react_tsx_app_with_setup(config, css_source, js_source, "app.js", setup)
 }
@@ -171,8 +290,7 @@ pub fn run_react_tsx_app(
     source: &str,
     filename: &str,
 ) -> Result<(), String> {
-    let engine_rc = create_engine_with_setup(css_source, source, filename, &config, |_| Ok(()))?;
-    run_engine_loop(config, engine_rc)
+    run_react_tsx_app_owned(config, css_source.to_string(), source.to_string(), filename)
 }
 
 pub fn run_react_tsx_app_owned(
@@ -184,26 +302,24 @@ pub fn run_react_tsx_app_owned(
     run_react_tsx_app_with_setup(config, css_source, source, filename, |_| Ok(()))
 }
 
+/// `setup` runs on every engine the app builds, including the one after a reload, so it must be repeatable.
 pub fn run_react_tsx_app_with_setup(
     config: WindowConfig,
     css_source: String,
     source: String,
     filename: &str,
-    setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
+    setup: impl Fn(&mut JsEngine) -> Result<(), String> + 'static,
 ) -> Result<(), String> {
-    let engine_rc = create_engine_with_setup(&css_source, &source, filename, &config, setup)?;
-    drop(css_source);
-    drop(source);
+    let app = AppSource { css: css_source, source, filename: filename.to_string(), setup: Box::new(setup) };
+    let host = AppHost::start(app, &config)?;
     compact_heap();
-    run_engine_loop(config, engine_rc)
+    run_engine_loop(config, host)
 }
 
-fn run_engine_loop(
-    mut config: WindowConfig,
-    engine_rc: Rc<RefCell<JsEngine>>,
-) -> Result<(), String> {
+fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), String> {
     {
-        let eng = engine_rc.borrow();
+        let engine = host.current();
+        let eng = engine.borrow();
         let mut seen_fonts = std::collections::HashSet::new();
         let mut seen_faces = std::collections::HashSet::new();
         for ff in &eng.stylesheet().font_faces {
@@ -234,46 +350,53 @@ fn run_engine_loop(
             config.sans_serif_family = eng.stylesheet().primary_font_family.clone();
         }
     }
-    let tick_eng = Rc::clone(&engine_rc);
-    let measure_eng = Rc::clone(&engine_rc);
+    let tick_host = Rc::clone(&host);
+    let render_host = Rc::clone(&host);
+    let measure_host = Rc::clone(&host);
 
-    let mut viewport = (f64::from(config.width), f64::from(config.height), 1.0);
     let mut cached_element: Option<Element> = None;
+    let mut cached_generation = 0;
     run_app_with_viewport(
         config,
-        move || tick_eng.borrow_mut().tick(),
+        move || {
+            let dirty = tick_host.current().borrow_mut().tick();
+            let reloaded = tick_host.reload_if_requested();
+            dirty || reloaded
+        },
         move |_cx, width, height, scale| {
-            let eng = Rc::clone(&engine_rc);
+            let eng = render_host.current();
             let mut borrowed = eng.borrow_mut();
-            let vp_changed = viewport != (width, height, scale);
+            let viewport = (width, height, scale);
+            let vp_changed = render_host.viewport.get() != viewport;
             if vp_changed {
-                viewport = (width, height, scale);
+                render_host.viewport.set(viewport);
                 if let Err(err) = borrowed.set_viewport(width, height, scale) {
                     eprintln!("Ract viewport error: {err}");
                 }
             }
-            if !vp_changed && !borrowed.is_dirty() {
+            let generation = render_host.generation.get();
+            if !vp_changed && !borrowed.is_dirty() && generation == cached_generation {
                 if let Some(ref cached) = cached_element {
                     return cached.clone();
                 }
             }
             let el = borrowed
-                .render_element(&engine_rc)
+                .render_element(&eng)
                 .unwrap_or_else(|err| {
                     eprintln!("Ract DOM render error: {err}");
                     Element::Fragment(Vec::new())
                 });
             cached_element = Some(el.clone());
+            cached_generation = generation;
             el
         },
         // The window's measure and scroll offsets serve synchronous layouts. They are set before the first frame.
-        move |measure, scroll| {
-            let mut eng = measure_eng.borrow_mut();
-            eng.set_text_measurer(measure);
-            eng.set_scroll_offsets(scroll);
-        },
+        move |measure, scroll| measure_host.attach_window(measure, scroll),
     )
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_location;
