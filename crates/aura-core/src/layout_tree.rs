@@ -191,6 +191,10 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
             }]
         }
         Element::ScrollView(props) => {
+            // With no box there is nothing to scroll: the children lay out where it was, as a display:contents div's do.
+            if props.style.display == DisplayMode::Contents {
+                return props.children.iter().flat_map(|c| build_taffy_node(tree, c, vp)).collect();
+            }
             let built_children: Vec<BuiltNode> = props
                 .children
                 .iter()
@@ -210,7 +214,8 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
             }]
         }
         Element::TextInput(props) => {
-            if props.style.display == DisplayMode::None {
+            // A replaced element with display:contents has no box, the same as display:none.
+            if matches!(props.style.display, DisplayMode::None | DisplayMode::Contents) {
                 return Vec::new();
             }
             let mut taffy_style = props.style.to_taffy_with_viewport(vp.0, vp.1);
@@ -250,6 +255,10 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
             }]
         }
         Element::Image(props) => {
+            // A replaced element with display:contents has no box, the same as display:none.
+            if props.style.display == DisplayMode::Contents {
+                return Vec::new();
+            }
             let mut taffy_style = props.style.to_taffy_with_viewport(vp.0, vp.1);
             taffy_style.flex_shrink = 0.0;
             if matches!(props.style.width, Val::Auto) {
@@ -279,6 +288,13 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
             if style.display == DisplayMode::None {
                 return Vec::new();
             }
+            let text_style;
+            let style = if style.display == DisplayMode::Contents {
+                text_style = contents_text_style(style);
+                &text_style
+            } else {
+                style
+            };
             let mut taffy_style = style.to_taffy_with_viewport(vp.0, vp.1);
             if style.white_space_nowrap {
                 taffy_style.flex_shrink = 0.0;
@@ -313,6 +329,13 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
             }]
         }
         Element::Span { style, text } => {
+            let text_style;
+            let style = if style.display == DisplayMode::Contents {
+                text_style = contents_text_style(style);
+                &text_style
+            } else {
+                style
+            };
             let mut taffy_style = style.to_taffy_with_viewport(vp.0, vp.1);
             if style.white_space_nowrap {
                 taffy_style.flex_shrink = 0.0;
@@ -427,6 +450,28 @@ fn calc_of<T>(tree: &mut CalcTree<TextMeasure>, v: Val, make: fn(taffy::CalcHand
 /// Whether the element is `display: contents`. Its wrappers must not reach the child it flattens into.
 fn is_contents(el: &Element) -> bool {
     element_style(el).is_some_and(|s| s.display == DisplayMode::Contents)
+}
+
+/// The style of a text leaf with `display: contents`. Its box goes: margin, padding, size, background and border. Its text
+/// keeps the font, colour, wrapping and visibility, which a box-less element still passes to its text.
+fn contents_text_style(style: &Style) -> Style {
+    Style {
+        inline: style.inline,
+        color: style.color,
+        font_size: style.font_size,
+        font_weight: style.font_weight,
+        font_italic: style.font_italic,
+        line_height: style.line_height,
+        letter_spacing: style.letter_spacing,
+        text_align: style.text_align,
+        text_uppercase: style.text_uppercase,
+        text_underline: style.text_underline,
+        text_line_through: style.text_line_through,
+        text_overflow_ellipsis: style.text_overflow_ellipsis,
+        white_space_nowrap: style.white_space_nowrap,
+        visibility_hidden: style.visibility_hidden,
+        ..Style::default()
+    }
 }
 
 /// The style of an element's box, looking through its wrappers. None for a fragment, which has no box.

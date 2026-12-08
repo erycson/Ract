@@ -950,6 +950,87 @@ mod tests {
     }
 
     #[test]
+    fn display_contents_text_keeps_its_text_and_loses_its_box() {
+        // A span and a paragraph with display:contents have no margin or padding box, so each starts where the last ends.
+        let contents = |margin_left: f32, padding_left: f32| Style {
+            display: aura_layout::DisplayMode::Contents,
+            margin: aura_layout::Edges { left: Val::Px(margin_left), ..Default::default() },
+            padding: aura_layout::Edges { left: Val::Px(padding_left), ..Default::default() },
+            ..Default::default()
+        };
+        let span = Element::span(contents(50.0, 10.0), "Hi");
+        let paragraph = Element::Paragraph {
+            style: contents(50.0, 0.0),
+            runs: vec![InlineRun { text: "Yo".into(), style: Style::default(), on_click: None }],
+            on_click: None,
+        };
+        let fixed = Element::div(Style { width: Val::Px(100.0), height: Val::Px(10.0), ..Default::default() }, None, Vec::new());
+        let row = Element::div(
+            Style {
+                display: aura_layout::DisplayMode::Flex,
+                flex_direction: aura_layout::FlexDir::Row,
+                width: Val::Px(300.0),
+                ..Default::default()
+            },
+            None,
+            vec![span, paragraph, fixed],
+        );
+        let (tree, root) = crate::runner::layout_frame(&row, 300.0, 300.0, &mut fake_measure).unwrap();
+        assert_eq!(root.children.len(), 3, "a text leaf is one node, and the contents box adds none");
+        let x = |i: usize| tree.layout(root.children[i].taffy_id).unwrap().location.x;
+        assert_eq!(x(0), 0.0, "the span's margin is not a box");
+        assert_eq!(tree.layout(root.children[0].taffy_id).unwrap().size.width, 20.0, "Hi is two 10px glyphs, with no padding");
+        assert_eq!(x(1), 20.0, "the paragraph starts where the span ends, with no margin");
+    }
+
+    #[test]
+    fn display_contents_replaced_and_scroll_kinds_take_no_box() {
+        // An image and an input with display:contents are gone, as display:none would make them. A scroll view with
+        // display:contents flattens its child into the row.
+        let contents = Style { display: aura_layout::DisplayMode::Contents, ..Default::default() };
+        let fixed = |w: f32| Element::div(Style { width: Val::Px(w), height: Val::Px(10.0), ..Default::default() }, None, Vec::new());
+        let image = Element::Image(crate::element::ImageProps {
+            key: 1,
+            rgba: Arc::new(vec![0; 4]),
+            width: 10,
+            height: 10,
+            style: contents.clone(),
+            on_click: None,
+        });
+        let input = Element::TextInput(crate::element::TextInputProps {
+            id: "field".into(),
+            value: String::new(),
+            placeholder: String::new(),
+            multiline: false,
+            auto_focus: false,
+            focused_style: Style::default(),
+            placeholder_style: Style::default(),
+            style: contents.clone(),
+            on_change: None,
+            on_key_down: None,
+        });
+        let scroll = Element::ScrollView(crate::element::ScrollViewProps {
+            id: "list".into(),
+            style: contents,
+            children: vec![fixed(50.0)],
+        });
+        let row = Element::div(
+            Style {
+                display: aura_layout::DisplayMode::Flex,
+                flex_direction: aura_layout::FlexDir::Row,
+                width: Val::Px(300.0),
+                ..Default::default()
+            },
+            None,
+            vec![image, input, scroll, fixed(100.0)],
+        );
+        let (tree, root) = crate::runner::layout_frame(&row, 300.0, 300.0, &mut fake_measure).unwrap();
+        assert_eq!(root.children.len(), 2, "the image and input leave no node, and the scroll view flattens to its child");
+        let x = |i: usize| tree.layout(root.children[i].taffy_id).unwrap().location.x;
+        assert_eq!((x(0), x(1)), (0.0, 50.0), "the scroll view's child takes the place the scroll view had");
+    }
+
+    #[test]
     fn fixed_box_is_placed_against_the_window_not_its_positioned_parent() {
         // The fixed box has inset 0 in a 200x100 parent that sits 100px in. Against that parent it would paint at
         // (100, 100), against the window at (0, 0), and the 400x300 root fills the window.
