@@ -13,6 +13,7 @@ use crate::values::split_top_level;
 use crate::{debug_log_missing, CssRule, CssStylesheet, FontFaceRule};
 
 /// The viewport width that `@media` queries are evaluated against when the sheet is parsed.
+// shortcut: media queries match a fixed 1280px viewport, as the old parser did; upgrade when the stylesheet takes the real window width.
 const VIEWPORT_WIDTH: f32 = 1280.0;
 
 /// Attribute names that pseudo-classes read, so the bridge supplies them with each element.

@@ -322,9 +322,15 @@ impl RenderState {
                 }
             },
         };
-        // The hover style is the cascade with the element's own hover state forced on. Only Div and Button carry it.
-        if let Element::Div { hover_style: slot, .. } | Element::Button { hover_style: slot, .. } = &mut element {
-            *slot = hover_style;
+        // The hover style is the cascade with the element's own hover state forced on, from the pre-cascade base so
+        // inherit and currentColor resolve as they do normally. Only Div and Button carry it. The inline flag is read
+        // here, after the adjustments above: an inline box takes none, because a paragraph's runs need hover_style None,
+        // and a blockified flex child keeps its hover style.
+        // shortcut: the hover style is cut from the cascade alone, so layout-only adjustments (grid fill, spans) are absent from it; paint reads only paint fields from it, upgrade when paint reads layout fields.
+        if let Element::Div { style: final_style, hover_style: slot, .. }
+        | Element::Button { style: final_style, hover_style: slot, .. } = &mut element
+        {
+            *slot = if final_style.inline { None } else { hover_style };
         }
         if let Some(background) = background {
             element = Element::Background(Box::new(element), background);
@@ -392,8 +398,7 @@ impl RenderState {
         let base = style.clone();
         let hover = self.stylesheet.resolve_state(&self.arena.element(idx), &base, ElementState::HOVER);
         style = self.stylesheet.resolve_element(&self.arena.element(idx), base);
-        // shortcut: inline boxes take no hover style, because a paragraph's runs need hover_style None, so a hovered link in running text has no hover paint; upgrade when runs carry hover regions.
-        let mut hover = if style.inline { None } else { hover };
+        let mut hover = hover;
         let inline = props.and_then(|p| p.get::<_, Value<'js>>("style").ok());
         if let Some(style_val) = inline.as_ref() {
             self.apply_js_style(ctx, &mut style, style_val);
