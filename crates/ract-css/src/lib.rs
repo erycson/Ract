@@ -90,6 +90,8 @@ pub const DEFAULT_VIEWPORT: (f32, f32) = (1280.0, 800.0);
 pub struct CssStylesheet {
     /// Every style rule, one per complex selector, in source order. Pseudo-element rules are in here too.
     pub(crate) rules: Vec<cascade::Rule>,
+    /// The declaration blocks the rules point at. A block is kept once, however many selectors in its list share it.
+    pub(crate) decls: Vec<CssRule>,
     /// The buckets over `rules`. Rebuilt after a cache load, so it is not stored.
     #[serde(skip)]
     pub(crate) index: cascade::Index,
@@ -176,6 +178,15 @@ mod tests {
         assert_eq!(narrow.resolve("div", Some("card"), None).border_radius, 2.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_selector_list_shares_one_declaration_block() {
+        let sheet = CssStylesheet::parse(".a, .b, .c { margin: 4px; } .d { color: #111111; }");
+        assert_eq!(sheet.rules.len(), 4, "one rule per complex selector");
+        assert_eq!(sheet.decls.len(), 2, "the three selectors of the list point at one block");
+        assert_eq!(sheet.rules[0].normal, sheet.rules[2].normal);
+        assert_eq!(sheet.resolve("div", Some("b"), None).margin.top, Val::Px(4.0));
     }
 
     #[test]

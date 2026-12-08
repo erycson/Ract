@@ -18,7 +18,7 @@ impl CssStylesheet {
     pub fn parse_cached(css: &str, cache_path: Option<&Path>, vp: (f32, f32)) -> (Self, bool) {
         const MAGIC: &[u8; 4] = b"RCSS";
         // postcard is positional: bump this whenever Style or a rule gains a field, or old caches misread.
-        const VERSION: u32 = 5;
+        const VERSION: u32 = 6;
         let h = fnv1a64(css.as_bytes());
         let len = css.len() as u64;
 
@@ -34,7 +34,7 @@ impl CssStylesheet {
                         // The cached answers hold for another viewport only when none of its media queries flips.
                         if !sheet.media_stale(vp) {
                             sheet.viewport = vp;
-                            sheet.index = crate::cascade::Index::build(&sheet.rules);
+                            sheet.index = crate::cascade::Index::build(&sheet.rules, &sheet.decls);
                             return (sheet, true);
                         }
                     }

@@ -196,6 +196,24 @@ fn decl_rule(body: &str, vars: &HashMap<String, String>) -> Option<CssRule> {
     Some(rule)
 }
 
+/// The index of a body's declaration block in `decls`, adding the block on first sight. A rule list's selectors all
+/// point at the one block, and so do rules whose bodies are the same text.
+fn decl_block(
+    decls: &mut Vec<CssRule>,
+    ids: &mut HashMap<String, u32>,
+    body: String,
+    vars: &HashMap<String, String>,
+) -> Option<u32> {
+    if let Some(&id) = ids.get(&body) {
+        return Some(id);
+    }
+    let block = decl_rule(&body, vars)?;
+    decls.push(block);
+    let id = (decls.len() - 1) as u32;
+    ids.insert(body, id);
+    Some(id)
+}
+
 /// The `::after` restyle of a `:checked` rule, read from its box, when the box has one of the three fields.
 fn after_partial_of(pbox: PseudoBox) -> AfterPartial {
     AfterPartial {
@@ -340,8 +358,14 @@ impl CssStylesheet {
     /// Appends a parsed sheet's contents. Its rules come after the current ones in the cascade.
     fn merge_parsed(&mut self, parsed: CssStylesheet) {
         let start = self.rules.len();
-        self.rules.extend(parsed.rules);
-        self.index.add(&self.rules, start);
+        let block_base = self.decls.len() as u32;
+        self.rules.extend(parsed.rules.into_iter().map(|mut rule| {
+            rule.normal = rule.normal.map(|id| id + block_base);
+            rule.important = rule.important.map(|id| id + block_base);
+            rule
+        }));
+        self.decls.extend(parsed.decls);
+        self.index.add(&self.rules, &self.decls, start);
         self.keyframes.extend(parsed.keyframes);
         self.used_attr_keys.extend(parsed.used_attr_keys);
         self.font_faces.extend(parsed.font_faces);
@@ -474,6 +498,8 @@ impl CssStylesheet {
         }
 
         let mut rules: Vec<Rule> = Vec::new();
+        let mut decls: Vec<CssRule> = Vec::new();
+        let mut decl_ids: HashMap<String, u32> = HashMap::new();
         let mut rule_keys: HashSet<String> = HashSet::new();
         let mut used_attr_keys: HashSet<String> = STATE_ATTRS.iter().map(|s| s.to_string()).collect();
         let mut keyframes: HashMap<String, CssRule> = HashMap::new();
@@ -520,8 +546,8 @@ impl CssStylesheet {
                         }
                     }
                     let (normal_body, important_body) = split_importance(body);
-                    let normal = decl_rule(&normal_body, &vars);
-                    let important = decl_rule(&important_body, &vars);
+                    let normal = decl_block(&mut decls, &mut decl_ids, normal_body, &vars);
+                    let important = decl_block(&mut decls, &mut decl_ids, important_body, &vars);
                     for complex in complexes {
                         collect_attr_keys(&complex, &mut used_attr_keys);
                         let pseudo = complex.pseudo;
@@ -545,8 +571,8 @@ impl CssStylesheet {
                             order,
                             layer,
                             deps,
-                            normal: if is_after { None } else { normal.clone() },
-                            important: if is_after { None } else { important.clone() },
+                            normal: if is_after { None } else { normal },
+                            important: if is_after { None } else { important },
                             after_box,
                             after_partial,
                         });
@@ -606,6 +632,7 @@ impl CssStylesheet {
         let mut sheet = Self {
             index: Index::default(),
             rules,
+            decls,
             keyframes,
             used_attr_keys,
             vars,
@@ -621,7 +648,7 @@ impl CssStylesheet {
             viewport: vp,
             media_seen,
         };
-        sheet.index = Index::build(&sheet.rules);
+        sheet.index = Index::build(&sheet.rules, &sheet.decls);
         sheet
     }
 }

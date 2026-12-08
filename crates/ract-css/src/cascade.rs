@@ -35,32 +35,30 @@ pub(crate) struct Rule {
     pub layer: u32,
     /// The state pseudo-classes the selector names. A state variant can change this rule only if they match.
     pub deps: ElementState,
-    pub normal: Option<CssRule>,
-    pub important: Option<CssRule>,
+    /// Indices into the sheet's declaration blocks. Selectors in one list share a block.
+    pub normal: Option<u32>,
+    pub important: Option<u32>,
     /// A full `::after` box, which replaces the element's box.
     pub after_box: Option<PseudoBox>,
     pub after_partial: Option<AfterPartial>,
 }
 
 impl Rule {
-    fn declarations(&self, important: bool) -> Option<&CssRule> {
-        if important {
-            self.important.as_ref()
-        } else {
-            self.normal.as_ref()
-        }
+    fn declarations<'a>(&self, decls: &'a [CssRule], important: bool) -> Option<&'a CssRule> {
+        let id = if important { self.important } else { self.normal };
+        id.map(|i| &decls[i as usize])
     }
 
     /// The custom properties this rule declares, normal ones first.
-    pub(crate) fn locals(&self) -> impl Iterator<Item = &(String, String)> {
-        self.normal
-            .iter()
-            .chain(self.important.iter())
-            .flat_map(|decls| decls.local_vars.iter())
+    pub(crate) fn locals<'a>(&self, decls: &'a [CssRule]) -> impl Iterator<Item = &'a (String, String)> {
+        self.declarations(decls, false)
+            .into_iter()
+            .chain(self.declarations(decls, true))
+            .flat_map(|block| block.local_vars.iter())
     }
 
-    fn has_locals(&self) -> bool {
-        self.locals().next().is_some()
+    fn has_locals(&self, decls: &[CssRule]) -> bool {
+        self.locals(decls).next().is_some()
     }
 }
 
@@ -145,7 +143,7 @@ pub(crate) struct Index {
 
 impl Index {
     /// Files the rules from `start` on. Rules before `start` are already filed.
-    pub(crate) fn add(&mut self, rules: &[Rule], start: usize) {
+    pub(crate) fn add(&mut self, rules: &[Rule], decls: &[CssRule], start: usize) {
         for (offset, rule) in rules[start..].iter().enumerate() {
             let index = (start + offset) as u32;
             self.state_deps = self.state_deps | rule.deps;
@@ -157,15 +155,15 @@ impl Index {
                 Some(PseudoKind::Other) => continue,
             };
             bucket.insert(index, &rule.selector);
-            if rule.selector.pseudo.is_none() && rule.has_locals() {
+            if rule.selector.pseudo.is_none() && rule.has_locals(decls) {
                 self.locals.insert(index, &rule.selector);
             }
         }
     }
 
-    pub(crate) fn build(rules: &[Rule]) -> Self {
+    pub(crate) fn build(rules: &[Rule], decls: &[CssRule]) -> Self {
         let mut index = Self::default();
-        index.add(rules, 0);
+        index.add(rules, decls, 0);
         index
     }
 }
@@ -270,14 +268,14 @@ impl CssStylesheet {
         for (rules, is_important) in [(&normal, false), (&important, true)] {
             for &i in rules {
                 let rule = &self.rules[i as usize];
-                let Some(decls) = rule.declarations(is_important) else {
+                let Some(block) = rule.declarations(&self.decls, is_important) else {
                     continue;
                 };
-                merge_rule(&mut out, decls);
-                if decls.mask & BIT_COLOR_INHERIT != 0 {
+                merge_rule(&mut out, block);
+                if block.mask & BIT_COLOR_INHERIT != 0 {
                     out.color = inherited;
                 }
-                if let (Some(scope), Some(var_decls)) = (&scope, &decls.var_decls) {
+                if let (Some(scope), Some(var_decls)) = (&scope, &block.var_decls) {
                     apply_declarations_with_vars(&mut out, var_decls, scope);
                 }
             }
@@ -296,7 +294,7 @@ impl CssStylesheet {
         let uses_var = |list: &[u32], is_important: bool| {
             list.iter().any(|&i| {
                 self.rules[i as usize]
-                    .declarations(is_important)
+                    .declarations(&self.decls, is_important)
                     .is_some_and(|d| d.var_decls.is_some())
             })
         };
@@ -326,14 +324,15 @@ impl CssStylesheet {
         let has_local = normal
             .iter()
             .chain(important.iter())
-            .any(|&i| self.rules[i as usize].has_locals())
+            .any(|&i| self.rules[i as usize].has_locals(&self.decls))
             || ancestor_rules.iter().any(|list| !list.is_empty());
         if !has_local {
             return None;
         }
         let mut scope = self.vars.clone();
+        let decls = &self.decls;
         let define = |scope: &mut HashMap<String, String>, rule: &Rule| {
-            for (name, value) in rule.locals() {
+            for (name, value) in rule.locals(decls) {
                 let resolved = resolve_css_vars(value, scope);
                 scope.insert(name.clone(), resolved);
             }
