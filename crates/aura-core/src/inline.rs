@@ -68,10 +68,10 @@ struct Piece {
     breaks_before: bool,
 }
 
+/// A piece on a line. `width` is the piece's own measure, which only the line breaks compare.
 struct Placed {
     run: usize,
     text: String,
-    x: f32,
     width: f32,
     height: f32,
 }
@@ -144,13 +144,12 @@ fn split(runs: &[InlineRun], mode: WrapMode) -> Vec<Piece> {
     pieces
 }
 
-// shortcut: measure_text rounds each width up to whole pixels and a line sums its piece widths, so a
-// segment's laid-out width can run past the glyphs painted for it and a run boundary can look wider than
-// one space. Upgrade by measuring each segment once, or by measure_text returning unrounded widths.
+// shortcut: line breaks compare sums of per-piece widths, and measure_text rounds each piece up, so a line can break a pixel or two early or late at DPI scales; upgrade when measure_text returns unrounded widths.
 
-/// Width and height of a space run. A lone trailing space can measure as zero, so the width comes
-/// from the difference between a word with the spaces inside and the bare word.
-fn measure_spaces(text: &str, style: &aura_layout::Style, measure: &mut Measure<'_>) -> (f32, f32) {
+/// Width and height of `text` drawn as one string. It is measured between two letters, so a leading or
+/// trailing space keeps its advance (a lone trailing space can measure as zero), and the bare pair is
+/// subtracted to leave the text's own width.
+fn measure_drawn(text: &str, style: &aura_layout::Style, measure: &mut Measure<'_>) -> (f32, f32) {
     let (fs, fw, lh) = (style.font_size, style.font_weight, style.line_height);
     let (bare, height) = measure("aa", fs, fw, lh, None);
     let (spaced, _) = measure(&format!("a{text}a"), fs, fw, lh, None);
@@ -169,7 +168,7 @@ pub fn layout_paragraph(
         WrapMode::NoWrap | WrapMode::Pre => None,
     };
     let collapse = matches!(mode, WrapMode::Normal | WrapMode::NoWrap);
-    let mut lines: Vec<(Vec<Placed>, f32)> = Vec::new();
+    let mut lines: Vec<Vec<Placed>> = Vec::new();
     let mut cur: Vec<Placed> = Vec::new();
     let mut cur_w = 0.0f32;
     let mut pending: Option<Placed> = None;
@@ -180,16 +179,16 @@ pub fn layout_paragraph(
         match piece.kind {
             Kind::Break => {
                 let (_, height) = measure("", fs, fw, lh, None);
-                cur.push(Placed { run, text: String::new(), x: cur_w, width: 0.0, height });
-                lines.push((std::mem::take(&mut cur), cur_w));
+                cur.push(Placed { run, text: String::new(), width: 0.0, height });
+                lines.push(std::mem::take(&mut cur));
                 cur_w = 0.0;
                 pending = None;
             }
             Kind::Space => {
-                let (width, height) = measure_spaces(&piece.text, style, measure);
-                let placed = Placed { run, text: piece.text, x: cur_w, width, height };
+                let (width, height) = measure_drawn(&piece.text, style, measure);
+                let placed = Placed { run, text: piece.text, width, height };
                 if !collapse {
-                    cur_w += placed.width;
+                    cur_w += width;
                     cur.push(placed);
                 } else if !cur.is_empty() {
                     pending = Some(placed);
@@ -201,29 +200,29 @@ pub fn layout_paragraph(
                 if piece.breaks_before && !cur.is_empty() {
                     if let Some(max) = breaks {
                         if cur_w + gap + width > max + 0.01 {
-                            lines.push((std::mem::take(&mut cur), cur_w));
+                            lines.push(std::mem::take(&mut cur));
                             cur_w = 0.0;
                             pending = None;
                         }
                     }
                 }
-                if let Some(mut space) = pending.take() {
-                    space.x = cur_w;
+                if let Some(space) = pending.take() {
                     cur_w += space.width;
                     cur.push(space);
                 }
-                cur.push(Placed { run, text: piece.text, x: cur_w, width, height });
                 cur_w += width;
+                cur.push(Placed { run, text: piece.text, width, height });
             }
         }
     }
     if !cur.is_empty() {
-        lines.push((cur, cur_w));
+        lines.push(cur);
     }
 
     let mut y = 0.0f32;
+    let mut widest = 0.0f32;
     let mut out = Vec::with_capacity(lines.len());
-    for (placed, width) in lines {
+    for placed in lines {
         let height = placed.iter().fold(0.0f32, |h, p| h.max(p.height));
         let mut segments: Vec<Segment> = Vec::new();
         for p in placed {
@@ -231,25 +230,33 @@ pub fn layout_paragraph(
                 continue;
             }
             if let Some(last) = segments.last_mut() {
-                if last.run == p.run && (last.x + last.width - p.x).abs() < 0.01 {
+                if last.run == p.run {
                     last.text.push_str(&p.text);
-                    last.width += p.width;
                     last.height = last.height.max(p.height);
                     continue;
                 }
             }
-            segments.push(Segment { run: p.run, text: p.text, x: p.x, y: 0.0, width: p.width, height: p.height });
+            segments.push(Segment { run: p.run, text: p.text, x: 0.0, y: 0.0, width: 0.0, height: p.height });
+        }
+        // Each segment is painted as one string, so the next one starts where this one's own measure ends.
+        // Summing the pieces instead adds a rounding error per piece at every run boundary.
+        let mut x = 0.0f32;
+        for segment in &mut segments {
+            let (width, _) = measure_drawn(&segment.text, &runs[segment.run].style, measure);
+            segment.x = x;
+            segment.width = width;
+            x += width;
         }
         // Pieces sit on the line's bottom edge, a stand-in for a shared baseline.
         // shortcut: bottom alignment, not baseline alignment, because measure_text reports no baseline; upgrade when it does.
         for segment in &mut segments {
             segment.y = height - segment.height;
         }
-        out.push(Line { y, width, height, segments });
+        widest = widest.max(x);
+        out.push(Line { y, width: x, height, segments });
         y += height;
     }
-    let width = out.iter().fold(0.0f32, |w, line| w.max(line.width));
-    ParagraphLayout { width, height: y, lines: out }
+    ParagraphLayout { width: widest, height: y, lines: out }
 }
 
 #[cfg(test)]

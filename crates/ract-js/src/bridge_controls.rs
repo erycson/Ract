@@ -191,17 +191,13 @@ impl JsEngine {
         &mut self,
         tag: &str,
         props: Option<&Object<'js>>,
-        mut style: Style,
+        style: Style,
         children: Vec<Element>,
         on_click: Option<ClickHandler>,
     ) -> Element {
         let class_str = props.and_then(|p| {
             get_str(p, "className").or_else(|| get_str(p, "class"))
         });
-        if style.inline {
-            style.white_space_nowrap = true;
-            style.flex_shrink = 0.0;
-        }
         // A clickable text element must keep its handler, so it never collapses into a bare Span.
         if on_click.is_none()
             && !children.is_empty()

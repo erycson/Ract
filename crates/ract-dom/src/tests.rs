@@ -1234,6 +1234,76 @@ fn a_link_in_a_paragraph_leaves_one_space_on_each_side() {
 }
 
 #[test]
+fn actual_style_text_with_a_link_in_a_fragment_is_one_paragraph() {
+    // Actual's Text is a span with a className, <Trans> returns a fragment, and the link is an <a> with a handler.
+    let js = r#"
+        globalThis.log = [];
+        function Trans({ children }) {
+            return React.createElement(React.Fragment, null, children);
+        }
+        function App() {
+            return React.createElement("div", { style: { display: "flex", flexDirection: "column", width: 1400 } },
+                React.createElement("span", { className: "css-text", style: { fontSize: 16, lineHeight: 1.5, marginTop: 10 } },
+                    React.createElement(Trans, null,
+                        "If you already run a server, enter its URL below. Otherwise you can",
+                        " ",
+                        React.createElement("a", { className: "css-link", style: { color: "purple" }, onClick: () => log.push("link") },
+                            "learn how to set one up"),
+                        " ",
+                        React.createElement("span", null, "and connect it whenever you are ready."))));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected the flex column") };
+    let Element::Paragraph { runs, .. } = &children[0] else {
+        panic!("Text with a link inside a fragment must lay out as one paragraph")
+    };
+    let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+    assert_eq!(
+        text,
+        "If you already run a server, enter its URL below. Otherwise you can learn how to set one up and connect it whenever you are ready."
+    );
+    let link = runs.iter().find(|run| run.on_click.is_some()).expect("the link run keeps its handler");
+    assert_eq!(link.text, "learn how to set one up");
+    (link.on_click.clone().unwrap())();
+    engine.borrow_mut().eval_script(r#"
+        if (log.join() !== "link") throw Error("link handler did not run: " + log.join());
+    "#).unwrap();
+
+    // On one 1400px line, the text after the link starts exactly one 10px space after the link ends.
+    let boxes = aura_core::runner::layout_text_boxes(&el, 1400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted; painted: {:?}", boxes.iter().map(|(t, _)| t).collect::<Vec<_>>()));
+    let link_rect = rect_of("learn how to set one up");
+    let tail = rect_of(" and connect it whenever you are ready.");
+    assert_eq!(tail.y, link_rect.y, "the text after the link stays on the link's line");
+    assert_eq!(tail.x, link_rect.x + 230.0, "the text after the link starts with exactly one space");
+}
+
+#[test]
+fn inline_span_wraps_unless_css_says_nowrap() {
+    let js = r#"
+        function App() {
+            const text = "A sync server keeps your budgets safe and lets you use the app on several devices at once.";
+            return React.createElement("div", null,
+                React.createElement("div", { style: { width: 200 } },
+                    React.createElement("span", { style: { fontSize: 16 } }, text)),
+                React.createElement("div", { style: { width: 200 } },
+                    React.createElement("span", { className: "nowrap", style: { fontSize: 16 } }, text)));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine(".nowrap { white-space: nowrap; }", js).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let heights: Vec<f32> = boxes.iter().map(|(_, rect)| rect.height).collect();
+    assert_eq!(heights.len(), 2, "each box paints its span");
+    assert!(heights[0] > 20.0, "an inline span wraps inside its 200px box, got {}", heights[0]);
+    assert_eq!(heights[1], 20.0, "white-space: nowrap from CSS keeps the span on one line");
+}
+
+#[test]
 fn dom_properties_reflect_into_the_native_tree() {
     let js = r#"
         function App() {

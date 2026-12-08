@@ -709,4 +709,46 @@ mod tests {
         let (line, _) = wrapping_measure(LONG, 0.0, 400, 0.0, None);
         assert!(painted >= line, "the run paints the line it measured, not a wrap in its narrower box");
     }
+
+    /// 9.4px glyphs, each measure rounded up as GDI rounds, so the pieces of a string sum past the string.
+    fn rounded_measure(text: &str, _: f32, _: u16, _: f32, _: Option<f32>) -> (f32, f32) {
+        ((text.chars().count() as f32 * 9.4).ceil(), 20.0)
+    }
+
+    #[test]
+    fn text_after_a_link_starts_where_the_link_paints_its_end() {
+        let link = "learn how to set one up";
+        let el = Element::Paragraph {
+            style: Style { width: Val::Px(600.0), ..Default::default() },
+            runs: vec![
+                InlineRun { text: "Otherwise you can ".into(), style: Style::default(), on_click: None },
+                InlineRun { text: link.into(), style: Style::default(), on_click: Some(Rc::new(|| {})) },
+                InlineRun { text: " and connect it".into(), style: Style::default(), on_click: None },
+            ],
+            on_click: None,
+        };
+        let (tree, root) = crate::runner::layout_frame(&el, 800.0, 400.0, &mut rounded_measure).unwrap();
+        let (commands, hits) = paint_with(&root, &tree, &InteractionState::default(), &mut rounded_measure);
+        let fragments: Vec<(String, f32)> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DisplayCommand::Text { rect, text, .. } => Some((text.clone(), rect.x)),
+                _ => None,
+            })
+            .collect();
+        let [(lead, lead_x), (linked, link_x), (tail, tail_x)] = fragments.as_slice() else {
+            panic!("one fragment per run, got {fragments:?}");
+        };
+        assert_eq!(lead, "Otherwise you can ");
+        assert_eq!(linked, link);
+        assert_eq!(tail, " and connect it");
+        assert_eq!(hits[0].rect.x, *link_x);
+
+        // Each fragment starts within a pixel of where the text before it ends. Adding up per-piece widths
+        // pushed the link and the tail past that point, so the boundary space showed twice.
+        let lead_end = lead_x + rounded_measure(lead, 0.0, 0, 0.0, None).0;
+        assert!((link_x - lead_end).abs() < 2.0, "the link starts at {link_x}, the lead ends at {lead_end}");
+        let link_end = link_x + rounded_measure(link, 0.0, 0, 0.0, None).0;
+        assert!((tail_x - link_end).abs() < 2.0, "the tail starts at {tail_x}, the link ends at {link_end}");
+    }
 }

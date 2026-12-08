@@ -482,9 +482,23 @@ fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>>
     };
     let mut runs = Vec::new();
     let text_only = children.iter().all(|child| collect_runs(child, &ctx, &mut runs));
+    // shortcut: a run has no white-space mode, so a CSS nowrap span inside a paragraph wraps with it, upgrade when InlineRun carries one.
     // Text around a link stays one paragraph even when the link has no handler and its runs merge.
-    let linked = children.len() > 1 && children.iter().any(|child| matches!(child, Element::Button { .. }));
+    let flat = flatten_fragments(children);
+    let linked = flat.len() > 1 && flat.iter().any(|child| matches!(child, Element::Button { .. }));
     (text_only && !runs.is_empty() && (runs.len() > 1 || linked)).then_some(runs)
+}
+
+/// The children with fragments expanded, since a fragment has no box of its own.
+fn flatten_fragments(children: &[Element]) -> Vec<&Element> {
+    let mut out = Vec::new();
+    for child in children {
+        match child {
+            Element::Fragment(items) => out.extend(flatten_fragments(items)),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Text and click handler inherited from the nearest inline ancestor.
@@ -515,6 +529,8 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
             };
             children.iter().all(|child| collect_runs(child, &inner, runs))
         }
+        // A fragment has no box, so its children join the paragraph that holds it.
+        Element::Fragment(items) => items.iter().all(|item| collect_runs(item, ctx, runs)),
         _ => false,
     }
 }
@@ -524,6 +540,9 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
 fn inherit_text(own: &Style, parent: &Style) -> Style {
     let defaults = Style::default();
     let mut style = own.clone();
+    // A run is text, not a box: the inline flag and the box sizing of the element it came from do not split it.
+    style.inline = false;
+    style.content_box = None;
     if style.color == defaults.color {
         style.color = parent.color;
     }
