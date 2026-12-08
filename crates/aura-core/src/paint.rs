@@ -230,10 +230,13 @@ pub(crate) fn collect_commands(
                     height,
                 }
             } else {
+                // A single-line input never wraps its value or placeholder. Like a nowrap run, the rect widens to the
+                // measured line, so the text is clipped at the box edge instead of breaking.
+                let (line, _) = (ctx.measure_text)(&display_text, text_style.font_size, text_style.font_weight, text_style.line_height, None);
                 ComputedRect {
                     x: rect.x + left,
                     y: rect.y + top + (height - line_height) * 0.5,
-                    width,
+                    width: width.max(line + 1.0),
                     height: line_height,
                 }
             };
@@ -743,6 +746,39 @@ mod tests {
             .expect("the span paints its text");
         let (line, _) = wrapping_measure(LONG, 0.0, 400, 0.0, None);
         assert!(painted >= line, "the run paints the line it measured, not a wrap in its narrower box");
+    }
+
+    #[test]
+    fn single_line_input_paints_its_placeholder_on_one_line() {
+        let input = Element::TextInput(crate::element::TextInputProps {
+            id: "search".into(),
+            value: String::new(),
+            placeholder: LONG.into(),
+            multiline: false,
+            auto_focus: false,
+            focused_style: Style::default(),
+            placeholder_style: Style::default(),
+            style: Style { width: Val::Px(100.0), ..Default::default() },
+            on_change: None,
+            on_key_down: None,
+        });
+        let el = Element::Div {
+            style: Style { width: Val::Px(200.0), ..Default::default() },
+            hover_style: None,
+            on_click: None,
+            children: vec![input],
+        };
+        let (tree, root) = crate::runner::layout_frame(&el, 400.0, 400.0, &mut wrapping_measure).unwrap();
+        let (commands, _) = paint_with(&root, &tree, &InteractionState::default(), &mut wrapping_measure);
+        let painted = commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DisplayCommand::Text { rect, .. } => Some(rect.width),
+                _ => None,
+            })
+            .expect("the placeholder paints its text");
+        let (line, _) = wrapping_measure(LONG, 0.0, 400, 0.0, None);
+        assert!(painted >= line, "the placeholder keeps one line and is clipped at the box, not wrapped");
     }
 
     /// 9.4px glyphs, each measure rounded up as GDI rounds, so the pieces of a string sum past the string.
