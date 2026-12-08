@@ -3490,6 +3490,92 @@ mod tests {
     }
 
     #[test]
+    fn public_img_decodes_once_and_never_fetches() {
+        let dir = public_test_dir("public_img_fetch");
+        std::fs::write(dir.join("pic.png"), test_png()).unwrap();
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().public_dir = Some(dir.clone());
+        // The loader calls global fetch for each source it does not hold, so the wrapper counts those calls.
+        engine
+            .borrow_mut()
+            .eval_script(
+                r#"
+                globalThis.__fetches = 0;
+                globalThis.__loads = 0;
+                globalThis.__errors = 0;
+                const realFetch = globalThis.fetch;
+                globalThis.fetch = function (...args) { globalThis.__fetches++; return realFetch.apply(this, args); };
+                __ract_set_root(function Pic() {
+                    return Ract.createElement("img", {
+                        src: "/pic.png",
+                        style: { width: 16, height: 16 },
+                        onLoad: () => { globalThis.__loads++; },
+                        onError: () => { globalThis.__errors++; },
+                    });
+                });
+                "#,
+            )
+            .unwrap();
+        let before = crate::bridge_media::DECODES.with(|count| count.get());
+        render_until(&engine, "the public image", |el| find_image(el).is_some());
+        tick_until_js(&engine, "globalThis.__loads + globalThis.__errors > 0");
+        for _ in 0..5 {
+            let el = engine.borrow_mut().render_element(&engine).unwrap();
+            let image = find_image(&el).expect("the public image draws on every render");
+            assert_eq!((image.width, image.height), (2, 2));
+            engine.borrow_mut().tick();
+        }
+        engine
+            .borrow_mut()
+            .eval_script("if (globalThis.__fetches !== 0 || globalThis.__loads !== 1 || globalThis.__errors !== 0) throw Error('fetches ' + globalThis.__fetches + ' loads ' + globalThis.__loads + ' errors ' + globalThis.__errors)")
+            .unwrap();
+        assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_public_img_fires_onerror_without_fetching() {
+        let dir = public_test_dir("public_img_broken");
+        std::fs::write(dir.join("broken.png"), b"not an image").unwrap();
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().public_dir = Some(dir.clone());
+        engine
+            .borrow_mut()
+            .eval_script(
+                r#"
+                globalThis.__fetches = 0;
+                globalThis.__loads = 0;
+                globalThis.__errors = 0;
+                const realFetch = globalThis.fetch;
+                globalThis.fetch = function (...args) { globalThis.__fetches++; return realFetch.apply(this, args); };
+                __ract_set_root(function Pic() {
+                    return Ract.createElement("img", {
+                        src: "/broken.png",
+                        style: { width: 16, height: 16 },
+                        onLoad: () => { globalThis.__loads++; },
+                        onError: () => { globalThis.__errors++; },
+                    });
+                });
+                "#,
+            )
+            .unwrap();
+        let before = crate::bridge_media::DECODES.with(|count| count.get());
+        engine.borrow_mut().render_element(&engine).unwrap();
+        tick_until_js(&engine, "globalThis.__errors > 0");
+        for _ in 0..5 {
+            let el = engine.borrow_mut().render_element(&engine).unwrap();
+            assert!(find_image(&el).is_none(), "a broken public image stays empty");
+            engine.borrow_mut().tick();
+        }
+        engine
+            .borrow_mut()
+            .eval_script("if (globalThis.__fetches !== 0 || globalThis.__loads !== 0 || globalThis.__errors !== 1) throw Error('fetches ' + globalThis.__fetches + ' loads ' + globalThis.__loads + ' errors ' + globalThis.__errors)")
+            .unwrap();
+        assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn css_background_data_uri_decodes_once_across_renders() {
         let css = r#".bg { width: 16px; height: 16px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2'%3E%3Crect width='2' height='2' fill='%23c81e1e'/%3E%3C/svg%3E"); }"#;
         let engine = Rc::new(RefCell::new(JsEngine::new(css).unwrap()));

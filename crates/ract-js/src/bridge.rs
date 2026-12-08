@@ -337,7 +337,7 @@ impl JsEngine {
                 *props = self.stylesheet.vars.clone();
             }
         });
-        crate::bridge_media::begin_frame(qctx);
+        crate::bridge_media::begin_frame(qctx, self.public_dir.as_deref());
         let vdom: Value<'js> = qctx
             .eval("__ract_render_frame()")
             .map_err(|e| format!("JS render error: {}", format_error(qctx, e)))?;

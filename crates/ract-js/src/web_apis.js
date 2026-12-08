@@ -856,6 +856,14 @@
       return;
     }
     const size = global.__ract_image_size(url);
+    // [] is a public file that did not decode: its error fires now, since a fetch would fail the same way.
+    if (size && size.length === 0) {
+      mount.failed = true;
+      mount.done = url;
+      setImageHost(mount, null, true);
+      queueImageEvent(mount, url, false);
+      return;
+    }
     if (size) {
       setImageHost(mount, size, true);
       mount.done = url;

@@ -527,6 +527,8 @@ struct ImageCache {
     /// Keys of sources that failed to decode, so they are not decoded again until their key changes.
     // shortcut: this set is not bounded (one short key per broken source); upgrade by evicting it with the LRU if broken sources pile up.
     failed: HashSet<String>,
+    /// The engine's public directory as of the current frame. The loader's size query reads public files through it.
+    public_dir: Option<std::path::PathBuf>,
 }
 
 impl ImageCache {
@@ -546,6 +548,7 @@ impl ImageCache {
             cap,
             flush: false,
             failed: HashSet::new(),
+            public_dir: None,
         }
     }
 
@@ -733,17 +736,21 @@ fn native_image_failed<'js>(ctx: Ctx<'js>, url: String) {
     push_reply(&queue, ImageReply { url, decoded: None });
 }
 
-/// `__ract_image_size(url)`: `[width, height]` when the bitmap is cached, else undefined. A data: URL decodes here,
-/// since it needs no fetch.
+/// `__ract_image_size(url)`: `[width, height]` when the bitmap is cached, else undefined. A data: URL and a public file
+/// decode here, since neither needs a fetch. A public file that does not decode gives `[]`, so the loader fires its
+/// error now instead of fetching a file that would fail the same way.
 fn native_image_size<'js>(ctx: Ctx<'js>, url: String) -> Option<Vec<u32>> {
     if let Some(image) = with_images(&ctx, |c| c.get(&url, None)) {
         return Some(vec![image.width, image.height]);
     }
-    if !url.starts_with("data:") {
-        return None;
+    if url.starts_with("data:") {
+        let image = load_cached(&ctx, &url, None, || decode_data_uri(&url))?;
+        return Some(vec![image.width, image.height]);
     }
-    let image = load_cached(&ctx, &url, None, || decode_data_uri(&url))?;
-    Some(vec![image.width, image.height])
+    let base = with_images(&ctx, |c| c.public_dir.clone())?;
+    let (key, path, svg) = public_file(&url, &base)?;
+    let loaded = load_cached(&ctx, &key, None, || decode_public_file(&std::fs::read(&path).ok()?, svg));
+    Some(loaded.map_or(Vec::new(), |image| vec![image.width, image.height]))
 }
 
 /// `__ract_image_request_flush()`: web_apis.js has loader events to deliver, so the next tick delivers them.
@@ -784,9 +791,14 @@ pub(crate) fn tick_images(ctx: &Ctx<'_>) -> bool {
 }
 
 /// Starts a render frame. Images the render draws are stamped with its number, so they survive eviction in the
-/// tick that follows.
-pub(crate) fn begin_frame(ctx: &Ctx<'_>) {
-    with_images(ctx, |c| c.frame += 1);
+/// tick that follows. `public_dir` is the engine's public directory; commit's size query runs during this frame.
+pub(crate) fn begin_frame(ctx: &Ctx<'_>, public_dir: Option<&std::path::Path>) {
+    with_images(ctx, |c| {
+        c.frame += 1;
+        if c.public_dir.as_deref() != public_dir {
+            c.public_dir = public_dir.map(std::path::Path::to_path_buf);
+        }
+    });
 }
 
 /// Decodes a fetched image. SVG is recognized by its content-type or a leading `<svg`, as browsers sniff it.
@@ -861,27 +873,31 @@ fn load_cached(
     }
 }
 
-/// A relative `src` read from the public directory of this engine, or None. Its key holds the path, mtime and size, so an edited file shows
-/// on the next render, and a render that hits the cache costs one stat.
-// shortcut: the mtime check is one stat per public image per frame; upgrade to a check at most once a second if a profile shows it.
+/// A relative `src` in the public directory, drawn at the element's size. See `public_file`.
 fn public_file_image(ctx: &Ctx<'_>, src: &str, style: &Style, base: Option<&std::path::Path>) -> Option<ImageProps> {
+    let (key, path, svg) = public_file(src, base?)?;
+    load_cached(ctx, &key, Some(data_target(style)), || decode_public_file(&std::fs::read(&path).ok()?, svg))
+}
+
+/// The file a relative `src` names in the public directory `base`, as (cache key, path, is an SVG), or None. The key holds
+/// the path, mtime and size, so an edited file shows on the next render, and a render that hits the cache costs one stat.
+// shortcut: the mtime check is one stat per public image per frame; upgrade to a check at most once a second if a profile shows it.
+fn public_file(src: &str, base: &std::path::Path) -> Option<(String, std::path::PathBuf, bool)> {
     if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
         return None;
     }
     let rel = src.split('?').next().unwrap_or("").trim_start_matches('/');
-    let base_path = base?;
     let candidates = [
-        base_path.join(rel),
-        base_path.join("public").join(rel),
-        base_path.join("dist").join(rel),
-        base_path.join("dist-ract").join(rel),
+        base.join(rel),
+        base.join("public").join(rel),
+        base.join("dist").join(rel),
+        base.join("dist-ract").join(rel),
     ];
     let (path, meta) = candidates.iter().find_map(|p| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| (p, m)))?;
     let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     // The path as joined, not canonical: base and rel are fixed for the process, and canonicalizing opens the file each frame.
     let key = format!("file:{}:{}:{}", path.display(), mtime, meta.len());
-    let svg = rel.ends_with(".svg");
-    load_cached(ctx, &key, Some(data_target(style)), || decode_public_file(&std::fs::read(path).ok()?, svg))
+    Some((key, path.clone(), rel.ends_with(".svg")))
 }
 
 /// Decodes a public file's bytes. An SVG keeps its source, so the cache rasterizes it at the size it is drawn at.
