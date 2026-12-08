@@ -628,3 +628,18 @@ fn js_selector_table_agrees_with_the_rust_engine() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+
+#[test]
+fn background_color_leaves_a_background_image_painted() {
+    let mut tree = Tree::default();
+    let scope = tree.add(None, "div", &[("class", "scope"), ("data-n", "scope")], false);
+    tree.add(Some(scope), "div", &[("class", "grad paint"), ("data-n", "dots")], false);
+    // The gradient reads its colours from an ancestor's custom properties, so its declaration is applied in the
+    // scope pass, after the rule that sets the background colour has been read.
+    let sheet = CssStylesheet::parse(
+        ".scope { --c: #d9d9d9; --d: #f2f2f2; } .grad { background-image: radial-gradient(var(--c) 1px, #000000 1px); } .paint { background-color: var(--d); }",
+    );
+    let style = sheet.resolve_element(&tree.at(named(&tree, "dots")), Style::default());
+    assert_eq!(style.gradients.len(), 1, "a background-color rule does not remove the gradient");
+    assert_eq!(style.background_color, aura_layout::Color::hex("#f2f2f2"));
+}

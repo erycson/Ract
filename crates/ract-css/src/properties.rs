@@ -289,10 +289,15 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
                 style.background_image = Some(url.trim().trim_matches(['"', '\'']).to_owned());
             } else if val.eq_ignore_ascii_case("currentcolor") {
                 style.background_color = style.color;
-                style.gradients.clear();
+                // Only the shorthand resets the image layers; background-color alone leaves them painted.
+                if prop == "background" {
+                    style.gradients.clear();
+                }
             } else if let Some(c) = parse_color(val) {
                 style.background_color = c;
-                style.gradients.clear();
+                if prop == "background" {
+                    style.gradients.clear();
+                }
             } else if val.contains("gradient(") {
                 let mut grads = Vec::new();
                 for layer in split_top_level_commas(val) {
