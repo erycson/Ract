@@ -224,30 +224,60 @@ fn apply_layout_property(style: &mut Style, prop: &str, val: &str) -> bool {
         "padding-right" => style.padding.right = parse_val(val),
         "padding-bottom" => style.padding.bottom = parse_val(val),
         "padding-left" => style.padding.left = parse_val(val),
+        // Logical properties in horizontal-tb ltr: inline is left/right, block is top/bottom. Two values are start, then end.
+        "padding-block" => {
+            let (start, end) = logical_pair(val);
+            style.padding.top = start;
+            style.padding.bottom = end;
+        }
+        "padding-block-start" => style.padding.top = parse_val(val),
+        "padding-block-end" => style.padding.bottom = parse_val(val),
         "padding-inline" => {
-            let e = parse_edges(val);
-            style.padding.left = e.left;
-            style.padding.right = e.right;
+            let (start, end) = logical_pair(val);
+            style.padding.left = start;
+            style.padding.right = end;
         }
         "padding-inline-start" => style.padding.left = parse_val(val),
         "padding-inline-end" => style.padding.right = parse_val(val),
         "margin" => style.margin = parse_edges(val),
         "margin-block" => {
-            let e = parse_edges(val);
-            style.margin.top = e.top;
-            style.margin.bottom = e.bottom;
+            let (start, end) = logical_pair(val);
+            style.margin.top = start;
+            style.margin.bottom = end;
         }
+        "margin-block-start" => style.margin.top = parse_val(val),
+        "margin-block-end" => style.margin.bottom = parse_val(val),
         "margin-top" => style.margin.top = parse_val(val),
         "margin-right" => style.margin.right = parse_val(val),
         "margin-bottom" => style.margin.bottom = parse_val(val),
         "margin-left" => style.margin.left = parse_val(val),
         "margin-inline" => {
-            let e = parse_edges(val);
-            style.margin.left = e.left;
-            style.margin.right = e.right;
+            let (start, end) = logical_pair(val);
+            style.margin.left = start;
+            style.margin.right = end;
         }
         "margin-inline-start" => style.margin.left = parse_val(val),
         "margin-inline-end" => style.margin.right = parse_val(val),
+        "inline-size" => style.width = parse_val(val),
+        "block-size" => style.height = parse_val(val),
+        "min-inline-size" => style.min_width = parse_val(val),
+        "min-block-size" => style.min_height = parse_val(val),
+        "max-inline-size" => style.max_width = parse_val(val),
+        "max-block-size" => style.max_height = parse_val(val),
+        "inset-inline" => {
+            let (start, end) = logical_pair(val);
+            style.inset.left = start;
+            style.inset.right = end;
+        }
+        "inset-inline-start" => style.inset.left = parse_val(val),
+        "inset-inline-end" => style.inset.right = parse_val(val),
+        "inset-block" => {
+            let (start, end) = logical_pair(val);
+            style.inset.top = start;
+            style.inset.bottom = end;
+        }
+        "inset-block-start" => style.inset.top = parse_val(val),
+        "inset-block-end" => style.inset.bottom = parse_val(val),
         "align-self" => {
             style.align_self = match val {
                 "flex-start" | "start" => Some(Align::Start),
@@ -410,6 +440,39 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
                 style.border_widths[idx] = px;
             }
         }
+        // Logical borders in horizontal-tb ltr map onto the physical sides. Style keeps one border colour for all sides,
+        // so a logical colour sets it the way the physical colour arms do.
+        // shortcut: Style has one border_color, so per-side logical colours are not kept apart, upgrade when Style stores a colour per side.
+        "border-inline-start" => apply_property(style, "border-left", val),
+        "border-inline-end" => apply_property(style, "border-right", val),
+        "border-block-start" => apply_property(style, "border-top", val),
+        "border-block-end" => apply_property(style, "border-bottom", val),
+        "border-inline-start-width" => apply_property(style, "border-left-width", val),
+        "border-inline-end-width" => apply_property(style, "border-right-width", val),
+        "border-block-start-width" => apply_property(style, "border-top-width", val),
+        "border-block-end-width" => apply_property(style, "border-bottom-width", val),
+        "border-inline-start-color" => apply_property(style, "border-left-color", val),
+        "border-inline-end-color" => apply_property(style, "border-right-color", val),
+        "border-block-start-color" => apply_property(style, "border-top-color", val),
+        "border-block-end-color" => apply_property(style, "border-bottom-color", val),
+        "border-inline" | "border-inline-color" => {
+            apply_property(style, "border-left", val);
+            apply_property(style, "border-right", val);
+        }
+        "border-block" | "border-block-color" => {
+            apply_property(style, "border-top", val);
+            apply_property(style, "border-bottom", val);
+        }
+        "border-inline-width" => {
+            let (start, end) = logical_pair_str(val);
+            apply_property(style, "border-left-width", start);
+            apply_property(style, "border-right-width", end);
+        }
+        "border-block-width" => {
+            let (start, end) = logical_pair_str(val);
+            apply_property(style, "border-top-width", start);
+            apply_property(style, "border-bottom-width", end);
+        }
         "border-style" => {
             if val == "none" {
                 style.border_width = 0.0;
@@ -555,6 +618,18 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
         _ => return false,
     }
     true
+}
+
+/// A logical pair: one value sets both sides, two values are the start side then the end side.
+fn logical_pair_str(val: &str) -> (&str, &str) {
+    let mut parts = val.split_whitespace();
+    let start = parts.next().unwrap_or(val);
+    (start, parts.next().unwrap_or(start))
+}
+
+fn logical_pair(val: &str) -> (aura_layout::Val, aura_layout::Val) {
+    let (start, end) = logical_pair_str(val);
+    (parse_val(start), parse_val(end))
 }
 
 fn border_side_idx(prop: &str) -> usize {

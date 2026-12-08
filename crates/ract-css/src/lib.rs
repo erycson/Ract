@@ -17,6 +17,8 @@ mod selector_match;
 mod selector_parse;
 #[cfg(test)]
 mod selector_tests;
+#[cfg(test)]
+mod properties_tests;
 mod stylesheet;
 mod values;
 
