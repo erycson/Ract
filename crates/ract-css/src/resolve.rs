@@ -12,7 +12,7 @@ use crate::{
     BIT_FLEX_DIR, BIT_FONT_SIZE, BIT_FONT_STYLE, BIT_FONT_WEIGHT, BIT_MARGIN, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
     BIT_MARGIN_RIGHT, BIT_MARGIN_TOP, BIT_MAX_WIDTH, BIT_PADDING, BIT_PADDING_BOTTOM,
     BIT_PADDING_LEFT, BIT_PADDING_RIGHT, BIT_PADDING_TOP, BIT_TEXT_DECORATION,
-    BIT_CLEAR_BACKGROUND_IMAGE, BIT_CLEAR_SHADOW, BIT_COLOR_INHERIT, BIT_POSITION,
+    BIT_CLEAR_BACKGROUND_IMAGE, BIT_CLEAR_SHADOW, BIT_COLOR_INHERIT, BIT_LIST_POSITION, BIT_POSITION,
 };
 
 pub fn apply_declarations(style: &mut Style, decls: &str) {
@@ -118,6 +118,7 @@ pub fn apply_declarations_with_vars(
             "font-style" => mask |= BIT_FONT_STYLE,
             "text-decoration" => mask |= BIT_TEXT_DECORATION,
             "position" => mask |= BIT_POSITION,
+            "list-style" | "list-style-position" => mask |= BIT_LIST_POSITION,
             _ => {}
         }
         let raw_clean = raw_val.trim();
@@ -276,6 +277,7 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     if src.letter_spacing != 0.0 { target.letter_spacing = src.letter_spacing; }
     if src.text_align != def.text_align { target.text_align = src.text_align; }
     if src.list_style.is_some() { target.list_style = src.list_style; }
+    if (m & BIT_LIST_POSITION) != 0 { target.list_inside = src.list_inside; }
     if src.white_space_nowrap { target.white_space_nowrap = true; }
     if src.text_overflow_ellipsis { target.text_overflow_ellipsis = true; }
     if src.text_uppercase { target.text_uppercase = true; }

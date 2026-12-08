@@ -89,6 +89,8 @@ pub struct Style {
     pub visibility_hidden: bool,
     /// `list-style-type`. None is unset, so an item takes its list's value.
     pub list_style: Option<ListStyle>,
+    /// `list-style-position: inside`. False is outside, the browser default: a marker hangs in its list's indent.
+    pub list_inside: bool,
 }
 
 impl Default for Style {
@@ -168,6 +170,7 @@ impl Default for Style {
             transition_ms: 0.0,
             visibility_hidden: false,
             list_style: None,
+            list_inside: false,
         }
     }
 }

@@ -27,6 +27,22 @@ fn list_style_type_and_its_shorthand_set_the_marker() {
 }
 
 #[test]
+fn list_style_position_is_outside_unless_inside_is_named() {
+    assert!(!Style::default().list_inside, "the browser default is outside");
+    assert!(apply("list-style-position", "inside").list_inside);
+    assert!(!apply("list-style-position", "outside").list_inside);
+    assert!(apply("list-style", "square inside").list_inside);
+    // The shorthand resets the position it does not name.
+    let mut s = apply("list-style-position", "inside");
+    apply_property(&mut s, "list-style", "square");
+    assert!(!s.list_inside);
+    // The cascade carries the position, and a later rule can set it back to outside.
+    let sheet = CssStylesheet::parse("ul { list-style-position: inside } .out { list-style-position: outside }");
+    assert!(sheet.resolve("ul", None, None).list_inside);
+    assert!(!sheet.resolve("ul", Some("out"), None).list_inside);
+}
+
+#[test]
 fn min_max_and_clamp_of_absolute_lengths_resolve_to_px() {
     // rem is 16px, as in the browser's default root size. clamp(150px, 10rem, 372px) is 160px.
     assert_eq!(apply("width", "clamp(150px, 10rem, 372px)").width, Val::Px(160.0));

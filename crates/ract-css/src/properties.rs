@@ -535,12 +535,15 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
         "text-transform" => style.text_uppercase = val == "uppercase",
         "font-style" => style.font_italic = val == "italic",
         "list-style-type" => style.list_style = list_style_keyword(val).or(style.list_style),
-        // shortcut: list-style-position and images are not read, so every marker sits inside its item.
+        // shortcut: list-style images are not read, so a marker is always a bullet or a number.
         "list-style" => {
             for part in split_ws(val) {
                 style.list_style = list_style_keyword(part).or(style.list_style);
             }
+            // The shorthand resets the position it does not name, so the marker is outside unless it says inside.
+            style.list_inside = split_ws(val).contains(&"inside");
         }
+        "list-style-position" => style.list_inside = val == "inside",
         "text-decoration" => {
             style.text_underline = val.contains("underline");
             style.text_line_through = val.contains("line-through");

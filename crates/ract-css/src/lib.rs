@@ -57,6 +57,7 @@ pub(crate) const BIT_POSITION: u32 = 1 << 19;
 pub(crate) const BIT_FONT_SIZE: u32 = 1 << 20;
 pub(crate) const BIT_FONT_STYLE: u32 = 1 << 21;
 pub(crate) const BIT_TEXT_DECORATION: u32 = 1 << 22;
+pub(crate) const BIT_LIST_POSITION: u32 = 1 << 23;
 
 pub(crate) fn debug_log_missing(category: &str, item: &str) {
     if std::env::var_os("RACT_DEBUG").is_none() {
