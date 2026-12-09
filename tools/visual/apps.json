@@ -20,7 +20,7 @@
       "dir": "../apps/actual/packages/desktop-client/dist-ract",
       "kind": "browser",
       "ref": "Actual.png",
-      "refShot": "python coi-server.py 8802 ../apps/actual/packages/desktop-client/build, python ref-shot.py http://127.0.0.1:8802/ refs/Actual.png 10000 \"Connect to a sync server\""
+      "refShot": "python coi-server.py 8802 ../apps/actual/packages/desktop-client/build, python ref-shot.py http://127.0.0.1:8802/ refs/Actual.png 10000 --fail \"**/account/needs-bootstrap*\" (Ract has no HTTP origin, so bootstrap fails at the network)"
     },
     {
       "name": "Heroic",

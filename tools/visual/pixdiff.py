@@ -3,7 +3,8 @@
 usage: python pixdiff.py <ract_window.png> <reference.png> <out_prefix>
 
 The reference is the client area only (a browser capture, or a Ract baseline saved as <prefix>-client.png). The
-window capture still has its frame, so the client offset is searched first. Writes:
+window capture still has its frame: the client is at (9,38) for a standard 1618x1047 window, otherwise its offset is
+searched. Writes:
   <out_prefix>-client.png  the Ract client area, aligned to the reference
   <out_prefix>-diff.png    the reference with every pixel that differs by more than 24 (of 255) painted red
 Prints one line: offset=(dx,dy) mismatch=N.NN%   (the share of pixels that differ)
@@ -31,7 +32,12 @@ def mean_diff(dx, dy):
     return sum(d.get_flattened_data()) / (d.width * d.height)
 
 
-_, dx, dy = min((mean_diff(dx, dy), dx, dy) for dx in range(0, 16) for dy in range(16, 48))
+# A standard window frame puts the client at (9,38); a fixed origin scores a page that sits a few px off as off,
+# where a search would hide it by following the content. Other sizes fall back to the search.
+if ract_win.size == (W + 18, H + 47):
+    dx, dy = 9, 38
+else:
+    _, dx, dy = min((mean_diff(dx, dy), dx, dy) for dx in range(0, 16) for dy in range(16, 48))
 ract = ract_win.crop((dx, dy, dx + W, dy + H))
 ract.save(prefix + "-client.png")
 mask = ImageChops.difference(ract, ref).convert("L").point(lambda v: 255 if v > THRESHOLD else 0)
