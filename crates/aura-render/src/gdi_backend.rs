@@ -3,7 +3,7 @@
 //! Zero GPU (`wgpu`/`naga`), zero `cosmic-text` — renders directly into a Win32 GDI
 //! double-buffered 32bpp DIBSection and presents via `BitBlt`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -24,6 +24,14 @@ use windows::Win32::Graphics::Gdi::{
 use crate::gdi_media::{to_colorref, to_wide_vec, to_wide_z};
 use crate::{DisplayCommand, TextMeasurer};
 
+/// The sans family the renderer draws with, shared with its measurer. Each change moves `generation` on, so a font cache
+/// made before it is dropped.
+#[derive(Default)]
+struct SansFamily {
+    name: String,
+    generation: u32,
+}
+
 pub struct Renderer {
     hwnd: HWND,
     pub(crate) width: u32,
@@ -34,7 +42,7 @@ pub struct Renderer {
     pub(crate) mem_dc: HDC,
     dib: HBITMAP,
     pub(crate) bits: *mut u8,
-    sans_family: String,
+    sans: Rc<RefCell<SansFamily>>,
     font_handles: Vec<HANDLE>,
     font_cache: HashMap<(i32, u16, bool, bool, bool), HFONT>,
     image_cache: HashMap<(u64, u32, u32), Vec<u8>>,
@@ -62,7 +70,7 @@ impl Renderer {
             mem_dc: HDC::default(),
             dib: HBITMAP::default(),
             bits: std::ptr::null_mut(),
-            sans_family: "Segoe UI".to_string(),
+            sans: Rc::new(RefCell::new(SansFamily { name: "Segoe UI".to_string(), generation: 0 })),
             font_handles: Vec::new(),
             font_cache: HashMap::new(),
             image_cache: HashMap::new(),
@@ -72,9 +80,10 @@ impl Renderer {
     }
 
     pub fn register_font_bytes(&mut self, data: Vec<u8>) {
-        let Some(ttf) = crate::decode_font_bytes(data) else {
+        let Some(mut ttf) = crate::decode_font_bytes(data) else {
             return;
         };
+        crate::use_typographic_family(&mut ttf);
         unsafe {
             let mut count = 0u32;
             let handle = AddFontMemResourceEx(
@@ -85,6 +94,8 @@ impl Renderer {
             );
             if !handle.is_invalid() {
                 self.font_handles.push(handle);
+                // A font cached before this face existed may have been a fallback, so every cache starts over.
+                self.drop_fonts();
             }
         }
     }
@@ -96,12 +107,18 @@ impl Renderer {
             .find(|p| !p.is_empty())
             .map(|p| p.trim_end_matches("Variable").trim())
             .unwrap_or("");
-        if !chosen.is_empty() && self.sans_family != chosen {
-            self.sans_family = chosen.to_string();
-            unsafe {
-                for (_, hf) in self.font_cache.drain() {
-                    let _ = DeleteObject(HGDIOBJ(hf.0));
-                }
+        if !chosen.is_empty() && self.sans.borrow().name != chosen {
+            self.sans.borrow_mut().name = chosen.to_string();
+            self.drop_fonts();
+        }
+    }
+
+    /// Deletes every cached font and moves the generation on, so the measurer drops its own fonts too.
+    fn drop_fonts(&mut self) {
+        self.sans.borrow_mut().generation += 1;
+        unsafe {
+            for (_, hf) in self.font_cache.drain() {
+                let _ = DeleteObject(HGDIOBJ(hf.0));
             }
         }
     }
@@ -161,7 +178,7 @@ impl Renderer {
         if let Some(&hf) = self.font_cache.get(&(font_h, font_weight, italic, underline, strikeout)) {
             return hf;
         }
-        let hf = create_font(&self.sans_family, font_h, font_weight, italic, underline, strikeout);
+        let hf = create_font(&self.sans.borrow().name, font_h, font_weight, italic, underline, strikeout);
         self.font_cache.insert((font_h, font_weight, italic, underline, strikeout), hf);
         hf
     }
@@ -182,13 +199,14 @@ impl Renderer {
     }
 
     /// A text measure for the engine's synchronous layouts. It owns a memory DC and font cache, so it
-    /// never borrows the renderer. shortcut: it keeps the family the renderer had at creation, and DPI changes
-    /// reach it through the shared scale cell; upgrade when the family can change after creation.
+    /// never borrows the renderer. It shares the sans family and its generation, so a font change reaches its cache
+    /// too; DPI changes reach it through the shared scale cell.
     pub fn measurer(&self) -> TextMeasurer {
         let mut text = GdiText {
             dc: unsafe { CreateCompatibleDC(None) },
             fonts: HashMap::new(),
-            family: self.sans_family.clone(),
+            sans: Rc::clone(&self.sans),
+            generation: self.sans.borrow().generation,
             scale: Rc::clone(&self.scale),
         };
         Box::new(move |t, fs, fw, lh, mw| text.measure(t, fs, fw, lh, mw))
@@ -409,7 +427,9 @@ fn measure_drawn_text(
 struct GdiText {
     dc: HDC,
     fonts: HashMap<(i32, u16), HFONT>,
-    family: String,
+    sans: Rc<RefCell<SansFamily>>,
+    /// The generation `fonts` were made at. A different one means the sans family or a face changed.
+    generation: u32,
     scale: Rc<Cell<f32>>,
 }
 
@@ -419,9 +439,18 @@ impl GdiText {
         if text.is_empty() {
             return (0.0, (font_size * line_height_ratio.max(0.85)).ceil());
         }
+        let generation = self.sans.borrow().generation;
+        if generation != self.generation {
+            unsafe {
+                for (_, hf) in self.fonts.drain() {
+                    let _ = DeleteObject(HGDIOBJ(hf.0));
+                }
+            }
+            self.generation = generation;
+        }
         let font_h = -(font_size * scale).round() as i32;
         if !self.fonts.contains_key(&(font_h, font_weight)) {
-            let font = create_font(&self.family, font_h, font_weight, false, false, false);
+            let font = create_font(&self.sans.borrow().name, font_h, font_weight, false, false, false);
             self.fonts.insert((font_h, font_weight), font);
         }
         let font = self.fonts[&(font_h, font_weight)];

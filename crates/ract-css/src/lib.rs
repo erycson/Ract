@@ -104,6 +104,15 @@ pub(crate) struct RelLen {
 pub struct FontFaceRule {
     pub family: String,
     pub src: String,
+    /// The `unicode-range` code points as inclusive (first, last) pairs. Empty when the face names none.
+    pub unicode_range: Vec<(u32, u32)>,
+}
+
+impl FontFaceRule {
+    /// Whether the face covers `ch`. A face with no `unicode-range` covers every character.
+    pub fn covers(&self, ch: char) -> bool {
+        self.unicode_range.is_empty() || self.unicode_range.iter().any(|&(first, last)| (first..=last).contains(&(ch as u32)))
+    }
 }
 
 /// The viewport that `CssStylesheet::parse` evaluates `@media` queries at, in CSS pixels (width, height).

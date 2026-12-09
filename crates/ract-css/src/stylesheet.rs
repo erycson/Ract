@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use aura_layout::PseudoBox;
 
 use crate::cascade::{AfterPartial, Index, Rule};
+use crate::properties::font_shorthand_families;
 use crate::resolve::{apply_declarations_with_vars, extract_vars_and_var_decls, parse_pseudo_box, resolve_css_vars};
 use crate::selector::{find_matching_brace, matches_media_query, strip_css_comments, unescape_css_selector};
 use crate::selector_parse::{parse_selector_list, state_deps, Complex, Pseudo, PseudoKind, Simple};
@@ -355,6 +356,29 @@ fn decl_rule(body: &str, vars: &HashMap<String, String>) -> Option<CssRule> {
 /// A length in `em`, as its number.
 fn em_number(value: &str) -> Option<f32> {
     value.strip_suffix("em")?.parse::<f32>().ok()
+}
+
+/// Parses a `unicode-range` value such as `U+0000-00FF, U+0131, U+00??` into inclusive (first, last) code points. A
+/// value that does not parse gives none, which reads as every code point.
+fn parse_unicode_range(value: &str) -> Vec<(u32, u32)> {
+    value
+        .split(',')
+        .map(|part| {
+            let part = part.trim();
+            let hex = part.strip_prefix("U+").or_else(|| part.strip_prefix("u+"))?;
+            match hex.split_once('-') {
+                Some((first, last)) => Some((u32::from_str_radix(first, 16).ok()?, u32::from_str_radix(last, 16).ok()?)),
+                None if hex.contains('?') => {
+                    Some((u32::from_str_radix(&hex.replace('?', "0"), 16).ok()?, u32::from_str_radix(&hex.replace('?', "F"), 16).ok()?))
+                }
+                None => {
+                    let point = u32::from_str_radix(hex, 16).ok()?;
+                    Some((point, point))
+                }
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 /// The font-relative declarations of a body: `em` margins by side, and a font size that is `em` or `inherit`. In a
@@ -792,13 +816,21 @@ impl CssStylesheet {
                     if selector == "body" || selector == ":root" {
                         for decl in body.split(';') {
                             if let Some((p, v)) = decl.split_once(':') {
-                                if p.trim().eq_ignore_ascii_case("font-family") {
-                                    let resolved = resolve_css_vars(v.trim(), &vars);
+                                // The `font` shorthand ends with its family list, so `font: 400 15px/1.5 Inter` names Inter.
+                                let families = if p.trim().eq_ignore_ascii_case("font-family") {
+                                    Some(resolve_css_vars(v.trim(), &vars))
+                                } else if p.trim().eq_ignore_ascii_case("font") {
+                                    font_shorthand_families(&resolve_css_vars(v.trim(), &vars))
+                                } else {
+                                    None
+                                };
+                                if let Some(resolved) = families {
                                     let fams: Vec<String> = resolved
                                         .split(',')
                                         .map(|f| f.trim().trim_matches(|c| c == '"' || c == '\''))
                                         .filter(|f| {
                                             !f.is_empty()
+                                                && !f.starts_with("var(")
                                                 && !f.eq_ignore_ascii_case("sans-serif")
                                                 && !f.eq_ignore_ascii_case("system-ui")
                                                 && !f.eq_ignore_ascii_case("-apple-system")
@@ -873,12 +905,15 @@ impl CssStylesheet {
                 Item::FontFace(body) => {
                     let mut family = String::new();
                     let mut src_urls: Vec<String> = Vec::new();
+                    let mut unicode_range = Vec::new();
                     for decl in body.split(';') {
                         if let Some((p, v)) = decl.split_once(':') {
                             let prop = p.trim();
                             let val = v.trim();
                             if prop.eq_ignore_ascii_case("font-family") {
                                 family = val.trim_matches(|c| c == '"' || c == '\'').to_string();
+                            } else if prop.eq_ignore_ascii_case("unicode-range") {
+                                unicode_range = parse_unicode_range(val);
                             } else if prop.eq_ignore_ascii_case("src") {
                                 let mut rest = val;
                                 while let Some(u_idx) = rest.find("url(") {
@@ -894,7 +929,7 @@ impl CssStylesheet {
                         }
                     }
                     for src in src_urls {
-                        font_faces.push(FontFaceRule { family: family.clone(), src });
+                        font_faces.push(FontFaceRule { family: family.clone(), src, unicode_range: unicode_range.clone() });
                     }
                 }
             }

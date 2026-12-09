@@ -1,6 +1,6 @@
 //! Win32 event loop runner, layout pass orchestration, and screenshot harness.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use aura_layout::{Color, ComputedRect, Style, Val};
@@ -33,10 +33,21 @@ where
     T: FnMut() -> bool + 'static,
     F: FnMut(&mut HookContext) -> Element + 'static,
 {
-    run_app_with_viewport(config, on_tick, move |cx, _, _, _| root_component(cx), |_, _| {})
+    run_app_with_viewport(config, on_tick, move |cx, _, _, _| root_component(cx), |_, _, _| {})
 }
 
-/// `on_measurer` receives the window's text measure and scroll offsets once the renderer exists, before the first frame.
+/// Fonts an app finds while it renders, for the window to register before that frame lays out. The app fills it from
+/// inside `root_component`, and the window takes it right after.
+#[derive(Default)]
+pub struct FontInbox {
+    /// Font file bytes to register, in order.
+    pub faces: Vec<Vec<u8>>,
+    /// The sans family to draw with from now on.
+    pub sans_family: Option<String>,
+}
+
+/// `on_measurer` receives the window's text measure, scroll offsets and font inbox once the renderer exists, before the
+/// first frame.
 pub fn run_app_with_viewport<T, F, M>(
     config: WindowConfig,
     mut on_tick: T,
@@ -46,7 +57,7 @@ pub fn run_app_with_viewport<T, F, M>(
 where
     T: FnMut() -> bool + 'static,
     F: FnMut(&mut HookContext, f64, f64, f64) -> Element + 'static,
-    M: FnOnce(TextMeasurer, ScrollOffsets) + 'static,
+    M: FnOnce(TextMeasurer, ScrollOffsets, Rc<RefCell<FontInbox>>) + 'static,
 {
     #[cfg(feature = "backend-win32-gdi")]
     let config = {
@@ -73,7 +84,8 @@ where
         let dirty = Rc::new(Cell::new(true));
         let mut cx = HookContext::new(Rc::clone(&dirty));
         let mut interaction = InteractionState::default();
-        on_measurer(renderer.measurer(), Rc::clone(&interaction.scroll_offsets));
+        let fonts = Rc::new(RefCell::new(FontInbox::default()));
+        on_measurer(renderer.measurer(), Rc::clone(&interaction.scroll_offsets), Rc::clone(&fonts));
         let mut hits: Vec<HitTarget> = Vec::new();
         let mut scrolls: Vec<ScrollTarget> = Vec::new();
         let mut inputs: Vec<TextInputTarget> = Vec::new();
@@ -176,6 +188,14 @@ where
                     );
                     dirty.set(false);
                     cx.flush_effects();
+                    // Fonts the render found are registered before layout, so this frame already measures and draws with them.
+                    let inbox = std::mem::take(&mut *fonts.borrow_mut());
+                    for data in inbox.faces {
+                        renderer.register_font_bytes(data);
+                    }
+                    if let Some(family) = inbox.sans_family {
+                        renderer.set_sans_serif_family(&family);
+                    }
 
                     let vp = (win_size.0 as f32 / scale, win_size.1 as f32 / scale);
                     let mut commands = Vec::new();

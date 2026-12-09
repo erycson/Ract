@@ -540,7 +540,6 @@ impl RenderState {
                 self.css_full_rebuilds += 1;
                 // shortcut: a full rebuild reparses base, sheets and tail (once per frame that needs one); upgrade when removals merge in place too.
                 // shortcut: a re-applied sheet joins the end of the cascade, not its DOM position; upgrade when sheets order by DOM position.
-                // shortcut: @font-face in an injected sheet is parsed but never loaded, because run_engine_loop registers fonts once at startup; upgrade when fonts load per sheet.
                 let layers: Vec<&str> = self
                     .sheets
                     .iter()

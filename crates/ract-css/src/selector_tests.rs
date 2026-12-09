@@ -840,3 +840,30 @@ fn keyframe_steps_and_font_faces_are_not_nested_rules() {
     assert_eq!(sheet.font_faces.len(), 1);
     assert_eq!(sheet.font_faces[0].family, "Brand");
 }
+
+#[test]
+fn font_face_unicode_range_decides_which_faces_cover_a_character() {
+    let sheet = CssStylesheet::parse(
+        "@font-face { font-family: Inter; src: url(latin.woff2); unicode-range: U+0000-00FF, U+0131, U+2000-206F; } \
+         @font-face { font-family: Inter; src: url(cyrillic.woff2); unicode-range: u+0400-045f, U+0301; } \
+         @font-face { font-family: Inter; src: url(greek.woff2); unicode-range: u+1f?? } \
+         @font-face { font-family: Icons; src: url(icons.woff2); } \
+         @font-face { font-family: Odd; src: url(odd.woff2); unicode-range: bogus }",
+    );
+    let covering = |src: &str, ch: char| sheet.font_faces.iter().find(|f| f.src == src).unwrap().covers(ch);
+    assert!(covering("latin.woff2", 'A'), "basic Latin is inside U+0000-00FF");
+    assert!(covering("latin.woff2", '\u{2014}'), "a range end is inclusive");
+    assert!(!covering("cyrillic.woff2", 'A'), "a Cyrillic subset does not cover Latin");
+    assert!(covering("cyrillic.woff2", '\u{0416}'), "a Cyrillic letter is inside U+0400-045F");
+    assert!(!covering("greek.woff2", 'A'), "U+1F?? is a wildcard for U+1F00-U+1FFF");
+    assert!(covering("icons.woff2", 'A'), "a face with no unicode-range covers every character");
+    assert!(covering("odd.woff2", 'A'), "a unicode-range that does not parse covers every character");
+}
+
+#[test]
+fn body_font_shorthand_names_the_primary_family() {
+    let sheet = CssStylesheet::parse(
+        ":root { --sans: \"Inter\", sans-serif; } body { color: red; font: 400 15px/1.5 var(--sans)!important; }",
+    );
+    assert_eq!(sheet.primary_font_family.as_deref(), Some("Inter"));
+}

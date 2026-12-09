@@ -294,6 +294,7 @@ fn reload_keeps_the_window_text_measure() {
     host.attach_window(
         Box::new(|text, font_size, _, _, _| (text.len() as f32 * 100.0, font_size)),
         Rc::new(RefCell::new(std::collections::HashMap::new())),
+        Rc::new(RefCell::new(FontInbox::default())),
     );
     host.current().borrow_mut().eval_script(r##"
         if (probe.offsetWidth !== 500) throw Error("the window measure must size the read: " + probe.offsetWidth);

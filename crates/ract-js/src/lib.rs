@@ -60,7 +60,7 @@ pub fn run_tsx_app(
                     aura_core::Element::Fragment(Vec::new())
                 })
         },
-        move |measure, scroll| {
+        move |measure, scroll, _fonts| {
             let mut eng = measure_eng.borrow_mut();
             eng.set_text_measurer(measure);
             eng.set_scroll_offsets(scroll);

@@ -76,6 +76,47 @@ pub(crate) fn decode_font_bytes(data: Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
+/// Gives a TrueType font its typographic family (name ID 16) as its Windows family (name ID 1). GDI matches a weight only
+/// inside one family, and a semibold face's ID 1 is "Inter SemiBold", so without this "Inter" at 600 falls back to bold.
+/// shortcut: a Windows name is overwritten in place, so a typographic name longer than it is skipped; upgrade when a face needs one.
+#[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
+pub(crate) fn use_typographic_family(font: &mut [u8]) {
+    let be16 = |at: usize| Some(usize::from(u16::from_be_bytes(font.get(at..at + 2)?.try_into().ok()?)));
+    let be32 = |at: usize| Some(u32::from_be_bytes(font.get(at..at + 4)?.try_into().ok()?) as usize);
+    let Some(tables) = be16(4) else { return };
+    let Some(name) = (0..tables).map(|i| 12 + 16 * i).find(|&rec| font.get(rec..rec + 4) == Some(&b"name"[..])) else {
+        return;
+    };
+    let Some(table) = be32(name + 8) else { return };
+    let (Some(count), Some(strings)) = (be16(table + 2), be16(table + 4)) else { return };
+    let mut typographic: Option<Vec<u8>> = None;
+    let mut legacy: Vec<(usize, usize, usize)> = Vec::new();
+    for i in 0..count {
+        let rec = table + 6 + 12 * i;
+        let (Some(platform), Some(name_id), Some(len), Some(offset)) = (be16(rec), be16(rec + 6), be16(rec + 8), be16(rec + 10))
+        else {
+            return;
+        };
+        if platform != 3 {
+            continue;
+        }
+        let at = table + strings + offset;
+        let Some(text) = font.get(at..at + len) else { continue };
+        match name_id {
+            16 if typographic.is_none() => typographic = Some(text.to_vec()),
+            1 => legacy.push((rec, at, len)),
+            _ => {}
+        }
+    }
+    let Some(typographic) = typographic.filter(|t| !t.is_empty()) else { return };
+    for (rec, at, len) in legacy {
+        if typographic.len() <= len {
+            font[at..at + typographic.len()].copy_from_slice(&typographic);
+            font[rec + 8..rec + 10].copy_from_slice(&(typographic.len() as u16).to_be_bytes());
+        }
+    }
+}
+
 pub fn rasterize_svg(svg_str: &str, target_w: u32, target_h: u32) -> Option<(u32, u32, Vec<u8>)> {
     let opt = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_str(svg_str, &opt).ok()?;
@@ -118,4 +159,80 @@ pub(crate) fn resize_rgba_lanczos3(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u3
         return resized.into_raw();
     }
     src.to_vec()
+}
+
+#[cfg(test)]
+mod font_name_tests {
+    use super::use_typographic_family;
+
+    /// A TrueType file whose only table is `name`, holding `records` as (Windows name ID, text), in that order.
+    fn font_with_names(records: &[(u16, &str)]) -> Vec<u8> {
+        let mut strings = Vec::new();
+        let mut table = Vec::new();
+        table.extend_from_slice(&0u16.to_be_bytes()); // format
+        table.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        table.extend_from_slice(&(6 + 12 * records.len() as u16).to_be_bytes()); // offset of the strings
+        for &(name_id, text) in records {
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            for v in [3, 1, 0x409, name_id, bytes.len() as u16, strings.len() as u16] {
+                table.extend_from_slice(&v.to_be_bytes());
+            }
+            strings.extend_from_slice(&bytes);
+        }
+        table.extend_from_slice(&strings);
+        let mut font = Vec::new();
+        font.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // sfnt version
+        font.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // one table, then the search fields
+        font.extend_from_slice(b"name");
+        font.extend_from_slice(&[0; 4]); // checksum
+        font.extend_from_slice(&28u32.to_be_bytes()); // the table starts after the directory
+        font.extend_from_slice(&(table.len() as u32).to_be_bytes());
+        font.extend_from_slice(&table);
+        font
+    }
+
+    /// The text of the first Windows family name (name ID 1) in `font`.
+    fn windows_family(font: &[u8]) -> String {
+        let count = u16::from_be_bytes([font[30], font[31]]) as usize;
+        let strings = 28 + u16::from_be_bytes([font[32], font[33]]) as usize;
+        let field = |rec: usize, at: usize| u16::from_be_bytes([font[rec + at], font[rec + at + 1]]) as usize;
+        let rec = (0..count).map(|i| 34 + 12 * i).find(|&rec| field(rec, 6) == 1).unwrap();
+        let units: Vec<u16> = font[strings + field(rec, 10)..][..field(rec, 8)]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&units).unwrap()
+    }
+
+    #[test]
+    fn a_face_takes_its_typographic_family_as_its_windows_family() {
+        let mut font = font_with_names(&[(1, "Inter SemiBold"), (2, "Regular"), (16, "Inter"), (4, "Inter SemiBold")]);
+        use_typographic_family(&mut font);
+        assert_eq!(windows_family(&font), "Inter");
+    }
+
+    #[test]
+    fn a_face_without_a_typographic_family_keeps_its_name() {
+        let mut font = font_with_names(&[(1, "KaTeX_AMS")]);
+        use_typographic_family(&mut font);
+        assert_eq!(windows_family(&font), "KaTeX_AMS");
+    }
+
+    #[test]
+    fn a_longer_typographic_family_is_not_written_over_a_shorter_name() {
+        let mut font = font_with_names(&[(1, "Inter"), (16, "Inter Display Semibold")]);
+        use_typographic_family(&mut font);
+        assert_eq!(windows_family(&font), "Inter");
+    }
+
+    #[test]
+    fn a_damaged_font_is_left_alone() {
+        let font = font_with_names(&[(1, "Inter SemiBold"), (16, "Inter")]);
+        let mut short = font[..40].to_vec();
+        use_typographic_family(&mut short);
+        assert_eq!(short, font[..40]);
+        let mut none = vec![0u8; 8];
+        use_typographic_family(&mut none);
+        assert_eq!(none, vec![0u8; 8]);
+    }
 }

@@ -145,6 +145,19 @@ fn font_shorthand_sets_weight_size_and_line_height() {
 }
 
 #[test]
+fn font_shorthand_families_is_the_text_after_size_and_line_height() {
+    use super::properties::font_shorthand_families;
+    assert_eq!(font_shorthand_families("400 0.9375rem/1.5 \"Inter\", sans-serif").as_deref(), Some("\"Inter\", sans-serif"));
+    assert_eq!(font_shorthand_families("italic bold 12px / 2 \"Helvetica Neue\", Arial").as_deref(), Some("\"Helvetica Neue\", Arial"));
+    assert_eq!(font_shorthand_families("14px Inter Fallback: Arial").as_deref(), Some("Inter Fallback: Arial"));
+    // A body rule keeps its `!important` in the value it passes here.
+    assert_eq!(font_shorthand_families("15px Inter!important").as_deref(), Some("Inter"));
+    // No size, or a size with no family after it, names no family.
+    assert_eq!(font_shorthand_families("600"), None);
+    assert_eq!(font_shorthand_families("12px"), None);
+}
+
+#[test]
 fn font_shorthand_reads_a_var_chain_and_ignores_system_keywords() {
     let sheet = CssStylesheet::parse(
         ":root { --w: 600; --s: 14px; --lh: 20px; --f: var(--w) var(--s)/var(--lh) Inter, sans-serif }\n\

@@ -3,7 +3,11 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use aura_core::{events::ScrollOffsets, runner::run_app_with_viewport, Element, Style, TextMeasurer, WindowConfig};
+use aura_core::{
+    events::ScrollOffsets,
+    runner::{run_app_with_viewport, FontInbox},
+    Element, Style, TextMeasurer, WindowConfig,
+};
 pub use ract_js::{JsEngine, NativeValue};
 
 pub fn create_react_engine(css_source: &str, js_source: &str) -> Result<Rc<RefCell<JsEngine>>, String> {
@@ -174,6 +178,10 @@ struct AppHost {
     /// The window's text measure, shared by every engine the app builds. Set once the window exists.
     measurer: RefCell<Option<Rc<RefCell<TextMeasurer>>>>,
     scroll: RefCell<Option<ScrollOffsets>>,
+    /// The window's font inbox, where the fonts a render brings are handed to the window. Set with the measure.
+    inbox: RefCell<Option<Rc<RefCell<FontInbox>>>>,
+    /// The @font-face files offered so far, across every engine the app builds.
+    faces: RefCell<FontFaceLoader>,
     /// Bumped by each reload, so the frame cache from the old engine is not reused.
     generation: Cell<u64>,
 }
@@ -188,6 +196,8 @@ impl AppHost {
             viewport: Cell::new(viewport),
             measurer: RefCell::new(None),
             scroll: RefCell::new(None),
+            inbox: RefCell::new(None),
+            faces: RefCell::new(FontFaceLoader::default()),
             generation: Cell::new(0),
         }))
     }
@@ -196,10 +206,11 @@ impl AppHost {
         Rc::clone(&self.engine.borrow())
     }
 
-    /// Hands the window's text measure and scroll offsets to the live engine. Called once, before the first frame.
-    fn attach_window(&self, measure: TextMeasurer, scroll: ScrollOffsets) {
+    /// Hands the window's text measure, scroll offsets and font inbox to the live engine. Called once, before the first frame.
+    fn attach_window(&self, measure: TextMeasurer, scroll: ScrollOffsets, inbox: Rc<RefCell<FontInbox>>) {
         *self.measurer.borrow_mut() = Some(Rc::new(RefCell::new(measure)));
         *self.scroll.borrow_mut() = Some(scroll);
+        *self.inbox.borrow_mut() = Some(inbox);
         self.apply_window(&self.current());
     }
 
@@ -262,14 +273,27 @@ fn compact_heap() {
     }
 }
 
-fn load_font_face_bytes(src: &str) -> Option<Vec<u8>> {
+/// The path under the served root that a font URL names. The sheets sit at the root, so a `..` that would climb above it
+/// is dropped, as a browser resolves it. shortcut: resolves against the root, not the sheet's directory; upgrade when a sheet in a subdirectory loads fonts.
+fn root_relative_path(src: &str) -> Option<String> {
     if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
         return None;
     }
-    let rel = src.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
-    if rel.is_empty() {
-        return None;
+    let mut parts: Vec<&str> = Vec::new();
+    for part in src.split(['?', '#']).next().unwrap_or("").split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
     }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn load_font_face_bytes(src: &str) -> Option<Vec<u8>> {
+    let rel = root_relative_path(src)?;
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(base) = std::env::var("RACT_PUBLIC_DIR") {
         let bp = std::path::PathBuf::from(base);
@@ -291,7 +315,7 @@ fn load_font_face_bytes(src: &str) -> Option<Vec<u8>> {
         }
     }
     for root in roots {
-        let p = root.join(rel);
+        let p = root.join(&rel);
         if let Ok(bytes) = std::fs::read(&p) {
             return Some(bytes);
         }
@@ -353,23 +377,31 @@ pub fn run_react_tsx_app_with_setup(
     run_engine_loop(config, host)
 }
 
-fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), String> {
-    {
-        let engine = host.current();
-        let eng = engine.borrow();
-        let mut seen_fonts = std::collections::HashSet::new();
-        let mut seen_faces = std::collections::HashSet::new();
+/// The @font-face files an app's engines have offered. A file is offered once however often the sheets that name it are
+/// merged, so each loads once, and a sheet injected later loads its own faces.
+#[derive(Default)]
+struct FontFaceLoader {
+    /// Each `src` offered, loaded or not.
+    offered: std::collections::HashSet<String>,
+    /// Each (family, file stem) loaded, so the woff of a loaded woff2 is skipped.
+    loaded: std::collections::HashSet<(String, String)>,
+}
+
+impl FontFaceLoader {
+    /// The bytes of the engine's faces not offered yet, in source order.
+    fn take_new(&mut self, eng: &JsEngine) -> Vec<Vec<u8>> {
+        let mut fresh = Vec::new();
         for ff in &eng.stylesheet().font_faces {
-            if !seen_fonts.insert(ff.src.clone()) {
+            // shortcut: GDI cannot pick a face by unicode-range, so only faces covering basic Latin load; upgrade when text outside Latin needs its own subset.
+            if !self.offered.insert(ff.src.clone()) || !ff.covers('A') {
                 continue;
             }
             let stem = ff.src.rsplit_once('.').map(|(s, _)| s).unwrap_or(&ff.src);
-            let face_key = (ff.family.to_lowercase(), stem.to_string());
-            if seen_faces.contains(&face_key) && !ff.src.ends_with(".woff2") {
+            let key = (ff.family.to_lowercase(), stem.to_string());
+            if self.loaded.contains(&key) && !ff.src.ends_with(".woff2") {
                 continue;
             }
             if let Some(bytes) = load_font_face_bytes(&ff.src) {
-                seen_faces.insert(face_key);
                 if std::env::var_os("RACT_DEBUG").is_some() {
                     eprintln!(
                         "[RACT_DEBUG][FONT] @font-face '{}' loaded {} bytes from {}",
@@ -378,11 +410,21 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
                         ff.src
                     );
                 }
-                config.custom_fonts.push(bytes);
+                self.loaded.insert(key);
+                fresh.push(bytes);
             } else if std::env::var_os("RACT_DEBUG").is_some() {
                 eprintln!("[RACT_DEBUG][FONT] @font-face '{}' NOT found: {}", ff.family, ff.src);
             }
         }
+        fresh
+    }
+}
+
+fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), String> {
+    {
+        let engine = host.current();
+        let eng = engine.borrow();
+        config.custom_fonts.extend(host.faces.borrow_mut().take_new(&eng));
         if config.sans_serif_family.is_none() {
             config.sans_serif_family = eng.stylesheet().primary_font_family.clone();
         }
@@ -430,12 +472,21 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
                     eprintln!("RACT_DUMP_STYLES: cannot write {}: {err}", path.to_string_lossy());
                 }
             }
+            // A sheet the render merged may bring @font-face files, which the window registers before this frame lays out.
+            let fresh = render_host.faces.borrow_mut().take_new(&borrowed);
+            if !fresh.is_empty() {
+                if let Some(window_inbox) = render_host.inbox.borrow().as_ref() {
+                    let mut window_inbox = window_inbox.borrow_mut();
+                    window_inbox.faces.extend(fresh);
+                    window_inbox.sans_family = borrowed.stylesheet().primary_font_family.clone();
+                }
+            }
             cached_element = Some(el.clone());
             cached_generation = generation;
             el
         },
-        // The window's measure and scroll offsets serve synchronous layouts. They are set before the first frame.
-        move |measure, scroll| measure_host.attach_window(measure, scroll),
+        // The window's measure, scroll offsets and font inbox serve the engine. They are set before the first frame.
+        move |measure, scroll, inbox| measure_host.attach_window(measure, scroll, inbox),
     )
 }
 
@@ -555,6 +606,29 @@ mod tests;
 
 #[cfg(test)]
 mod tests_location;
+
+#[cfg(test)]
+mod font_path_tests {
+    use super::root_relative_path;
+
+    #[test]
+    fn a_font_url_climbing_above_the_root_resolves_to_the_root() {
+        assert_eq!(
+            root_relative_path("../../fonts/inter-latin-600-normal.69a8d1d.woff2").as_deref(),
+            Some("fonts/inter-latin-600-normal.69a8d1d.woff2")
+        );
+        assert_eq!(root_relative_path("/fonts/a.woff2?v=2#x").as_deref(), Some("fonts/a.woff2"));
+        assert_eq!(root_relative_path("fonts/KaTeX/../a.woff2").as_deref(), Some("fonts/a.woff2"));
+        assert_eq!(root_relative_path("./a.woff2").as_deref(), Some("a.woff2"));
+    }
+
+    #[test]
+    fn a_remote_data_or_empty_font_url_names_no_file() {
+        assert_eq!(root_relative_path("https://example.com/a.woff2"), None);
+        assert_eq!(root_relative_path("data:font/woff2;base64,AAAA"), None);
+        assert_eq!(root_relative_path("/?v=1"), None);
+    }
+}
 
 #[cfg(test)]
 mod cache_prune_tests {

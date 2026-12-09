@@ -725,6 +725,16 @@ pub(crate) fn font_shorthand_size(val: &str) -> Option<String> {
     split_ws(&spaced).into_iter().find(|t| font_size_px(t).is_some()).map(str::to_string)
 }
 
+/// The family list of a `font` shorthand: the text after its size and line height, which the shorthand ends with.
+pub(crate) fn font_shorthand_families(val: &str) -> Option<String> {
+    let spaced = val.replace("!important", "").replace('/', " / ");
+    let tokens = split_ws(&spaced);
+    let size_at = tokens.iter().position(|t| font_size_px(t).is_some())?;
+    let start = if tokens.get(size_at + 1) == Some(&"/") { size_at + 3 } else { size_at + 1 };
+    let families = tokens.get(start..)?.join(" ");
+    (!families.is_empty()).then_some(families)
+}
+
 fn apply_font_shorthand(style: &mut Style, val: &str) {
     // System font keywords name a font this engine does not model, so they leave the style as it is.
     if matches!(val.trim(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar" | "inherit") {
