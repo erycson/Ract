@@ -97,7 +97,6 @@ pub(crate) fn paint_root(ctx: &mut CollectCtx<'_>, root: &BuiltNode) {
     paint_over(ctx);
 }
 
-/// Paints a child box. A fixed box is placed against the window, so the origin of its parent does not move it.
 /// How far the content of `node` reaches below its top edge, in its own coordinates. A child that clips (a scroll view, or
 /// a box with overflow other than visible) counts only its border box, so its content cannot scroll an ancestor.
 fn content_bottom(tree: &CalcTree<TextMeasure>, node: &BuiltNode) -> f32 {
@@ -113,6 +112,7 @@ fn content_bottom(tree: &CalcTree<TextMeasure>, node: &BuiltNode) -> f32 {
     bottom
 }
 
+/// Paints a child box. A fixed box is placed against the window, so the origin of its parent does not move it.
 fn collect_child(ctx: &mut CollectCtx<'_>, child: &BuiltNode, parent_x: f32, parent_y: f32, under_hover: bool) {
     let (x, y) = if built_style(&child.kind).position_fixed { (0.0, 0.0) } else { (parent_x, parent_y) };
     collect_commands(ctx, child, x, y, under_hover);
