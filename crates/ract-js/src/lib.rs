@@ -3968,4 +3968,28 @@ mod tests {
         assert_eq!(fetches_of(&log, "/b.png"), 1, "a drawn image is never evicted and refetched");
         assert_eq!(cached(&engine), 2);
     }
+
+    #[test]
+    fn a_text_node_takes_the_line_height_of_its_block() {
+        let js = r#"
+            function App() {
+                return Ract.createElement(Ract.View, null,
+                    Ract.createElement("div", { style: { fontSize: 24, lineHeight: 1.25 } }, "Be in your element"));
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let Element::Div { children, .. } = el else {
+            panic!("expected the view as a Div");
+        };
+        let Element::Div { children: block, .. } = &children[0] else {
+            panic!("expected the block as a Div");
+        };
+        let Element::Span { style, .. } = &block[0] else {
+            panic!("expected the text as a span");
+        };
+        assert_eq!(style.line_height, 1.25, "a text node inherits its block's line height, as a browser does");
+    }
 }

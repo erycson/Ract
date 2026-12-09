@@ -42,6 +42,7 @@ impl RenderState {
             let mut s = Style::default();
             s.color = inherited_style.color;
             s.font_size = inherited_style.font_size;
+            s.line_height = inherited_style.line_height;
             s.text_align = inherited_style.text_align;
             return Element::span(s, text);
         }
