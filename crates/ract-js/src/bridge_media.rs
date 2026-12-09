@@ -164,12 +164,12 @@ impl RenderState {
         };
         let svg_w = (w_px.round() as u32).clamp(1, 4096);
         let svg_h = (h_px.round() as u32).clamp(1, 4096);
-        // The stroke is the icon's outline: a `stroke` prop sets it, and an icon with no fill is drawn as an outline in the
-        // text colour. A filled icon has none, as in a browser, so its paths are not thickened.
+        // The stroke is the icon's outline: a `stroke` prop sets it, and an icon with no fill anywhere is drawn as an outline
+        // in the text colour. An icon whose paths paint themselves has none, as in a browser, so its paths are not thickened.
         let root_stroke = match props.and_then(|p| get_str(p, "stroke")) {
             Some(v) if v.trim().eq_ignore_ascii_case("currentcolor") => stroke_hex.clone(),
             Some(v) => self.stylesheet.resolve_value(&v),
-            None if root_fill == "none" => stroke_hex.clone(),
+            None if root_fill == "none" && !paints_own_fill(&body) => stroke_hex.clone(),
             None => "none".to_string(),
         };
         // `color` is what currentColor resolves to, so a fill of currentColor takes the text colour.
@@ -404,6 +404,26 @@ fn escape_xml_attr(s: &str) -> String {
 
 fn escape_xml_text(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Whether an icon's serialized children paint a fill of their own. A browser draws no outline for such an icon, so the
+/// root's outline fallback must not be drawn over it.
+/// shortcut: a fill set only in a child's style attribute is not seen, upgrade when an icon paints that way.
+fn paints_own_fill(body: &str) -> bool {
+    body.split(" fill=\"").skip(1).any(|rest| rest.split('"').next().is_some_and(|v| v != "none"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paints_own_fill;
+
+    #[test]
+    fn a_child_fill_stops_the_outline_fallback() {
+        // Cinny's folds icons: the root has fill="none" and each path paints itself with currentColor.
+        assert!(paints_own_fill(r#"<path fill-rule="evenodd" d="M1 1" fill="currentColor"/>"#));
+        // An outline icon's paths leave the fill to the root, so the outline fallback still applies.
+        assert!(!paints_own_fill(r#"<path d="M1 1"/><path fill="none" d="M2 2"/>"#));
+    }
 }
 
 pub(crate) fn camel_to_kebab(s: &str) -> String {
