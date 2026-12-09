@@ -8,7 +8,7 @@
 
 #![cfg(target_os = "windows")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
@@ -23,7 +23,7 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM}
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -268,6 +268,17 @@ where
     Ok(())
 }
 
+thread_local! {
+    /// The client area WM_PAINT is repainting, while its RedrawRequested runs. None at any other time.
+    static PAINT_RECT: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
+}
+
+/// The client area WM_PAINT is repainting, as (left, top, right, bottom), during its RedrawRequested. None outside a
+/// WM_PAINT, so a redraw the window did not ask for repaints all of it.
+pub fn paint_rect() -> Option<(i32, i32, i32, i32)> {
+    PAINT_RECT.with(Cell::get)
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -283,8 +294,12 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
+            let mut update = RECT::default();
+            let has_update = GetUpdateRect(hwnd, Some(&mut update as *mut RECT), false).as_bool();
             let _ = ValidateRect(hwnd, None);
+            PAINT_RECT.with(|p| p.set(has_update.then_some((update.left, update.top, update.right, update.bottom))));
             (state.handler)(WindowEvent::RedrawRequested);
+            PAINT_RECT.with(|p| p.set(None));
             LRESULT(0)
         }
         WM_TIMER => {

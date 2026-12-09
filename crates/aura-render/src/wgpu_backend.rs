@@ -306,6 +306,12 @@ impl Renderer {
         self.render_internal(commands, clear_color, None);
     }
 
+    /// Paints the frame for the window. The GPU repaints it whole, so `invalid`, the area the system asks to repaint, is
+    /// not used; the GDI backend uses it to copy only the changed area.
+    pub fn present(&mut self, commands: &[DisplayCommand], clear_color: Color, _invalid: Option<crate::damage::Rect>) {
+        self.render(commands, clear_color);
+    }
+
     pub fn render_and_save_png(&mut self, commands: &[DisplayCommand], clear_color: Color, path: &str) {
         self.render_internal(commands, clear_color, Some(path));
     }

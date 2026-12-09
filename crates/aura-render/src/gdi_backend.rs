@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     FF_SWISS, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 
+use crate::damage::{self, Painter, Plan, Rect};
 use crate::gdi_media::{read_kerning, to_colorref, to_wide_z, unit_advances, vertical_metrics};
 use crate::kerning::Kerning;
 use crate::text_layout::{line_box_px, wrap_lines, AdvanceCache, FaceMetrics};
@@ -91,6 +92,9 @@ pub struct Renderer {
     font_handles: Vec<HANDLE>,
     font_cache: HashMap<(i32, u16, bool, bool, bool), HFONT>,
     image_cache: HashMap<(u64, u32, u32), Vec<u8>>,
+    /// The clear colour and command list of the frame the back buffer holds, which the next present diffs against. None
+    /// when the back buffer holds nothing that can be diffed, so the next frame is painted whole.
+    drawn: Option<(Color, Vec<DisplayCommand>)>,
 }
 
 impl Renderer {
@@ -119,6 +123,7 @@ impl Renderer {
             font_handles: Vec::new(),
             font_cache: HashMap::new(),
             image_cache: HashMap::new(),
+            drawn: None,
         };
         r.recreate_backbuffer(w.max(1), h.max(1));
         Ok(r)
@@ -166,6 +171,7 @@ impl Renderer {
 
     /// Deletes every cached font and moves the generation on, so the measurer drops its own fonts too.
     fn drop_fonts(&mut self) {
+        self.drawn = None;
         self.sans.borrow_mut().forget_fonts();
         unsafe {
             for (_, hf) in self.font_cache.drain() {
@@ -175,6 +181,7 @@ impl Renderer {
     }
 
     fn recreate_backbuffer(&mut self, w: u32, h: u32) {
+        self.drawn = None;
         unsafe {
             if !self.dib.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(self.dib.0));
@@ -216,6 +223,10 @@ impl Renderer {
     pub fn resize(&mut self, width: u32, height: u32, scale_factor: f32) {
         if width == 0 || height == 0 {
             return;
+        }
+        if scale_factor != self.scale_factor {
+            // Every size in the frame changes with the scale, so nothing drawn can be diffed.
+            self.drawn = None;
         }
         self.scale_factor = scale_factor;
         self.scale.set(scale_factor);
@@ -291,12 +302,79 @@ impl Renderer {
         Box::new(move |t, fs, fw, lh, ls, mw| text.measure(t, fs, fw, lh, ls, mw))
     }
 
+    /// Paints `commands` whole, into the back buffer and onto the window.
     pub fn render(&mut self, commands: &[DisplayCommand], clear_color: Color) {
-        self.render_internal(commands, clear_color, None);
+        let window = self.window_rect();
+        self.render_internal(commands, clear_color, window, window, None);
+        self.remember(commands, clear_color);
     }
 
     pub fn render_and_save_png(&mut self, commands: &[DisplayCommand], clear_color: Color, path: &str) {
-        self.render_internal(commands, clear_color, Some(path));
+        let window = self.window_rect();
+        self.render_internal(commands, clear_color, window, window, Some(path));
+        self.remember(commands, clear_color);
+    }
+
+    /// Paints `commands` onto the window, repainting only the pixels that differ from the frame last painted. Then copies
+    /// to the window the repainted pixels and `invalid`, the area the system asks to repaint (None: the whole window).
+    /// The window shows what a full repaint gives: every pixel that changed is in the region repainted.
+    pub fn present(&mut self, commands: &[DisplayCommand], clear_color: Color, invalid: Option<Rect>) {
+        let window = self.window_rect();
+        let drawn = self.drawn.take();
+        let plan = match &drawn {
+            // A new clear colour changes the pixels the commands leave bare, which the plan does not look at.
+            Some((clear, last)) if *clear == clear_color => damage::plan(last, commands, window, self.scale_factor, self),
+            _ => Plan::Full,
+        };
+        let region = match plan {
+            Plan::Unchanged => Rect::default(),
+            Plan::Region(region) => region,
+            Plan::Full => window,
+        };
+        let present = match invalid {
+            Some(area) => region.union(area).intersect(window),
+            None => window,
+        };
+        match plan {
+            Plan::Unchanged => self.blit(present),
+            Plan::Region(_) | Plan::Full => self.render_internal(commands, clear_color, region, present, None),
+        }
+        self.remember(commands, clear_color);
+    }
+
+    fn window_rect(&self) -> Rect {
+        Rect::new(0, 0, self.width as i32, self.height as i32)
+    }
+
+    /// Keeps `commands` as the frame the back buffer now holds, for the next present to diff against.
+    fn remember(&mut self, commands: &[DisplayCommand], clear_color: Color) {
+        if !self.mem_dc.is_invalid() && !self.bits.is_null() {
+            self.drawn = Some((clear_color, commands.to_vec()));
+        }
+    }
+
+    /// Copies `area` of the back buffer to the window. An empty area copies nothing.
+    fn blit(&self, area: Rect) {
+        if area.is_empty() || self.mem_dc.is_invalid() {
+            return;
+        }
+        let blit_start = std::time::Instant::now();
+        unsafe {
+            let screen_dc = GetDC(self.hwnd);
+            let _ = BitBlt(
+                screen_dc,
+                area.x0,
+                area.y0,
+                area.x1 - area.x0,
+                area.y1 - area.y0,
+                self.mem_dc,
+                area.x0,
+                area.y0,
+                SRCCOPY,
+            );
+            let _ = ReleaseDC(self.hwnd, screen_dc);
+        }
+        crate::perf::note_ms("blit_ms", blit_start);
     }
 
     fn current_clip(&self, clip_stack: &[RECT]) -> RECT {
@@ -308,10 +386,14 @@ impl Renderer {
         })
     }
 
+    /// Paints `commands` into the back buffer over `region`, the whole window for a full repaint, then copies `present` to
+    /// the window. A screenshot saves the back buffer instead and copies nothing.
     fn render_internal(
         &mut self,
         commands: &[DisplayCommand],
         clear_color: Color,
+        region: Rect,
+        present: Rect,
         screenshot_path: Option<&str>,
     ) {
         if self.mem_dc.is_invalid() || self.bits.is_null() {
@@ -320,15 +402,17 @@ impl Renderer {
 
         let raster_start = std::time::Instant::now();
         let s = self.scale_factor;
-        let w = self.width as i32;
-        let h = self.height as i32;
+        let window = self.window_rect();
+        let region = region.intersect(window);
+        // A region short of the window skips the commands that cannot reach it. A full repaint paints every command.
+        let cull = region != window;
+        let fill = to_win(region);
         let mut clip_stack: Vec<RECT> = Vec::new();
         let mut rounded_stack: Vec<Option<(f32, f32, f32, f32, f32)>> = Vec::new();
 
         unsafe {
             let bg_brush = CreateSolidBrush(to_colorref(clear_color));
-            let full_rect = RECT { left: 0, top: 0, right: w, bottom: h };
-            FillRect(self.mem_dc, &full_rect, bg_brush);
+            FillRect(self.mem_dc, &fill, bg_brush);
             let _ = DeleteObject(HGDIOBJ(bg_brush.0));
             SetBkMode(self.mem_dc, TRANSPARENT);
 
@@ -337,6 +421,13 @@ impl Renderer {
             let (mut quad_ms, mut text_ms, mut image_ms) = (0.0f64, 0.0f64, 0.0f64);
             for cmd in commands {
                 let cmd_start = timed.then(std::time::Instant::now);
+                let clip_command = matches!(cmd, DisplayCommand::PushClip(_) | DisplayCommand::PushRoundedClip(..) | DisplayCommand::PopClip);
+                if cull && !clip_command {
+                    let top = from_win(self.current_clip(&clip_stack));
+                    if self.paint_reach(cmd, top).is_some_and(|reach| !reach.overlaps(region)) {
+                        continue;
+                    }
+                }
                 match cmd {
                     DisplayCommand::PushClip(crect) | DisplayCommand::PushRoundedClip(crect, _) => {
                         let prev = self.current_clip(&clip_stack);
@@ -366,7 +457,7 @@ impl Renderer {
                         rounded_stack.pop();
                     }
                     DisplayCommand::Quad { rect, style } => {
-                        let clip = self.current_clip(&clip_stack);
+                        let clip = clip_within(self.current_clip(&clip_stack), fill);
                         let rclip = rounded_stack.last().copied().flatten();
                         // The blur reads what is painted under the box, so it runs before the box, its shadow and its fill.
                         if style.backdrop_blur > 0.0 {
@@ -378,7 +469,7 @@ impl Renderer {
                         self.draw_quad(rect, style, clip, rclip);
                     }
                     DisplayCommand::Text { rect, text, font_size, font_weight, rotation, italic, underline, strikeout, line_height, letter_spacing, color, align } => {
-                        let clip = self.current_clip(&clip_stack);
+                        let clip = clip_within(self.current_clip(&clip_stack), fill);
                         self.draw_text_gdi(rect, text, *font_size, *font_weight, *rotation, *italic, *underline, *strikeout, *line_height, *letter_spacing, *color, *align, clip);
                     }
                     DisplayCommand::Image {
@@ -390,7 +481,7 @@ impl Renderer {
                         border_radius,
                         opacity,
                     } => {
-                        let clip = self.current_clip(&clip_stack);
+                        let clip = clip_within(self.current_clip(&clip_stack), fill);
                         let dw = (rect.width * s).round().max(1.0) as u32;
                         let dh = (rect.height * s).round().max(1.0) as u32;
                         if *width != dw || *height != dh {
@@ -426,25 +517,47 @@ impl Renderer {
                 crate::perf::note("image_ms", format_args!("{image_ms:.2}"));
             }
 
+            // The commands wrote colour; the back buffer's alpha is opaque over the region, as over the whole window.
             let total = (self.width * self.height) as usize;
-            let buf_u32 = std::slice::from_raw_parts_mut(self.bits as *mut u32, total);
-            for px in buf_u32.iter_mut() {
-                *px |= 0xFF00_0000;
+            if !region.is_empty() {
+                let stride = self.width as usize;
+                let buf_u32 = std::slice::from_raw_parts_mut(self.bits as *mut u32, total);
+                for y in region.y0..region.y1 {
+                    let row = y as usize * stride + region.x0 as usize;
+                    for px in &mut buf_u32[row..row + (region.x1 - region.x0) as usize] {
+                        *px |= 0xFF00_0000;
+                    }
+                }
             }
 
             crate::perf::note_ms("raster_ms", raster_start);
+            crate::perf::note("repaint", if region == window { "full" } else { "region" });
+            crate::perf::note("repaint_px", region.area());
             if let Some(out_path) = screenshot_path {
                 self.save_dib_png(out_path, total);
                 return;
             }
-
-            let blit_start = std::time::Instant::now();
-            let screen_dc = GetDC(self.hwnd);
-            let _ = BitBlt(screen_dc, 0, 0, w, h, self.mem_dc, 0, 0, SRCCOPY);
-            let _ = ReleaseDC(self.hwnd, screen_dc);
-            crate::perf::note_ms("blit_ms", blit_start);
         }
+        self.blit(present);
     }
+}
+
+/// `top` cut to `region`: the clip a draw paints under when only `region` is repainted.
+fn clip_within(top: RECT, region: RECT) -> RECT {
+    RECT {
+        left: top.left.max(region.left),
+        top: top.top.max(region.top),
+        right: top.right.min(region.right),
+        bottom: top.bottom.min(region.bottom),
+    }
+}
+
+fn to_win(r: Rect) -> RECT {
+    RECT { left: r.x0, top: r.y0, right: r.x1, bottom: r.y1 }
+}
+
+fn from_win(r: RECT) -> Rect {
+    Rect::new(r.left, r.top, r.right, r.bottom)
 }
 
 impl Drop for Renderer {

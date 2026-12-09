@@ -27,6 +27,12 @@ pub(crate) fn mix_f32(a: f32, b: f32, t: f32) -> f32 {
 }
 
 #[inline]
+/// The box-pass radius of a backdrop blur with deviation `sigma` device pixels. A box of width 2r+1 adds (w^2 - 1) / 12
+/// to the variance, so three of them give (w^2 - 1) / 4 = sigma^2. Zero means the blur does nothing.
+pub(crate) fn blur_radius(sigma: f32) -> usize {
+    (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) * 0.5).round().max(0.0) as usize
+}
+
 fn mix_color(a: Color, b: Color, t: f32) -> Color {
     Color {
         r: mix_f32(a.r, b.r, t),
@@ -173,8 +179,7 @@ impl Renderer {
     pub(crate) unsafe fn draw_backdrop_blur(&self, rect: &ComputedRect, style: &Style, clip: RECT) {
         let s = self.scale_factor;
         let sigma = style.backdrop_blur * s;
-        // A box of width 2r+1 adds (w^2 - 1) / 12 to the variance, so three of them give (w^2 - 1) / 4 = sigma^2.
-        let r = (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) * 0.5).round().max(0.0) as usize;
+        let r = blur_radius(sigma);
         if r == 0 {
             return;
         }

@@ -117,7 +117,75 @@ pub(crate) fn vertical_metrics(dc: HDC) -> Option<FaceMetrics> {
     (em > 0.0).then_some(FaceMetrics { ascent: ascent / em, descent: -descent / em, line_gap: gap / em })
 }
 
+/// One line of a text run, placed where `draw_text_gdi` draws it, in device pixels.
+pub(crate) struct PlacedLine {
+    /// The glyphs of the line are the text's units `start..end`.
+    pub start: usize,
+    pub end: usize,
+    /// Device x of the first glyph's origin.
+    pub origin: i32,
+    /// Device y of the baseline.
+    pub baseline: i32,
+    /// The width of the line's advances.
+    pub width: f32,
+    /// The advance of each glyph, as ExtTextOutW takes it.
+    pub steps: Vec<i32>,
+}
+
 impl Renderer {
+    /// Wraps, aligns and places `text` in `rect` as `draw_text_gdi` draws it. Returns the text's UTF-16 units and its
+    /// non-empty lines. The advances are the ones `measure_text` reads, so the lines are the drawn ones.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn place_text(
+        &mut self,
+        rect: &ComputedRect,
+        text: &str,
+        font_size: f32,
+        font_weight: u16,
+        line_height: f32,
+        letter_spacing: f32,
+        align: Align,
+    ) -> (Vec<u16>, Vec<PlacedLine>) {
+        let s = self.scale_factor;
+        let design = self.font_at(-DESIGN_PX, font_weight, false, false, false);
+        let kern = self.kerning(font_weight);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut advances = self.advances_of(design, font_weight, text, font_size * s, &kern).to_vec();
+        for advance in &mut advances {
+            *advance += letter_spacing * s;
+        }
+        // One spare pixel, as paint gives a text rect: the measure and the draw can round apart.
+        let lines = wrap_lines(&units, &advances, Some((rect.width + 1.0) * s));
+        let face = self.vertical(font_weight);
+        let line_px = line_box_px(font_size, line_height, face);
+        let (ascent, descent, _) = face.px(font_size);
+        let placed = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.end != line.start)
+            .map(|(index, line)| {
+                let slack = rect.width * s - line.width;
+                let shift = match align {
+                    Align::Center => slack * 0.5,
+                    Align::End => slack,
+                    _ => 0.0,
+                };
+                let (origin, steps) = glyph_steps(&advances[line.start..line.end], rect.x * s + shift);
+                // Blink rounds ascent and descent to whole px before it splits the leading.
+                let y = baseline(rect.y + index as f32 * line_px, line_px, ascent, descent);
+                PlacedLine {
+                    start: line.start,
+                    end: line.end,
+                    origin,
+                    baseline: (y * s).round() as i32,
+                    width: line.width,
+                    steps,
+                }
+            })
+            .collect();
+        (units, placed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_text_gdi(
         &mut self,
@@ -143,22 +211,11 @@ impl Renderer {
             let saved = SaveDC(self.mem_dc);
             IntersectClipRect(self.mem_dc, clip.left, clip.top, clip.right, clip.bottom);
             let font = self.get_or_create_font(font_size, font_weight, italic, underline, strikeout);
-            let design = self.font_at(-DESIGN_PX, font_weight, false, false, false);
-            let kern = self.kerning(font_weight);
             let old_f = SelectObject(self.mem_dc, HGDIOBJ(font.0));
             SetTextColor(self.mem_dc, to_colorref(color));
-            // Glyphs are placed by their baseline, which `baseline` computes.
+            // Glyphs are placed by their baseline, which `place_text` computes.
             SetTextAlign(self.mem_dc, TA_BASELINE);
-            let units: Vec<u16> = text.encode_utf16().collect();
-            let mut advances = self.advances_of(design, font_weight, text, font_size * s, &kern).to_vec();
-            for advance in &mut advances {
-                *advance += letter_spacing * s;
-            }
-            // One spare pixel, as paint gives a text rect: the measure and the draw can round apart.
-            let lines = wrap_lines(&units, &advances, Some((rect.width + 1.0) * s));
-            let face = self.vertical(font_weight);
-            let line_px = line_box_px(font_size, line_height, face);
-            let (ascent, descent, _) = face.px(font_size);
+            let (units, lines) = self.place_text(rect, text, font_size, font_weight, line_height, letter_spacing, align);
             let tr = RECT {
                 left: (rect.x * s).round() as i32,
                 top: (rect.y * s).round() as i32,
@@ -202,28 +259,16 @@ impl Renderer {
                     background.extend_from_slice(std::slice::from_raw_parts(self.bits.add(offset), row_bytes));
                 }
             }
-            for (index, line) in lines.iter().enumerate() {
-                if line.end == line.start {
-                    continue;
-                }
-                let slack = rect.width * s - line.width;
-                let shift = match align {
-                    Align::Center => slack * 0.5,
-                    Align::End => slack,
-                    _ => 0.0,
-                };
-                let (origin, steps) = glyph_steps(&advances[line.start..line.end], rect.x * s + shift);
-                // Blink rounds ascent and descent to whole px before it splits the leading.
-                let y = baseline(rect.y + index as f32 * line_px, line_px, ascent, descent);
+            for line in &lines {
                 let _ = ExtTextOutW(
                     self.mem_dc,
-                    origin,
-                    (y * s).round() as i32,
+                    line.origin,
+                    line.baseline,
                     ETO_OPTIONS(0),
                     None,
                     PCWSTR(units[line.start..].as_ptr()),
                     (line.end - line.start) as u32,
-                    Some(steps.as_ptr()),
+                    Some(line.steps.as_ptr()),
                 );
             }
             if !background.is_empty() {

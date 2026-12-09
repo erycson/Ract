@@ -105,6 +105,8 @@ where
 
         Box::new(move |event| {
             let mut needs_redraw = false;
+            // The area a hover or scroll changed, which the window repaints alone when nothing else did.
+            let mut hint: Option<ComputedRect> = None;
             let mut reason = event_reason(&event);
             // Input is timed for RACT_PERF: the handlers it runs (clicks, keys) are JS, and their cost shows here.
             let input_start = std::time::Instant::now();
@@ -128,6 +130,7 @@ where
                 WindowEvent::CursorMoved { x, y } => {
                     if interaction.update_hover(x, y, &hits) {
                         needs_redraw = true;
+                        hint = interaction.take_repaint_hint();
                     }
                 }
                 WindowEvent::MouseInput {
@@ -143,6 +146,7 @@ where
                 WindowEvent::MouseWheel { delta_y, .. } => {
                     if interaction.handle_wheel(delta_y, &scrolls) {
                         needs_redraw = true;
+                        hint = interaction.take_repaint_hint();
                     }
                 }
                 WindowEvent::CharInput(ch) => {
@@ -286,6 +290,7 @@ where
                         start_time.unwrap_or_else(std::time::Instant::now),
                         &mut script_step,
                         last_step_time.get_or_insert_with(std::time::Instant::now),
+                        invalid_area(),
                     ) {
                         needs_redraw = true;
                     }
@@ -309,7 +314,13 @@ where
                 pending_reason = if needs_redraw { reason } else { "dirty" };
                 #[cfg(target_os = "windows")]
                 unsafe {
-                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    // A hover or scroll that changed only its own box repaints that box. Anything else repaints the window.
+                    let area = match hint {
+                        Some(rect) if !dirty.get() => Some(device_rect(rect, scale)),
+                        _ => None,
+                    };
+                    let area_ptr = area.as_ref().map(|r| r as *const windows::Win32::Foundation::RECT);
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, area_ptr, false);
                 }
                 #[cfg(not(target_os = "windows"))]
                 aura_pal_desktop::request_redraw_current();
@@ -606,6 +617,7 @@ fn render_or_screenshot(
     start_time: std::time::Instant,
     script_step: &mut usize,
     last_step_time: &mut std::time::Instant,
+    invalid: Option<aura_render::damage::Rect>,
 ) -> bool {
     if let Ok(dir) = std::env::var("RACT_SCREENSHOT_DIR") {
         let ready = if *script_step == 0 {
@@ -645,7 +657,7 @@ fn render_or_screenshot(
                 }
             }
         } else {
-            renderer.render(commands, clear);
+            renderer.present(commands, clear, invalid);
         }
     } else if let Ok(path) = std::env::var("RACT_SCREENSHOT") {
         let shot_ms = std::env::var("RACT_SCREENSHOT_MS")
@@ -656,12 +668,35 @@ fn render_or_screenshot(
             renderer.render_and_save_png(commands, clear, &path);
             quit_app();
         } else {
-            renderer.render(commands, clear);
+            renderer.present(commands, clear, invalid);
         }
     } else {
-        renderer.render(commands, clear);
+        renderer.present(commands, clear, invalid);
     }
     false
+}
+
+/// The area the system asked this redraw to repaint, in device pixels. None when the whole window is due, or when this
+/// redraw is not a WM_PAINT.
+#[cfg(target_os = "windows")]
+fn invalid_area() -> Option<aura_render::damage::Rect> {
+    aura_pal_win32::paint_rect().map(|(left, top, right, bottom)| aura_render::damage::Rect::new(left, top, right, bottom))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn invalid_area() -> Option<aura_render::damage::Rect> {
+    None
+}
+
+/// `rect`, a box in CSS pixels, as the device pixels that cover it at `scale`.
+#[cfg(target_os = "windows")]
+fn device_rect(rect: ComputedRect, scale: f32) -> windows::Win32::Foundation::RECT {
+    windows::Win32::Foundation::RECT {
+        left: (rect.x * scale).floor() as i32,
+        top: (rect.y * scale).floor() as i32,
+        right: ((rect.x + rect.width) * scale).ceil() as i32,
+        bottom: ((rect.y + rect.height) * scale).ceil() as i32,
+    }
 }
 
 fn quit_app() {

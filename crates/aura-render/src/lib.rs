@@ -7,6 +7,8 @@ pub mod gdi_backend;
 #[cfg(all(feature = "backend-win32-gdi", not(feature = "backend-wgpu")))]
 mod gdi_media;
 #[cfg(all(feature = "backend-win32-gdi", not(feature = "backend-wgpu")))]
+mod gdi_damage;
+#[cfg(all(feature = "backend-win32-gdi", not(feature = "backend-wgpu")))]
 mod gdi_quad;
 #[cfg(all(feature = "backend-win32-gdi", not(feature = "backend-wgpu")))]
 pub use gdi_backend::Renderer;
@@ -20,6 +22,7 @@ mod wgpu_commands;
 #[cfg(feature = "backend-wgpu")]
 pub use wgpu_backend::Renderer;
 
+pub mod damage;
 mod kerning;
 pub mod perf;
 mod text_layout;

@@ -62,6 +62,19 @@ pub struct InteractionState {
     // Kept apart from HitTarget: an element's hover must not depend on whether it is clickable.
     hover_regions: RefCell<Vec<(usize, ComputedRect)>>,
     hovered: HashSet<usize>,
+    /// The area the last hover or scroll changed, in CSS pixels, for the runner to repaint alone. None when no narrower
+    /// area is known. Taken after each interaction.
+    repaint_hint: Option<ComputedRect>,
+}
+
+/// The smallest box holding `a` and `b`, with `a` optional.
+fn union_rect(a: Option<ComputedRect>, b: ComputedRect) -> ComputedRect {
+    let Some(a) = a else { return b };
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    ComputedRect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
 }
 
 impl InteractionState {
@@ -88,6 +101,7 @@ impl InteractionState {
     /// `hovered_index` keeps the deepest one. Click targets are not consulted here.
     pub fn update_hover(&mut self, x: f32, y: f32, _hits: &[HitTarget]) -> bool {
         self.cursor_pos = (x, y);
+        self.repaint_hint = None;
         let regions = self.hover_regions.borrow();
         let hovered: HashSet<usize> = regions
             .iter()
@@ -99,11 +113,25 @@ impl InteractionState {
             .rev()
             .find(|(_, rect)| rect.contains(x, y))
             .map(|(index, _)| *index);
-        drop(regions);
         let changed = hovered != self.hovered || deepest != self.hovered_index;
+        if changed {
+            // The boxes of the regions whose hover moved, the deepest before and after included.
+            let moved = regions.iter().filter(|(index, _)| {
+                hovered.contains(index) != self.hovered.contains(index)
+                    || Some(*index) == deepest
+                    || Some(*index) == self.hovered_index
+            });
+            self.repaint_hint = moved.fold(None, |area, (_, rect)| Some(union_rect(area, *rect)));
+        }
+        drop(regions);
         self.hovered = hovered;
         self.hovered_index = deepest;
         changed
+    }
+
+    /// The area the last hover or scroll changed, for the runner to repaint alone. Taken once per interaction.
+    pub fn take_repaint_hint(&mut self) -> Option<ComputedRect> {
+        self.repaint_hint.take()
     }
 
     pub fn is_hovered(&self, index: usize) -> bool {
@@ -147,6 +175,7 @@ impl InteractionState {
 
     pub fn handle_wheel(&mut self, delta_y: f32, scrolls: &[ScrollTarget]) -> bool {
         let (x, y) = self.cursor_pos;
+        self.repaint_hint = None;
         for s in scrolls.iter().rev() {
             if s.rect.contains(x, y) {
                 let max_scroll = (s.content_height - s.rect.height).max(0.0);
@@ -154,6 +183,9 @@ impl InteractionState {
                 let next = (cur - delta_y).clamp(0.0, max_scroll);
                 if (next - cur).abs() > 0.01 {
                     self.scroll_offsets.borrow_mut().insert(s.id.clone(), next);
+                    // The scrolled box is the area the runner repaints for this scroll. Anything the scroll changes outside
+                    // it is still repainted, since the frame's diff finds it.
+                    self.repaint_hint = Some(s.rect);
                     return true;
                 }
                 return false;
