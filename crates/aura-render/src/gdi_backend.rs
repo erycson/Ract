@@ -14,7 +14,7 @@ use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     AddFontMemResourceEx, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC, ReleaseDC,
+    CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC, GetTextFaceW, ReleaseDC,
     RemoveFontMemResourceEx, SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
     FF_SWISS, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
@@ -105,11 +105,13 @@ impl Renderer {
     }
 
     pub fn set_sans_serif_family(&mut self, family: &str) {
+        // As a browser walks a font-family list, the first family this system has wins: Bruno's list opens with
+        // -apple-system, which Windows lacks, and GDI would substitute a font of its own choosing for it.
         let chosen = family
             .split(',')
             .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\''))
-            .find(|p| !p.is_empty())
             .map(|p| p.trim_end_matches("Variable").trim())
+            .find(|p| !p.is_empty() && has_family(self.mem_dc, p))
             .unwrap_or("");
         if !chosen.is_empty() && self.sans.borrow().name != chosen {
             self.sans.borrow_mut().name = chosen.to_string();
@@ -375,8 +377,61 @@ impl Drop for Renderer {
     }
 }
 
+/// Whether GDI has `family`, installed or registered from an app's @font-face: the face it selects for the name is
+/// that family, not a substitute. A generic name such as sans-serif is no family, so it is false.
+fn has_family(dc: HDC, family: &str) -> bool {
+    let font = create_face(family, -16, 400, false, false, false);
+    let mut face = [0u16; 64];
+    unsafe {
+        let previous = SelectObject(dc, HGDIOBJ(font.0));
+        GetTextFaceW(dc, Some(&mut face));
+        SelectObject(dc, previous);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+    let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+    String::from_utf16_lossy(&face[..end]).eq_ignore_ascii_case(family)
+}
+
+/// The GDI family and weight that draw amily at weight. Windows registers some weights of a system font as
+/// families of their own, as "Segoe UI Semibold", and asked for "Segoe UI" at 600 GDI picks the bold face instead,
+/// which is wider than the browser's semibold. Those weights take their own family at the regular weight.
+fn weight_face(family: &str, weight: u16) -> (String, u16) {
+    thread_local! {
+        static FACES: RefCell<HashMap<(String, u16), (String, u16)>> = RefCell::new(HashMap::new());
+    }
+    let suffix = match weight {
+        300 => "Light",
+        350 => "Semilight",
+        600 => "Semibold",
+        900 => "Black",
+        _ => return (family.to_string(), weight),
+    };
+    FACES.with(|faces| {
+        faces
+            .borrow_mut()
+            .entry((family.to_string(), weight))
+            .or_insert_with(|| {
+                let named = format!("{family} {suffix}");
+                let found = unsafe {
+                    let dc = CreateCompatibleDC(None);
+                    let found = has_family(dc, &named);
+                    let _ = DeleteDC(dc);
+                    found
+                };
+                if found { (named, 400) } else { (family.to_string(), weight) }
+            })
+            .clone()
+    })
+}
+
 /// Creates the sans font at a pixel height, the same font the renderer draws with.
 fn create_font(family: &str, font_h: i32, weight: u16, italic: bool, underline: bool, strikeout: bool) -> HFONT {
+    let (family, weight) = weight_face(family, weight);
+    create_face(&family, font_h, weight, italic, underline, strikeout)
+}
+
+/// Creates the GDI font named amily as it is, with no weight mapping.
+fn create_face(family: &str, font_h: i32, weight: u16, italic: bool, underline: bool, strikeout: bool) -> HFONT {
     let face = to_wide_z(family);
     unsafe {
         CreateFontW(
