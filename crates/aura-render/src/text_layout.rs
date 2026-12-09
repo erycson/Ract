@@ -88,10 +88,10 @@ pub(crate) fn glyph_steps(advances: &[f32], x: f32) -> (i32, Vec<i32>) {
     (origins.first().copied().unwrap_or(x.round() as i32), steps)
 }
 
-/// Baseline of a line box `line_height` tall, from its top. The text is centred by half-leading, as a browser places
-/// it: the ascent and descent sit in the box with the spare height split evenly above and below.
+/// Baseline of a line box `line_height` tall, from its top. The spare height is split as a browser splits it: the half
+/// above the ascent is rounded down to whole pixels and the rest goes below, so the baseline lands where Blink puts it.
 pub(crate) fn baseline(top: f32, line_height: f32, ascent: f32, descent: f32) -> f32 {
-    top + (line_height - (ascent + descent)) * 0.5 + ascent
+    top + ((line_height - (ascent + descent)) * 0.5).floor() + ascent
 }
 
 #[cfg(test)]
@@ -146,8 +146,10 @@ mod tests {
     }
 
     #[test]
-    fn the_baseline_centres_ascent_and_descent_in_the_line() {
-        // Half-leading (22.5 - 19) / 2 = 1.75, then the ascent.
-        assert_eq!(baseline(10.0, 22.5, 15.0, 4.0), 26.75);
+    fn the_baseline_floors_the_half_leading_above_the_ascent() {
+        // Half-leading (22.5 - 19) / 2 = 1.75 floors to 1, then the ascent: a browser puts the baseline at 16 below the
+        // top of a 22.5px button line, and at 23 below the top of a 35px line.
+        assert_eq!(baseline(10.0, 22.5, 15.0, 4.0), 26.0);
+        assert_eq!(baseline(10.0, 35.0, 15.0, 4.0), 33.0);
     }
 }

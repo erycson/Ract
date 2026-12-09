@@ -7,9 +7,9 @@
 use taffy::prelude::*;
 use taffy::{
     compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
-    compute_oof_layout, compute_root_layout, round_layout, Cache, CacheTree, LayoutBlockContainer,
+    compute_oof_layout, compute_root_layout, Cache, CacheTree, LayoutBlockContainer,
     LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
-    CalcHandle, RoundTree, RunMode, TaffyResult, TraversePartialTree, TraverseTree,
+    CalcHandle, RunMode, TaffyResult, TraversePartialTree, TraverseTree,
 };
 
 /// Each calc() as (percent as a fraction, px offset), indexed by its handle.
@@ -89,6 +89,13 @@ impl<C> CalcTree<C> {
         Ok(())
     }
 
+    /// Forgets every box's cached layout, so a layout after a style change computes each box again.
+    pub(crate) fn clear_caches(&mut self) {
+        for node in &mut self.nodes {
+            node.cache.clear();
+        }
+    }
+
     pub(crate) fn layout(&self, id: NodeId) -> TaffyResult<&Layout> {
         Ok(&self.nodes[usize::from(id)].final_layout)
     }
@@ -119,7 +126,11 @@ impl<C> CalcTree<C> {
     {
         let mut view = View { tree: self, measure };
         compute_root_layout(&mut view, root, available);
-        round_layout(&mut view, root);
+        // Boxes keep their fractional layout, as a browser does. Taffy rounds each box to whole px, which moves a text
+        // line by up to half a px and puts its glyphs a device px off the browser's.
+        for node in view.tree.nodes.iter_mut() {
+            node.final_layout = node.unrounded;
+        }
         Ok(())
     }
 
@@ -342,31 +353,5 @@ where
 
     fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {
         &self.tree.nodes[usize::from(child_node_id)].style
-    }
-}
-
-impl<C, M> RoundTree for View<'_, C, M>
-where
-    M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, &[(f32, f32)]) -> LayoutOutput,
-{
-    fn get_unrounded_layout(&self, node_id: NodeId) -> Layout {
-        self.tree.nodes[usize::from(node_id)].unrounded
-    }
-
-    fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        self.tree.nodes[usize::from(node_id)].final_layout = *layout;
-    }
-
-    fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-        let style = &self.tree.nodes[usize::from(node_id)].style;
-        style.position.is_out_of_flow() && style.display != Display::None
-    }
-
-    fn hoisted_child_count(&self, node_id: NodeId) -> usize {
-        self.tree.nodes[usize::from(node_id)].hoisted.len()
-    }
-
-    fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
-        self.tree.nodes[usize::from(node_id)].hoisted[index]
     }
 }
