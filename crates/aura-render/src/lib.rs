@@ -161,6 +161,124 @@ pub(crate) fn resize_rgba_lanczos3(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u3
     src.to_vec()
 }
 
+/// The Hamming-windowed sinc that browsers resample photos with (PIL's HAMMING filter). Its support is one source pixel.
+#[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
+fn hamming_kernel(x: f32) -> f32 {
+    let x = x.abs();
+    if x >= 1.0 {
+        0.0
+    } else if x < 1e-6 {
+        1.0
+    } else {
+        let px = std::f32::consts::PI * x;
+        px.sin() / px * (0.54 + 0.46 * px.cos())
+    }
+}
+
+/// For each output pixel along one axis: the first source index it reads and its normalised weights.
+/// Shrinking widens the kernel by the scale, so each output pixel averages its whole footprint, as PIL does.
+#[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
+fn hamming_taps(src_len: usize, dst_len: usize) -> Vec<(usize, Vec<f32>)> {
+    let scale = src_len as f32 / dst_len as f32;
+    let support = scale.max(1.0);
+    (0..dst_len)
+        .map(|i| {
+            let center = (i as f32 + 0.5) * scale;
+            let lo = (center - support + 0.5).floor().max(0.0) as usize;
+            let hi = ((center + support + 0.5).floor() as usize).min(src_len);
+            let mut w: Vec<f32> = (lo..hi).map(|j| hamming_kernel((j as f32 + 0.5 - center) / support)).collect();
+            let sum: f32 = w.iter().sum();
+            if sum.abs() > 1e-9 {
+                w.iter_mut().for_each(|v| *v /= sum);
+            }
+            (lo, w)
+        })
+        .collect()
+}
+
+/// Resamples RGBA with the Hamming kernel for the GDI image cache. It filters premultiplied colour, so a transparent
+/// neighbour cannot darken an edge. The wgpu path keeps `resize_rgba_lanczos3`.
+#[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
+pub(crate) fn resize_rgba_hamming(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 {
+        return src.to_vec();
+    }
+    let xt = hamming_taps(sw, dw);
+    let yt = hamming_taps(sh, dh);
+    // Horizontal pass: premultiplied colour in 0..255, alpha in 0..255 in the fourth channel.
+    let mut mid = vec![0f32; dw * sh * 4];
+    for y in 0..sh {
+        let row = &src[y * sw * 4..(y + 1) * sw * 4];
+        for (x, (start, w)) in xt.iter().enumerate() {
+            let mut acc = [0f32; 4];
+            for (k, wk) in w.iter().enumerate() {
+                let p = &row[(start + k) * 4..(start + k) * 4 + 4];
+                let a = p[3] as f32;
+                for c in 0..3 {
+                    acc[c] += wk * p[c] as f32 * a / 255.0;
+                }
+                acc[3] += wk * a;
+            }
+            mid[(y * dw + x) * 4..(y * dw + x) * 4 + 4].copy_from_slice(&acc);
+        }
+    }
+    // Vertical pass, then divide the premultiplied colour back out by alpha.
+    let mut out = vec![0u8; dw * dh * 4];
+    for (y, (start, w)) in yt.iter().enumerate() {
+        for x in 0..dw {
+            let mut acc = [0f32; 4];
+            for (k, wk) in w.iter().enumerate() {
+                let i = ((start + k) * dw + x) * 4;
+                for c in 0..4 {
+                    acc[c] += wk * mid[i + c];
+                }
+            }
+            let a = acc[3].clamp(0.0, 255.0);
+            let o = (y * dw + x) * 4;
+            if a > 0.0 {
+                for c in 0..3 {
+                    out[o + c] = (acc[c] * 255.0 / a).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            out[o + 3] = a.round() as u8;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::resize_rgba_hamming;
+
+    #[test]
+    fn a_constant_image_stays_constant_when_shrunk_and_grown() {
+        let src: Vec<u8> = (0..5 * 4).flat_map(|_| [100u8, 150, 200, 255]).collect();
+        for (dw, dh) in [(3u32, 7u32), (9, 2)] {
+            let out = resize_rgba_hamming(&src, 5, 4, dw, dh);
+            assert_eq!(out.len(), (dw * dh * 4) as usize);
+            for px in out.chunks(4) {
+                assert!(px.iter().zip([100u8, 150, 200, 255]).all(|(a, b)| a.abs_diff(b) <= 1), "{px:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_same_size_resize_is_the_identity() {
+        let src: Vec<u8> = (0..4 * 3 * 4).map(|i| (i * 7 % 256) as u8).collect();
+        assert_eq!(resize_rgba_hamming(&src, 4, 3, 4, 3), src);
+    }
+
+    #[test]
+    fn a_transparent_neighbour_does_not_darken_an_edge() {
+        // Opaque red beside fully transparent black: the colour stays pure red where the two are averaged.
+        let src = [255u8, 0, 0, 255, 0, 0, 0, 0];
+        let out = resize_rgba_hamming(&src, 2, 1, 1, 1);
+        assert_eq!(&out[..3], &[255, 0, 0]);
+        assert!(out[3] > 0 && out[3] < 255, "alpha is averaged: {}", out[3]);
+    }
+}
+
 #[cfg(test)]
 mod font_name_tests {
     use super::use_typographic_family;

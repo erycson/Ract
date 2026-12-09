@@ -315,7 +315,7 @@ impl Renderer {
                                 if self.image_cache.len() >= 64 {
                                     self.image_cache.clear();
                                 }
-                                let resized = crate::resize_rgba_lanczos3(rgba, *width, *height, dw, dh);
+                                let resized = crate::resize_rgba_hamming(rgba, *width, *height, dw, dh);
                                 self.image_cache.insert(ck, resized);
                             }
                             if let Some(cached) = self.image_cache.get(&ck) {
