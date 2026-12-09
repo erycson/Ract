@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Gdi::{
     FF_SWISS, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 
-use crate::gdi_media::{to_colorref, to_wide_z, unit_advances};
+use crate::gdi_media::{read_kerning, to_colorref, to_wide_z, unit_advances};
+use crate::kerning::Kerning;
 use crate::text_layout::wrap_lines;
 use crate::{DisplayCommand, TextMeasurer};
 
@@ -34,6 +35,8 @@ pub(crate) const DESIGN_PX: i32 = 2048;
 struct SansFamily {
     name: String,
     generation: u32,
+    /// The kerning of the sans face at each weight, read once and dropped with the fonts.
+    kerning: HashMap<u16, Rc<Kerning>>,
 }
 
 pub struct Renderer {
@@ -74,7 +77,7 @@ impl Renderer {
             mem_dc: HDC::default(),
             dib: HBITMAP::default(),
             bits: std::ptr::null_mut(),
-            sans: Rc::new(RefCell::new(SansFamily { name: "Segoe UI".to_string(), generation: 0 })),
+            sans: Rc::new(RefCell::new(SansFamily { name: "Segoe UI".to_string(), ..Default::default() })),
             font_handles: Vec::new(),
             font_cache: HashMap::new(),
             image_cache: HashMap::new(),
@@ -125,7 +128,11 @@ impl Renderer {
 
     /// Deletes every cached font and moves the generation on, so the measurer drops its own fonts too.
     fn drop_fonts(&mut self) {
-        self.sans.borrow_mut().generation += 1;
+        {
+            let mut sans = self.sans.borrow_mut();
+            sans.generation += 1;
+            sans.kerning.clear();
+        }
         unsafe {
             for (_, hf) in self.font_cache.drain() {
                 let _ = DeleteObject(HGDIOBJ(hf.0));
@@ -211,7 +218,14 @@ impl Renderer {
             return (0.0, (font_size * line_height_ratio.max(0.85)).ceil());
         }
         let design = self.font_at(-DESIGN_PX, font_weight, false, false, false);
-        measure_drawn_text(self.mem_dc, design, self.scale_factor, text, font_size, line_height_ratio, letter_spacing, max_width)
+        let kern = self.kerning(font_weight);
+        measure_drawn_text(self.mem_dc, design, self.scale_factor, text, font_size, line_height_ratio, letter_spacing, max_width, &kern)
+    }
+
+    /// The kerning of the sans face at `weight`, the face the design font at that weight selects.
+    pub(crate) fn kerning(&mut self, weight: u16) -> Rc<Kerning> {
+        let design = self.font_at(-DESIGN_PX, weight, false, false, false);
+        kerning_at(&self.sans, self.mem_dc, design, weight)
     }
 
     /// A text measure for the engine's synchronous layouts. It owns a memory DC and font cache, so it
@@ -461,8 +475,15 @@ fn create_face(family: &str, font_h: i32, weight: u16, italic: bool, underline: 
     }
 }
 
-/// Measures `text` in the design font `design` on `dc`, at `scale` device pixels per CSS pixel. The advances, letter
-/// spacing and wrap are those `draw_text_gdi` uses, so the measured lines are the drawn ones. Returns CSS pixels.
+/// The kerning of the sans face at `weight`, read once from `design` on `dc` and kept in `sans` until the fonts change.
+fn kerning_at(sans: &RefCell<SansFamily>, dc: HDC, design: HFONT, weight: u16) -> Rc<Kerning> {
+    let mut family = sans.borrow_mut();
+    Rc::clone(family.kerning.entry(weight).or_insert_with(|| Rc::new(read_kerning(dc, design))))
+}
+
+/// Measures `text` in the design font `design` on `dc`, at `scale` device pixels per CSS pixel. The advances, kerning,
+/// letter spacing and wrap are those `draw_text_gdi` uses, so the measured lines are the drawn ones. Returns CSS pixels.
+#[allow(clippy::too_many_arguments)]
 fn measure_drawn_text(
     dc: HDC,
     design: HFONT,
@@ -472,10 +493,11 @@ fn measure_drawn_text(
     line_height_ratio: f32,
     letter_spacing: f32,
     max_width: Option<f32>,
+    kern: &Kerning,
 ) -> (f32, f32) {
     let min_lh = font_size * line_height_ratio.max(0.85);
     let units: Vec<u16> = text.encode_utf16().collect();
-    let mut advances = unit_advances(dc, design, &units, font_size * scale);
+    let mut advances = unit_advances(dc, design, &units, font_size * scale, kern);
     for advance in &mut advances {
         *advance += letter_spacing * scale;
     }
@@ -515,7 +537,8 @@ impl GdiText {
             self.fonts.insert(font_weight, font);
         }
         let design = self.fonts[&font_weight];
-        measure_drawn_text(self.dc, design, scale, text, font_size, line_height_ratio, letter_spacing, max_width)
+        let kern = kerning_at(&self.sans, self.dc, design, font_weight);
+        measure_drawn_text(self.dc, design, scale, text, font_size, line_height_ratio, letter_spacing, max_width, &kern)
     }
 }
 

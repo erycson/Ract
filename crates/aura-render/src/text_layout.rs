@@ -73,6 +73,22 @@ pub(crate) fn wrap_lines(units: &[u16], advances: &[f32], max_width: Option<f32>
     lines
 }
 
+/// The advances of `units`, measured one run at a time by `measure`. A control character (a line feed, a tab) is zero
+/// wide and ends a run, because GDI measures a run that holds one with widths wrong for every glyph in it.
+pub(crate) fn advances_by_run(units: &[u16], mut measure: impl FnMut(&[u16]) -> Vec<f32>) -> Vec<f32> {
+    let mut advances = Vec::with_capacity(units.len());
+    let mut runs = units.split(|&unit| unit < 0x20).peekable();
+    while let Some(run) = runs.next() {
+        if !run.is_empty() {
+            advances.extend(measure(run));
+        }
+        if runs.peek().is_some() {
+            advances.push(0.0);
+        }
+    }
+    advances
+}
+
 /// Whole-pixel origins for a run of glyphs with `advances` (letter spacing included) from `x`. Returns the first
 /// origin, and for each glyph the distance to the next, which `ExtTextOutW` takes as its `lpDx`. Each origin is
 /// rounded from the exact running pen, so the rounding error does not build up along the run. The last step is 0.
@@ -98,6 +114,37 @@ pub(crate) fn baseline(top: f32, line_height: f32, ascent: f32, descent: f32) ->
 /// not make the ceiling that follows add a pixel.
 pub(crate) fn snap_to_layout_unit(px: f32) -> f32 {
     (px * 64.0).round() / 64.0
+}
+
+#[cfg(test)]
+mod advance_run_tests {
+    use super::advances_by_run;
+
+    #[test]
+    fn a_line_feed_is_zero_wide_and_no_run_holds_it() {
+        let units: Vec<u16> = "ab\ncd".encode_utf16().collect();
+        let mut runs = Vec::new();
+        let advances = advances_by_run(&units, |run| {
+            runs.push(run.len());
+            vec![10.0; run.len()]
+        });
+        assert_eq!(advances, vec![10.0, 10.0, 0.0, 10.0, 10.0]);
+        assert_eq!(runs, vec![2, 2]);
+    }
+
+    #[test]
+    fn text_without_a_control_character_is_one_run() {
+        let units: Vec<u16> = "a b".encode_utf16().collect();
+        let mut runs = Vec::new();
+        let advances = advances_by_run(&units, |run| {
+            runs.push(run.len());
+            vec![1.0; run.len()]
+        });
+        assert_eq!(advances, vec![1.0, 1.0, 1.0]);
+        assert_eq!(runs, vec![3]);
+        assert!(advances_by_run(&[] as &[u16], |_| vec![]).is_empty());
+        assert_eq!(advances_by_run(&[0x0A], |_| vec![]), vec![0.0]);
+    }
 }
 
 #[cfg(test)]

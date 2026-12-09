@@ -15,6 +15,7 @@ raw-window-handle.workspace = true
 image.workspace = true
 resvg.workspace = true
 wuff = "0.2"
+ttf-parser = "0.25"
 
 wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }

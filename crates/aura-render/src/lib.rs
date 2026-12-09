@@ -20,6 +20,7 @@ mod wgpu_commands;
 #[cfg(feature = "backend-wgpu")]
 pub use wgpu_backend::Renderer;
 
+mod kerning;
 mod text_layout;
 
 /// Text measure with the renderer's fonts, usable apart from the renderer. See `Renderer::measurer`. Its arguments are

@@ -6,13 +6,14 @@ use aura_layout::{Align, Color, ComputedRect};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    ExtTextOutW, GdiFlush, GetFontData, GetTextExtentExPointW, IntersectClipRect, RestoreDC, SaveDC, SelectObject,
-    SetTextAlign, SetTextColor, ETO_OPTIONS, HDC, HFONT, HGDIOBJ, TA_BASELINE,
+    ExtTextOutW, GdiFlush, GetFontData, GetGlyphIndicesW, GetTextExtentExPointW, IntersectClipRect, RestoreDC, SaveDC,
+    SelectObject, SetTextAlign, SetTextColor, ETO_OPTIONS, GGI_MARK_NONEXISTING_GLYPHS, HDC, HFONT, HGDIOBJ, TA_BASELINE,
 };
 
 use crate::gdi_backend::{Renderer, DESIGN_PX};
 use crate::gdi_quad::{mix_f32, sdf_rounded_box, smoothstep};
-use crate::text_layout::{baseline, glyph_steps, wrap_lines};
+use crate::kerning::Kerning;
+use crate::text_layout::{advances_by_run, baseline, glyph_steps, wrap_lines};
 
 pub(crate) fn to_colorref(c: Color) -> COLORREF {
     let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -27,13 +28,22 @@ pub(crate) fn to_wide_z(s: &str) -> Vec<u16> {
 
 /// Advances of `units` in device pixels at `px` pixels per em, read from `design`, the same face at `DESIGN_PX`.
 /// At that size GDI's integer advances are the face's design units, so the scaled advances are not rounded to pixels.
-pub(crate) fn unit_advances(dc: HDC, design: HFONT, units: &[u16], px: f32) -> Vec<f32> {
+/// GDI does not kern, so each pair `kern` moves is added to the advance of its first unit, as a browser places it.
+pub(crate) fn unit_advances(dc: HDC, design: HFONT, units: &[u16], px: f32, kern: &Kerning) -> Vec<f32> {
+    advances_by_run(units, |run| run_advances(dc, design, run, px, kern))
+}
+
+/// The advances of one run of printable units, as `unit_advances` gives them.
+fn run_advances(dc: HDC, design: HFONT, units: &[u16], px: f32, kern: &Kerning) -> Vec<f32> {
     let mut partial = vec![0i32; units.len()];
+    // A glyph index of 0xFFFF is a character the face lacks, which is never kerned.
+    let mut glyphs = vec![0xFFFFu16; units.len()];
     let mut size = SIZE::default();
     let ok = unsafe {
         let old = SelectObject(dc, HGDIOBJ(design.0));
         // The partial widths are running totals, one per unit.
         let ok = GetTextExtentExPointW(dc, PCWSTR(units.as_ptr()), units.len() as i32, i32::MAX, None, Some(partial.as_mut_ptr()), &mut size).as_bool();
+        GetGlyphIndicesW(dc, PCWSTR(units.as_ptr()), units.len() as i32, glyphs.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
         SelectObject(dc, old);
         ok
     };
@@ -42,14 +52,40 @@ pub(crate) fn unit_advances(dc: HDC, design: HFONT, units: &[u16], px: f32) -> V
     }
     let scale = px / DESIGN_PX as f32;
     let mut prev = 0;
-    partial
+    let mut advances: Vec<f32> = partial
         .iter()
         .map(|&total| {
             let advance = (total - prev) as f32 * scale;
             prev = total;
             advance
         })
-        .collect()
+        .collect();
+    let per_unit = px / kern.upem();
+    for (i, pair) in glyphs.windows(2).enumerate() {
+        if pair[0] != 0xFFFF && pair[1] != 0xFFFF {
+            advances[i] += kern.x_advance(pair[0], pair[1]) as f32 * per_unit;
+        }
+    }
+    advances
+}
+
+/// The kerning table of the face `design` selects on `dc`: the whole file as GDI holds it, so a system face or one
+/// registered from an @font-face is kerned as it is drawn. An empty table when GDI gives no file.
+pub(crate) fn read_kerning(dc: HDC, design: HFONT) -> Kerning {
+    let mut bytes = Vec::new();
+    unsafe {
+        let old = SelectObject(dc, HGDIOBJ(design.0));
+        // Table 0 is the whole file. GDI_ERROR (all ones) means it has none.
+        let size = GetFontData(dc, 0, 0, None, 0);
+        if size != 0 && size != u32::MAX {
+            bytes = vec![0u8; size as usize];
+            if GetFontData(dc, 0, 0, Some(bytes.as_mut_ptr() as *mut c_void), size) != size {
+                bytes.clear();
+            }
+        }
+        SelectObject(dc, old);
+    }
+    Kerning::new(bytes)
 }
 
 /// Ascent and descent of the font selected on `dc`, as fractions of its em, from the hhea table. A browser places line
@@ -96,12 +132,13 @@ impl Renderer {
             IntersectClipRect(self.mem_dc, clip.left, clip.top, clip.right, clip.bottom);
             let font = self.get_or_create_font(font_size, font_weight, italic, underline, strikeout);
             let design = self.font_at(-DESIGN_PX, font_weight, false, false, false);
+            let kern = self.kerning(font_weight);
             let old_f = SelectObject(self.mem_dc, HGDIOBJ(font.0));
             SetTextColor(self.mem_dc, to_colorref(color));
             // Glyphs are placed by their baseline, which `baseline` computes.
             SetTextAlign(self.mem_dc, TA_BASELINE);
             let units: Vec<u16> = text.encode_utf16().collect();
-            let mut advances = unit_advances(self.mem_dc, design, &units, font_size * s);
+            let mut advances = unit_advances(self.mem_dc, design, &units, font_size * s, &kern);
             for advance in &mut advances {
                 *advance += letter_spacing * s;
             }
