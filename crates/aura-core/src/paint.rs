@@ -98,6 +98,21 @@ pub(crate) fn paint_root(ctx: &mut CollectCtx<'_>, root: &BuiltNode) {
 }
 
 /// Paints a child box. A fixed box is placed against the window, so the origin of its parent does not move it.
+/// How far the content of `node` reaches below its top edge, in its own coordinates. A child that clips (a scroll view, or
+/// a box with overflow other than visible) counts only its border box, so its content cannot scroll an ancestor.
+fn content_bottom(tree: &CalcTree<TextMeasure>, node: &BuiltNode) -> f32 {
+    let mut bottom = 0.0f32;
+    for child in &node.children {
+        let Ok(cl) = tree.layout(child.taffy_id) else { continue };
+        let clips = matches!(child.kind, BuiltKind::Scroll { .. }) || built_style(&child.kind).overflow != OverflowMode::Visible;
+        bottom = bottom.max(cl.location.y + cl.size.height);
+        if !clips {
+            bottom = bottom.max(cl.location.y + content_bottom(tree, child));
+        }
+    }
+    bottom
+}
+
 fn collect_child(ctx: &mut CollectCtx<'_>, child: &BuiltNode, parent_x: f32, parent_y: f32, under_hover: bool) {
     let (x, y) = if built_style(&child.kind).position_fixed { (0.0, 0.0) } else { (parent_x, parent_y) };
     collect_commands(ctx, child, x, y, under_hover);
@@ -231,12 +246,9 @@ pub(crate) fn collect_commands(
             ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
             paint_background(ctx.commands, rect, node);
             let scroll_y = ctx.interaction.scroll_offsets.borrow().get(id).copied().unwrap_or(0.0);
-            // Taffy 0.16's overflow rect leaves out the end padding that Taffy 0.7's content_size included.
-            let mut max_bottom = layout.scrollable_overflow_rect.bottom() + layout.padding.bottom;
-            for child in &node.children {
-                let cl = ctx.tree.layout(child.taffy_id).unwrap();
-                max_bottom = max_bottom.max(cl.location.y + cl.size.height);
-            }
+            // Taffy's overflow rect would count a clipped child's content too, so the extent is walked here. The end
+            // padding is kept, as Taffy 0.7's content_size had it.
+            let max_bottom = content_bottom(ctx.tree, node) + layout.padding.bottom;
             ctx.scrolls.push(ScrollTarget {
                 id: id.clone(),
                 rect,
@@ -992,6 +1004,40 @@ mod tests {
         paint_root(&mut ctx, &root);
         assert_eq!(scrolls.len(), 1);
         assert_eq!(scrolls[0].content_height, 72.0, "50px child, 10px end padding, 12px tail");
+    }
+
+    #[test]
+    fn a_clipped_child_does_not_extend_the_scroll_content_of_an_ancestor() {
+        // A 300px child in a 50px box: the box clips it, so the scroll view sees only the 50px box plus the 12px tail.
+        // Without the clip the child overflows, and the scroll view scrolls to its bottom.
+        let content_height = |overflow: OverflowMode| {
+            // The child keeps its 300px, so it overflows the 50px box instead of shrinking into it.
+            let tall = Element::div(Style { height: Val::Px(300.0), flex_shrink: 0.0, ..Default::default() }, None, Vec::new());
+            let inner = Element::div(Style { height: Val::Px(50.0), overflow, ..Default::default() }, None, vec![tall]);
+            let el = Element::ScrollView(crate::element::ScrollViewProps {
+                id: "list".into(),
+                style: Style { width: Val::Px(100.0), height: Val::Px(100.0), ..Default::default() },
+                children: vec![inner],
+            });
+            let (tree, root) = crate::runner::layout_frame(&el, 400.0, 400.0, &mut fake_measure).unwrap();
+            let (mut commands, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let interaction = InteractionState::default();
+            let mut ctx = CollectCtx {
+                tree: &tree,
+                interaction: &interaction,
+                commands: &mut commands,
+                hits: &mut hits,
+                scrolls: &mut scrolls,
+                inputs: &mut inputs,
+                measure_text: &mut fake_measure,
+                hit_counter: 0,
+                layers: Layers::default(),
+            };
+            paint_root(&mut ctx, &root);
+            scrolls[0].content_height
+        };
+        assert_eq!(content_height(OverflowMode::Hidden), 62.0, "the clipping box's 50px and the 12px tail");
+        assert_eq!(content_height(OverflowMode::Visible), 312.0, "the unclipped child's 300px and the 12px tail");
     }
 
     #[test]

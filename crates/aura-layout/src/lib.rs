@@ -199,6 +199,8 @@ impl Style {
     }
 
     pub fn to_taffy_with_viewport(&self, vp_w: f32, vp_h: f32) -> taffy::Style {
+        // A border takes layout space as in CSS. A side with no width of its own is drawn at the uniform width.
+        let [bt, br, bb, bl] = self.border_widths.map(|w| w.max(self.border_width));
         taffy::Style {
             box_sizing: if self.content_box == Some(true) { BoxSizing::ContentBox } else { BoxSizing::BorderBox },
             display: match self.display {
@@ -282,6 +284,12 @@ impl Style {
                 right: self.padding.right.to_length_pct_vp(vp_w, vp_h),
                 bottom: self.padding.bottom.to_length_pct_vp(vp_w, vp_h),
                 left: self.padding.left.to_length_pct_vp(vp_w, vp_h),
+            },
+            border: Rect {
+                top: LengthPercentage::length(bt),
+                right: LengthPercentage::length(br),
+                bottom: LengthPercentage::length(bb),
+                left: LengthPercentage::length(bl),
             },
             margin: Rect {
                 top: self.margin.top.to_length_pct_auto_vp(vp_w, vp_h),
