@@ -157,9 +157,9 @@ pub fn apply_declarations_with_vars(
         }
         apply_property(style, &prop, resolved.trim());
     }
+    // A flex display alone implies a row without owning the direction, so another rule's flex-direction still wins.
     if is_flex_display && !explicit_flex_dir {
         style.flex_direction = FlexDir::Row;
-        mask |= BIT_FLEX_DIR;
     }
     mask
 }

@@ -18,7 +18,7 @@ use crate::resolve::{apply_declarations_with_vars, merge_rule, resolve_css_vars}
 use crate::selector_match::{compound_matches, matches_complex, ElementState, MatchEnv, SelectorElement};
 use crate::selector_parse::{Complex, Compound, Pseudo, PseudoKind, Simple};
 use crate::{
-    CssRule, CssStylesheet, FontRel, BIT_COLOR_INHERIT, BIT_FONT_SIZE, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
+    CssRule, CssStylesheet, FontRel, BIT_COLOR_INHERIT, BIT_FLEX_DIR, BIT_FONT_SIZE, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
     BIT_MARGIN_RIGHT, BIT_MARGIN_TOP,
 };
 
@@ -368,6 +368,7 @@ impl CssStylesheet {
         let parent_font = out.font_size;
         let mut font_em: Option<f32> = None;
         let mut margin_em: [Option<f32>; 4] = [None; 4];
+        let mut explicit_dir = None;
         const MARGIN_BITS: [u32; 4] = [BIT_MARGIN_TOP, BIT_MARGIN_RIGHT, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT];
         for (rules, is_important) in [(&normal, false), (&important, true)] {
             for &i in rules {
@@ -376,6 +377,9 @@ impl CssStylesheet {
                     continue;
                 };
                 merge_rule(&mut out, block);
+                if block.mask & BIT_FLEX_DIR != 0 {
+                    explicit_dir = Some(out.flex_direction);
+                }
                 if block.mask & BIT_COLOR_INHERIT != 0 {
                     out.color = inherited;
                 }
@@ -396,6 +400,10 @@ impl CssStylesheet {
                     apply_declarations_with_vars(&mut out, var_decls, scope);
                 }
             }
+        }
+        // An explicit flex-direction beats the row a later `display: flex` implies.
+        if let Some(dir) = explicit_dir {
+            out.flex_direction = dir;
         }
         if let Some(em) = font_em {
             out.font_size = em * parent_font;

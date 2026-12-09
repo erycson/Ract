@@ -1763,6 +1763,22 @@ mod tests {
     }
 
     #[test]
+    fn intl_display_names_labels_languages_in_english_and_in_themselves() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine
+            .eval_script(
+                r#"
+                const en = new Intl.DisplayNames(["en"], { type: "language", style: "short" });
+                if (en.of("de") !== "German" || en.of("pt_BR") !== "Brazilian Portuguese") throw Error("english names");
+                if (new Intl.DisplayNames(["de"], { type: "language" }).of("de") !== "Deutsch") throw Error("own name");
+                if (en.of("xx") !== "xx") throw Error("code fallback");
+                if (new Intl.DisplayNames(["en"], { type: "region" }).of("BR") !== "BR") throw Error("region fallback");
+            "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn subtle_known_answer_vectors_round_trips_and_errors() {
         let mut engine = JsEngine::new("").unwrap();
         engine.eval_script(SUBTLE_TESTS_JS).unwrap();

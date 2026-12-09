@@ -19,7 +19,7 @@ impl CssStylesheet {
     pub fn parse_cached(css: &str, cache_path: Option<&Path>, vp: (f32, f32)) -> (Self, bool) {
         const MAGIC: &[u8; 4] = b"RCSS";
         // postcard is positional: bump this whenever Style or a rule gains a field, or old caches misread.
-        const VERSION: u32 = 12;
+        const VERSION: u32 = 13;
         // The user-agent sheet is part of every parsed sheet, so a change to it must miss the cache too.
         let h = fnv1a64(css.as_bytes()) ^ fnv1a64(UA_CSS.as_bytes());
         let len = css.len() as u64;

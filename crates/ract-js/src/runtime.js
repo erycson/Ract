@@ -428,6 +428,8 @@
 
     const safeProps = props ? Object.assign({}, props) : {};
     const elementRef = safeProps.ref;
+    // Libraries index children by element.key (React.Children.forEach), as React exposes it; the reconciler reads props.key.
+    const elementKey = safeProps.key != null ? String(safeProps.key) : null;
     if (type && type.defaultProps) {
       for (const name in type.defaultProps) {
         if (safeProps[name] === undefined) safeProps[name] = type.defaultProps[name];
@@ -444,9 +446,9 @@
       if (safeProps.ref !== undefined) {
         const ref = safeProps.ref;
         delete safeProps.ref;
-        return { type: type, props: safeProps, children: children, ref: ref };
+        return { type: type, props: safeProps, children: children, ref: ref, key: elementKey };
       }
-      return { type: type, props: safeProps, children: children };
+      return { type: type, props: safeProps, children: children, key: elementKey };
     }
 
     if (safeProps.ref && typeof safeProps.ref === "object" && String(type) === "input" && safeProps.type === "file") {
@@ -522,7 +524,7 @@
       delete safeProps.ref;
     }
 
-    const vnode = { type: String(type), props: safeProps, children };
+    const vnode = { type: String(type), props: safeProps, children, key: elementKey };
     if (slots) vnode.slots = slots;
     if (elementRef !== undefined) vnode.ref = elementRef;
     return vnode;

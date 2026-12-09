@@ -551,6 +551,41 @@
     };
   }
 
+  if (typeof global.Intl.DisplayNames !== "function") {
+    // shortcut: language names only, English or the language's own name; regions and scripts echo the code, upgrade with ICU data.
+    const LANGS = {
+      be: ["Belarusian", "беларуская"], cs: ["Czech", "čeština"], cy: ["Welsh", "Cymraeg"], da: ["Danish", "dansk"],
+      de: ["German", "Deutsch"], el: ["Greek", "Ελληνικά"], en: ["English", "English"], eo: ["Esperanto", "esperanto"],
+      es: ["Spanish", "español"], et: ["Estonian", "eesti"], fa: ["Persian", "فارسی"], fi: ["Finnish", "suomi"],
+      fr: ["French", "français"], gl: ["Galician", "galego"], he: ["Hebrew", "עברית"], hr: ["Croatian", "hrvatski"],
+      hu: ["Hungarian", "magyar"], hy: ["Armenian", "հայերեն"], id: ["Indonesian", "Indonesia"], is: ["Icelandic", "íslenska"],
+      it: ["Italian", "italiano"], ja: ["Japanese", "日本語"], ka: ["Georgian", "ქართული"], ko: ["Korean", "한국어"],
+      lo: ["Lao", "ລາວ"], lt: ["Lithuanian", "lietuvių"], lv: ["Latvian", "latviešu"], mg: ["Malagasy", "Malagasy"],
+      "nb-no": ["Norwegian Bokmål (Norway)", "norsk bokmål (Norge)"], nb: ["Norwegian Bokmål", "norsk bokmål"],
+      nl: ["Dutch", "Nederlands"], pl: ["Polish", "polski"], pt: ["Portuguese", "português"],
+      "pt-br": ["Brazilian Portuguese", "português (Brasil)"], ro: ["Romanian", "română"], ru: ["Russian", "русский"],
+      sk: ["Slovak", "slovenčina"], sq: ["Albanian", "shqip"], sv: ["Swedish", "svenska"], tr: ["Turkish", "Türkçe"],
+      uk: ["Ukrainian", "українська"], vi: ["Vietnamese", "Tiếng Việt"], zh: ["Chinese", "中文"],
+      "zh-hans": ["Simplified Chinese", "简体中文"], "zh-hant": ["Traditional Chinese", "繁體中文"],
+    };
+    const key = c => String(c || "").toLowerCase().replace(/_/g, "-");
+    global.Intl.DisplayNames = function DisplayNames(locales, opts) {
+      if (!(this instanceof DisplayNames)) throw new TypeError("Constructor Intl.DisplayNames requires 'new'");
+      const first = Array.isArray(locales) ? locales[0] : locales;
+      this._locale = first ? String(first) : "en-US";
+      this._opts = Object.assign({ style: "long", fallback: "code" }, opts);
+    };
+    global.Intl.DisplayNames.prototype.of = function (code) {
+      const k = key(code);
+      const entry = this._opts.type === "language" ? LANGS[k] || LANGS[k.split("-")[0]] : undefined;
+      if (!entry) return this._opts.fallback === "none" ? undefined : String(code);
+      return key(this._locale).split("-")[0] === k.split("-")[0] ? entry[1] : entry[0];
+    };
+    global.Intl.DisplayNames.prototype.resolvedOptions = function () {
+      return Object.assign({ locale: this._locale }, this._opts);
+    };
+  }
+
   if (typeof String.prototype.substr !== "function") {
     String.prototype.substr = function (start, length) {
       const s = String(this);

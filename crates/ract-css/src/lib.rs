@@ -172,6 +172,15 @@ mod tests {
     }
 
     #[test]
+    fn a_later_flex_display_keeps_an_earlier_flex_direction() {
+        let sheet = CssStylesheet::parse(
+            ".page{flex-direction:column}.page,.modal{display:flex}.row{display:flex}",
+        );
+        assert_eq!(sheet.resolve("div", Some("page"), None).flex_direction, FlexDir::Column);
+        assert_eq!(sheet.resolve("div", Some("row"), None).flex_direction, FlexDir::Row);
+    }
+
+    #[test]
     fn supports_camel_case_properties() {
         let mut style = Style::default();
         apply_property(&mut style, &to_kebab_case("backgroundColor"), "#ff0000");

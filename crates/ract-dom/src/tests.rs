@@ -2095,6 +2095,10 @@ fn refs_follow_react_18_rules_and_jsx_keeps_keys() {
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
         const el = jsx("li", { id: "x" }, "k1");
         if (el.props.key !== "k1") throw Error("jsx dropped the key");
+        if (el.key !== "k1" || React.createElement("b").key !== null) throw Error("element.key: " + el.key);
+        const byKey = {};
+        React.Children.forEach([React.createElement("div", { key: 7 }, "en")], c => { byKey[c.key] = c; });
+        if (!byKey["7"]) throw Error("Children.forEach lost the key");
     "#;
     let engine = create_react_engine("", js).unwrap();
     for _ in 0..3 {
