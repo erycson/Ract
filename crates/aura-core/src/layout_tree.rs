@@ -261,12 +261,23 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
             }
             let mut taffy_style = props.style.to_taffy_with_viewport(vp.0, vp.1);
             taffy_style.flex_shrink = 0.0;
+            // An unset side follows the set one through the natural aspect ratio, as CSS sizes a replaced element.
+            // shortcut: an SVG rasterizes into a square or stretched bitmap, so its ratio here is not its intrinsic one; upgrade by carrying the intrinsic size in ImageProps.
+            let (natural_w, natural_h) = (props.width as f32, props.height as f32);
             if matches!(props.style.width, Val::Auto) {
-                taffy_style.size.width = Dimension::length(props.width as f32);
-                taffy_style.min_size.width = LengthPercentageAuto::length(props.width as f32);
+                let width = match props.style.height {
+                    Val::Px(height) if natural_h > 0.0 => height * natural_w / natural_h,
+                    _ => natural_w,
+                };
+                taffy_style.size.width = Dimension::length(width);
+                taffy_style.min_size.width = LengthPercentageAuto::length(width);
             }
             if matches!(props.style.height, Val::Auto) {
-                taffy_style.size.height = Dimension::length(props.height as f32);
+                let height = match props.style.width {
+                    Val::Px(width) if natural_w > 0.0 => width * natural_h / natural_w,
+                    _ => natural_h,
+                };
+                taffy_style.size.height = Dimension::length(height);
             }
             let taffy_id = tree.new_leaf(taffy_style).unwrap();
             vec![BuiltNode {
@@ -1465,5 +1476,46 @@ mod table_tests {
         let (_, _, rects) = laid_out(&el);
         assert_eq!(rects[0].3, 0.0, "the empty table has no height");
         assert_eq!(rects[1].1, 0.0, "the content after it starts at the top");
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::runner::layout_frame;
+
+    /// The (width, height) an image of the given natural size lays out at inside a block.
+    fn image_size(natural_w: u32, natural_h: u32, style: Style) -> (f32, f32) {
+        let image = Element::Image(ImageProps {
+            key: 0,
+            rgba: Arc::new(Vec::new()),
+            width: natural_w,
+            height: natural_h,
+            style,
+            on_click: None,
+        });
+        let root = Element::div(Style::default(), None, vec![image]);
+        let (taffy, built) = layout_frame(&root, 400.0, 400.0, &mut |_: &str, _: f32, _: u16, _: f32, _: Option<f32>| (0.0, 0.0))
+            .expect("the image has a box");
+        let l = taffy.layout(built.children[0].taffy_id).unwrap();
+        (l.size.width, l.size.height)
+    }
+
+    #[test]
+    fn a_height_alone_scales_the_natural_width_by_the_aspect_ratio() {
+        // A 96x48 image is 2:1, so a 24px height is a 48px width.
+        let size = image_size(96, 48, Style { height: Val::Px(24.0), ..Default::default() });
+        assert_eq!(size, (48.0, 24.0));
+    }
+
+    #[test]
+    fn a_width_alone_scales_the_natural_height_by_the_aspect_ratio() {
+        let size = image_size(96, 48, Style { width: Val::Px(48.0), ..Default::default() });
+        assert_eq!(size, (48.0, 24.0));
+    }
+
+    #[test]
+    fn an_image_with_no_size_set_keeps_its_natural_size() {
+        assert_eq!(image_size(96, 48, Style::default()), (96.0, 48.0));
     }
 }
