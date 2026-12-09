@@ -4094,6 +4094,34 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_string_between_text_and_a_link_keeps_one_paragraph() {
+        // `cond && x` renders "" when cond is "": it adds no run, so the paragraph reads as it does without it.
+        let js = r#"
+            function App() {
+                return Ract.createElement(
+                    Ract.View, null,
+                    Ract.createElement("p", null,
+                        "Read ", "",
+                        Ract.createElement("a", { href: "https://example.com/" }, "the docs"),
+                        " now")
+                );
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let Element::Div { children, .. } = el else {
+            panic!("expected the view as a Div");
+        };
+        let Element::Paragraph { runs, .. } = &children[0] else {
+            panic!("expected the paragraph");
+        };
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(text, "Read the docs now", "the empty string adds no run and splits no paragraph");
+    }
+
+    #[test]
     fn an_inline_font_size_scales_the_em_margin_of_its_own_box() {
         // The user-agent sheet gives h1 a 0.67em margin; the inline 40px is the size that margin scales by.
         let js = r#"

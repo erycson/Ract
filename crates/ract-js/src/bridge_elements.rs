@@ -454,6 +454,8 @@ impl RenderState {
             self.apply_js_style(ctx, &mut probe, style_val);
             (probe.font_size != base.font_size).then_some(probe.font_size)
         });
+        // shortcut: the hover and ancestor-hover styles keep the sheet's size, so a px leading or font size in them resolves
+        // against it. Layout reads the normal style's margins only, so the gap is in paint; upgrade by passing `inline_font` to resolve_hover.
         style = self.stylesheet.resolve_element_sized(&self.arena.element(idx), base, inline_font);
         if let Some(style_val) = inline.as_ref() {
             self.apply_js_style(ctx, &mut style, style_val);
