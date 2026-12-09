@@ -175,6 +175,13 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                     layout_ids = left;
                 }
             }
+            // A block box stacks its children as a column, and CSS collapses the margins between its block siblings.
+            if style.display == DisplayMode::Unspecified
+                && matches!(container_taffy.display, Display::Flex)
+                && matches!(container_taffy.flex_direction, FlexDirection::Column)
+            {
+                collapse_sibling_margins(tree, &built_children);
+            }
             let taffy_id = tree.new_with_children(container_taffy, &layout_ids).unwrap();
             vec![BuiltNode {
                 taffy_id,
@@ -410,6 +417,42 @@ pub(crate) fn built_style(kind: &BuiltKind) -> &Style {
         BuiltKind::Quad { style, .. } | BuiltKind::Text { style, .. }
         | BuiltKind::Paragraph { style, .. } | BuiltKind::Scroll { style, .. }
         | BuiltKind::TextInput { style, .. } | BuiltKind::Image { style, .. } => style,
+    }
+}
+
+/// Whether a built child is a box in its parent's block flow: not text, not an inline box, and not out of the flow.
+fn in_block_flow(node: &BuiltNode) -> bool {
+    let style = built_style(&node.kind);
+    !matches!(node.kind, BuiltKind::Text { .. }) && !style.position_absolute && !style.inline && !style.inline_row
+}
+
+/// Collapses the vertical margins between adjacent block siblings as CSS block flow does: the two facing margins leave
+/// one gap of the larger. The gap moves to the lower sibling's top, so the flow's first and last margins are unchanged.
+// shortcut: positive margins only, a negative one keeps adding; a parent does not collapse with its first or last child, upgrade with Taffy's Display::Block.
+fn collapse_sibling_margins(tree: &mut CalcTree<TextMeasure>, children: &[BuiltNode]) {
+    for pair in children.windows(2) {
+        if !in_block_flow(&pair[0]) || !in_block_flow(&pair[1]) {
+            continue;
+        }
+        let (Ok(upper), Ok(lower)) = (tree.style(pair[0].taffy_id).cloned(), tree.style(pair[1].taffy_id).cloned()) else {
+            continue;
+        };
+        let (
+            taffy::style::ExpandedLengthPercentageAuto::Length(bottom),
+            taffy::style::ExpandedLengthPercentageAuto::Length(top),
+        ) = (upper.margin.bottom.expand(), lower.margin.top.expand())
+        else {
+            continue;
+        };
+        if bottom < 0.0 || top < 0.0 {
+            continue;
+        }
+        let mut upper = upper;
+        upper.margin.bottom = LengthPercentageAuto::length(0.0);
+        let mut lower = lower;
+        lower.margin.top = LengthPercentageAuto::length(bottom.max(top));
+        let _ = tree.set_style(pair[0].taffy_id, upper);
+        let _ = tree.set_style(pair[1].taffy_id, lower);
     }
 }
 
@@ -1517,5 +1560,47 @@ mod image_tests {
     #[test]
     fn an_image_with_no_size_set_keeps_its_natural_size() {
         assert_eq!(image_size(96, 48, Style::default()), (96.0, 48.0));
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use crate::runner::layout_frame;
+    use aura_layout::Edges;
+
+    fn block(height: f32, top: f32, bottom: f32) -> Element {
+        let margin = Edges { top: Val::Px(top), bottom: Val::Px(bottom), ..Edges::default() };
+        Element::div(Style { height: Val::Px(height), margin, ..Default::default() }, None, Vec::new())
+    }
+
+    /// The gap between each child of `parent` and the child after it, from one child's bottom edge to the next top edge.
+    fn gaps(parent: Style, children: Vec<Element>) -> Vec<f32> {
+        let root = Element::div(parent, None, children);
+        let (taffy, built) = layout_frame(&root, 400.0, 400.0, &mut |_: &str, _: f32, _: u16, _: f32, _: Option<f32>| (0.0, 0.0))
+            .expect("the box has content");
+        let edges: Vec<(f32, f32)> = built
+            .children
+            .iter()
+            .map(|c| {
+                let l = taffy.layout(c.taffy_id).unwrap();
+                (l.location.y, l.location.y + l.size.height)
+            })
+            .collect();
+        edges.windows(2).map(|w| w[1].0 - w[0].1).collect()
+    }
+
+    #[test]
+    fn margins_between_block_siblings_collapse_to_the_larger() {
+        // The welcome page: the h1's margin-bottom 8 and the p's margin-top 8 leave 8, not 16.
+        assert_eq!(gaps(Style::default(), vec![block(30.0, 0.0, 8.0), block(20.0, 8.0, 0.0)]), vec![8.0]);
+        // The p's margin-bottom 15 and the buttons' margin-top 24 leave 24, not 39.
+        assert_eq!(gaps(Style::default(), vec![block(20.0, 0.0, 15.0), block(120.0, 24.0, 0.0)]), vec![24.0]);
+    }
+
+    #[test]
+    fn flex_containers_keep_their_margins_additive() {
+        let flex = Style { display: DisplayMode::Flex, ..Default::default() };
+        assert_eq!(gaps(flex, vec![block(30.0, 0.0, 8.0), block(20.0, 8.0, 0.0)]), vec![16.0]);
     }
 }
