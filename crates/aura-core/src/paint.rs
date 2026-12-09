@@ -11,6 +11,11 @@ use crate::element::LayoutBox;
 use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
 use crate::inline::{layout_paragraph, WrapMode};
 use crate::layout_tree::{built_style, BuiltKind, BuiltNode, TextMeasure};
+use crate::runner::SCROLLBAR_WIDTH;
+
+/// The arrow area at each end of a scroll bar's track, in CSS px. The thumb runs between the two, as in Chrome's
+/// thin bar.
+const SCROLLBAR_ARROW: f32 = 13.0;
 
 pub(crate) struct CollectCtx<'a> {
     pub tree: &'a CalcTree<TextMeasure>,
@@ -99,7 +104,7 @@ pub(crate) fn paint_root(ctx: &mut CollectCtx<'_>, root: &BuiltNode) {
 
 /// How far the content of `node` reaches below its top edge, in its own coordinates. A child that clips (a scroll view, or
 /// a box with overflow other than visible) counts only its border box, so its content cannot scroll an ancestor.
-fn content_bottom(tree: &CalcTree<TextMeasure>, node: &BuiltNode) -> f32 {
+pub(crate) fn content_bottom(tree: &CalcTree<TextMeasure>, node: &BuiltNode) -> f32 {
     let mut bottom = 0.0f32;
     for child in &node.children {
         let Ok(cl) = tree.layout(child.taffy_id) else { continue };
@@ -261,20 +266,24 @@ pub(crate) fn collect_commands(
             ctx.commands.push(DisplayCommand::PopClip);
 
             if max_bottom > rect.height && rect.height > 10.0 {
+                // The thumb sits in the gutter that layout reserved inside the right border, between the arrow areas.
+                let right = rect.x + rect.width - layout.border.right;
+                let track_top = rect.y + layout.border.top + SCROLLBAR_ARROW;
+                let track = rect.height - layout.border.top - layout.border.bottom - 2.0 * SCROLLBAR_ARROW;
                 let ratio = (rect.height / max_bottom).clamp(0.1, 1.0);
-                let bar_h = rect.height * ratio;
+                let bar_h = track * ratio;
                 let max_scroll = (max_bottom - rect.height).max(1.0);
-                let bar_y = rect.y + (scroll_y / max_scroll) * (rect.height - bar_h);
+                let bar_y = track_top + (scroll_y / max_scroll) * (track - bar_h);
                 ctx.commands.push(DisplayCommand::Quad {
                     rect: ComputedRect {
-                        x: rect.x + rect.width - 6.0,
+                        x: right - SCROLLBAR_WIDTH + 2.0,
                         y: bar_y,
-                        width: 4.0,
+                        width: 5.0,
                         height: bar_h,
                     },
                     style: Style {
-                        background_color: Color::rgba(255, 255, 255, 0.28),
-                        border_radius: 2.0,
+                        background_color: Color::rgba(204, 204, 204, 1.0),
+                        border_radius: 2.5,
                         ..Default::default()
                     },
                 });
@@ -1041,6 +1050,50 @@ mod tests {
         };
         assert_eq!(content_height(OverflowMode::Hidden), 62.0, "the clipping box's 50px and the 12px tail");
         assert_eq!(content_height(OverflowMode::Visible), 312.0, "the unclipped child's 300px and the 12px tail");
+    }
+
+    #[test]
+    fn a_centred_child_keeps_its_fractional_offset() {
+        // A 22.5px line centred in a 28px box sits 2.75px down. Taffy's rounding would move it to 3px.
+        let line = Element::div(Style { height: Val::Px(22.5), flex_shrink: 0.0, ..Default::default() }, None, Vec::new());
+        let row = Element::div(
+            Style {
+                display: aura_layout::DisplayMode::Flex,
+                flex_direction: aura_layout::FlexDir::Column,
+                justify_content: aura_layout::Justify::Center,
+                height: Val::Px(28.0),
+                ..Default::default()
+            },
+            None,
+            vec![line],
+        );
+        let (tree, root) = crate::runner::layout_frame(&row, 400.0, 400.0, &mut fake_measure).unwrap();
+        assert_eq!(tree.layout(root.children[0].taffy_id).unwrap().location.y, 2.75);
+    }
+
+    #[test]
+    fn a_scroll_box_reserves_its_bar_only_where_its_content_overflows() {
+        // Rows of 50px in a 100px box: two fit and keep the full width, three overflow and give up the bar's 10px.
+        let row_width = |rows: usize| {
+            let items = (0..rows)
+                .map(|_| Element::div(Style { height: Val::Px(50.0), flex_shrink: 0.0, ..Default::default() }, None, Vec::new()))
+                .collect();
+            let el = Element::ScrollView(crate::element::ScrollViewProps {
+                id: "list".into(),
+                style: Style {
+                    display: aura_layout::DisplayMode::Block,
+                    width: Val::Px(100.0),
+                    height: Val::Px(100.0),
+                    overflow: OverflowMode::Scroll,
+                    ..Default::default()
+                },
+                children: items,
+            });
+            let (tree, root) = crate::runner::layout_frame(&el, 400.0, 400.0, &mut fake_measure).unwrap();
+            tree.layout(root.children[0].taffy_id).unwrap().size.width
+        };
+        assert_eq!(row_width(2), 100.0, "content that fits keeps the full width");
+        assert_eq!(row_width(3), 90.0, "overflowing content gives up the bar's 10px");
     }
 
     #[test]

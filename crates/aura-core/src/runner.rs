@@ -15,7 +15,7 @@ use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
 use crate::calc_tree::{calc_value, CalcTree};
 use crate::layout_tree::{assign_calc, build_taffy_node, built_style, BuiltKind, BuiltNode, TextMeasure};
-use crate::paint::{find_hit_by_label, paint_root, CollectCtx, Layers};
+use crate::paint::{content_bottom, find_hit_by_label, paint_root, CollectCtx, Layers};
 
 pub fn run_app<F>(config: WindowConfig, root_component: F) -> Result<(), String>
 where
@@ -344,20 +344,58 @@ pub(crate) fn layout_frame(
         None
     }?;
     assign_calc(&mut taffy, &root_node);
-    let _ = taffy.compute_layout_with_measure(
-        root_node.taffy_id,
-        Size {
-            width: AvailableSpace::Definite(width),
-            height: AvailableSpace::Definite(height),
-        },
-        |inputs, _node_id, node_context, style, calcs| match node_context {
-            Some(tm) => compute_leaf_layout(inputs, style, |h, basis| calc_value(calcs, h, basis), |known, available| {
-                measure_text_leaf(tm, known, available, &mut *measure_text)
-            }),
-            None => compute_leaf_layout(inputs, style, |h, basis| calc_value(calcs, h, basis), |_, _| Size::ZERO),
-        },
-    );
+    let mut layout = |tree: &mut CalcTree<TextMeasure>| {
+        let _ = tree.compute_layout_with_measure(
+            root_node.taffy_id,
+            Size {
+                width: AvailableSpace::Definite(width),
+                height: AvailableSpace::Definite(height),
+            },
+            |inputs, _node_id, node_context, style, calcs| match node_context {
+                Some(tm) => compute_leaf_layout(inputs, style, |h, basis| calc_value(calcs, h, basis), |known, available| {
+                    measure_text_leaf(tm, known, available, &mut *measure_text)
+                }),
+                None => compute_leaf_layout(inputs, style, |h, basis| calc_value(calcs, h, basis), |_, _| Size::ZERO),
+            },
+        );
+    };
+    layout(&mut taffy);
+    // A scroll box's bar takes width only where its content overflows, which the first layout shows.
+    if reserve_scrollbars(&mut taffy, &root_node) {
+        taffy.clear_caches();
+        layout(&mut taffy);
+    }
     Some((taffy, root_node))
+}
+
+/// Width of a vertical scroll bar in CSS px: the thin bar a browser draws on Windows, reserved inside a scroll box's
+/// border.
+pub(crate) const SCROLLBAR_WIDTH: f32 = 10.0;
+
+/// Reserves the bar's width in each scroll box whose content runs past its height, as a browser does for
+/// `overflow: auto`. Taffy reserves that width in every scroll box, and a bar's height along the bottom too, so a
+/// reserved box also hides its horizontal overflow. Returns whether a box changed, so the layout runs again.
+fn reserve_scrollbars(tree: &mut CalcTree<TextMeasure>, node: &BuiltNode) -> bool {
+    let mut changed = false;
+    if matches!(node.kind, BuiltKind::Scroll { .. }) {
+        let (height, padding_bottom) = tree.layout(node.taffy_id).map_or((0.0, 0.0), |l| (l.size.height, l.padding.bottom));
+        if content_bottom(tree, node) + padding_bottom > height {
+            if let Ok(current) = tree.style(node.taffy_id) {
+                let mut style = current.clone();
+                style.scrollbar_width = SCROLLBAR_WIDTH;
+                // Ract does not pass overflow to Taffy, so the box is marked here: Taffy reserves the bar on the axis
+                // that scrolls, and the other axis is hidden so it reserves nothing.
+                style.overflow.x = taffy::style::Overflow::Hidden;
+                style.overflow.y = taffy::style::Overflow::Scroll;
+                let _ = tree.set_style(node.taffy_id, style);
+                changed = true;
+            }
+        }
+    }
+    for child in &node.children {
+        changed |= reserve_scrollbars(tree, child);
+    }
+    changed
 }
 
 /// A root with auto size fills the window.
