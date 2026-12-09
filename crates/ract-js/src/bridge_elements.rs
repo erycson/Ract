@@ -39,6 +39,10 @@ impl RenderState {
                 .as_ref()
                 .and_then(|p| get_str(p, "value"))
                 .unwrap_or_default();
+            // React makes no text node for an empty string, so it takes no line box, which would still be 17px tall.
+            if text.is_empty() {
+                return Element::Fragment(Vec::new());
+            }
             let mut s = Style::default();
             s.color = inherited_style.color;
             s.font_size = inherited_style.font_size;
@@ -439,9 +443,18 @@ impl RenderState {
         // shortcut: a sibling hover (`.a:hover + .b`) is not forced, because paint carries hover down the tree only; upgrade by forcing previous siblings too.
         let base = style.clone();
         let mut hover = self.stylesheet.resolve_hover(&self.arena.element(idx), &base);
-        style = self.stylesheet.resolve_element(&self.arena.element(idx), base);
         let inline = props.and_then(|p| p.get::<_, Value<'js>>("style").ok());
-        // shortcut: an inline font-size lands after the cascade, so an em margin keeps the size it resolved against (Actual's h1 gets 21.44px where a browser gives 0.67 x 40 = 26.8px); upgrade by resolving the inline size before the margins.
+        // An inline font-size is the element's final size, so the cascade resolves its em margins against it, as a
+        // browser does (Actual's h1: 0.67em of 40px, not of the 26px the user-agent sheet gives it). The size is read
+        // from a probe of the inline style over `base`, where an em size also resolves.
+        // shortcut: an inline size equal to the inherited one is not told apart from no inline size, so the sheet's size
+        // stands for the margins there; upgrade by reading whether the inline style sets font-size.
+        let inline_font = inline.as_ref().and_then(|style_val| {
+            let mut probe = base.clone();
+            self.apply_js_style(ctx, &mut probe, style_val);
+            (probe.font_size != base.font_size).then_some(probe.font_size)
+        });
+        style = self.stylesheet.resolve_element_sized(&self.arena.element(idx), base, inline_font);
         if let Some(style_val) = inline.as_ref() {
             self.apply_js_style(ctx, &mut style, style_val);
             if let Some(hovered) = hover.hovered.as_mut() {

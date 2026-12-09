@@ -210,8 +210,14 @@ impl Index {
 impl CssStylesheet {
     /// The style of `el`: `base`, with the matching rules applied in cascade order, then its `::before` and `::after`.
     pub fn resolve_element<E: SelectorElement>(&self, el: &E, base: Style) -> Style {
+        self.resolve_element_sized(el, base, None)
+    }
+
+    /// `resolve_element` where an inline style sets the final font size to `font`. It wins over the sheet's size, and the
+    /// em margins and px line height resolve against it, as a browser resolves them against the element's own size.
+    pub fn resolve_element_sized<E: SelectorElement>(&self, el: &E, base: Style, font: Option<f32>) -> Style {
         let env = MatchEnv::plain();
-        let mut out = self.cascade(el, &env, None, base);
+        let mut out = self.cascade(el, &env, None, base, font);
         if !self.index.after.is_empty() {
             out.after_box = self.after_box(el, &env, out.after_box);
         }
@@ -224,7 +230,7 @@ impl CssStylesheet {
                 content_box: Some(true),
                 ..Default::default()
             };
-            let pseudo = self.cascade(el, &env, Some(PseudoKind::Before), base);
+            let pseudo = self.cascade(el, &env, Some(PseudoKind::Before), base, None);
             if pseudo.generated_content.as_ref().is_some_and(Option::is_some) {
                 out.before_style = Some(Box::new(pseudo));
             }
@@ -236,7 +242,7 @@ impl CssStylesheet {
     pub fn resolve_placeholder_style<E: SelectorElement>(&self, el: &E, base: &Style) -> Style {
         let mut style = base.clone();
         style.color = Color::hex("#757575");
-        self.cascade(el, &MatchEnv::plain(), Some(PseudoKind::Placeholder), style)
+        self.cascade(el, &MatchEnv::plain(), Some(PseudoKind::Placeholder), style, None)
     }
 
     /// The style of `el` with `state` forced on, which is how hover and focus styles are made. `base` is the element's
@@ -256,7 +262,7 @@ impl CssStylesheet {
         if !matched.iter().any(|&i| self.rules[i as usize].deps.intersects(state)) {
             return None;
         }
-        Some(self.apply(el, base.clone(), &matched))
+        Some(self.apply(el, base.clone(), &matched, None))
     }
 
     /// The hover styles of `el` over `base`, the style before any rule applies. Each part is None or false when no
@@ -285,7 +291,7 @@ impl CssStylesheet {
             return None;
         }
         let env = MatchEnv { forced_on: Some(el), forced_above: Some(el), forced: ElementState::HOVER };
-        Some(self.apply(el, base.clone(), &self.matched(el, &env, None)))
+        Some(self.apply(el, base.clone(), &self.matched(el, &env, None), None))
     }
 
     /// `base` with the ancestors of `el` hovered and `el` not, so `.a:hover .b` reaches `.b` but `.b:hover` does not.
@@ -303,7 +309,7 @@ impl CssStylesheet {
         if candidates.is_empty() {
             return None;
         }
-        Some(self.apply(el, base.clone(), &self.matched(el, &env, None)))
+        Some(self.apply(el, base.clone(), &self.matched(el, &env, None), None))
     }
 
     /// Whether `el` matches an anchor compound with itself hovered. Only the anchors filed under its own key are tried.
@@ -323,9 +329,10 @@ impl CssStylesheet {
         env: &MatchEnv<'_, E>,
         pseudo: Option<PseudoKind>,
         base: Style,
+        font: Option<f32>,
     ) -> Style {
         let matched = self.matched(el, env, pseudo);
-        self.apply(el, base, &matched)
+        self.apply(el, base, &matched, font)
     }
 
     /// The rules of the given kind that match `el`, sorted by index and without repeats.
@@ -346,7 +353,7 @@ impl CssStylesheet {
     }
 
     /// Applies the matched rules: every normal declaration in order, then every important one in order.
-    fn apply<E: SelectorElement>(&self, el: &E, base: Style, matched: &[u32]) -> Style {
+    fn apply<E: SelectorElement>(&self, el: &E, base: Style, matched: &[u32], font: Option<f32>) -> Style {
         let mut out = base;
         let inherited = out.color;
         let mut normal: Vec<u32> = matched
@@ -411,6 +418,10 @@ impl CssStylesheet {
         }
         if let Some(em) = font_em {
             out.font_size = em * parent_font;
+        }
+        // An inline size is the final one: it wins over the sheet's, and the leading and margins below resolve against it.
+        if let Some(px) = font {
+            out.font_size = px;
         }
         // A px line height is divided by the size the element ends with, which an inherited size can set.
         if let Some(px) = line_px.filter(|_| out.font_size > 0.0) {

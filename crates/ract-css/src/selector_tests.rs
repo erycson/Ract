@@ -895,3 +895,21 @@ fn a_link_with_href_is_underlined_until_an_author_rule_turns_it_off() {
     assert!(!underlined("", "anchor"), "an a without href keeps its own look");
     assert!(!underlined("a[href] { text-decoration: none }", "link"), "an author none beats the user-agent underline");
 }
+
+#[test]
+fn an_em_margin_resolves_against_an_inline_font_size_when_one_is_given() {
+    let mut tree = Tree::default();
+    let root = tree.add(None, "div", &[], false);
+    tree.add(Some(root), "h1", &[("data-n", "title")], false);
+    let sheet = CssStylesheet::parse("");
+    let title = tree.at(named(&tree, "title"));
+    let base = Style { font_size: 13.0, ..Style::default() };
+    // The user-agent sheet's 2em is 26px under a 13px parent, so its 0.67em margin is in that size.
+    let sheet_sized = sheet.resolve_element(&title, base.clone());
+    assert_eq!(sheet_sized.font_size, 26.0);
+    assert_eq!(sheet_sized.margin.top, aura_layout::Val::Px(0.67 * 26.0));
+    // An inline 40px is the final size, so the margin is 0.67em of it, as a browser gives it.
+    let inline_sized = sheet.resolve_element_sized(&title, base, Some(40.0));
+    assert_eq!(inline_sized.font_size, 40.0);
+    assert_eq!(inline_sized.margin.top, aura_layout::Val::Px(0.67 * 40.0));
+}

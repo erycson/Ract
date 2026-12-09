@@ -4073,6 +4073,57 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_string_child_makes_no_text_node() {
+        // `cond && x` renders "" when cond is "", and React makes no text node for it, so it takes no line.
+        let js = r#"
+            function App() {
+                return Ract.createElement(Ract.View, null, "",
+                    Ract.createElement("div", null, "Be in your element"));
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let Element::Div { children, .. } = el else {
+            panic!("expected the view as a Div");
+        };
+        let empty = children.iter().filter(|c| matches!(c, Element::Span { text, .. } if text.is_empty())).count();
+        assert_eq!(empty, 0, "an empty string is no text node, so it lays out no line");
+        assert!(children.iter().any(|c| matches!(c, Element::Div { .. })), "the element after it still renders");
+    }
+
+    #[test]
+    fn an_inline_font_size_scales_the_em_margin_of_its_own_box() {
+        // The user-agent sheet gives h1 a 0.67em margin; the inline 40px is the size that margin scales by.
+        let js = r#"
+            function App() {
+                return Ract.createElement(Ract.View, null,
+                    Ract.createElement("h1", { style: { fontSize: 40 } }, "Connect to a server"));
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let Element::Div { children, .. } = el else {
+            panic!("expected the view as a Div");
+        };
+        // A text-only heading is a span or a paragraph, a heading with other children a div, and any may sit in a fragment.
+        fn box_style(el: &Element) -> Option<&aura_layout::Style> {
+            match el {
+                Element::Div { style, .. } | Element::Paragraph { style, .. } | Element::Span { style, .. } => Some(style),
+                Element::Fragment(items) => items.iter().find_map(box_style),
+                Element::Measured(inner, _) => box_style(inner),
+                _ => None,
+            }
+        }
+        let style = box_style(&children[0]).expect("the heading is a box");
+        assert_eq!(style.font_size, 40.0);
+        assert_eq!(style.margin.top, aura_layout::Val::Px(0.67 * 40.0), "0.67em of the inline 40px, not of the sheet's 26px");
+    }
+
+    #[test]
     fn a_text_node_takes_the_line_height_of_its_block() {
         let js = r#"
             function App() {
