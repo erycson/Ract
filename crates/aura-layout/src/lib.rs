@@ -63,6 +63,8 @@ pub struct Style {
     pub background_image: Option<String>,
     pub background_position: Option<(Val, Val)>,
     pub background_size: Option<(f32, f32)>,
+    /// `background-size: cover`: the image scales until it covers the box, and the box crops the rest.
+    pub background_cover: bool,
     pub gradients: Vec<BackgroundGradient>,
     pub generated_content: Option<Option<String>>,
     pub before_style: Option<Box<Style>>,
@@ -86,6 +88,8 @@ pub struct Style {
     pub text_underline: bool,
     pub text_line_through: bool,
     pub opacity: f32,
+    /// `backdrop-filter: blur()` radius in CSS px: the pixels under the box are blurred before it paints. 0 is none.
+    pub backdrop_blur: f32,
     pub rotate_deg: f32,
     pub translate_x: f32,
     pub translate_y: f32,
@@ -146,6 +150,7 @@ impl Default for Style {
             background_image: None,
             background_position: None,
             background_size: None,
+            background_cover: false,
             gradients: Vec::new(),
             generated_content: None,
             before_style: None,
@@ -170,6 +175,7 @@ impl Default for Style {
             text_underline: false,
             text_line_through: false,
             opacity: 1.0,
+            backdrop_blur: 0.0,
             rotate_deg: 0.0,
             translate_x: 0.0,
             translate_y: 0.0,

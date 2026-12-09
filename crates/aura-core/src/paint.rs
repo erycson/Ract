@@ -504,8 +504,8 @@ fn paint_background(commands: &mut Vec<DisplayCommand>, rect: ComputedRect, node
         Val::Percent(percent) => available * percent / 100.0,
         _ => 0.0,
     };
-    let width = image.width as f32;
-    let height = image.height as f32;
+    let bitmap = (image.width as f32, image.height as f32);
+    let (width, height) = if image.style.background_cover { cover_size(bitmap, rect) } else { bitmap };
     commands.push(DisplayCommand::PushRoundedClip(rect, image.style.border_radius));
     commands.push(DisplayCommand::Image {
         rect: ComputedRect {
@@ -522,6 +522,16 @@ fn paint_background(commands: &mut Vec<DisplayCommand>, rect: ComputedRect, node
         opacity: image.style.opacity,
     });
     commands.push(DisplayCommand::PopClip);
+}
+
+/// The size of a bitmap scaled to cover a box with its aspect kept: the scale that fills the box's tighter side.
+fn cover_size(bitmap: (f32, f32), rect: ComputedRect) -> (f32, f32) {
+    let (w, h) = bitmap;
+    if w <= 0.0 || h <= 0.0 {
+        return bitmap;
+    }
+    let scale = (rect.width / w).max(rect.height / h);
+    (w * scale, h * scale)
 }
 
 pub(crate) fn find_hit_by_label<'a>(
@@ -597,6 +607,16 @@ mod tests {
                 _ => None,
             })
             .expect("the container quad is painted")
+    }
+
+    #[test]
+    fn cover_scales_a_bitmap_to_fill_the_box_side_that_is_tighter() {
+        let square = ComputedRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+        // A wide bitmap in a square box fills the height, so it overflows the width, which the clip crops.
+        assert_eq!(cover_size((200.0, 100.0), square), (200.0, 100.0));
+        // A square bitmap in a wide box fills the width, so it overflows the height.
+        let wide = ComputedRect { x: 0.0, y: 0.0, width: 300.0, height: 100.0 };
+        assert_eq!(cover_size((100.0, 100.0), wide), (300.0, 300.0));
     }
 
     #[test]

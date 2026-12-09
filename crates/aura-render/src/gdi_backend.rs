@@ -266,6 +266,10 @@ impl Renderer {
                     DisplayCommand::Quad { rect, style } => {
                         let clip = self.current_clip(&clip_stack);
                         let rclip = rounded_stack.last().copied().flatten();
+                        // The blur reads what is painted under the box, so it runs before the box, its shadow and its fill.
+                        if style.backdrop_blur > 0.0 {
+                            self.draw_backdrop_blur(rect, style, clip);
+                        }
                         for shadow in style.shadows_in_paint_order() {
                             self.draw_shadow(rect, style, shadow, clip, rclip);
                         }

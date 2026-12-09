@@ -806,6 +806,7 @@ fn paints_box(style: &Style) -> bool {
         || style.box_shadow.is_some()
         || !style.gradients.is_empty()
         || style.background_image.is_some()
+        || style.backdrop_blur > 0.0
 }
 
 /// A table row's or row group's box: a grid item that spans its rows and every column, so it paints behind the cells

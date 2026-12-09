@@ -36,6 +36,32 @@ fn mix_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
+/// One box blur pass of radius `r` along the rows, or along the columns when `vertical`. Edge pixels repeat outward.
+fn box_pass(src: &[[f32; 3]], dst: &mut [[f32; 3]], w: usize, h: usize, r: usize, vertical: bool) {
+    let (lines, len, step) = if vertical { (w, h, w) } else { (h, w, 1) };
+    let norm = 1.0 / (2 * r + 1) as f32;
+    for line in 0..lines {
+        let first = if vertical { line } else { line * w };
+        let at = |i: usize| first + i * step;
+        let clamp = |i: isize| i.clamp(0, len as isize - 1) as usize;
+        let mut sum = [0.0f32; 3];
+        for k in -(r as isize)..=(r as isize) {
+            let p = src[at(clamp(k))];
+            for c in 0..3 {
+                sum[c] += p[c];
+            }
+        }
+        for i in 0..len {
+            dst[at(i)] = sum.map(|v| v * norm);
+            let add = src[at(clamp(i as isize + r as isize + 1))];
+            let sub = src[at(clamp(i as isize - r as isize))];
+            for c in 0..3 {
+                sum[c] += add[c] - sub[c];
+            }
+        }
+    }
+}
+
 impl Renderer {
     #[inline]
     pub(crate) unsafe fn blend_pixel_clipped(
@@ -137,6 +163,71 @@ impl Renderer {
                         );
                     }
                     px += 1;
+                }
+            }
+        }
+    }
+
+    /// `backdrop-filter: blur()`: blurs the pixels painted so far under the box, inside its rounded rect. Three box passes
+    /// approximate a gaussian with the blur as its deviation, in device pixels.
+    pub(crate) unsafe fn draw_backdrop_blur(&self, rect: &ComputedRect, style: &Style, clip: RECT) {
+        let s = self.scale_factor;
+        let sigma = style.backdrop_blur * s;
+        // A box of width 2r+1 adds (w^2 - 1) / 12 to the variance, so three of them give (w^2 - 1) / 4 = sigma^2.
+        let r = (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) * 0.5).round().max(0.0) as usize;
+        if r == 0 {
+            return;
+        }
+        let rx = rect.x * s;
+        let ry = rect.y * s;
+        let rw = rect.width * s;
+        let rh = rect.height * s;
+        let x0 = (rx.floor() as i32).max(clip.left);
+        let y0 = (ry.floor() as i32).max(clip.top);
+        let x1 = ((rx + rw).ceil() as i32).min(clip.right);
+        let y1 = ((ry + rh).ceil() as i32).min(clip.bottom);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        // The blur reads three radii beyond the box, so its edge pixels see what lies past it.
+        let pad = 3 * r as i32 + 2;
+        let bw = self.width as i32;
+        let (sx0, sy0) = ((x0 - pad).max(0), (y0 - pad).max(0));
+        let (sx1, sy1) = ((x1 + pad).min(bw), (y1 + pad).min(self.height as i32));
+        let (sw, sh) = ((sx1 - sx0) as usize, (sy1 - sy0) as usize);
+        let at = |x: i32, y: i32| ((y * bw + x) * 4) as usize;
+        let buf = std::slice::from_raw_parts_mut(self.bits, (bw * self.height as i32 * 4) as usize);
+
+        let mut a: Vec<[f32; 3]> = Vec::with_capacity(sw * sh);
+        for y in sy0..sy1 {
+            for x in sx0..sx1 {
+                let i = at(x, y);
+                a.push([buf[i] as f32, buf[i + 1] as f32, buf[i + 2] as f32]);
+            }
+        }
+        let mut b = vec![[0.0f32; 3]; sw * sh];
+        for _ in 0..3 {
+            box_pass(&a, &mut b, sw, sh, r, false);
+            box_pass(&b, &mut a, sw, sh, r, true);
+        }
+
+        // Only the box's own pixels take the blur, feathered at its rounded edge like the box fill.
+        let (hw, hh) = (rw * 0.5, rh * 0.5);
+        let (cx, cy) = (rx + hw, ry + hh);
+        let rad = style.border_radius * s;
+        for py in y0..y1 {
+            let ly = (py as f32 + 0.5) - cy;
+            for px in x0..x1 {
+                let lx = (px as f32 + 0.5) - cx;
+                let cover = 1.0 - smoothstep(-0.75, 0.75, sdf_rounded_box(lx, ly, hw, hh, rad));
+                if cover <= 0.002 {
+                    continue;
+                }
+                let blurred = a[(py - sy0) as usize * sw + (px - sx0) as usize];
+                let i = at(px, py);
+                for c in 0..3 {
+                    buf[i + c] = mix_f32(buf[i + c] as f32, blurred[c], cover).clamp(0.0, 255.0) as u8;
                 }
             }
         }

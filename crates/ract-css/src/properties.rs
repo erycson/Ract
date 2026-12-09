@@ -39,7 +39,6 @@ pub fn apply_property(style: &mut Style, prop: &str, val: &str) {
         | "isolation"
         | "background-repeat"
         | "background-clip"
-        | "backdrop-filter"
         | "filter"
         | "clip-path"
         | "transition"
@@ -342,26 +341,68 @@ fn list_style_keyword(val: &str) -> Option<ListStyle> {
     }
 }
 
+/// A `url(...)` image layer. In a `background` shorthand the url can sit anywhere, so `center/cover fixed url(x)` and
+/// `url(x) center center / cover` both give the layer its position and size. Repeat is not read.
+// shortcut: background-attachment fixed is not read, so the image scrolls with its box; it matches only while the box fills the window, upgrade by pinning it to the viewport.
+fn apply_background_layer(style: &mut Style, prop: &str, val: &str) -> bool {
+    let Some(start) = val.find("url(") else {
+        return false;
+    };
+    let Some(end) = val[start..].find(')').map(|i| start + i) else {
+        return false;
+    };
+    style.background_image = Some(val[start + 4..end].trim().trim_matches(['"', '\'']).to_owned());
+    if prop != "background" {
+        return true;
+    }
+    // Without the url, a `/` written without spaces still splits the position from the size.
+    let rest = format!("{} {}", &val[..start], &val[end + 1..]);
+    let (position, size) = rest.split_once('/').unwrap_or((rest.as_str(), ""));
+    style.background_color = aura_layout::Color::TRANSPARENT;
+    style.background_position = None;
+    style.background_size = None;
+    style.background_cover = false;
+    let position: Vec<&str> = split_ws(position).into_iter().filter(|part| is_background_position(part)).collect();
+    if !position.is_empty() {
+        apply_property(style, "background-position", &position.join(" "));
+    }
+    if let Some(size) = split_ws(size).first() {
+        apply_property(style, "background-size", size);
+    }
+    true
+}
+
+/// A token `background-position` reads: a keyword, a length or a percentage.
+fn is_background_position(part: &str) -> bool {
+    matches!(part, "left" | "right" | "top" | "bottom" | "center") || part.ends_with('%') || parse_px(part).is_some()
+}
+
 fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
     match prop {
         "background-color" | "background" | "background-image" => {
-            if val == "none" && prop != "background-color" {
+            // initial and unset are the default for these, which is no colour and no image layers.
+            let reset = matches!(val, "initial" | "unset");
+            if (val == "none" || reset) && prop != "background-color" {
                 style.background_image = None;
                 style.gradients.clear();
                 if prop == "background" {
                     style.background_color = aura_layout::Color::TRANSPARENT;
                 }
-            } else if let Some(url) = val.strip_prefix("url(").and_then(|value| value.strip_suffix(')')) {
-                style.background_image = Some(url.trim().trim_matches(['"', '\'']).to_owned());
+            } else if reset {
+                style.background_color = aura_layout::Color::TRANSPARENT;
+            } else if prop != "background-color" && !val.contains("gradient(") && apply_background_layer(style, prop, val) {
+                // The url layer and the position and size around it are read by apply_background_layer.
             } else if val.eq_ignore_ascii_case("currentcolor") {
                 style.background_color = style.color;
                 // Only the shorthand resets the image layers; background-color alone leaves them painted.
                 if prop == "background" {
+                    style.background_image = None;
                     style.gradients.clear();
                 }
             } else if let Some(c) = parse_color(val) {
                 style.background_color = c;
                 if prop == "background" {
+                    style.background_image = None;
                     style.gradients.clear();
                 }
             } else if val.contains("gradient(") {
@@ -384,6 +425,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
             }
         }
         "background-size" => {
+            style.background_cover = val == "cover";
             let mut parts = split_ws(val).into_iter();
             if let Some(w) = parts.next().and_then(parse_px) {
                 let h = parts.next().and_then(parse_px).unwrap_or(w);
@@ -404,6 +446,13 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
             }
         }
         "background-repeat" if val == "no-repeat" => {}
+        // The first blur() in the list is the radius; other filter functions are not painted, so they are not read.
+        "backdrop-filter" => {
+            style.backdrop_blur = split_ws(val)
+                .into_iter()
+                .find_map(|f| parse_px(f.strip_prefix("blur(")?.strip_suffix(')')?))
+                .unwrap_or(0.0);
+        }
         "color" => {
             if let Some(c) = parse_color(val) {
                 style.color = c;

@@ -1,6 +1,6 @@
 //! Property tests: logical properties, the font shorthand, and overflow axes.
 
-use aura_layout::{OverflowMode, Style, Val};
+use aura_layout::{Color, OverflowMode, Style, Val};
 
 use crate::properties::apply_property;
 use crate::CssStylesheet;
@@ -186,4 +186,40 @@ fn a_calc_inside_a_four_value_shorthand_stays_one_value() {
     assert_ne!(s.padding.right, Val::Px(0.0), "the calc() is the right edge, not split apart");
     let s = apply("margin", "calc(100% - 64px) auto");
     assert_eq!(s.margin.left, Val::Auto);
+}
+
+#[test]
+fn background_shorthand_takes_its_url_layer_with_the_position_and_cover_size() {
+    // Both orders are written by apps: the browser's serialisation, and a template that puts the url last.
+    for val in [r#"url("themes/lake.jpg") center center / cover fixed"#, "center/cover fixed url(themes/lake.jpg)"] {
+        let s = apply("background", val);
+        assert_eq!(s.background_image.as_deref(), Some("themes/lake.jpg"), "{val}");
+        assert_eq!(s.background_position, Some((Val::Percent(50.0), Val::Percent(50.0))), "{val}");
+        assert!(s.background_cover, "{val}");
+    }
+    // A gradient list keeps its gradient; the url in it is not taken as the image layer.
+    let s = apply("background", "linear-gradient(red, blue), url(x.png)");
+    assert!(!s.gradients.is_empty());
+}
+
+#[test]
+fn background_initial_and_transparent_reset_the_colour_and_the_image() {
+    let mut s = Style::default();
+    apply_property(&mut s, "background-color", "#2e3649");
+    apply_property(&mut s, "background", "url(themes/lake.jpg)");
+    apply_property(&mut s, "background", "initial");
+    assert_eq!((s.background_color, s.background_image.clone()), (Color::TRANSPARENT, None));
+    apply_property(&mut s, "background-color", "#2e3649");
+    apply_property(&mut s, "background", "url(themes/lake.jpg)");
+    apply_property(&mut s, "background", "transparent");
+    assert_eq!((s.background_color, s.background_image.clone()), (Color::TRANSPARENT, None));
+}
+
+#[test]
+fn backdrop_filter_reads_its_blur_radius_from_a_class_rule() {
+    assert_eq!(apply("backdrop-filter", "blur(20px)").backdrop_blur, 20.0);
+    assert_eq!(apply("backdrop-filter", "blur(20px) saturate(180%)").backdrop_blur, 20.0);
+    assert_eq!(apply("backdrop-filter", "none").backdrop_blur, 0.0);
+    let sheet = CssStylesheet::parse("._glass { backdrop-filter: blur(20px); }");
+    assert_eq!(sheet.resolve("div", Some("_glass"), None).backdrop_blur, 20.0);
 }

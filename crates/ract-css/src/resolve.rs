@@ -127,7 +127,13 @@ pub fn apply_declarations_with_vars(
         if prop == "box-shadow" && resolved.trim() == "none" {
             mask |= BIT_CLEAR_SHADOW;
         }
-        if matches!(prop.as_str(), "background" | "background-image") && resolved.trim() == "none" {
+        // The shorthand resets the image layer whatever colour or image it sets; background-image only resets it to none.
+        let resets_image = match prop.as_str() {
+            "background" => resolved.trim() != "inherit",
+            "background-image" => matches!(resolved.trim(), "none" | "initial" | "unset"),
+            _ => false,
+        };
+        if resets_image {
             mask |= BIT_CLEAR_BACKGROUND_IMAGE;
         }
         if prop == "color" {
@@ -269,6 +275,7 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     }
     if src.background_position.is_some() { target.background_position = src.background_position; }
     if src.background_size.is_some() { target.background_size = src.background_size; }
+    if src.background_cover != def.background_cover { target.background_cover = src.background_cover; }
     if src.after_box.is_some() { target.after_box = src.after_box; }
     if (m & BIT_BORDER_RADIUS) != 0 || src.border_radius != def.border_radius { target.border_radius = src.border_radius; }
     if (m & BIT_BORDER_WIDTH) != 0 || src.border_width != def.border_width { target.border_width = src.border_width; }
@@ -320,6 +327,7 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
         target.additional_shadows.clone_from(&src.additional_shadows);
     }
     if src.opacity != def.opacity { target.opacity = src.opacity; }
+    if src.backdrop_blur != def.backdrop_blur { target.backdrop_blur = src.backdrop_blur; }
     if src.rotate_deg.abs() > 0.01 { target.rotate_deg = src.rotate_deg; }
     if src.translate_x.abs() > 0.01 { target.translate_x = src.translate_x; }
     if src.translate_y.abs() > 0.01 { target.translate_y = src.translate_y; }
