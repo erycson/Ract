@@ -44,6 +44,9 @@
   const markStateDirty = () => { dirtyFlag = true; if (!committing) mutationGen++; };
   const markFrameDirty = () => { dirtyFlag = true; };
   global.__ract_dirty = true;
+  // Counts reads of the viewport (dom_shim.js) and of geometry (boundsOf). A resize may skip the render only while it
+  // has not moved since the render began (see run_engine_loop in ract-dom).
+  global.__ract_viewport_reads = 0;
 
   function registerCallback(fn) {
     const id = callbacks.length;
@@ -2010,6 +2013,7 @@
   // Bounds are current while no tree mutation has happened since the commit that measured them. A stale read
   // lays out now. A read made during a render gets the bounds it last had, because a render is not re-entered.
   function boundsOf(record) {
+    global.__ract_viewport_reads++;
     requestBounds(record);
     const scroll = global.__ract_scroll_stamp();
     if (!rendering && (record.measuredGen !== mutationGen || record.measuredScroll !== scroll)) {

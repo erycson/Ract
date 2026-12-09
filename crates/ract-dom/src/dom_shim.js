@@ -734,8 +734,8 @@
   }
   if (!global.visualViewport) {
     global.visualViewport = {
-      get width() { return viewportWidth; },
-      get height() { return viewportHeight; },
+      get width() { global.__ract_viewport_reads++; return viewportWidth; },
+      get height() { global.__ract_viewport_reads++; return viewportHeight; },
       scale: 1,
       offsetLeft: 0,
       offsetTop: 0,
@@ -989,10 +989,19 @@
   }
   let viewportWidth = 0;
   let viewportHeight = 0;
+  // Reads go through getters so each one counts in __ract_viewport_reads (see runtime.js).
+  Object.defineProperty(global, "innerWidth", {
+    configurable: true,
+    enumerable: true,
+    get() { global.__ract_viewport_reads++; return Math.round(viewportWidth); },
+  });
+  Object.defineProperty(global, "innerHeight", {
+    configurable: true,
+    enumerable: true,
+    get() { global.__ract_viewport_reads++; return Math.round(viewportHeight); },
+  });
   global.__ract_set_viewport = function (width, height, scale) {
     const changed = width !== viewportWidth || height !== viewportHeight;
-    global.innerWidth = Math.round(width);
-    global.innerHeight = Math.round(height);
     global.devicePixelRatio = scale;
     viewportWidth = width;
     viewportHeight = height;

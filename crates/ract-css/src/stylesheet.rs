@@ -567,6 +567,11 @@ impl CssStylesheet {
         }
     }
 
+    /// Whether moving the sheet to `vp` would parse it again, because a query it evaluated gives another answer there.
+    pub fn viewport_changes_rules(&self, vp: (f32, f32)) -> bool {
+        vp != self.viewport && self.media_stale(vp)
+    }
+
     /// Whether a query this sheet evaluated gives another answer at `vp` than at the viewport it was parsed at.
     pub(crate) fn media_stale(&self, vp: (f32, f32)) -> bool {
         self.media_seen.iter().any(|q| matches_media_query(q, self.viewport) != matches_media_query(q, vp))

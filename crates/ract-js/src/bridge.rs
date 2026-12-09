@@ -362,13 +362,18 @@ impl JsEngine {
     pub fn set_layout_viewport(&mut self, width: f64, height: f64) {
         // The media queries follow the size; a resize that crosses no breakpoint leaves the sheet as it is.
         self.state.borrow_mut().stylesheet.set_viewport((width as f32, height as f32));
-        let previous = std::mem::replace(&mut self.state.borrow_mut().viewport, (width, height));
-        if previous != (width, height) {
-            // The runtime's resize event does not dirty the frame, but cached bounds belong to the old size.
-            self.ctx.with(|qctx| {
-                let _ = qctx.globals().set("__ract_dirty", true);
-            });
-        }
+        // A resize does not dirty the frame: a measured box that moved dirties it from its layout callback.
+        self.state.borrow_mut().viewport = (width, height);
+    }
+
+    /// Whether a resize to `width` x `height` would parse the sheet again, because a media query changes its answer.
+    pub fn viewport_changes_styles(&self, width: f64, height: f64) -> bool {
+        self.state.borrow().stylesheet.viewport_changes_rules((width as f32, height as f32))
+    }
+
+    /// How many viewport or geometry reads the page has made (`__ract_viewport_reads`, see runtime.js).
+    pub fn viewport_reads(&mut self) -> f64 {
+        self.ctx.with(|qctx| qctx.globals().get::<_, f64>("__ract_viewport_reads").unwrap_or(0.0))
     }
 
     /// Records the viewport that layouts use, then applies it to the DOM shim's window globals.

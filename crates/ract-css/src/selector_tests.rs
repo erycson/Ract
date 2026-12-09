@@ -433,6 +433,15 @@ fn media_queries_follow_the_viewport_and_resizes() {
 }
 
 #[test]
+fn a_resize_reparses_only_when_a_media_query_changes_its_answer() {
+    let css = "@media (max-width: 600px) { .bar { gap: 9px; } }";
+    let sheet = CssStylesheet::parse_at(css, (1280.0, 800.0));
+    assert!(!sheet.viewport_changes_rules((1200.0, 700.0)), "no query changes its answer");
+    assert!(sheet.viewport_changes_rules((500.0, 800.0)), "the breakpoint is crossed");
+    assert!(!sheet.viewport_changes_rules((1280.0, 800.0)), "the same size changes nothing");
+}
+
+#[test]
 fn media_features_answer_for_a_desktop_with_a_mouse() {
     let vp = (1280.0, 800.0);
     let yes = [

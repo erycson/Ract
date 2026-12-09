@@ -534,6 +534,32 @@ fn viewport_is_available_at_startup_and_updates_on_resize() {
 }
 
 #[test]
+fn a_resize_leaves_the_frame_clean_and_only_reads_count() {
+    let config = WindowConfig { width: 640, height: 480, ..WindowConfig::default() };
+    let engine = create_engine("", "const sized = 1;", "app.js", &config).unwrap();
+    let mut js = engine.borrow_mut();
+    js.render_element(&engine).unwrap();
+    let before = js.viewport_reads();
+    js.set_viewport(800.0, 600.0, 1.0).unwrap();
+    assert!(!js.is_dirty(), "a resize dirties no frame; a box that moved dirties it from its layout callback");
+    assert_eq!(js.viewport_reads(), before, "setting the viewport is not a read");
+    js.eval_script("void innerWidth; void visualViewport.height;").unwrap();
+    assert_eq!(js.viewport_reads(), before + 2.0, "each viewport read counts once");
+    // Media queries and element sizes are answered from innerWidth, so they count through it.
+    js.eval_script("void matchMedia('(max-width: 900px)').matches; void document.documentElement.clientWidth;").unwrap();
+    assert_eq!(js.viewport_reads(), before + 4.0, "matchMedia and clientWidth read the viewport too");
+}
+
+#[test]
+fn a_size_only_resize_reuses_the_render_until_the_page_reads_the_viewport() {
+    use super::resize_reuses_render;
+    assert!(resize_reuses_render(true, false, 7.0, 7.0));
+    assert!(!resize_reuses_render(true, false, 7.0, 8.0), "a read since the render began");
+    assert!(!resize_reuses_render(true, true, 7.0, 7.0), "a media query changed its answer");
+    assert!(!resize_reuses_render(false, false, 7.0, 7.0), "the scale changed");
+}
+
+#[test]
 fn react_dom_app_renders_html_tags_and_css_classes() {
     let css = r#"
         .container { padding: 24px; background-color: #0f172a; gap: 12px; }

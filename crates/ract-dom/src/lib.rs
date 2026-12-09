@@ -444,6 +444,13 @@ impl FontFaceLoader {
     }
 }
 
+/// Whether a resize can reuse the last render's element. It can when the scale is the same, no `@media` query changes
+/// its answer, and the page has read no viewport or geometry value since that render began. The element then comes out
+/// as it was, and the layout runs again with the new size (`vw` and `vh` resolve there).
+fn resize_reuses_render(scale_same: bool, styles_change: bool, reads_at_render: f64, reads_now: f64) -> bool {
+    scale_same && !styles_change && reads_now == reads_at_render
+}
+
 fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), String> {
     {
         let engine = host.current();
@@ -459,6 +466,8 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
 
     let mut cached_element: Option<Element> = None;
     let mut cached_generation = 0;
+    // The page's viewport and geometry read count when the cached render began (see resize_reuses_render).
+    let mut cached_reads = 0.0;
     // The engine's sync-layout and CSS-rebuild counts at the last frame, so each frame notes its own share.
     let mut perf_counts = (0usize, 0usize);
     run_app_with_viewport(
@@ -472,7 +481,10 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
             let eng = render_host.current();
             let mut borrowed = eng.borrow_mut();
             let viewport = (width, height, scale);
-            let vp_changed = render_host.viewport.get() != viewport;
+            let previous = render_host.viewport.get();
+            let vp_changed = previous != viewport;
+            // Read before the sheet moves, so the answers compared are the old size's and the new size's.
+            let styles_change = vp_changed && borrowed.viewport_changes_styles(width, height);
             if vp_changed {
                 render_host.viewport.set(viewport);
                 if let Err(err) = borrowed.set_viewport(width, height, scale) {
@@ -480,14 +492,25 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
                 }
             }
             let generation = render_host.generation.get();
-            if !vp_changed && !borrowed.is_dirty() && generation == cached_generation {
+            let reusable = cached_element.is_some() && generation == cached_generation && !borrowed.is_dirty();
+            if reusable
+                && (!vp_changed
+                    || resize_reuses_render(previous.2 == scale, styles_change, cached_reads, borrowed.viewport_reads()))
+            {
                 if let Some(ref cached) = cached_element {
                     aura_core::perf::note("root_cached", 1);
-                    // The same element as last frame, so the window reuses that frame's layout.
-                    cx.mark_root_unchanged();
+                    if vp_changed {
+                        // Only the window size moved: the layout runs again with it, and the render is skipped.
+                        aura_core::perf::note("viewport_skip", 1);
+                    } else {
+                        // The same element as last frame, so the window reuses that frame's layout.
+                        cx.mark_root_unchanged();
+                    }
                     return cached.clone();
                 }
             }
+            // Reads from here on are the render's own, and they block the next size-only skip.
+            cached_reads = borrowed.viewport_reads();
             let render_start = std::time::Instant::now();
             let el = borrowed
                 .render_element(&eng)
