@@ -782,8 +782,11 @@ pub(crate) fn propagate_text_style(parent_style: &Style, children: Vec<Element>)
                     style.white_space_nowrap = true;
                     style.flex_shrink = 0.0;
                 }
-                style.text_underline |= parent_style.text_underline;
-                style.text_line_through |= parent_style.text_line_through;
+                // CSS does not carry a decoration into an out-of-flow descendant.
+                if !style.position_absolute && !style.position_fixed {
+                    style.text_underline |= parent_style.text_underline;
+                    style.text_line_through |= parent_style.text_line_through;
+                }
                 // A box's own text takes the box's style, so a weight the box sets is not overwritten by an ancestor's.
                 let kids = propagate_text_style(&style, children);
                 Element::Div { style, hover_style, ancestor_hover_style, hover_anchor, on_click, children: kids }
