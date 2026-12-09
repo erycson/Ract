@@ -914,7 +914,8 @@ impl CssStylesheet {
                     let mut family = String::new();
                     let mut src_urls: Vec<String> = Vec::new();
                     let mut unicode_range = Vec::new();
-                    for decl in body.split(';') {
+                    // A data: URL holds a ';' inside its parentheses, so only a top-level one ends a declaration.
+                    for decl in split_top_level(body, ';') {
                         if let Some((p, v)) = decl.split_once(':') {
                             let prop = p.trim();
                             let val = v.trim();

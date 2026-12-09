@@ -293,6 +293,10 @@ fn root_relative_path(src: &str) -> Option<String> {
 }
 
 fn load_font_face_bytes(src: &str) -> Option<Vec<u8>> {
+    // A font embedded in the sheet, as Heroic's Outfit is, carries its bytes in the URL.
+    if let Some(data) = src.strip_prefix("data:") {
+        return ract_js::decode_base64(data.split_once("base64,")?.1);
+    }
     let rel = root_relative_path(src)?;
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(base) = std::env::var("RACT_PUBLIC_DIR") {
@@ -407,7 +411,7 @@ impl FontFaceLoader {
                         "[RACT_DEBUG][FONT] @font-face '{}' loaded {} bytes from {}",
                         ff.family,
                         bytes.len(),
-                        ff.src
+                        ff.src.chars().take(80).collect::<String>()
                     );
                 }
                 self.loaded.insert(key);
@@ -626,6 +630,7 @@ mod font_path_tests {
     fn a_remote_data_or_empty_font_url_names_no_file() {
         assert_eq!(root_relative_path("https://example.com/a.woff2"), None);
         assert_eq!(root_relative_path("data:font/woff2;base64,AAAA"), None);
+        assert_eq!(super::load_font_face_bytes("data:font/woff2;base64,AAEC"), Some(vec![0, 1, 2]), "an embedded font decodes from its URL");
         assert_eq!(root_relative_path("/?v=1"), None);
     }
 }

@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use aura_core::{runner::run_app_with_viewport, WindowConfig};
 pub use bridge::JsEngine;
+pub use bridge_media::decode_base64;
 pub use devtools::{DevToolsMemory, DevToolsSnapshot};
 pub use native_bridge::NativeValue;
 pub use ract_css::fnv1a64;

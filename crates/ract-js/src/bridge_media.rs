@@ -443,7 +443,7 @@ pub(crate) fn parse_flat_json_str_map(json: &str) -> Option<std::collections::Ha
     Some(map)
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf = 0u32;
     let mut bits = 0u8;

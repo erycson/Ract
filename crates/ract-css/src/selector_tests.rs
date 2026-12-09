@@ -842,6 +842,13 @@ fn keyframe_steps_and_font_faces_are_not_nested_rules() {
 }
 
 #[test]
+fn a_font_face_keeps_a_data_url_whose_media_type_has_a_semicolon() {
+    let sheet = CssStylesheet::parse("@font-face { font-family: 'Outfit'; src: url(data:font/woff2;base64,AAEC) format('woff2'); }");
+    assert_eq!(sheet.font_faces.len(), 1);
+    assert_eq!(sheet.font_faces[0].src, "data:font/woff2;base64,AAEC");
+}
+
+#[test]
 fn font_face_unicode_range_decides_which_faces_cover_a_character() {
     let sheet = CssStylesheet::parse(
         "@font-face { font-family: Inter; src: url(latin.woff2); unicode-range: U+0000-00FF, U+0131, U+2000-206F; } \
