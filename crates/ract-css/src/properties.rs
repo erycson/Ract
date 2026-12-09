@@ -832,6 +832,7 @@ fn border_side_idx(prop: &str) -> usize {
 fn apply_box_shadow(style: &mut Style, val: &str) {
     style.box_shadow = None;
     style.additional_shadows.clear();
+    style.inset_ring = 0.0;
     if val == "none" {
         return;
     }
@@ -873,7 +874,7 @@ fn apply_box_shadow(style: &mut Style, val: &str) {
                 && nums[3] > 0.0
                 && style.border_width == 0.0
             {
-                style.border_width = nums[3];
+                style.inset_ring = nums[3];
                 style.border_color = color;
             }
             continue;

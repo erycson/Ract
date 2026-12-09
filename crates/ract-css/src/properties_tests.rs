@@ -268,3 +268,15 @@ fn backdrop_filter_reads_its_blur_radius_from_a_class_rule() {
     let sheet = CssStylesheet::parse("._glass { backdrop-filter: blur(20px); }");
     assert_eq!(sheet.resolve("div", Some("_glass"), None).backdrop_blur, 20.0);
 }
+
+#[test]
+fn an_inset_box_shadow_ring_is_drawn_without_taking_layout_space() {
+    // A browser paints `inset 0 0 0 1.5px` inside the box; it is not a border, so no width is reserved for it.
+    let s = apply("box-shadow", "inset 0 0 0 1.5px rgb(204, 204, 204)");
+    assert_eq!((s.inset_ring, s.border_width), (1.5, 0.0));
+    assert!(s.box_shadow.is_none(), "an inset ring is not an outer shadow");
+    // A later box-shadow that is not a ring clears it.
+    let mut cleared = s;
+    apply_property(&mut cleared, "box-shadow", "none");
+    assert_eq!(cleared.inset_ring, 0.0);
+}

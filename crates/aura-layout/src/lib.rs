@@ -73,6 +73,8 @@ pub struct Style {
     pub border_width: f32,
     pub border_widths: [f32; 4],
     pub border_color: Color,
+    /// An inset box-shadow ring (`inset 0 0 0 Npx`). It is painted inside the box like a border but takes no layout space.
+    pub inset_ring: f32,
     pub box_shadow: Option<BoxShadow>,
     pub additional_shadows: Vec<BoxShadow>,
     pub color: Color,
@@ -159,6 +161,7 @@ impl Default for Style {
             border_width: 0.0,
             border_widths: [0.0; 4],
             border_color: Color::TRANSPARENT,
+            inset_ring: 0.0,
             box_shadow: None,
             additional_shadows: Vec::new(),
             color: Color::WHITE,

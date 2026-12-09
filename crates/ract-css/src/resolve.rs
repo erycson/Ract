@@ -280,6 +280,7 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     if src.after_box.is_some() { target.after_box = src.after_box; }
     if (m & BIT_BORDER_RADIUS) != 0 || src.border_radius != def.border_radius { target.border_radius = src.border_radius; }
     if (m & BIT_BORDER_WIDTH) != 0 || src.border_width != def.border_width { target.border_width = src.border_width; }
+    if src.inset_ring != def.inset_ring { target.inset_ring = src.inset_ring; }
     if (m & BIT_BORDER_COLOR) != 0 || src.border_color != def.border_color { target.border_color = src.border_color; }
     if (m & BIT_COLOR) != 0 || src.color != def.color { target.color = src.color; }
     if (m & BIT_FONT_SIZE) != 0 || src.font_size != def.font_size { target.font_size = src.font_size; }

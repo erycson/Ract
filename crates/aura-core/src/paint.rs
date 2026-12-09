@@ -184,7 +184,10 @@ pub(crate) fn collect_commands(
             let clipped = effective_style.overflow != OverflowMode::Visible;
             let after_box = effective_style.after_box;
             if !effective_style.visibility_hidden {
-                ctx.commands.push(DisplayCommand::Quad { rect, style: effective_style });
+                // An inset ring is drawn as a border, but layout gave it no space, so only the drawn width takes it.
+                let mut quad_style = effective_style;
+                quad_style.border_width = quad_style.border_width.max(quad_style.inset_ring);
+                ctx.commands.push(DisplayCommand::Quad { rect, style: quad_style });
                 paint_background(ctx.commands, rect, node);
                 if let Some(cb) = on_click {
                     ctx.hits.push(HitTarget { index: idx, rect, on_click: Rc::clone(cb) });
