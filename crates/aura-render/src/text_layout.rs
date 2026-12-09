@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use aura_layout::LINE_HEIGHT_NORMAL;
+
 const NEWLINE: u16 = 0x0A;
 
 /// The most bytes of text and advances an `AdvanceCache` holds before it starts over.
@@ -155,6 +157,32 @@ pub(crate) fn glyph_steps(advances: &[f32], x: f32) -> (i32, Vec<i32>) {
     (origins.first().copied().unwrap_or(x.round() as i32), steps)
 }
 
+/// A face's vertical metrics as fractions of its em: the ascent and descent around the baseline, and the line gap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FaceMetrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_gap: f32,
+}
+
+impl FaceMetrics {
+    /// Ascent, descent and line gap at `font_size`, each rounded to whole px as Blink rounds them.
+    pub(crate) fn px(self, font_size: f32) -> (f32, f32, f32) {
+        ((self.ascent * font_size).round(), (self.descent * font_size).round(), (self.line_gap * font_size).round())
+    }
+}
+
+/// Height of a line box at `font_size`. `normal` is the face's ascent, descent and line gap, each rounded to whole px and
+/// added, as a browser builds it. A ratio is the size times the ratio.
+pub(crate) fn line_box_px(font_size: f32, line_height: f32, face: FaceMetrics) -> f32 {
+    if line_height == LINE_HEIGHT_NORMAL {
+        let (ascent, descent, gap) = face.px(font_size);
+        ascent + descent + gap
+    } else {
+        font_size * line_height.max(0.85)
+    }
+}
+
 /// Baseline of a line box `line_height` tall, from its top. The spare height is split as a browser splits it: the half
 /// above the ascent is rounded down to whole pixels and the rest goes below, so the baseline lands where Blink puts it.
 pub(crate) fn baseline(top: f32, line_height: f32, ascent: f32, descent: f32) -> f32 {
@@ -273,6 +301,39 @@ mod layout_unit_tests {
         // A 25px heading at line-height 1.2 is 30px, which f32 stores a hair above; a ceiling would make it 31.
         assert_eq!(snap_to_layout_unit(25.0 * 1.2), 30.0);
         assert_eq!(snap_to_layout_unit(12.0 * 1.3), 15.59375);
+    }
+}
+
+#[cfg(test)]
+mod normal_line_box_tests {
+    use super::*;
+
+    /// Inter as its file has it: hhea and typo ascender 1984, descender 494 over 2048 units, no line gap.
+    const INTER: FaceMetrics = FaceMetrics { ascent: 1984.0 / 2048.0, descent: 494.0 / 2048.0, line_gap: 0.0 };
+    /// Outfit: ascender 1000, descender 260 over 1000 units, no line gap.
+    const OUTFIT: FaceMetrics = FaceMetrics { ascent: 1.0, descent: 0.26, line_gap: 0.0 };
+
+    #[test]
+    fn normal_is_each_metric_rounded_to_whole_px_then_added() {
+        // The sizes and heights a 1.25x Edge measured for these faces, in CSS px.
+        for (size, px) in [(12.0, 15.0), (13.0, 16.0), (14.0, 17.0), (15.0, 19.0), (16.0, 20.0), (18.0, 21.0), (24.0, 29.0), (32.0, 39.0), (40.0, 49.0)] {
+            assert_eq!(line_box_px(size, LINE_HEIGHT_NORMAL, INTER), px, "Inter at {size}px");
+        }
+        for (size, px) in [(12.0, 15.0), (13.0, 16.0), (14.0, 18.0), (15.0, 19.0), (16.0, 20.0), (18.0, 23.0), (24.0, 30.0), (32.0, 40.0), (40.0, 50.0)] {
+            assert_eq!(line_box_px(size, LINE_HEIGHT_NORMAL, OUTFIT), px, "Outfit at {size}px");
+        }
+    }
+
+    #[test]
+    fn normal_adds_the_line_gap_rounded_to_whole_px() {
+        let gapped = FaceMetrics { line_gap: 0.1, ..INTER };
+        assert_eq!(line_box_px(40.0, LINE_HEIGHT_NORMAL, gapped), 39.0 + 10.0 + 4.0);
+    }
+
+    #[test]
+    fn a_ratio_is_the_size_times_the_ratio() {
+        assert!((line_box_px(13.0, 1.3, INTER) - 16.9).abs() < 1e-4);
+        assert!((line_box_px(16.0, 0.5, INTER) - 13.6).abs() < 1e-4, "a ratio below 0.85 is raised to it");
     }
 }
 

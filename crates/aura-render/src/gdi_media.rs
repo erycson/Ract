@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 use crate::gdi_backend::{Renderer, DESIGN_PX};
 use crate::gdi_quad::{mix_f32, sdf_rounded_box, smoothstep};
 use crate::kerning::Kerning;
-use crate::text_layout::{advances_by_run, baseline, glyph_steps, wrap_lines};
+use crate::text_layout::{advances_by_run, baseline, glyph_steps, line_box_px, wrap_lines, FaceMetrics};
 
 pub(crate) fn to_colorref(c: Color) -> COLORREF {
     let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -88,21 +88,33 @@ pub(crate) fn read_kerning(dc: HDC, design: HFONT) -> Kerning {
     Kerning::new(bytes)
 }
 
-/// Ascent and descent of the font selected on `dc`, as fractions of its em, from the hhea table. A browser places line
-/// boxes with these, not with the Windows metrics GDI reports.
-pub(crate) fn vertical_metrics(dc: HDC) -> Option<(f32, f32)> {
+/// The vertical metrics of the font selected on `dc`, as fractions of its em. A browser places line boxes with them, not
+/// with the Windows metrics GDI reports: the OS/2 typo values when USE_TYPO_METRICS is set, else the hhea table.
+pub(crate) fn vertical_metrics(dc: HDC) -> Option<FaceMetrics> {
+    const USE_TYPO_METRICS: u16 = 1 << 7;
     let read = |tag: &[u8; 4], offset: u32, out: &mut [u8]| -> bool {
         let got = unsafe { GetFontData(dc, u32::from_le_bytes(*tag), offset, Some(out.as_mut_ptr() as *mut c_void), out.len() as u32) };
         got as usize == out.len()
     };
-    let (mut units_per_em, mut hhea) = ([0u8; 2], [0u8; 4]);
+    let (mut units_per_em, mut hhea) = ([0u8; 2], [0u8; 6]);
     if !read(b"head", 18, &mut units_per_em) || !read(b"hhea", 4, &mut hhea) {
         return None;
     }
     let em = u16::from_be_bytes(units_per_em) as f32;
-    let ascent = i16::from_be_bytes([hhea[0], hhea[1]]) as f32;
-    let descent = i16::from_be_bytes([hhea[2], hhea[3]]) as f32;
-    (em > 0.0).then_some((ascent / em, -descent / em))
+    // hhea holds the ascender, the descender and the line gap, in that order.
+    let (mut ascent, mut descent, mut gap) = (
+        i16::from_be_bytes([hhea[0], hhea[1]]) as f32,
+        i16::from_be_bytes([hhea[2], hhea[3]]) as f32,
+        i16::from_be_bytes([hhea[4], hhea[5]]) as f32,
+    );
+    // OS/2 from fsSelection (offset 62) on: the typo ascender, descender and line gap follow at 68, 70 and 72.
+    let mut os2 = [0u8; 12];
+    if read(b"OS/2", 62, &mut os2) && u16::from_be_bytes([os2[0], os2[1]]) & USE_TYPO_METRICS != 0 {
+        ascent = i16::from_be_bytes([os2[6], os2[7]]) as f32;
+        descent = i16::from_be_bytes([os2[8], os2[9]]) as f32;
+        gap = i16::from_be_bytes([os2[10], os2[11]]) as f32;
+    }
+    (em > 0.0).then_some(FaceMetrics { ascent: ascent / em, descent: -descent / em, line_gap: gap / em })
 }
 
 impl Renderer {
@@ -144,8 +156,9 @@ impl Renderer {
             }
             // One spare pixel, as paint gives a text rect: the measure and the draw can round apart.
             let lines = wrap_lines(&units, &advances, Some((rect.width + 1.0) * s));
-            let (ascent, descent) = vertical_metrics(self.mem_dc).unwrap_or((0.8, 0.2));
-            let line_px = font_size * line_height.max(0.85);
+            let face = self.vertical(font_weight);
+            let line_px = line_box_px(font_size, line_height, face);
+            let (ascent, descent, _) = face.px(font_size);
             let tr = RECT {
                 left: (rect.x * s).round() as i32,
                 top: (rect.y * s).round() as i32,
@@ -201,7 +214,7 @@ impl Renderer {
                 };
                 let (origin, steps) = glyph_steps(&advances[line.start..line.end], rect.x * s + shift);
                 // Blink rounds ascent and descent to whole px before it splits the leading.
-                let y = baseline(rect.y + index as f32 * line_px, line_px, (ascent * font_size).round(), (descent * font_size).round());
+                let y = baseline(rect.y + index as f32 * line_px, line_px, ascent, descent);
                 let _ = ExtTextOutW(
                     self.mem_dc,
                     origin,

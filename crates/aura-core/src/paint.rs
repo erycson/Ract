@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val};
+use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
 use aura_render::DisplayCommand;
 
 use crate::calc_tree::CalcTree;
@@ -315,7 +315,12 @@ pub(crate) fn collect_commands(
             let bottom = layout.padding.bottom + layout.border.bottom;
             let width = (rect.width - left - right).max(0.0);
             let height = (rect.height - top - bottom).max(0.0);
-            let line_height = style.font_size * style.line_height;
+            // A normal line box comes from the renderer's measure, which knows the face's metrics; a ratio is a plain product.
+            let line_height = if style.line_height == LINE_HEIGHT_NORMAL {
+                (ctx.measure_text)("", style.font_size, style.font_weight, style.line_height, style.letter_spacing, None).1
+            } else {
+                style.font_size * style.line_height
+            };
             let text_rect = if *multiline {
                 ComputedRect {
                     x: rect.x + left,
@@ -351,7 +356,7 @@ pub(crate) fn collect_commands(
                 color: Color { a: text_style.color.a * text_style.opacity, ..text_style.color },
             });
             if is_focused {
-                let lh_px = style.font_size * style.line_height.max(0.85);
+                let lh_px = line_height;
                 let (last_line, line_idx) = if *multiline {
                     let count = value.split('\n').count().saturating_sub(1);
                     (value.rsplit('\n').next().unwrap_or(""), count)

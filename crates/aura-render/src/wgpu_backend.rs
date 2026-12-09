@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use aura_layout::Color;
+use aura_layout::{Color, LINE_HEIGHT_NORMAL};
 use aura_pal::PlatformWindow;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 use wgpu::util::DeviceExt;
@@ -471,7 +471,9 @@ fn measure_with(
     _letter_spacing: f32,
     max_width: Option<f32>,
 ) -> (f32, f32) {
-    let line_height = font_size * line_height_ratio.max(0.85);
+    // shortcut: cosmic-text gives no face metrics here, so `normal` takes 1.3, the ratio the default was; upgrade with the GDI face metrics.
+    let ratio = if line_height_ratio == LINE_HEIGHT_NORMAL { 1.3 } else { line_height_ratio };
+    let line_height = font_size * ratio.max(0.85);
     let resolved_weight = if (401..=599).contains(&font_weight) {
         let ss = fonts.db().family_name(&Family::SansSerif).to_string();
         let has_exact = fonts.db().faces().any(|f| {

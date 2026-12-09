@@ -1,6 +1,6 @@
 //! Converts `DisplayCommand`s into batched `QuadInstance`s for `wgpu`.
 
-use aura_layout::{Color, ComputedRect, GradientKind, Style};
+use aura_layout::{Color, ComputedRect, GradientKind, Style, LINE_HEIGHT_NORMAL};
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 
 use crate::wgpu_atlas::{GlyphAtlas, QuadInstance};
@@ -287,7 +287,9 @@ fn push_text(
     let (sin, cos) = angle.to_radians().sin_cos();
     let transform = [cx, cy, sin, cos];
     let phys_font = font_size * scale_factor;
-    let phys_line = phys_font * line_height.max(0.85);
+    // shortcut: the same as measure_with, `normal` takes 1.3 until this backend gets the face metrics.
+    let ratio = if line_height == LINE_HEIGHT_NORMAL { 1.3 } else { line_height };
+    let phys_line = phys_font * ratio.max(0.85);
     let italic_available = italic && font_system.db().faces().any(|face| {
         face.style == cosmic_text::Style::Italic && face.stretch == cosmic_text::Stretch::Normal
     });

@@ -20,9 +20,9 @@ use windows::Win32::Graphics::Gdi::{
     FF_SWISS, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 
-use crate::gdi_media::{read_kerning, to_colorref, to_wide_z, unit_advances};
+use crate::gdi_media::{read_kerning, to_colorref, to_wide_z, unit_advances, vertical_metrics};
 use crate::kerning::Kerning;
-use crate::text_layout::{wrap_lines, AdvanceCache};
+use crate::text_layout::{line_box_px, wrap_lines, AdvanceCache, FaceMetrics};
 use crate::{DisplayCommand, TextMeasurer};
 
 /// The em size, in device pixels, that advances are read at. Each glyph advance is then a whole number of design
@@ -37,15 +37,18 @@ struct SansFamily {
     generation: u32,
     /// The kerning of the sans face at each weight, read once and dropped with the fonts.
     kerning: HashMap<u16, Rc<Kerning>>,
+    /// The vertical metrics of the sans face at each weight, read once and dropped with the fonts.
+    vertical: HashMap<u16, FaceMetrics>,
     /// The advances of each text, read once and dropped with the fonts.
     advances: AdvanceCache,
 }
 
 impl SansFamily {
-    /// Moves the generation on and drops what was read from the fonts: their kerning and the advances of their text.
+    /// Moves the generation on and drops what was read from the fonts: their kerning, vertical metrics and the advances of their text.
     fn forget_fonts(&mut self) {
         self.generation += 1;
         self.kerning.clear();
+        self.vertical.clear();
         self.advances.clear();
     }
 }
@@ -245,9 +248,6 @@ impl Renderer {
         letter_spacing: f32,
         max_width: Option<f32>,
     ) -> (f32, f32) {
-        if text.is_empty() {
-            return (0.0, (font_size * line_height_ratio.max(0.85)).ceil());
-        }
         let design = self.font_at(-DESIGN_PX, font_weight, false, false, false);
         let kern = self.kerning(font_weight);
         measure_drawn_text(
@@ -269,6 +269,12 @@ impl Renderer {
     pub(crate) fn kerning(&mut self, weight: u16) -> Rc<Kerning> {
         let design = self.font_at(-DESIGN_PX, weight, false, false, false);
         kerning_at(&self.sans, self.mem_dc, design, weight)
+    }
+
+    /// The vertical metrics of the sans face at `weight`, the face the design font at that weight selects.
+    pub(crate) fn vertical(&mut self, weight: u16) -> FaceMetrics {
+        let design = self.font_at(-DESIGN_PX, weight, false, false, false);
+        vertical_at(&self.sans, self.mem_dc, design, weight)
     }
 
     /// A text measure for the engine's synchronous layouts. It owns a memory DC and font cache, so it
@@ -546,6 +552,21 @@ fn kerning_at(sans: &RefCell<SansFamily>, dc: HDC, design: HFONT, weight: u16) -
     Rc::clone(family.kerning.entry(weight).or_insert_with(|| Rc::new(read_kerning(dc, design))))
 }
 
+/// The vertical metrics of the sans face at `weight`, read once from `design` on `dc` and kept in `sans` until the fonts change.
+/// A face whose tables GDI gives no way to read gets the metrics a draw has always fallen back to.
+fn vertical_at(sans: &RefCell<SansFamily>, dc: HDC, design: HFONT, weight: u16) -> FaceMetrics {
+    let mut family = sans.borrow_mut();
+    *family.vertical.entry(weight).or_insert_with(|| {
+        let metrics = unsafe {
+            let old = SelectObject(dc, HGDIOBJ(design.0));
+            let metrics = vertical_metrics(dc);
+            SelectObject(dc, old);
+            metrics
+        };
+        metrics.unwrap_or(FaceMetrics { ascent: 0.8, descent: 0.2, line_gap: 0.0 })
+    })
+}
+
 /// Measures `text` in the design font `design` on `dc`, at `scale` device pixels per CSS pixel. The advances, kerning,
 /// letter spacing and wrap are those `draw_text_gdi` uses, so the measured lines are the drawn ones. Returns CSS pixels.
 #[allow(clippy::too_many_arguments)]
@@ -562,7 +583,8 @@ fn measure_drawn_text(
     max_width: Option<f32>,
     kern: &Kerning,
 ) -> (f32, f32) {
-    let min_lh = font_size * line_height_ratio.max(0.85);
+    let face = vertical_at(sans, dc, design, weight);
+    let min_lh = line_box_px(font_size, line_height_ratio, face);
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut advances = text_advances(sans, dc, design, weight, text, font_size * scale, kern).to_vec();
     for advance in &mut advances {
@@ -587,9 +609,6 @@ struct GdiText {
 impl GdiText {
     fn measure(&mut self, text: &str, font_size: f32, font_weight: u16, line_height_ratio: f32, letter_spacing: f32, max_width: Option<f32>) -> (f32, f32) {
         let scale = self.scale.get();
-        if text.is_empty() {
-            return (0.0, (font_size * line_height_ratio.max(0.85)).ceil());
-        }
         let generation = self.sans.borrow().generation;
         if generation != self.generation {
             unsafe {

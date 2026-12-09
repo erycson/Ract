@@ -1,6 +1,6 @@
 //! CSS property application onto `aura_layout::Style`.
 
-use aura_layout::{Align, DisplayMode, FlexDir, Justify, ListStyle, OverflowMode, Style, TableRole};
+use aura_layout::{Align, DisplayMode, FlexDir, Justify, ListStyle, OverflowMode, Style, TableRole, LINE_HEIGHT_NORMAL};
 
 use crate::debug_log_missing;
 use crate::values::{split_ws, 
@@ -580,7 +580,9 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
             };
         }
         "line-height" => {
-            if let Some(px) = parse_px(val) {
+            if val == "normal" {
+                style.line_height = LINE_HEIGHT_NORMAL;
+            } else if let Some(px) = parse_px(val) {
                 if val.ends_with("px") || val.ends_with("rem") || val.ends_with("em") {
                     if style.font_size > 0.0 {
                         style.line_height = (px / style.font_size).clamp(0.85, 3.0);

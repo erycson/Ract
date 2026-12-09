@@ -4203,4 +4203,30 @@ mod tests {
         };
         assert_eq!(style.line_height, 1.25, "the text under a nested box keeps the line height too");
     }
+
+    #[test]
+    fn a_normal_line_height_is_inherited_as_normal_so_a_smaller_box_takes_its_own_leading() {
+        let js = r#"
+            function App() {
+                return Ract.createElement(Ract.View, null,
+                    Ract.createElement("div", { style: { fontSize: 24, lineHeight: "normal" } },
+                        Ract.createElement("div", { style: { fontSize: 13 } }, "Be in your element")));
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let Element::Div { children, .. } = el else {
+            panic!("expected the view as a Div");
+        };
+        let Element::Div { children: block, .. } = &children[0] else {
+            panic!("expected the block as a Div");
+        };
+        let Element::Div { style, .. } = &block[0] else {
+            panic!("expected the nested box as a Div");
+        };
+        assert_eq!(style.font_size, 13.0);
+        assert_eq!(style.line_height, aura_layout::LINE_HEIGHT_NORMAL, "normal is inherited as normal, resolved against the box's own font");
+    }
 }

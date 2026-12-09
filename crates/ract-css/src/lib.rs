@@ -554,6 +554,19 @@ mod tests {
     }
 
     #[test]
+    fn normal_line_height_replaces_a_ratio_or_px_and_a_font_shorthand_resets_to_it() {
+        let sheet = CssStylesheet::parse(
+            ".ratio { line-height: 1.5 } .px { line-height: 35px } .normal { line-height: 1.5; line-height: normal } \
+             .later { line-height: 35px; line-height: normal } .shorthand { font: 15px sans-serif }",
+        );
+        let parent = |px: f32| Some(Style { font_size: px, ..Style::default() });
+        assert_eq!(sheet.resolve("div", Some("normal"), parent(16.0)).line_height, aura_layout::LINE_HEIGHT_NORMAL);
+        assert_eq!(sheet.resolve("div", Some("later"), parent(16.0)).line_height, aura_layout::LINE_HEIGHT_NORMAL, "a later normal replaces a px one");
+        // A font shorthand with no line height in it resets the line height to normal, as a browser does.
+        assert_eq!(sheet.resolve("div", Some("ratio shorthand"), parent(16.0)).line_height, aura_layout::LINE_HEIGHT_NORMAL);
+    }
+
+    #[test]
     fn a_font_size_it_cannot_read_keeps_the_inherited_size() {
         let sheet = CssStylesheet::parse(".pct { font-size: 100% } .kw { font-size: larger }");
         let parent = || Some(Style { font_size: 13.0, ..Style::default() });

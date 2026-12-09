@@ -5,6 +5,10 @@ use taffy::prelude::*;
 mod types;
 pub use types::*;
 
+/// `line-height: normal` as a `Style::line_height`, in place of a ratio. The renderer takes the leading from the face's
+/// own metrics when it measures and draws, so the value is resolved there. Every ratio is clamped to at least 0.85, so 0 never is one.
+pub const LINE_HEIGHT_NORMAL: f32 = 0.0;
+
 /// CSS-compatible style struct for Aura UI components.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Style {
@@ -167,7 +171,7 @@ impl Default for Style {
             color: Color::WHITE,
             font_size: 16.0,
             font_weight: 400,
-            line_height: 1.3,
+            line_height: LINE_HEIGHT_NORMAL,
             letter_spacing: 0.0,
             // Stretch represents an unspecified text alignment during the cascade.
             text_align: Align::Stretch,
