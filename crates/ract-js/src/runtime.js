@@ -12,6 +12,19 @@
   const reportedSuspensions = new WeakSet();
   // Bumped per frame; components not reached in the latest frame are unmounted (see pruneComponents).
   let renderGen = 0;
+  // Why the next frame is wanted. A frame re-renders only the components that asked for it by their own state update
+  // (markStateDirty), and expands the rest of the tree from the elements of the last frame. Any other request (a DOM
+  // write, an event, a viewport change) renders the whole tree, as does a frame that no state update asked for.
+  let fullRequest = false;
+  let ownedRequest = false;
+  let fullRender = true;
+  // The component whose hooks are rendering, so a state update marks its owner.
+  let currentEntry = null;
+  // The value each context provider gave at its path in the last frame.
+  const providedAt = new Map();
+  // The root element, kept while the root component is the same, so the root can skip its render.
+  let rootVnodeOf = null;
+  let rootVnode = null;
 
   // Frame dirtiness is an accessor, so a write that means the tree changed also bumps mutationGen, which geometry
   // reads compare against. Repaint-only writes use markFrameDirty, and a commit's own bookkeeping does not count.
@@ -34,6 +47,7 @@
     }
     dirtyFlag = Boolean(value);
     if (dirtyFlag && !committing) mutationGen++;
+    if (dirtyFlag) fullRequest = true;
   };
   Object.defineProperty(global, "__ract_dirty", {
     configurable: true,
@@ -41,12 +55,25 @@
     get() { return dirtyFlag; },
     set(value) { askFrame(value); },
   });
-  const markStateDirty = () => { dirtyFlag = true; if (!committing) mutationGen++; };
-  const markFrameDirty = () => { dirtyFlag = true; };
+  // A state update marks its owner (a component entry), so the frame renders that component alone. No owner means the
+  // whole tree renders.
+  const markStateDirty = owner => {
+    dirtyFlag = true;
+    if (!committing) mutationGen++;
+    if (owner) {
+      owner.dirty = true;
+      ownedRequest = true;
+    } else {
+      fullRequest = true;
+    }
+  };
+  const markFrameDirty = () => { dirtyFlag = true; fullRequest = true; };
   global.__ract_dirty = true;
   // Counts reads of the viewport (dom_shim.js) and of geometry (boundsOf). A resize may skip the render only while it
   // has not moved since the render began (see run_engine_loop in ract-dom).
   global.__ract_viewport_reads = 0;
+  // A viewport change renders the whole tree: a component may read the size in its render with no state of its own.
+  global.__ract_full_frame = function () { fullRequest = true; };
 
   function registerCallback(fn) {
     const id = callbacks.length;
@@ -67,6 +94,7 @@
     const idx = hookCursor++;
     if (idx >= hooks.length) {
       const initVal = typeof initial === "function" ? initial() : initial;
+      const owner = currentEntry;
       const slot = {
         val: initVal,
         set: function (next) {
@@ -74,7 +102,7 @@
           const nextVal = typeof next === "function" ? next(prev) : next;
           if (!Object.is(prev, nextVal)) {
             slot.val = nextVal;
-            markStateDirty();
+            markStateDirty(owner);
           }
         },
       };
@@ -255,12 +283,12 @@
     if (next != null) this.state = Object.assign({}, this.state, next);
     if (typeof callback === "function") (this.__ractAfterUpdate || (this.__ractAfterUpdate = [])).push(callback);
     this.__ractForce = true;
-    markStateDirty();
+    markStateDirty(instanceEntry.get(this));
   };
   Component.prototype.forceUpdate = function (callback) {
     if (typeof callback === "function") (this.__ractAfterUpdate || (this.__ractAfterUpdate = [])).push(callback);
     this.__ractForce = true;
-    markStateDirty();
+    markStateDirty(instanceEntry.get(this));
   };
   Component.prototype.render = function () {
     return null;
@@ -373,7 +401,7 @@
       Promise.resolve().then(function () { inst.componentDidCatch(error, { componentStack: "" }); });
     }
     entry.committedState = inst.state;
-    markStateDirty();
+    markStateDirty(entry);
     return true;
   }
 
@@ -631,6 +659,14 @@
     }
   }
 
+  // A provider that gives a value other than the one it gave last frame at this path renders the whole frame: a consumer
+  // under a subtree that would otherwise be skipped must read the new value.
+  function noteProvided(path, value) {
+    const last = providedAt.get(path);
+    if (!last || !Object.is(last.value, value)) fullRender = true;
+    providedAt.set(path, { value, gen: renderGen });
+  }
+
   function expandNode(vnode, path) {
     if (vnode === null || vnode === undefined || vnode === false || vnode === true) {
       return null;
@@ -649,6 +685,7 @@
     }
     if (typeof vnode.type === "object" && vnode.type !== null && vnode.type.$$typeof === "ract.context") {
       const ctx = vnode.type;
+      noteProvided(path, vnode.props.value);
       const prev = ctx._current;
       ctx._current = vnode.props.value;
       try {
@@ -676,6 +713,7 @@
     if (typeof vnode.type === "function") {
       if (vnode.type._ractContext) {
         const ctx = vnode.type._ractContext;
+        noteProvided(path, vnode.props.value);
         const prev = ctx._current;
         ctx._current = vnode.props.value;
         try {
@@ -699,30 +737,43 @@
         componentStore.set(path, entry);
       }
       entry.gen = renderGen;
-      const prevHooks = activeHooks;
-      const prevCursor = hookCursor;
-      activeHooks = entry.hooks;
-      hookCursor = 0;
+      // A component with no state update of its own, given the element it had last frame, renders what it rendered then.
+      // Its output is expanded again, so the components inside it are checked the same way.
       let rendered;
-      try {
-        if (vnode.type.prototype && vnode.type.prototype.isReactComponent) {
-          rendered = renderClass(entry, vnode.type, vnode.props || {}, vnode.ref);
-        } else if (vnode.type.__ractRender) {
-          rendered = vnode.type.__ractRender(vnode.props || {}, vnode.ref ?? null);
-        } else {
-          rendered = vnode.type(vnode.props || {});
+      if (!fullRender && !entry.dirty && entry.vnode === vnode) {
+        rendered = entry.rendered;
+      } else {
+        entry.dirty = false;
+        entry.vnode = null;
+        const prevHooks = activeHooks;
+        const prevCursor = hookCursor;
+        const prevOwner = currentEntry;
+        activeHooks = entry.hooks;
+        currentEntry = entry;
+        hookCursor = 0;
+        try {
+          if (vnode.type.prototype && vnode.type.prototype.isReactComponent) {
+            rendered = renderClass(entry, vnode.type, vnode.props || {}, vnode.ref);
+          } else if (vnode.type.__ractRender) {
+            rendered = vnode.type.__ractRender(vnode.props || {}, vnode.ref ?? null);
+          } else {
+            rendered = vnode.type(vnode.props || {});
+          }
+        } catch (error) {
+          if (global.__ract_debug && error && typeof error.then === "function" &&
+              !reportedSuspensions.has(vnode.type)) {
+            reportedSuspensions.add(vnode.type);
+            const name = vnode.type.displayName || vnode.type.name || "(anonymous)";
+            console.log("[RACT_DEBUG][SUSPENSE]", name, path);
+          }
+          throw error;
+        } finally {
+          activeHooks = prevHooks;
+          hookCursor = prevCursor;
+          currentEntry = prevOwner;
         }
-      } catch (error) {
-        if (global.__ract_debug && error && typeof error.then === "function" &&
-            !reportedSuspensions.has(vnode.type)) {
-          reportedSuspensions.add(vnode.type);
-          const name = vnode.type.displayName || vnode.type.name || "(anonymous)";
-          console.log("[RACT_DEBUG][SUSPENSE]", name, path);
-        }
-        throw error;
-      } finally {
-        activeHooks = prevHooks;
-        hookCursor = prevCursor;
+        entry.vnode = vnode;
+        entry.rendered = rendered;
       }
       // A keyed element returned by a component is identified by its key, so changing it remounts the host.
       const renderedKey = rendered && rendered.props && rendered.props.key != null ? keySegment(rendered.props.key) : "";
@@ -733,6 +784,7 @@
           if (!catchInBoundary(entry, vnode.type, error)) throw error;
           const fallback = entry.instance.render();
           entry.lastRendered = fallback;
+          entry.rendered = fallback;
           const fallbackKey = fallback && fallback.props && fallback.props.key != null ? keySegment(fallback.props.key) : "";
           return (entry.out = expandNode(fallback, path + ".c" + fallbackKey));
         }
@@ -2480,6 +2532,9 @@
 
   function renderFrame() {
     renderGen++;
+    fullRender = fullRequest || !ownedRequest;
+    fullRequest = false;
+    ownedRequest = false;
     activeHooks = [];
     hookCursor = 0;
     callbacks = [];
@@ -2490,7 +2545,11 @@
     let tree = null;
     try {
       if (rootComponent) {
-        const rootVnode = typeof rootComponent === "function" ? { type: rootComponent, props: {}, children: [] } : rootComponent;
+        // The same root element each frame, so the root can skip its render when no state update of its own asked for one.
+        if (rootVnodeOf !== rootComponent) {
+          rootVnodeOf = rootComponent;
+          rootVnode = typeof rootComponent === "function" ? { type: rootComponent, props: {}, children: [] } : rootComponent;
+        }
         tree = expandNode(rootVnode, "root");
       }
     } catch (error) {
@@ -2499,6 +2558,9 @@
       return null;
     }
     pruneComponents();
+    for (const [path, last] of providedAt) {
+      if (last.gen !== renderGen) providedAt.delete(path);
+    }
     for (const key of inputValues.keys()) {
       if (!renderedInputs.has(key)) inputValues.delete(key);
     }

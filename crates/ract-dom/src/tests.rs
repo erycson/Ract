@@ -2038,6 +2038,45 @@ fn class_components_run_lifecycles_derived_state_and_error_boundaries() {
 }
 
 #[test]
+fn a_class_update_that_sets_state_settles_when_its_parent_passes_fresh_props() {
+    // element-web's Dropdown: componentDidUpdate sets state while its props differ from the last render's, and its parent
+    // passes a new array on every render. React re-renders the class alone for its own setState, so its props keep their
+    // identity and the update ends. The frames must settle too.
+    let js = r#"
+        globalThis.appRenders = 0;
+        globalThis.dropdownRenders = 0;
+        globalThis.bump = null;
+        class Dropdown extends React.Component {
+            componentDidUpdate(prevProps) {
+                if (prevProps.items !== this.props.items) this.setState({ top: this.props.items[0] });
+            }
+            render() { dropdownRenders++; return React.createElement("span", null, String(this.state.top)); }
+        }
+        function App() {
+            const [n, setN] = React.useState(0);
+            appRenders++;
+            bump = () => setN(n + 1);
+            return React.createElement("div", null, React.createElement(Dropdown, { items: ["a", "b"] }));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    engine.borrow_mut().eval_script("bump()").unwrap();
+    // The window loop renders while the page asks for a frame. A frame that never settles keeps asking.
+    let mut frames = 0;
+    while engine.borrow_mut().tick() {
+        let _ = engine.borrow_mut().render_element(&engine).unwrap();
+        frames += 1;
+        assert!(frames <= 5, "the page kept asking for frames");
+    }
+    engine.borrow_mut().eval_script(r#"
+        if (appRenders !== 2) throw Error("only the parent's own update may render it: " + appRenders);
+        if (dropdownRenders !== 3) throw Error("mount, parent update, own update: " + dropdownRenders);
+    "#).unwrap();
+}
+
+#[test]
 fn document_fragments_move_their_children_on_insert() {
     let js = r#"
         globalThis.box = React.createRef();

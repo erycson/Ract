@@ -1001,6 +1001,7 @@
     get() { global.__ract_viewport_reads++; return Math.round(viewportHeight); },
   });
   global.__ract_set_viewport = function (width, height, scale) {
+    global.__ract_full_frame();
     const changed = width !== viewportWidth || height !== viewportHeight;
     global.devicePixelRatio = scale;
     viewportWidth = width;
