@@ -34,10 +34,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_OWNDC,
     CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+    SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -155,13 +155,18 @@ where
             Default::default()
         };
 
+        // RACT_OFFSCREEN=1 (tests, the visual check) opens the window far off the desktop, never activated and out of the
+        // taskbar, so a run does not get in the way of the person at the screen. PrintWindow still captures it.
+        let offscreen = std::env::var_os("RACT_OFFSCREEN").is_some_and(|v| v == "1");
+        let ex_style = if offscreen { ex_style | WS_EX_NOACTIVATE } else { ex_style };
+        let (x, y) = if offscreen { (-20000, -20000) } else { (CW_USEDEFAULT, CW_USEDEFAULT) };
         let hwnd = CreateWindowExW(
             ex_style,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_wide.as_ptr()),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
             rect.right - rect.left,
             rect.bottom - rect.top,
             None,
@@ -245,7 +250,7 @@ where
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
         let _ = SetTimer(hwnd, 1, 16, None);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, if offscreen { SW_SHOWNOACTIVATE } else { SW_SHOW });
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

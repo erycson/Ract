@@ -12,6 +12,8 @@ public struct RECT { public int L, T, R, B; } }
 "@
 # The display is at 125% scaling. Without DPI awareness GetWindowRect returns virtualised sizes.
 [W]::SetProcessDPIAware() | Out-Null
+# The runner opens the window off the desktop, unactivated and out of the taskbar; the move below is a fallback.
+$env:RACT_OFFSCREEN = '1'
 $args2 = @{ FilePath = $Exe; ArgumentList = @($Css, $Js, $Title); PassThru = $true }
 if ($Log) { $args2.RedirectStandardError = $Log }
 $p = Start-Process @args2

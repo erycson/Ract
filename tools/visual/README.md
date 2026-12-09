@@ -28,7 +28,7 @@ Cinny      browser  1.04%    1.04%    0.00  OK
 Options: `-Apps ElementWeb,Cinny` runs some apps only, `-Exe <runner.exe>` tests another build (a worktree's),
 `-Out <dir>` moves the outputs.
 
-Windows run off-screen (moved to -6000,-6000) and are captured with `PrintWindow`, so the desktop stays usable and
+Windows run off-screen (`RACT_OFFSCREEN=1` opens them far off the desktop, unactivated and out of the taskbar) and are captured with `PrintWindow`, so the desktop stays usable and
 nothing else on screen is captured. Each run kills only the process it started.
 
 ## When the change is intended
