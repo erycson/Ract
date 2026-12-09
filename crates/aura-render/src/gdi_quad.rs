@@ -346,9 +346,13 @@ impl Renderer {
                     let sy0 = (sy.floor() as i32).max(clip.top);
                     let sx1 = ((sx + sw).ceil() as i32).min(clip.right);
                     let sy1 = ((sy + sh).ceil() as i32).min(clip.bottom);
+                    // A side can start at a fractional pixel, so an edge pixel takes the share of it that the side covers.
                     for py in sy0..sy1 {
+                        let cover_y = ((py + 1) as f32).min(sy + sh) - (py as f32).max(sy);
                         for px in sx0..sx1 {
-                            self.blend_pixel(px, py, bcol);
+                            let cover_x = ((px + 1) as f32).min(sx + sw) - (px as f32).max(sx);
+                            let a = bcol.a * cover_x.clamp(0.0, 1.0) * cover_y.clamp(0.0, 1.0);
+                            self.blend_pixel(px, py, Color { a, ..bcol });
                         }
                     }
                 }
