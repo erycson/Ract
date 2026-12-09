@@ -410,6 +410,7 @@ fn weight_face(family: &str, weight: u16) -> (String, u16) {
     let suffix = match weight {
         300 => "Light",
         350 => "Semilight",
+        500 => "Medium",
         600 => "Semibold",
         900 => "Black",
         _ => return (family.to_string(), weight),
@@ -481,7 +482,7 @@ fn measure_drawn_text(
     }
     let lines = wrap_lines(&units, &advances, max_width.map(|mw| mw * scale));
     let width = lines.iter().fold(0.0f32, |w, line| w.max(line.width));
-    (width / scale, (lines.len() as f32 * min_lh).ceil())
+    (width / scale, crate::text_layout::snap_to_layout_unit(lines.len() as f32 * min_lh).ceil())
 }
 
 /// The measurer's own DC and fonts, which `Renderer::measurer` hands to the engine.

@@ -94,6 +94,24 @@ pub(crate) fn baseline(top: f32, line_height: f32, ascent: f32, descent: f32) ->
     top + ((line_height - (ascent + descent)) * 0.5).floor() + ascent
 }
 
+/// Snaps a line box height to 1/64 px, the layout unit a browser keeps, so float noise (25 * 1.2 is a little over 30) does
+/// not make the ceiling that follows add a pixel.
+pub(crate) fn snap_to_layout_unit(px: f32) -> f32 {
+    (px * 64.0).round() / 64.0
+}
+
+#[cfg(test)]
+mod layout_unit_tests {
+    use super::snap_to_layout_unit;
+
+    #[test]
+    fn a_line_box_keeps_its_fraction_without_float_noise() {
+        // A 25px heading at line-height 1.2 is 30px, which f32 stores a hair above; a ceiling would make it 31.
+        assert_eq!(snap_to_layout_unit(25.0 * 1.2), 30.0);
+        assert_eq!(snap_to_layout_unit(12.0 * 1.3), 15.59375);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
