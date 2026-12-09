@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Gdi::{
 
 use crate::gdi_media::{read_kerning, to_colorref, to_wide_z, unit_advances};
 use crate::kerning::Kerning;
-use crate::text_layout::wrap_lines;
+use crate::text_layout::{wrap_lines, AdvanceCache};
 use crate::{DisplayCommand, TextMeasurer};
 
 /// The em size, in device pixels, that advances are read at. Each glyph advance is then a whole number of design
@@ -37,6 +37,41 @@ struct SansFamily {
     generation: u32,
     /// The kerning of the sans face at each weight, read once and dropped with the fonts.
     kerning: HashMap<u16, Rc<Kerning>>,
+    /// The advances of each text, read once and dropped with the fonts.
+    advances: AdvanceCache,
+}
+
+impl SansFamily {
+    /// Moves the generation on and drops what was read from the fonts: their kerning and the advances of their text.
+    fn forget_fonts(&mut self) {
+        self.generation += 1;
+        self.kerning.clear();
+        self.advances.clear();
+    }
+}
+
+impl Renderer {
+    /// The advances `text_advances` gives for a text drawn on the memory DC, so a draw and a measure share one read.
+    pub(crate) fn advances_of(&self, design: HFONT, weight: u16, text: &str, px: f32, kern: &Kerning) -> Rc<[f32]> {
+        text_advances(&self.sans, self.mem_dc, design, weight, text, px, kern)
+    }
+}
+
+/// The advances of `text` at `px` pixels per em, read from the design font `design` at `weight`. Each text is read from GDI
+/// once and kept in `sans` until the fonts change, so a measure and the draw of the same text share one read.
+fn text_advances(
+    sans: &RefCell<SansFamily>,
+    dc: HDC,
+    design: HFONT,
+    weight: u16,
+    text: &str,
+    px: f32,
+    kern: &Kerning,
+) -> Rc<[f32]> {
+    sans.borrow_mut().advances.get_or_read(weight, px, text, || {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        unit_advances(dc, design, &units, px, kern)
+    })
 }
 
 pub struct Renderer {
@@ -128,11 +163,7 @@ impl Renderer {
 
     /// Deletes every cached font and moves the generation on, so the measurer drops its own fonts too.
     fn drop_fonts(&mut self) {
-        {
-            let mut sans = self.sans.borrow_mut();
-            sans.generation += 1;
-            sans.kerning.clear();
-        }
+        self.sans.borrow_mut().forget_fonts();
         unsafe {
             for (_, hf) in self.font_cache.drain() {
                 let _ = DeleteObject(HGDIOBJ(hf.0));
@@ -219,7 +250,19 @@ impl Renderer {
         }
         let design = self.font_at(-DESIGN_PX, font_weight, false, false, false);
         let kern = self.kerning(font_weight);
-        measure_drawn_text(self.mem_dc, design, self.scale_factor, text, font_size, line_height_ratio, letter_spacing, max_width, &kern)
+        measure_drawn_text(
+            &self.sans,
+            self.mem_dc,
+            design,
+            font_weight,
+            self.scale_factor,
+            text,
+            font_size,
+            line_height_ratio,
+            letter_spacing,
+            max_width,
+            &kern,
+        )
     }
 
     /// The kerning of the sans face at `weight`, the face the design font at that weight selects.
@@ -269,6 +312,7 @@ impl Renderer {
             return;
         }
 
+        let raster_start = std::time::Instant::now();
         let s = self.scale_factor;
         let w = self.width as i32;
         let h = self.height as i32;
@@ -282,7 +326,11 @@ impl Renderer {
             let _ = DeleteObject(HGDIOBJ(bg_brush.0));
             SetBkMode(self.mem_dc, TRANSPARENT);
 
+            // Each command kind's share of the raster, for RACT_PERF; read only when it is on.
+            let timed = crate::perf::enabled();
+            let (mut quad_ms, mut text_ms, mut image_ms) = (0.0f64, 0.0f64, 0.0f64);
             for cmd in commands {
+                let cmd_start = timed.then(std::time::Instant::now);
                 match cmd {
                     DisplayCommand::PushClip(crect) | DisplayCommand::PushRoundedClip(crect, _) => {
                         let prev = self.current_clip(&clip_stack);
@@ -356,6 +404,20 @@ impl Renderer {
                         }
                     }
                 }
+                if let Some(start) = cmd_start {
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    match cmd {
+                        DisplayCommand::Quad { .. } => quad_ms += ms,
+                        DisplayCommand::Text { .. } => text_ms += ms,
+                        DisplayCommand::Image { .. } => image_ms += ms,
+                        _ => {}
+                    }
+                }
+            }
+            if timed {
+                crate::perf::note("quad_ms", format_args!("{quad_ms:.2}"));
+                crate::perf::note("text_ms", format_args!("{text_ms:.2}"));
+                crate::perf::note("image_ms", format_args!("{image_ms:.2}"));
             }
 
             let total = (self.width * self.height) as usize;
@@ -364,14 +426,17 @@ impl Renderer {
                 *px |= 0xFF00_0000;
             }
 
+            crate::perf::note_ms("raster_ms", raster_start);
             if let Some(out_path) = screenshot_path {
                 self.save_dib_png(out_path, total);
                 return;
             }
 
+            let blit_start = std::time::Instant::now();
             let screen_dc = GetDC(self.hwnd);
             let _ = BitBlt(screen_dc, 0, 0, w, h, self.mem_dc, 0, 0, SRCCOPY);
             let _ = ReleaseDC(self.hwnd, screen_dc);
+            crate::perf::note_ms("blit_ms", blit_start);
         }
     }
 }
@@ -485,8 +550,10 @@ fn kerning_at(sans: &RefCell<SansFamily>, dc: HDC, design: HFONT, weight: u16) -
 /// letter spacing and wrap are those `draw_text_gdi` uses, so the measured lines are the drawn ones. Returns CSS pixels.
 #[allow(clippy::too_many_arguments)]
 fn measure_drawn_text(
+    sans: &RefCell<SansFamily>,
     dc: HDC,
     design: HFONT,
+    weight: u16,
     scale: f32,
     text: &str,
     font_size: f32,
@@ -497,7 +564,7 @@ fn measure_drawn_text(
 ) -> (f32, f32) {
     let min_lh = font_size * line_height_ratio.max(0.85);
     let units: Vec<u16> = text.encode_utf16().collect();
-    let mut advances = unit_advances(dc, design, &units, font_size * scale, kern);
+    let mut advances = text_advances(sans, dc, design, weight, text, font_size * scale, kern).to_vec();
     for advance in &mut advances {
         *advance += letter_spacing * scale;
     }
@@ -538,7 +605,19 @@ impl GdiText {
         }
         let design = self.fonts[&font_weight];
         let kern = kerning_at(&self.sans, self.dc, design, font_weight);
-        measure_drawn_text(self.dc, design, scale, text, font_size, line_height_ratio, letter_spacing, max_width, &kern)
+        measure_drawn_text(
+            &self.sans,
+            self.dc,
+            design,
+            font_weight,
+            scale,
+            text,
+            font_size,
+            line_height_ratio,
+            letter_spacing,
+            max_width,
+            &kern,
+        )
     }
 }
 

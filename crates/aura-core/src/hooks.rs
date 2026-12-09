@@ -14,6 +14,8 @@ pub struct HookContext {
     effects: Vec<(usize, Box<dyn FnOnce() -> Option<Box<dyn FnOnce()>>>)>,
     cursor: usize,
     dirty: Rc<Cell<bool>>,
+    /// Set by a root that returns the element it returned last frame, so the window keeps the layout it made for it.
+    root_unchanged: bool,
 }
 
 impl HookContext {
@@ -23,12 +25,24 @@ impl HookContext {
             effects: Vec::new(),
             cursor: 0,
             dirty,
+            root_unchanged: false,
         }
     }
 
     pub fn reset_cursor(&mut self) {
         self.cursor = 0;
         self.effects.clear();
+        self.root_unchanged = false;
+    }
+
+    /// Tells the window that the root returned the element it returned last frame, so that frame's layout still holds.
+    pub fn mark_root_unchanged(&mut self) {
+        self.root_unchanged = true;
+    }
+
+    /// Whether the root returned the element it returned last frame, as `mark_root_unchanged` says.
+    pub fn root_unchanged(&self) -> bool {
+        self.root_unchanged
     }
 
     pub fn flush_effects(&mut self) {
@@ -210,6 +224,16 @@ mod tests {
         cx.reset_cursor();
         let (val2, _) = use_state(&mut cx, || 0);
         assert_eq!(val2, 15);
+    }
+
+    #[test]
+    fn the_root_mark_lasts_until_the_next_frame_resets_the_cursor() {
+        let mut cx = HookContext::new(Rc::new(Cell::new(false)));
+        assert!(!cx.root_unchanged());
+        cx.mark_root_unchanged();
+        assert!(cx.root_unchanged());
+        cx.reset_cursor();
+        assert!(!cx.root_unchanged());
     }
 
     #[test]

@@ -119,6 +119,7 @@ fn build_engine(
     let css_cache = css_cache_path(css_source);
     let (mut engine, css_hit) =
         JsEngine::new_with_css_cache(css_source, css_cache.as_deref(), (viewport.0, viewport.1))?;
+    aura_core::perf::milestone("js_engine");
     // The runner's CSS is applied already, so a link naming the same bytes must not inject it again.
     engine.ctx.with(|qctx| ract_js::web_apis::set_base_css_hash(&qctx, ract_js::fnv1a64(css_source.as_bytes())));
     if let Some(state) = reloaded {
@@ -138,6 +139,7 @@ fn build_engine(
     }
     let cache_path = bytecode_cache_path(source, filename);
     let hit = engine.eval_source_cached(source, filename, cache_path.as_deref())?;
+    aura_core::perf::milestone("bundle_eval");
     let budget = cache_budget();
     for (path, written) in [(css_cache.as_deref(), !css_hit), (cache_path.as_deref(), !hit)] {
         if let Some(path) = path {
@@ -391,8 +393,10 @@ pub fn run_react_tsx_app_with_setup(
     filename: &str,
     setup: impl Fn(&mut JsEngine) -> Result<(), String> + 'static,
 ) -> Result<(), String> {
+    aura_core::perf::milestone("entry");
     let app = AppSource { css: css_source, source, filename: filename.to_string(), setup: Box::new(setup) };
     let host = AppHost::start(app, &config)?;
+    aura_core::perf::milestone("engine_ready");
     compact_heap();
     run_engine_loop(config, host)
 }
@@ -455,6 +459,8 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
 
     let mut cached_element: Option<Element> = None;
     let mut cached_generation = 0;
+    // The engine's sync-layout and CSS-rebuild counts at the last frame, so each frame notes its own share.
+    let mut perf_counts = (0usize, 0usize);
     run_app_with_viewport(
         config,
         move || {
@@ -462,7 +468,7 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
             let reloaded = tick_host.reload_if_requested();
             dirty || reloaded
         },
-        move |_cx, width, height, scale| {
+        move |cx, width, height, scale| {
             let eng = render_host.current();
             let mut borrowed = eng.borrow_mut();
             let viewport = (width, height, scale);
@@ -476,15 +482,21 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
             let generation = render_host.generation.get();
             if !vp_changed && !borrowed.is_dirty() && generation == cached_generation {
                 if let Some(ref cached) = cached_element {
+                    aura_core::perf::note("root_cached", 1);
+                    // The same element as last frame, so the window reuses that frame's layout.
+                    cx.mark_root_unchanged();
                     return cached.clone();
                 }
             }
+            let render_start = std::time::Instant::now();
             let el = borrowed
                 .render_element(&eng)
                 .unwrap_or_else(|err| {
                     eprintln!("Ract DOM render error: {err}");
                     Element::Fragment(Vec::new())
                 });
+            aura_core::perf::note("root_cached", 0);
+            aura_core::perf::note_ms("render_ms", render_start);
             if let Some(path) = std::env::var_os("RACT_DUMP_STYLES") {
                 let mut dump = String::new();
                 dump_element_tree(&el, 0, &mut dump);
@@ -500,6 +512,13 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
                     window_inbox.faces.extend(fresh);
                     window_inbox.sans_family = borrowed.stylesheet().primary_font_family.clone();
                 }
+            }
+            if aura_core::perf::enabled() {
+                let counts = (borrowed.sync_layout_count(), borrowed.css_full_rebuilds());
+                // A reload starts a new engine with zero counts, so the delta saturates rather than underflows.
+                aura_core::perf::note("sync_layouts", counts.0.saturating_sub(perf_counts.0));
+                aura_core::perf::note("css_rebuilds", counts.1.saturating_sub(perf_counts.1));
+                perf_counts = counts;
             }
             cached_element = Some(el.clone());
             cached_generation = generation;

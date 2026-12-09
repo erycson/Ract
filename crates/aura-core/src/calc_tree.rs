@@ -89,10 +89,13 @@ impl<C> CalcTree<C> {
         Ok(())
     }
 
-    /// Forgets every box's cached layout, so a layout after a style change computes each box again.
-    pub(crate) fn clear_caches(&mut self) {
-        for node in &mut self.nodes {
-            node.cache.clear();
+    /// Forgets the cached layout of `id` and of its ancestors, the boxes whose size a change to `id` moves. A box beside
+    /// the path keeps its cache: its inputs did not change, so its layout is the same.
+    pub(crate) fn clear_caches_above(&mut self, id: NodeId) {
+        let mut at = Some(id);
+        while let Some(node) = at {
+            self.nodes[usize::from(node)].cache.clear();
+            at = self.nodes[usize::from(node)].parent;
         }
     }
 
@@ -353,5 +356,86 @@ where
 
     fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {
         &self.tree.nodes[usize::from(child_node_id)].style
+    }
+}
+
+#[cfg(test)]
+mod cache_path_tests {
+    use super::*;
+
+    fn sized(width: f32, height: f32) -> Style {
+        Style {
+            size: Size { width: Dimension::length(width), height: Dimension::length(height) },
+            ..Default::default()
+        }
+    }
+
+    /// root > [a > c, b], laid out once, with the ids of each box. `c` is half of `a` wide, so it follows `a` when `a` changes.
+    fn laid_out_once() -> (CalcTree<()>, [NodeId; 4]) {
+        let mut tree = CalcTree::new();
+        let half = Style {
+            size: Size { width: Dimension::percent(0.5), height: Dimension::length(20.0) },
+            ..Default::default()
+        };
+        let c = tree.new_leaf(half).unwrap();
+        let a = tree.new_with_children(sized(100.0, 40.0), &[c]).unwrap();
+        let b = tree.new_leaf(sized(100.0, 40.0)).unwrap();
+        let root = tree.new_with_children(sized(300.0, 300.0), &[a, b]).unwrap();
+        tree.compute_layout(root, Size { width: AvailableSpace::Definite(300.0), height: AvailableSpace::Definite(300.0) }).unwrap();
+        (tree, [root, a, b, c])
+    }
+
+    /// The position and size of each box, for comparing two layouts.
+    fn boxes(tree: &CalcTree<()>, ids: &[NodeId; 4]) -> Vec<[f32; 4]> {
+        ids.iter()
+            .map(|id| {
+                let l = tree.layout(*id).unwrap();
+                [l.location.x, l.location.y, l.size.width, l.size.height]
+            })
+            .collect()
+    }
+
+    /// Changing `target` and laying out again gives the same boxes whether the path to it or every cache is cleared.
+    fn path_and_full_clears_agree(target: usize) {
+        let resized = |tree: &mut CalcTree<()>, ids: &[NodeId; 4]| {
+            let (id, style) = match target {
+                1 => (ids[1], sized(120.0, 60.0)),
+                _ => (ids[3], sized(70.0, 30.0)),
+            };
+            tree.set_style(id, style).unwrap();
+        };
+        let available = Size { width: AvailableSpace::Definite(300.0), height: AvailableSpace::Definite(300.0) };
+
+        let (mut by_path, ids) = laid_out_once();
+        resized(&mut by_path, &ids);
+        by_path.clear_caches_above(ids[target]);
+        by_path.compute_layout(ids[0], available).unwrap();
+
+        let (mut by_all, ids) = laid_out_once();
+        resized(&mut by_all, &ids);
+        // Clearing the path of every box clears every box's cache.
+        for id in ids {
+            by_all.clear_caches_above(id);
+        }
+        by_all.compute_layout(ids[0], available).unwrap();
+
+        let (before, _) = laid_out_once();
+        let after = boxes(&by_path, &ids);
+        assert_eq!(after, boxes(&by_all, &ids));
+        if target == 1 {
+            // The percent child follows its resized parent: 50% of 120.
+            assert_eq!(after[3][2], 60.0);
+        }
+        assert_ne!(after, boxes(&before, &ids), "the change must move a box, or the check proves nothing");
+    }
+
+    #[test]
+    fn clearing_the_path_to_a_resized_box_lays_out_as_clearing_everything_does() {
+        path_and_full_clears_agree(1);
+    }
+
+    #[test]
+    fn clearing_the_path_to_a_resized_child_lays_out_as_clearing_everything_does() {
+        path_and_full_clears_agree(3);
     }
 }

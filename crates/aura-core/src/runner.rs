@@ -75,6 +75,7 @@ where
     use aura_pal_desktop::run_event_loop;
     run_event_loop(config, move |window| {
         let mut renderer = Renderer::new(window).expect("Failed to initialize Renderer");
+        crate::perf::milestone("renderer");
         for data in &custom_fonts {
             renderer.register_font_bytes(data.clone());
         }
@@ -96,9 +97,18 @@ where
         let mut start_time: Option<std::time::Instant> = None;
         let mut script_step: usize = 0;
         let mut last_step_time: Option<std::time::Instant> = None;
+        // The event that asked for the next frame, for the RACT_PERF frame line.
+        let mut pending_reason: &'static str = "start";
+        let mut first_paint_seen = false;
+        // The last frame's layout, kept while the root and the window hold still.
+        let mut frame_layout = FrameLayout::default();
 
         Box::new(move |event| {
             let mut needs_redraw = false;
+            let mut reason = event_reason(&event);
+            // Input is timed for RACT_PERF: the handlers it runs (clicks, keys) are JS, and their cost shows here.
+            let input_start = std::time::Instant::now();
+            let is_input = !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Tick);
             match event {
                 WindowEvent::Resized {
                     width,
@@ -158,8 +168,10 @@ where
                     }
                 }
                 WindowEvent::Tick => {
+                    let tick_start = std::time::Instant::now();
                     if on_tick() {
                         needs_redraw = true;
+                        crate::perf::note_ms("tick_ms", tick_start);
                     }
                     let shot_ms = std::env::var("RACT_SCREENSHOT_MS")
                         .ok()
@@ -173,6 +185,8 @@ where
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    let frame_start = std::time::Instant::now();
+                    let frame_reason = std::mem::replace(&mut pending_reason, "paint");
                     if start_time.is_none() {
                         let now = std::time::Instant::now();
                         start_time = Some(now);
@@ -180,16 +194,22 @@ where
                     }
                     cx.reset_cursor();
                     let ratio = f64::from(scale);
+                    let js_start = std::time::Instant::now();
                     let root_el = root_component(
                         &mut cx,
                         f64::from(win_size.0) / ratio,
                         f64::from(win_size.1) / ratio,
                         ratio,
                     );
+                    crate::perf::note_ms("js_ms", js_start);
                     dirty.set(false);
                     cx.flush_effects();
                     // Fonts the render found are registered before layout, so this frame already measures and draws with them.
                     let inbox = std::mem::take(&mut *fonts.borrow_mut());
+                    // Fonts change the widths the last layout measured with, so that layout is made again.
+                    if !inbox.faces.is_empty() || inbox.sans_family.is_some() {
+                        frame_layout.key = None;
+                    }
                     for data in inbox.faces {
                         renderer.register_font_bytes(data);
                     }
@@ -203,12 +223,29 @@ where
                     scrolls.clear();
                     inputs.clear();
 
+                    // Layout and paint both measure, so each measure is counted and timed for RACT_PERF.
+                    let measure_calls = std::cell::Cell::new(0u32);
+                    let measure_ns = std::cell::Cell::new(0u64);
                     let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, ls: f32, mw: Option<f32>| {
-                        renderer.measure_text(t, fs, fw, lh, ls, mw)
+                        let measure_start = std::time::Instant::now();
+                        let size = renderer.measure_text(t, fs, fw, lh, ls, mw);
+                        measure_calls.set(measure_calls.get() + 1);
+                        measure_ns.set(measure_ns.get() + measure_start.elapsed().as_nanos() as u64);
+                        size
                     };
-                    if let Some((taffy, root_node)) = layout_frame(&root_el, vp.0, vp.1, &mut measure_fn) {
+                    let layout_start = std::time::Instant::now();
+                    let key = [vp.0.to_bits(), vp.1.to_bits(), scale.to_bits()];
+                    let reused = layout_still_holds(cx.root_unchanged(), frame_layout.key, key);
+                    if !reused {
+                        frame_layout.built = layout_frame(&root_el, vp.0, vp.1, &mut measure_fn);
+                        frame_layout.key = Some(key);
+                    }
+                    crate::perf::note("layout_reused", u8::from(reused));
+                    if let Some((taffy, root_node)) = frame_layout.built.as_ref() {
+                        crate::perf::note_ms("layout_ms", layout_start);
+                        let paint_start = std::time::Instant::now();
                         let mut cctx = CollectCtx {
-                            tree: &taffy,
+                            tree: taffy,
                             interaction: &interaction,
                             commands: &mut commands,
                             hits: &mut hits,
@@ -218,20 +255,29 @@ where
                             hit_counter: 0,
                             layers: Layers::default(),
                         };
-                        paint_root(&mut cctx, &root_node);
+                        paint_root(&mut cctx, root_node);
+                        crate::perf::note_ms("paint_ms", paint_start);
                         if std::env::var_os("RACT_DEBUG").is_some() {
                             eprintln!("[RACT_DEBUG] CMDS count={} sample={:?}", commands.len(), commands.iter().take(5).collect::<Vec<_>>());
                         }
                     } else if std::env::var_os("RACT_DEBUG").is_some() {
                         eprintln!("[RACT_DEBUG] EMPTY_ROOT");
                     }
+                    crate::perf::note("cmds", commands.len());
+                    crate::perf::note("measures", measure_calls.get());
+                    crate::perf::note("measure_ms", format_args!("{:.2}", measure_ns.get() as f64 / 1.0e6));
 
-                    needs_redraw |= interaction.reconcile_input_focus(&inputs);
+                    let refocus = interaction.reconcile_input_focus(&inputs);
+                    if refocus {
+                        reason = "focus";
+                    }
+                    needs_redraw |= refocus;
                     let clear = if backdrop == Backdrop::None {
                         Color::WHITE
                     } else {
                         Color::rgba(15, 17, 26, 0.72)
                     };
+                    let draw_start = std::time::Instant::now();
                     if render_or_screenshot(
                         &mut renderer,
                         &commands,
@@ -243,11 +289,24 @@ where
                     ) {
                         needs_redraw = true;
                     }
+                    crate::perf::note_ms("draw_ms", draw_start);
+                    if !first_paint_seen && !commands.is_empty() {
+                        first_paint_seen = true;
+                        crate::perf::milestone("first_paint");
+                    }
+                    crate::perf::end_frame(frame_reason, frame_start);
                 }
                 _ => {}
             }
 
+            if is_input {
+                crate::perf::note_ms("input_ms", input_start);
+                if crate::perf::enabled() {
+                    eprintln!("[perf] input kind={reason} redraw={}", u8::from(needs_redraw));
+                }
+            }
             if needs_redraw || dirty.get() {
+                pending_reason = if needs_redraw { reason } else { "dirty" };
                 #[cfg(target_os = "windows")]
                 unsafe {
                     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
@@ -306,6 +365,7 @@ pub(crate) fn layout_frame(
     height: f32,
     measure_text: &mut Measure<'_>,
 ) -> Option<(CalcTree<TextMeasure>, BuiltNode)> {
+    let build_start = std::time::Instant::now();
     let mut taffy: CalcTree<TextMeasure> = CalcTree::new();
     let mut roots = build_taffy_node(&mut taffy, root_el, (width, height));
     // position:fixed boxes are placed against the window, so each leaves its parent's box for a window-sized wrapper.
@@ -344,6 +404,7 @@ pub(crate) fn layout_frame(
         None
     }?;
     assign_calc(&mut taffy, &root_node);
+    crate::perf::note_ms("build_ms", build_start);
     let mut layout = |tree: &mut CalcTree<TextMeasure>| {
         let _ = tree.compute_layout_with_measure(
             root_node.taffy_id,
@@ -359,11 +420,16 @@ pub(crate) fn layout_frame(
             },
         );
     };
+    let pass1_start = std::time::Instant::now();
     layout(&mut taffy);
+    crate::perf::note_ms("layout1_ms", pass1_start);
     // A scroll box's bar takes width only where its content overflows, which the first layout shows.
-    if reserve_scrollbars(&mut taffy, &root_node) {
-        taffy.clear_caches();
+    let scrolled = reserve_scrollbars(&mut taffy, &root_node);
+    crate::perf::note("scroll_pass", u8::from(scrolled));
+    if scrolled {
+        let pass2_start = std::time::Instant::now();
         layout(&mut taffy);
+        crate::perf::note_ms("layout2_ms", pass2_start);
     }
     Some((taffy, root_node))
 }
@@ -388,6 +454,8 @@ fn reserve_scrollbars(tree: &mut CalcTree<TextMeasure>, node: &BuiltNode) -> boo
                 style.overflow.x = taffy::style::Overflow::Hidden;
                 style.overflow.y = taffy::style::Overflow::Scroll;
                 let _ = tree.set_style(node.taffy_id, style);
+                // The box and the boxes around it are laid out again; the rest of the tree keeps its cache.
+                tree.clear_caches_above(node.taffy_id);
                 changed = true;
             }
         }
@@ -484,6 +552,49 @@ fn measure_text_leaf(
     Size {
         width: known.width.unwrap_or(w),
         height: known.height.unwrap_or(h),
+    }
+}
+
+/// The last frame's layout, with the window size and scale it was made at, so a frame that only repaints (hover, scroll,
+/// focus) does not lay out again.
+#[derive(Default)]
+struct FrameLayout {
+    key: Option<[u32; 3]>,
+    built: Option<(CalcTree<TextMeasure>, BuiltNode)>,
+}
+
+/// Whether the last layout holds for this frame: the root is the element it laid out, and the window size and scale are the
+/// ones it was made at. Paint alone depends on hover and scroll, so those frames repaint without laying out again.
+fn layout_still_holds(root_unchanged: bool, cached: Option<[u32; 3]>, key: [u32; 3]) -> bool {
+    root_unchanged && cached == Some(key)
+}
+
+#[cfg(test)]
+mod layout_reuse_tests {
+    use super::layout_still_holds;
+
+    #[test]
+    fn a_layout_holds_only_for_the_same_root_size_and_scale() {
+        let key = [1, 2, 3];
+        assert!(layout_still_holds(true, Some(key), key));
+        assert!(!layout_still_holds(false, Some(key), key), "a new root is laid out again");
+        assert!(!layout_still_holds(true, Some([1, 2, 4]), key), "a new scale is laid out again");
+        assert!(!layout_still_holds(true, None, key), "a frame with no layout yet lays out");
+    }
+}
+
+/// The event that asked for a frame, as the short name the RACT_PERF frame line prints.
+fn event_reason(event: &WindowEvent) -> &'static str {
+    match event {
+        WindowEvent::Resized { .. } => "resize",
+        WindowEvent::DpiChanged { .. } => "dpi",
+        WindowEvent::CursorMoved { .. } => "hover",
+        WindowEvent::MouseInput { .. } => "click",
+        WindowEvent::MouseWheel { .. } => "wheel",
+        WindowEvent::CharInput(_) | WindowEvent::KeyInput { .. } => "key",
+        WindowEvent::Tick => "tick",
+        WindowEvent::RedrawRequested => "paint",
+        _ => "other",
     }
 }
 

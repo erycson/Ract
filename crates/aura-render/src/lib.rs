@@ -21,6 +21,7 @@ mod wgpu_commands;
 pub use wgpu_backend::Renderer;
 
 mod kerning;
+pub mod perf;
 mod text_layout;
 
 /// Text measure with the renderer's fonts, usable apart from the renderer. See `Renderer::measurer`. Its arguments are

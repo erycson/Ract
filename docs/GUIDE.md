@@ -182,6 +182,7 @@ O Ract inclui um servidor HTTP local leve (zero dependências externas) para ins
 | `RACT_ELECTRON_COMPAT` | Desativado (`0`) | Quando `1`, carrega o shim de `electron` (`ipcRenderer`, `contextBridge`, ...) para rodar o preload do app |
 | `RACT_DEVTOOLS` | Desativado (`0`) | Quando `1` (ou número da porta), abre o DevTools HTTP em `127.0.0.1:<porta>` |
 | `RACT_DEBUG` | Desativado | Quando definido, imprime logs de cache (`HIT`/`MISS`), fontes, HTTP e `Worker` |
+| `RACT_PERF` | Desativado | Quando definido, imprime em stderr uma linha `[perf] frame` por quadro (motivo, tempo de JS, layout, pintura, raster, blit, medidas de texto) e as marcas `[perf] milestone` de inicialização |
 
 ---
 

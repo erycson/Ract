@@ -201,6 +201,12 @@ impl JsEngine {
             let dev_eval = self.devtools.poll_evals(&qctx);
             Self::run_jobs_in(&qctx);
             let worker_message = crate::worker::poll(&qctx);
+            // The source of each tick that asked for a frame, for RACT_PERF.
+            for (source, key) in [(f, "tick_timers"), (images, "tick_images"), (native_cmd, "tick_native"), (dev_eval, "tick_devtools"), (worker_message, "tick_worker")] {
+                if source {
+                    aura_core::perf::note(key, 1);
+                }
+            }
             (f || images || native_cmd || dev_eval || worker_message, dev_eval)
         });
         if fired.1 {
@@ -505,13 +511,16 @@ impl RenderState {
             }
         });
         crate::bridge_media::begin_frame(qctx, self.public_dir.as_deref());
+        let react_start = std::time::Instant::now();
         let vdom: Value<'js> = qctx
             .eval("__ract_render_frame()")
             .map_err(|e| format!("JS render error: {}", format_error(qctx, e)))?;
+        aura_core::perf::note_ms("react_ms", react_start);
 
         // Sheets keep insertion order, with the rendered <style> text last. Any change rebuilds from the base CSS,
         // because the merged rule maps cannot drop one sheet's rules in place.
         // shortcut: each change reparses base, sheets and tail in full, once per frame that changes CSS; upgrade when sheets merge without a reparse.
+        let css_start = std::time::Instant::now();
         let css_ops = crate::web_apis::take_css_ops(qctx);
         let rendered_css = qctx
             .globals()
@@ -550,11 +559,13 @@ impl RenderState {
             }
         }
 
+        aura_core::perf::note_ms("css_ms", css_start);
         if vdom.is_null() || vdom.is_undefined() {
             return Ok(Element::Fragment(Vec::new()));
         }
 
         // html and body are nodes of the selector tree like any other, so `html.x`, `body .y` and `[data-theme]` match them.
+        let convert_start = std::time::Instant::now();
         self.arena.clear();
         let html = self.arena.add("html", "html", NONE, NONE);
         if !html_cls.is_empty() {
@@ -587,6 +598,8 @@ impl RenderState {
         body_style.color = base_color;
         let mut root_el = self.js_to_element(qctx, &vdom, &body_style, "0", None);
         ensure_root_fills_width(&mut root_el);
+        // The DOM-to-Element conversion, which runs the cascade for each element.
+        aura_core::perf::note_ms("convert_ms", convert_start);
         if document_mount {
             if body_style.display == aura_core::DisplayMode::Unspecified {
                 body_style.display = aura_core::DisplayMode::Block;

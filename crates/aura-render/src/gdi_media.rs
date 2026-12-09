@@ -138,7 +138,7 @@ impl Renderer {
             // Glyphs are placed by their baseline, which `baseline` computes.
             SetTextAlign(self.mem_dc, TA_BASELINE);
             let units: Vec<u16> = text.encode_utf16().collect();
-            let mut advances = unit_advances(self.mem_dc, design, &units, font_size * s, &kern);
+            let mut advances = self.advances_of(design, font_weight, text, font_size * s, &kern).to_vec();
             for advance in &mut advances {
                 *advance += letter_spacing * s;
             }

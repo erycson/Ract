@@ -4,7 +4,55 @@
 
 #![cfg_attr(not(all(feature = "backend-win32-gdi", not(feature = "backend-wgpu"))), allow(dead_code))]
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 const NEWLINE: u16 = 0x0A;
+
+/// The most bytes of text and advances an `AdvanceCache` holds before it starts over.
+const ADVANCE_CACHE_BYTES: usize = 4 << 20;
+
+/// The advances of text, by (weight, em size in px) and text, so each text is read from GDI once per font. An entry lasts
+/// until `clear`, which runs when the fonts change. The whole cache starts over once it would pass `limit` bytes.
+pub(crate) struct AdvanceCache {
+    by_style: HashMap<(u16, u32), HashMap<String, Rc<[f32]>>>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl Default for AdvanceCache {
+    fn default() -> Self {
+        Self::with_limit(ADVANCE_CACHE_BYTES)
+    }
+}
+
+impl AdvanceCache {
+    fn with_limit(limit: usize) -> Self {
+        Self { by_style: HashMap::new(), bytes: 0, limit }
+    }
+
+    /// The advances of `text` at `weight` and `px`, from `read` the first time they are asked for.
+    pub(crate) fn get_or_read(&mut self, weight: u16, px: f32, text: &str, read: impl FnOnce() -> Vec<f32>) -> Rc<[f32]> {
+        let key = (weight, px.to_bits());
+        if let Some(hit) = self.by_style.get(&key).and_then(|texts| texts.get(text)) {
+            return Rc::clone(hit);
+        }
+        let read: Rc<[f32]> = read().into();
+        let size = text.len() + read.len() * std::mem::size_of::<f32>();
+        if self.bytes + size > self.limit {
+            self.clear();
+        }
+        self.bytes += size;
+        self.by_style.entry(key).or_default().insert(text.to_string(), Rc::clone(&read));
+        read
+    }
+
+    /// Drops every entry, as a change of font does.
+    pub(crate) fn clear(&mut self) {
+        self.by_style.clear();
+        self.bytes = 0;
+    }
+}
 
 /// One line of wrapped text: UTF-16 units `start..end` and the width they take in device pixels. Trailing
 /// spaces are left out of `end` and of the width, as a browser hangs them past the line end.
@@ -117,6 +165,70 @@ pub(crate) fn baseline(top: f32, line_height: f32, ascent: f32, descent: f32) ->
 /// not make the ceiling that follows add a pixel.
 pub(crate) fn snap_to_layout_unit(px: f32) -> f32 {
     (px * 64.0).round() / 64.0
+}
+
+#[cfg(test)]
+mod advance_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_text_is_read_once_per_size_and_weight() {
+        let reads = Cell::new(0);
+        let get = |cache: &mut AdvanceCache, weight: u16, px: f32, text: &str| {
+            cache.get_or_read(weight, px, text, || {
+                reads.set(reads.get() + 1);
+                vec![7.0; text.len()]
+            })
+        };
+        let mut cache = AdvanceCache::default();
+        let first = get(&mut cache, 400, 13.0, "Hello");
+        let again = get(&mut cache, 400, 13.0, "Hello");
+        assert!(Rc::ptr_eq(&first, &again));
+        assert_eq!(reads.get(), 1);
+        // Another size or weight has other advances, so it is read again.
+        get(&mut cache, 400, 14.0, "Hello");
+        get(&mut cache, 700, 13.0, "Hello");
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn clear_drops_every_text_as_a_font_change_does() {
+        let reads = Cell::new(0);
+        let get = |cache: &mut AdvanceCache, text: &str| {
+            cache.get_or_read(400, 13.0, text, || {
+                reads.set(reads.get() + 1);
+                vec![7.0; text.len()]
+            })
+        };
+        let mut cache = AdvanceCache::default();
+        get(&mut cache, "Hello");
+        cache.clear();
+        get(&mut cache, "Hello");
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn the_cache_starts_over_when_it_would_pass_its_limit() {
+        let reads = Cell::new(0);
+        let get = |cache: &mut AdvanceCache, text: &str| {
+            cache.get_or_read(400, 13.0, text, || {
+                reads.set(reads.get() + 1);
+                vec![7.0; text.len()]
+            })
+        };
+        // Each entry costs its text bytes plus 4 per advance: "Hello" is 25, "Hi" 10, a 10-letter word 50.
+        let mut cache = AdvanceCache::with_limit(100);
+        get(&mut cache, "Hello");
+        get(&mut cache, "Hi");
+        get(&mut cache, "Hello");
+        assert_eq!(reads.get(), 2, "both fit, so the repeat is a hit");
+        get(&mut cache, "abcdefghij");
+        get(&mut cache, "klmnopqrst");
+        assert_eq!(reads.get(), 4, "the word that would pass the limit starts the cache over");
+        get(&mut cache, "Hello");
+        assert_eq!(reads.get(), 5, "Hello was dropped with the rest");
+    }
 }
 
 #[cfg(test)]
