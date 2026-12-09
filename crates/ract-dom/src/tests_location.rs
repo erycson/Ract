@@ -292,7 +292,7 @@ fn reload_keeps_the_window_text_measure() {
         document.body.appendChild(wrap);
     "##);
     host.attach_window(
-        Box::new(|text, font_size, _, _, _| (text.len() as f32 * 100.0, font_size)),
+        Box::new(|text, font_size, _, _, _, _| (text.len() as f32 * 100.0, font_size)),
         Rc::new(RefCell::new(std::collections::HashMap::new())),
         Rc::new(RefCell::new(FontInbox::default())),
     );

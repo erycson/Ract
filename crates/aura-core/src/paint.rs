@@ -19,7 +19,7 @@ pub(crate) struct CollectCtx<'a> {
     pub hits: &'a mut Vec<HitTarget>,
     pub scrolls: &'a mut Vec<ScrollTarget>,
     pub inputs: &'a mut Vec<TextInputTarget>,
-    pub measure_text: &'a mut dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32),
+    pub measure_text: &'a mut dyn FnMut(&str, f32, u16, f32, f32, Option<f32>) -> (f32, f32),
     pub hit_counter: usize,
     /// The stacking context being painted: the child contexts it has collected so far.
     pub layers: Layers,
@@ -314,7 +314,7 @@ pub(crate) fn collect_commands(
             } else {
                 // A single-line input never wraps its value or placeholder. Like a nowrap run, the rect widens to the
                 // measured line, so the text is clipped at the box edge instead of breaking.
-                let (line, _) = (ctx.measure_text)(&display_text, text_style.font_size, text_style.font_weight, text_style.line_height, None);
+                let (line, _) = (ctx.measure_text)(&display_text, text_style.font_size, text_style.font_weight, text_style.line_height, text_style.letter_spacing, None);
                 ComputedRect {
                     x: rect.x + left,
                     y: rect.y + top + (height - line_height) * 0.5,
@@ -333,6 +333,7 @@ pub(crate) fn collect_commands(
                 underline: text_style.text_underline,
                 strikeout: text_style.text_line_through,
                 line_height: text_style.line_height,
+                letter_spacing: text_style.letter_spacing,
                 align: text_style.text_align,
                 color: text_style.color,
             });
@@ -347,7 +348,7 @@ pub(crate) fn collect_commands(
                 let text_w = if last_line.is_empty() {
                     0.0
                 } else {
-                    (ctx.measure_text)(last_line, style.font_size, style.font_weight, style.line_height, None).0
+                    (ctx.measure_text)(last_line, style.font_size, style.font_weight, style.line_height, style.letter_spacing, None).0
                 };
                 let caret_x = (text_rect.x + text_w).min(text_rect.x + text_rect.width - 2.0);
                 let caret_y = text_rect.y + line_idx as f32 * lh_px;
@@ -451,6 +452,7 @@ pub(crate) fn collect_commands(
                         underline: text_style.text_underline,
                         strikeout: text_style.text_line_through,
                         line_height: text_style.line_height,
+                        letter_spacing: text_style.letter_spacing,
                         align: Align::Start,
                         color: text_style.color,
                     });
@@ -486,7 +488,7 @@ pub(crate) fn collect_commands(
             // A nowrap run keeps the one line its measure reserved, even in a box Taffy made narrower.
             // The renderer wraps any text at its rect width, so the rect widens to the measured line.
             let text_rect = if style.white_space_nowrap {
-                let (line, _) = (ctx.measure_text)(&display_text, style.font_size, style.font_weight, style.line_height, None);
+                let (line, _) = (ctx.measure_text)(&display_text, style.font_size, style.font_weight, style.line_height, style.letter_spacing, None);
                 ComputedRect { width: text_rect.width.max(line + 1.0), ..text_rect }
             } else {
                 text_rect
@@ -501,6 +503,7 @@ pub(crate) fn collect_commands(
                 underline: style.text_underline,
                 strikeout: style.text_line_through,
                 line_height: style.line_height,
+                letter_spacing: style.letter_spacing,
                 align: style.text_align,
                 color: style.color,
             });
@@ -574,7 +577,7 @@ mod tests {
     use crate::calc_tree::calc_value;
 
     /// Every char is 10px wide and each line is 20px tall.
-    fn fake_measure(text: &str, _: f32, _: u16, _: f32, _: Option<f32>) -> (f32, f32) {
+    fn fake_measure(text: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>) -> (f32, f32) {
         (text.chars().count() as f32 * 10.0, 20.0)
     }
 
@@ -590,7 +593,7 @@ mod tests {
         root: &BuiltNode,
         tree: &CalcTree<TextMeasure>,
         interaction: &InteractionState,
-        measure: &mut dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32),
+        measure: &mut dyn FnMut(&str, f32, u16, f32, f32, Option<f32>) -> (f32, f32),
     ) -> (Vec<DisplayCommand>, Vec<HitTarget>) {
         let mut commands = Vec::new();
         let mut hits = Vec::new();
@@ -840,7 +843,7 @@ mod tests {
     }
 
     /// Every char is 10.2px wide, so line widths are fractional as they are with real fonts.
-    fn fractional_measure(text: &str, _: f32, _: u16, _: f32, _: Option<f32>) -> (f32, f32) {
+    fn fractional_measure(text: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>) -> (f32, f32) {
         (text.chars().count() as f32 * 10.2, 20.0)
     }
 
@@ -897,7 +900,7 @@ mod tests {
     }
 
     /// 10px glyphs and 20px lines that wrap at `max`, as the renderer does for a span.
-    fn wrapping_measure(text: &str, _: f32, _: u16, _: f32, max: Option<f32>) -> (f32, f32) {
+    fn wrapping_measure(text: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>) -> (f32, f32) {
         let Some(max) = max else { return (text.chars().count() as f32 * 10.0, 20.0) };
         let (mut lines, mut cur) = (1, 0usize);
         for word in text.split(' ') {
@@ -1404,7 +1407,7 @@ mod tests {
                 _ => None,
             })
             .expect("the span paints its text");
-        let (line, _) = wrapping_measure(LONG, 0.0, 400, 0.0, None);
+        let (line, _) = wrapping_measure(LONG, 0.0, 400, 0.0, 0.0, None);
         assert!(painted >= line, "the run paints the line it measured, not a wrap in its narrower box");
     }
 
@@ -1439,12 +1442,12 @@ mod tests {
                 _ => None,
             })
             .expect("the placeholder paints its text");
-        let (line, _) = wrapping_measure(LONG, 0.0, 400, 0.0, None);
+        let (line, _) = wrapping_measure(LONG, 0.0, 400, 0.0, 0.0, None);
         assert!(painted >= line, "the placeholder keeps one line and is clipped at the box, not wrapped");
     }
 
     /// 9.4px glyphs, each measure rounded up as GDI rounds, so the pieces of a string sum past the string.
-    fn rounded_measure(text: &str, _: f32, _: u16, _: f32, _: Option<f32>) -> (f32, f32) {
+    fn rounded_measure(text: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>) -> (f32, f32) {
         ((text.chars().count() as f32 * 9.4).ceil(), 20.0)
     }
 
@@ -1479,9 +1482,9 @@ mod tests {
 
         // Each fragment starts within a pixel of where the text before it ends. Adding up per-piece widths
         // pushed the link and the tail past that point, so the boundary space showed twice.
-        let lead_end = lead_x + rounded_measure(lead, 0.0, 0, 0.0, None).0;
+        let lead_end = lead_x + rounded_measure(lead, 0.0, 0, 0.0, 0.0, None).0;
         assert!((link_x - lead_end).abs() < 2.0, "the link starts at {link_x}, the lead ends at {lead_end}");
-        let link_end = link_x + rounded_measure(link, 0.0, 0, 0.0, None).0;
+        let link_end = link_x + rounded_measure(link, 0.0, 0, 0.0, 0.0, None).0;
         assert!((tail_x - link_end).abs() < 2.0, "the tail starts at {tail_x}, the link ends at {link_end}");
     }
 }

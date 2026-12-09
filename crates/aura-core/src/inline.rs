@@ -6,8 +6,9 @@
 
 use crate::element::InlineRun;
 
-/// Returns (width, line height) of `text` in one font. `max_width` bounds a wrap, as in the renderer.
-pub type Measure<'a> = dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32) + 'a;
+/// Returns (width, line height) of `text` in one font. `max_width` bounds a wrap, as in the renderer. The arguments
+/// after the text are the font size, weight, line-height ratio and letter spacing.
+pub type Measure<'a> = dyn FnMut(&str, f32, u16, f32, f32, Option<f32>) -> (f32, f32) + 'a;
 
 /// The white-space modes a paragraph lays out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,9 +151,9 @@ fn split(runs: &[InlineRun], mode: WrapMode) -> Vec<Piece> {
 /// trailing space keeps its advance (a lone trailing space can measure as zero), and the bare pair is
 /// subtracted to leave the text's own width.
 fn measure_drawn(text: &str, style: &aura_layout::Style, measure: &mut Measure<'_>) -> (f32, f32) {
-    let (fs, fw, lh) = (style.font_size, style.font_weight, style.line_height);
-    let (bare, height) = measure("aa", fs, fw, lh, None);
-    let (spaced, _) = measure(&format!("a{text}a"), fs, fw, lh, None);
+    let (fs, fw, lh, ls) = (style.font_size, style.font_weight, style.line_height, style.letter_spacing);
+    let (bare, height) = measure("aa", fs, fw, lh, ls, None);
+    let (spaced, _) = measure(&format!("a{text}a"), fs, fw, lh, ls, None);
     ((spaced - bare).max(0.0), height)
 }
 
@@ -175,10 +176,10 @@ pub fn layout_paragraph(
     for piece in split(runs, mode) {
         let run = piece.run;
         let style = &runs[run].style;
-        let (fs, fw, lh) = (style.font_size, style.font_weight, style.line_height);
+        let (fs, fw, lh, ls) = (style.font_size, style.font_weight, style.line_height, style.letter_spacing);
         match piece.kind {
             Kind::Break => {
-                let (_, height) = measure("", fs, fw, lh, None);
+                let (_, height) = measure("", fs, fw, lh, ls, None);
                 cur.push(Placed { run, text: String::new(), width: 0.0, height });
                 lines.push(std::mem::take(&mut cur));
                 cur_w = 0.0;
@@ -195,7 +196,7 @@ pub fn layout_paragraph(
                 }
             }
             Kind::Word => {
-                let (width, height) = measure(&piece.text, fs, fw, lh, None);
+                let (width, height) = measure(&piece.text, fs, fw, lh, ls, None);
                 let gap = pending.as_ref().map_or(0.0, |p| p.width);
                 if piece.breaks_before && !cur.is_empty() {
                     if let Some(max) = breaks {
@@ -265,7 +266,7 @@ mod tests {
     use std::rc::Rc;
 
     /// Every char is 10px wide and each line is 20px tall.
-    fn fake(text: &str, _fs: f32, _fw: u16, _lh: f32, _max: Option<f32>) -> (f32, f32) {
+    fn fake(text: &str, _fs: f32, _fw: u16, _lh: f32, _ls: f32, _max: Option<f32>) -> (f32, f32) {
         (text.chars().count() as f32 * 10.0, 20.0)
     }
 
@@ -371,7 +372,7 @@ mod tests {
             style: aura_layout::Style { font_size: 20.0, ..Default::default() },
             ..run("b")
         };
-        let mut measure = |t: &str, fs: f32, _: u16, _: f32, _: Option<f32>| (t.chars().count() as f32 * 10.0, fs);
+        let mut measure = |t: &str, fs: f32, _: u16, _: f32, _: f32, _: Option<f32>| (t.chars().count() as f32 * 10.0, fs);
         let layout = layout_paragraph(&[small, large], WrapMode::Normal, None, &mut measure);
         assert_eq!(layout.height, 20.0);
         assert_eq!(layout.lines[0].segments[0].y, 10.0);

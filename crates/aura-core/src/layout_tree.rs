@@ -66,6 +66,7 @@ pub(crate) struct TextMeasure {
     pub font_size: f32,
     pub font_weight: u16,
     pub line_height: f32,
+    pub letter_spacing: f32,
     pub white_space_nowrap: bool,
     /// Set for a paragraph leaf, which measures its runs instead of `text`.
     pub paragraph: Option<Rc<Vec<InlineRun>>>,
@@ -329,6 +330,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                         font_size: style.font_size,
                         font_weight: style.font_weight,
                         line_height: style.line_height,
+                        letter_spacing: style.letter_spacing,
                         white_space_nowrap: style.white_space_nowrap,
                         paragraph: Some(Rc::clone(&runs)),
                     },
@@ -371,6 +373,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                         font_size: style.font_size,
                         font_weight: style.font_weight,
                         line_height: style.line_height,
+                        letter_spacing: style.letter_spacing,
                         white_space_nowrap: style.white_space_nowrap,
                         paragraph: None,
                     },
@@ -1223,7 +1226,7 @@ mod table_tests {
     }
 
     fn layout(el: &Element) -> (CalcTree<TextMeasure>, BuiltNode) {
-        layout_frame(el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: Option<f32>| measure(t))
+        layout_frame(el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>| measure(t))
             .expect("the element has content")
     }
 
@@ -1257,7 +1260,7 @@ mod table_tests {
         let (taffy, root) = layout(el);
         let interaction = InteractionState::default();
         let (mut commands, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut measure_fn = |t: &str, _: f32, _: u16, _: f32, _: Option<f32>| measure(t);
+        let mut measure_fn = |t: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>| measure(t);
         let mut cctx = CollectCtx {
             tree: &taffy,
             interaction: &interaction,
@@ -1538,7 +1541,7 @@ mod image_tests {
             on_click: None,
         });
         let root = Element::div(Style::default(), None, vec![image]);
-        let (taffy, built) = layout_frame(&root, 400.0, 400.0, &mut |_: &str, _: f32, _: u16, _: f32, _: Option<f32>| (0.0, 0.0))
+        let (taffy, built) = layout_frame(&root, 400.0, 400.0, &mut |_: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>| (0.0, 0.0))
             .expect("the image has a box");
         let l = taffy.layout(built.children[0].taffy_id).unwrap();
         (l.size.width, l.size.height)
@@ -1577,7 +1580,7 @@ mod flow_tests {
     /// The gap between each child of `parent` and the child after it, from one child's bottom edge to the next top edge.
     fn gaps(parent: Style, children: Vec<Element>) -> Vec<f32> {
         let root = Element::div(parent, None, children);
-        let (taffy, built) = layout_frame(&root, 400.0, 400.0, &mut |_: &str, _: f32, _: u16, _: f32, _: Option<f32>| (0.0, 0.0))
+        let (taffy, built) = layout_frame(&root, 400.0, 400.0, &mut |_: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>| (0.0, 0.0))
             .expect("the box has content");
         let edges: Vec<(f32, f32)> = built
             .children

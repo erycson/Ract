@@ -44,6 +44,7 @@ impl RenderState {
             s.font_size = inherited_style.font_size;
             s.line_height = inherited_style.line_height;
             s.font_weight = inherited_style.font_weight;
+            s.letter_spacing = inherited_style.letter_spacing;
             s.text_align = inherited_style.text_align;
             return Element::span(s, text);
         }
@@ -393,6 +394,8 @@ impl RenderState {
         // font-weight is inherited, so a box starts at its parent's weight; a tag with its own weight (th) or a rule sets another.
         style.font_weight = inherited_style.font_weight;
         style.text_align = inherited_style.text_align;
+        // letter-spacing is inherited too: body sets it once and every label under it spaces the same.
+        style.letter_spacing = inherited_style.letter_spacing;
         // list-style-type is inherited, so a list item takes its list's marker unless its own rules set one.
         style.list_style = inherited_style.list_style;
         style.list_inside = inherited_style.list_inside;
@@ -775,6 +778,9 @@ fn inherit_text(own: &Style, parent: &Style) -> Style {
     }
     if style.line_height == defaults.line_height {
         style.line_height = parent.line_height;
+    }
+    if style.letter_spacing == defaults.letter_spacing {
+        style.letter_spacing = parent.letter_spacing;
     }
     style.font_italic |= parent.font_italic;
     style.text_underline |= parent.text_underline;

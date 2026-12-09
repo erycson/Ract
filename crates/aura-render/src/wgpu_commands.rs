@@ -130,6 +130,7 @@ pub(crate) fn build_draw_batches(
                 underline,
                 strikeout,
                 line_height,
+                letter_spacing: _,
                 align,
                 color,
             } => {

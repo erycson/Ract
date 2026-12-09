@@ -1365,7 +1365,7 @@ fn text_only_inline_content_flows_as_one_paragraph() {
         runs,
         aura_core::inline::WrapMode::Normal,
         Some(200.0),
-        &mut |t: &str, _: f32, _: u16, _: f32, _: Option<f32>| (t.chars().count() as f32 * 10.0, 20.0),
+        &mut |t: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>| (t.chars().count() as f32 * 10.0, 20.0),
     );
     assert!(layout.lines.len() > 1, "the sentence wraps");
     assert_eq!(layout.height, layout.lines.len() as f32 * 20.0);
@@ -1375,7 +1375,7 @@ fn text_only_inline_content_flows_as_one_paragraph() {
 /// The painted text of a block whose inline children are text, a link and text, followed by a block: the text
 /// boxes other than the block's own, as (y, top of the block), at the given width.
 fn inline_line_and_block_at(el: &Element, width: f32) -> (Vec<f32>, f32) {
-    let boxes = aura_core::runner::layout_text_boxes(el, width, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(el, width, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let line: Vec<f32> = boxes.iter().filter(|(text, _)| text.trim() != "Block").map(|(_, rect)| rect.y).collect();
     let block = boxes.iter().find(|(text, _)| text.trim() == "Block").map(|(_, rect)| rect.y).expect("the block is painted");
     (line, block)
@@ -1508,7 +1508,7 @@ fn flex_column_span_wraps_and_the_next_span_starts_below_it() {
     assert!(matches!(children[0], Element::Span { .. }), "a text-only span is one flex item");
     assert!(matches!(children[1], Element::Paragraph { .. }), "a span with inline children lays out as a paragraph");
 
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let box_of = |prefix: &str| {
         boxes.iter().find(|(text, _)| text.starts_with(prefix)).map(|(_, rect)| *rect).expect("the text is painted")
     };
@@ -1560,7 +1560,7 @@ fn a_link_in_a_paragraph_leaves_one_space_on_each_side() {
     "#;
     let engine = create_react_engine("", js).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 600.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 600.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let x_of = |text: &str| boxes.iter().find(|(painted, _)| painted == text).map(|(_, rect)| rect.x).expect("the segment is painted");
     // 10px glyphs: "Otherwise you can " is 180px wide, the link 230px, and the space before "and" 10px.
     let link = x_of("learn how to set one up");
@@ -1614,7 +1614,7 @@ fn actual_style_text_with_a_link_in_a_fragment_is_one_paragraph() {
     "#).unwrap();
 
     // On one 1400px line, the text after the link starts exactly one 10px space after the link ends.
-    let boxes = aura_core::runner::layout_text_boxes(&el, 1400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 1400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted; painted: {:?}", boxes.iter().map(|(t, _)| t).collect::<Vec<_>>()));
     let link_rect = rect_of("learn how to set one up");
     let tail = rect_of(" and connect it whenever you are ready.");
@@ -1670,7 +1670,7 @@ fn inline_span_wraps_unless_css_says_nowrap() {
     "#;
     let engine = create_react_engine(".nowrap { white-space: nowrap; }", js).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let heights: Vec<f32> = boxes.iter().map(|(_, rect)| rect.height).collect();
     assert_eq!(heights.len(), 2, "each box paints its span");
     assert!(heights[0] > 20.0, "an inline span wraps inside its 200px box, got {}", heights[0]);
@@ -2514,7 +2514,7 @@ fn modernizr_display_table_probe_lays_out_cells_side_by_side() {
         "#,
     ).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
     let (first, second) = (rect_of("A"), rect_of("B"));
     assert!(second.x > first.x, "the second cell must be to the right of the first ({} <= {})", second.x, first.x);
@@ -2535,7 +2535,7 @@ fn table_rows_share_their_column_widths() {
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
     let (a, longer, wide, b) = (rect_of("a"), rect_of("longer text"), rect_of("xxxxxxxx"), rect_of("b"));
     assert_eq!(a.x, wide.x, "column 1 starts at the same x in both rows");
@@ -2571,7 +2571,7 @@ fn clearfix_before_display_table_adds_no_height() {
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let hello = boxes.iter().find(|(text, _)| text == "Hello").map(|(_, rect)| *rect).expect("Hello is painted");
     assert_eq!(hello.y, 0.0, "the empty clearfix table above it takes no height");
 }
@@ -2614,7 +2614,7 @@ fn unsupported_browser_links_share_one_paragraph_and_baseline() {
     };
     let text: String = runs.iter().map(|run| run.text.as_str()).collect();
     assert_eq!(text, "For the best experience, use Chrome, Firefox, or Safari.");
-    let boxes = aura_core::runner::layout_text_boxes(&el, 600.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 600.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     assert!(!boxes.is_empty(), "the line is painted");
     let top = boxes[0].1.y;
     assert!(boxes.iter().all(|(_, rect)| rect.y == top), "every segment of the line sits on one baseline: {boxes:?}");
@@ -2637,7 +2637,7 @@ fn table_cell_with_inline_text_and_a_link_is_one_paragraph_in_its_column() {
     };
     let text: String = runs.iter().map(|run| run.text.as_str()).collect();
     assert_eq!(text, "Hello world");
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
     let (line, b) = (rect_of("Hello world"), rect_of("b"));
     assert!(b.x >= 110.0, "the second column starts after the 110px paragraph cell ({})", b.x);
@@ -2658,7 +2658,7 @@ fn modernizr_id_selectors_match_a_react_id_and_an_imperative_probe() {
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
     assert!(find_box_style(&el, &|style| style.display == aura_core::DisplayMode::Table).is_some(), "the id prop matches #modernizr");
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
     assert!(rect_of("B").x > rect_of("A").x, "the id-styled probe lays its cells side by side");
 
@@ -2690,7 +2690,7 @@ fn table_without_a_width_shrinks_to_its_columns_in_a_flex_parent() {
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let b = boxes.iter().find(|(text, _)| text == "b").map(|(_, rect)| *rect).expect("b is painted");
     // The table is as wide as its columns: "a" is 10px, then the 2px spacing, so "b" starts at 12px, not at the 400px edge.
     assert_eq!(b.x, 12.0, "the table shrinks to fit its content");
@@ -2758,7 +2758,7 @@ fn installed_text_measure_drives_synchronous_widths() {
         wrap.appendChild(document.createElement("span"));
         document.body.appendChild(wrap);
     "#).unwrap();
-    engine.borrow_mut().set_text_measurer(Box::new(|text, font_size, _, _, _| (text.len() as f32 * 100.0, font_size)));
+    engine.borrow_mut().set_text_measurer(Box::new(|text, font_size, _, _, _, _| (text.len() as f32 * 100.0, font_size)));
     engine.borrow_mut().eval_script(r#"
         if (probe.offsetWidth !== 500) throw Error("the window measure must size the read: " + probe.offsetWidth);
     "#).unwrap();
@@ -2908,7 +2908,7 @@ fn cell_text_centres_in_a_row_as_tall_as_its_tallest_cell() {
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
     assert_eq!(rect_of("short").y, 10.0, "a plain cell's text centres in the 40px row: (40 - 20) / 2");
     assert_eq!(rect_of("lines").y, 10.0, "a cell with inline runs centres its text in the same row");
@@ -2945,7 +2945,7 @@ fn col_width_attribute_sets_its_column() {
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
     assert_eq!(rect_of("b").x, 122.0, "the first column is the 120px col, then the 2px spacing");
 }
@@ -2962,7 +2962,7 @@ fn table_without_a_width_shrinks_in_a_block_parent() {
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let b = boxes.iter().find(|(text, _)| text == "b").map(|(_, rect)| *rect).expect("b is painted");
     // The same as the flex parent above: the table is as wide as its columns, not as its block parent.
     assert_eq!(b.x, 12.0, "the table shrinks to fit its content in a block parent too");
@@ -3008,7 +3008,7 @@ fn table_at_the_root_shrinks_to_fit() {
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
     "#).unwrap();
     let el = engine.borrow_mut().render_element(&engine).unwrap();
-    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, max: Option<f32>| wrapped_text_size(t, max));
+    let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
     let b = boxes.iter().find(|(text, _)| text == "b").map(|(_, rect)| *rect).expect("b is painted");
     // The table is the root, and it is as wide as its columns, as it is in a div.
     assert_eq!(b.x, 12.0, "a table at the root shrinks to fit instead of filling the window");

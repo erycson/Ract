@@ -256,8 +256,8 @@ fn pending_reload(engine: &Rc<RefCell<JsEngine>>) -> Option<String> {
 /// A measure for one engine that calls the window's shared measure, so every engine the app builds measures alike.
 fn shared_measurer(shared: &Rc<RefCell<TextMeasurer>>) -> TextMeasurer {
     let shared = Rc::clone(shared);
-    Box::new(move |text: &str, size: f32, weight: u16, line_height: f32, max_width: Option<f32>| {
-        (shared.borrow_mut())(text, size, weight, line_height, max_width)
+    Box::new(move |text: &str, size: f32, weight: u16, line_height: f32, letter_spacing: f32, max_width: Option<f32>| {
+        (shared.borrow_mut())(text, size, weight, line_height, letter_spacing, max_width)
     })
 }
 

@@ -288,16 +288,17 @@ impl Renderer {
         font_size: f32,
         font_weight: u16,
         line_height_ratio: f32,
+        letter_spacing: f32,
         max_width: Option<f32>,
     ) -> (f32, f32) {
-        measure_with(&mut self.font_system.borrow_mut(), text, font_size, font_weight, line_height_ratio, max_width)
+        measure_with(&mut self.font_system.borrow_mut(), text, font_size, font_weight, line_height_ratio, letter_spacing, max_width)
     }
 
     /// A text measure for the engine's synchronous layouts. It shares this renderer's font system.
     pub fn measurer(&self) -> TextMeasurer {
         let fonts = Rc::clone(&self.font_system);
-        Box::new(move |text, size, weight, line_height_ratio, max_width| {
-            measure_with(&mut fonts.borrow_mut(), text, size, weight, line_height_ratio, max_width)
+        Box::new(move |text, size, weight, line_height_ratio, letter_spacing, max_width| {
+            measure_with(&mut fonts.borrow_mut(), text, size, weight, line_height_ratio, letter_spacing, max_width)
         })
     }
 
@@ -466,6 +467,8 @@ fn measure_with(
     font_size: f32,
     font_weight: u16,
     line_height_ratio: f32,
+    // shortcut: cosmic-text takes no letter spacing here, so this backend lays out without it; upgrade with the GDI path's spacing.
+    _letter_spacing: f32,
     max_width: Option<f32>,
 ) -> (f32, f32) {
     let line_height = font_size * line_height_ratio.max(0.85);

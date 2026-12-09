@@ -203,8 +203,8 @@ where
                     scrolls.clear();
                     inputs.clear();
 
-                    let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, mw: Option<f32>| {
-                        renderer.measure_text(t, fs, fw, lh, mw)
+                    let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, ls: f32, mw: Option<f32>| {
+                        renderer.measure_text(t, fs, fw, lh, ls, mw)
                     };
                     if let Some((taffy, root_node)) = layout_frame(&root_el, vp.0, vp.1, &mut measure_fn) {
                         let mut cctx = CollectCtx {
@@ -442,7 +442,7 @@ fn measure_text_leaf(
             },
         }
     };
-    let (w, h) = measure_text(&tm.text, tm.font_size, tm.font_weight, tm.line_height, max_w);
+    let (w, h) = measure_text(&tm.text, tm.font_size, tm.font_weight, tm.line_height, tm.letter_spacing, max_w);
     Size {
         width: known.width.unwrap_or(w),
         height: known.height.unwrap_or(h),

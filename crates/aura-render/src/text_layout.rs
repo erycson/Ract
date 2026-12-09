@@ -1,0 +1,153 @@
+//! Line layout for text drawn by GDI: word wrap over per-unit advances, whole-pixel glyph origins, and the
+//! baseline of a line box. The math is pure, so its tests run without a device context, and the GDI measure
+//! and draw both call it, so they break lines and place glyphs the same way.
+
+#![cfg_attr(not(all(feature = "backend-win32-gdi", not(feature = "backend-wgpu"))), allow(dead_code))]
+
+const NEWLINE: u16 = 0x0A;
+
+/// One line of wrapped text: UTF-16 units `start..end` and the width they take in device pixels. Trailing
+/// spaces are left out of `end` and of the width, as a browser hangs them past the line end.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Line {
+    pub start: usize,
+    pub end: usize,
+    pub width: f32,
+}
+
+fn is_space(unit: u16) -> bool {
+    matches!(unit, 0x20 | 0x09 | 0x0D)
+}
+
+/// Splits `units` into lines. `advances[i]` is the device-pixel advance of unit `i`, letter spacing included.
+/// Without `max_width` only newlines break, and every line keeps its spaces. With it, a line breaks before a word
+/// that would pass the width, and a word wider than the line stays whole on its own line.
+pub(crate) fn wrap_lines(units: &[u16], advances: &[f32], max_width: Option<f32>) -> Vec<Line> {
+    let mut prefix = vec![0.0f32; units.len() + 1];
+    for (i, advance) in advances.iter().enumerate() {
+        prefix[i + 1] = prefix[i] + advance;
+    }
+    let line = |start: usize, end: usize| Line { start, end, width: prefix[end] - prefix[start] };
+    let mut lines = Vec::new();
+    let mut start = 0;
+    match max_width {
+        None => {
+            for (i, &unit) in units.iter().enumerate() {
+                if unit == NEWLINE {
+                    lines.push(line(start, i));
+                    start = i + 1;
+                }
+            }
+            lines.push(line(start, units.len()));
+        }
+        Some(max) => {
+            let mut end = 0;
+            let mut i = 0;
+            while i < units.len() {
+                if units[i] == NEWLINE {
+                    lines.push(line(start, end));
+                    start = i + 1;
+                    end = start;
+                    i += 1;
+                    continue;
+                }
+                if is_space(units[i]) {
+                    i += 1;
+                    continue;
+                }
+                let word = i;
+                let mut j = i;
+                while j < units.len() && units[j] != NEWLINE && !is_space(units[j]) {
+                    j += 1;
+                }
+                if end > start && prefix[j] - prefix[start] > max + 0.01 {
+                    lines.push(line(start, end));
+                    start = word;
+                }
+                end = j;
+                i = j;
+            }
+            lines.push(line(start, end));
+        }
+    }
+    lines
+}
+
+/// Whole-pixel origins for a run of glyphs with `advances` (letter spacing included) from `x`. Returns the first
+/// origin, and for each glyph the distance to the next, which `ExtTextOutW` takes as its `lpDx`. Each origin is
+/// rounded from the exact running pen, so the rounding error does not build up along the run. The last step is 0.
+pub(crate) fn glyph_steps(advances: &[f32], x: f32) -> (i32, Vec<i32>) {
+    let mut origins = Vec::with_capacity(advances.len());
+    let mut pen = x;
+    for advance in advances {
+        origins.push(pen.round() as i32);
+        pen += advance;
+    }
+    let mut steps: Vec<i32> = origins.windows(2).map(|w| w[1] - w[0]).collect();
+    steps.push(0);
+    (origins.first().copied().unwrap_or(x.round() as i32), steps)
+}
+
+/// Baseline of a line box `line_height` tall, from its top. The text is centred by half-leading, as a browser places
+/// it: the ascent and descent sit in the box with the spare height split evenly above and below.
+pub(crate) fn baseline(top: f32, line_height: f32, ascent: f32, descent: f32) -> f32 {
+    top + (line_height - (ascent + descent)) * 0.5 + ascent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Units "aa bb cc" (or any text of plain letters and spaces) at 10px each.
+    fn tens(text: &str) -> (Vec<u16>, Vec<f32>) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let advances = vec![10.0; units.len()];
+        (units, advances)
+    }
+
+    fn spans(lines: &[Line]) -> Vec<(usize, usize, f32)> {
+        lines.iter().map(|l| (l.start, l.end, l.width)).collect()
+    }
+
+    #[test]
+    fn without_a_width_only_newlines_break() {
+        let (units, advances) = tens("ab \ncd");
+        assert_eq!(spans(&wrap_lines(&units, &advances, None)), vec![(0, 3, 30.0), (4, 6, 20.0)]);
+    }
+
+    #[test]
+    fn a_word_that_passes_the_width_starts_a_new_line() {
+        let (units, advances) = tens("aa bb cc");
+        assert_eq!(spans(&wrap_lines(&units, &advances, Some(50.0))), vec![(0, 5, 50.0), (6, 8, 20.0)]);
+    }
+
+    #[test]
+    fn a_word_wider_than_the_line_stays_whole() {
+        let (units, advances) = tens("abcdef");
+        assert_eq!(spans(&wrap_lines(&units, &advances, Some(30.0))), vec![(0, 6, 60.0)]);
+    }
+
+    #[test]
+    fn trailing_spaces_hang_outside_the_line_width() {
+        let (units, advances) = tens("aa   ");
+        assert_eq!(spans(&wrap_lines(&units, &advances, Some(100.0))), vec![(0, 2, 20.0)]);
+    }
+
+    #[test]
+    fn glyph_origins_round_the_running_pen() {
+        // Origins 0, 10.4, 20.8 round to 0, 10, 21.
+        assert_eq!(glyph_steps(&[10.4, 10.4, 10.4], 0.0), (0, vec![10, 11, 0]));
+    }
+
+    #[test]
+    fn the_first_origin_rounds_from_x() {
+        // Origins 0.5, 10.9, 21.3 round to 1, 11, 21.
+        assert_eq!(glyph_steps(&[10.4, 10.4, 10.4], 0.5), (1, vec![10, 10, 0]));
+    }
+
+    #[test]
+    fn the_baseline_centres_ascent_and_descent_in_the_line() {
+        // Half-leading (22.5 - 19) / 2 = 1.75, then the ascent.
+        assert_eq!(baseline(10.0, 22.5, 15.0, 4.0), 26.75);
+    }
+}

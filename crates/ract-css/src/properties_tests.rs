@@ -128,6 +128,25 @@ fn logical_sizes_and_insets_map_onto_the_physical_ones() {
 }
 
 #[test]
+fn letter_spacing_in_em_is_a_multiple_of_the_element_font_size() {
+    let mut style = Style { font_size: 24.0, ..Style::default() };
+    apply_property(&mut style, "letter-spacing", "-0.0195em");
+    assert!((style.letter_spacing + 0.468).abs() < 1e-4, "got {}", style.letter_spacing);
+    apply_property(&mut style, "letter-spacing", "0.5rem");
+    assert_eq!(style.letter_spacing, 8.0, "a rem stays a multiple of the root's 16px");
+}
+
+#[test]
+fn letter_spacing_var_from_the_font_token_block_keeps_the_size_it_follows() {
+    let sheet = CssStylesheet::parse(
+        ":root { --ls-body: -0.0088em } .label { font: 600 15px/1.5 Inter; letter-spacing: var(--ls-body) }",
+    );
+    let style = sheet.resolve("span", Some("label"), None);
+    assert_eq!(style.font_size, 15.0);
+    assert!((style.letter_spacing + 0.132).abs() < 1e-4, "got {}", style.letter_spacing);
+}
+
+#[test]
 fn font_shorthand_sets_weight_size_and_line_height() {
     let s = apply("font", "600 14px/20px Inter, sans-serif");
     assert_eq!((s.font_weight, s.font_size), (600, 14.0));

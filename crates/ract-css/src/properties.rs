@@ -591,7 +591,11 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
             }
         }
         "letter-spacing" => {
-            if let Some(px) = parse_px(val) {
+            // An em is the element's own font size, which a font shorthand earlier in the rule has set, not the root's 16px.
+            let em = val.trim().strip_suffix("em").and_then(|n| n.trim().parse::<f32>().ok());
+            if let Some(n) = em {
+                style.letter_spacing = n * style.font_size;
+            } else if let Some(px) = parse_px(val) {
                 style.letter_spacing = px;
             }
         }

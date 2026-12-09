@@ -20,8 +20,11 @@ mod wgpu_commands;
 #[cfg(feature = "backend-wgpu")]
 pub use wgpu_backend::Renderer;
 
-/// Text measure with the renderer's fonts, usable apart from the renderer. See `Renderer::measurer`.
-pub type TextMeasurer = Box<dyn FnMut(&str, f32, u16, f32, Option<f32>) -> (f32, f32)>;
+mod text_layout;
+
+/// Text measure with the renderer's fonts, usable apart from the renderer. See `Renderer::measurer`. Its arguments are
+/// the text, font size, weight, line-height ratio, letter spacing and max width.
+pub type TextMeasurer = Box<dyn FnMut(&str, f32, u16, f32, f32, Option<f32>) -> (f32, f32)>;
 
 use aura_layout::{Align, Color, ComputedRect, Style};
 
@@ -41,6 +44,8 @@ pub enum DisplayCommand {
         underline: bool,
         strikeout: bool,
         line_height: f32,
+        /// CSS pixels added after each character.
+        letter_spacing: f32,
         align: Align,
         color: Color,
     },

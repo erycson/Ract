@@ -1,14 +1,18 @@
 //! GDI text drawing, bilinear RGBA image blitting, and PNG export helpers.
 
+use std::ffi::c_void;
+
 use aura_layout::{Align, Color, ComputedRect};
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    DrawTextW, GdiFlush, GetTextMetricsW, TEXTMETRICW, IntersectClipRect, RestoreDC, SaveDC, SelectObject, SetTextColor, DT_CENTER, DT_LEFT, DT_RIGHT,
-    DT_NOPREFIX, DT_TOP, DT_WORDBREAK, HGDIOBJ,
+    ExtTextOutW, GdiFlush, GetFontData, GetTextExtentExPointW, IntersectClipRect, RestoreDC, SaveDC, SelectObject,
+    SetTextAlign, SetTextColor, ETO_OPTIONS, HDC, HFONT, HGDIOBJ, TA_BASELINE,
 };
 
-use crate::gdi_backend::Renderer;
+use crate::gdi_backend::{Renderer, DESIGN_PX};
 use crate::gdi_quad::{mix_f32, sdf_rounded_box, smoothstep};
+use crate::text_layout::{baseline, glyph_steps, wrap_lines};
 
 pub(crate) fn to_colorref(c: Color) -> COLORREF {
     let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -17,15 +21,56 @@ pub(crate) fn to_colorref(c: Color) -> COLORREF {
     COLORREF(r | (g << 8) | (b << 16))
 }
 
-pub(crate) fn to_wide_vec(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
-}
-
 pub(crate) fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Advances of `units` in device pixels at `px` pixels per em, read from `design`, the same face at `DESIGN_PX`.
+/// At that size GDI's integer advances are the face's design units, so the scaled advances are not rounded to pixels.
+pub(crate) fn unit_advances(dc: HDC, design: HFONT, units: &[u16], px: f32) -> Vec<f32> {
+    let mut partial = vec![0i32; units.len()];
+    let mut size = SIZE::default();
+    let ok = unsafe {
+        let old = SelectObject(dc, HGDIOBJ(design.0));
+        // The partial widths are running totals, one per unit.
+        let ok = GetTextExtentExPointW(dc, PCWSTR(units.as_ptr()), units.len() as i32, i32::MAX, None, Some(partial.as_mut_ptr()), &mut size).as_bool();
+        SelectObject(dc, old);
+        ok
+    };
+    if !ok {
+        return vec![0.0; units.len()];
+    }
+    let scale = px / DESIGN_PX as f32;
+    let mut prev = 0;
+    partial
+        .iter()
+        .map(|&total| {
+            let advance = (total - prev) as f32 * scale;
+            prev = total;
+            advance
+        })
+        .collect()
+}
+
+/// Ascent and descent of the font selected on `dc`, as fractions of its em, from the hhea table. A browser places line
+/// boxes with these, not with the Windows metrics GDI reports.
+pub(crate) fn vertical_metrics(dc: HDC) -> Option<(f32, f32)> {
+    let read = |tag: &[u8; 4], offset: u32, out: &mut [u8]| -> bool {
+        let got = unsafe { GetFontData(dc, u32::from_le_bytes(*tag), offset, Some(out.as_mut_ptr() as *mut c_void), out.len() as u32) };
+        got as usize == out.len()
+    };
+    let (mut units_per_em, mut hhea) = ([0u8; 2], [0u8; 4]);
+    if !read(b"head", 18, &mut units_per_em) || !read(b"hhea", 4, &mut hhea) {
+        return None;
+    }
+    let em = u16::from_be_bytes(units_per_em) as f32;
+    let ascent = i16::from_be_bytes([hhea[0], hhea[1]]) as f32;
+    let descent = i16::from_be_bytes([hhea[2], hhea[3]]) as f32;
+    (em > 0.0).then_some((ascent / em, -descent / em))
+}
+
 impl Renderer {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_text_gdi(
         &mut self,
         rect: &ComputedRect,
@@ -37,6 +82,7 @@ impl Renderer {
         underline: bool,
         strikeout: bool,
         line_height: f32,
+        letter_spacing: f32,
         color: Color,
         align: Align,
         clip: RECT,
@@ -49,25 +95,25 @@ impl Renderer {
             let saved = SaveDC(self.mem_dc);
             IntersectClipRect(self.mem_dc, clip.left, clip.top, clip.right, clip.bottom);
             let font = self.get_or_create_font(font_size, font_weight, italic, underline, strikeout);
+            let design = self.font_at(-DESIGN_PX, font_weight, false, false, false);
             let old_f = SelectObject(self.mem_dc, HGDIOBJ(font.0));
             SetTextColor(self.mem_dc, to_colorref(color));
-            let mut wide = to_wide_vec(text);
-            let mut metrics = TEXTMETRICW::default();
-            let leading = if GetTextMetricsW(self.mem_dc, &mut metrics).as_bool() {
-                (font_size * line_height * s - metrics.tmHeight as f32) * 0.5
-            } else {
-                0.0
-            };
-            let mut tr = RECT {
+            // Glyphs are placed by their baseline, which `baseline` computes.
+            SetTextAlign(self.mem_dc, TA_BASELINE);
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let mut advances = unit_advances(self.mem_dc, design, &units, font_size * s);
+            for advance in &mut advances {
+                *advance += letter_spacing * s;
+            }
+            // One spare pixel, as paint gives a text rect: the measure and the draw can round apart.
+            let lines = wrap_lines(&units, &advances, Some((rect.width + 1.0) * s));
+            let (ascent, descent) = vertical_metrics(self.mem_dc).unwrap_or((0.8, 0.2));
+            let line_px = font_size * line_height.max(0.85);
+            let tr = RECT {
                 left: (rect.x * s).round() as i32,
-                top: (rect.y * s + leading).round() as i32,
+                top: (rect.y * s).round() as i32,
                 right: ((rect.x + rect.width + 6.0) * s).round() as i32,
                 bottom: ((rect.y + rect.height + 6.0) * s).round() as i32,
-            };
-            let alignment = match align {
-                Align::Center => DT_CENTER,
-                Align::End => DT_RIGHT,
-                _ => DT_LEFT,
             };
             let mut bounds = tr;
             let (angle, cx, cy) = rotation;
@@ -106,12 +152,30 @@ impl Renderer {
                     background.extend_from_slice(std::slice::from_raw_parts(self.bits.add(offset), row_bytes));
                 }
             }
-            DrawTextW(
-                self.mem_dc,
-                &mut wide,
-                &mut tr,
-                alignment | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_NOCLIP,
-            );
+            for (index, line) in lines.iter().enumerate() {
+                if line.end == line.start {
+                    continue;
+                }
+                let slack = rect.width * s - line.width;
+                let shift = match align {
+                    Align::Center => slack * 0.5,
+                    Align::End => slack,
+                    _ => 0.0,
+                };
+                let (origin, steps) = glyph_steps(&advances[line.start..line.end], rect.x * s + shift);
+                // Blink rounds ascent and descent to whole px before it splits the leading.
+                let y = baseline(rect.y + index as f32 * line_px, line_px, (ascent * font_size).round(), (descent * font_size).round());
+                let _ = ExtTextOutW(
+                    self.mem_dc,
+                    origin,
+                    (y * s).round() as i32,
+                    ETO_OPTIONS(0),
+                    None,
+                    PCWSTR(units[line.start..].as_ptr()),
+                    (line.end - line.start) as u32,
+                    Some(steps.as_ptr()),
+                );
+            }
             if !background.is_empty() {
                 let _ = GdiFlush();
                 let alpha = color.a.clamp(0.0, 1.0);

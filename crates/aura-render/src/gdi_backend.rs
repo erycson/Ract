@@ -14,15 +14,19 @@ use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     AddFontMemResourceEx, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRect, GetDC, ReleaseDC, GetTextMetricsW, TEXTMETRICW,
+    CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC, ReleaseDC,
     RemoveFontMemResourceEx, SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_WORDBREAK, FF_SWISS, HBITMAP,
-    HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
+    FF_SWISS, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 
-use crate::gdi_media::{to_colorref, to_wide_vec, to_wide_z};
+use crate::gdi_media::{to_colorref, to_wide_z, unit_advances};
+use crate::text_layout::wrap_lines;
 use crate::{DisplayCommand, TextMeasurer};
+
+/// The em size, in device pixels, that advances are read at. Each glyph advance is then a whole number of design
+/// units, so GDI's integer widths lose nothing and the measure scales them to the drawn size.
+pub(crate) const DESIGN_PX: i32 = 2048;
 
 /// The sans family the renderer draws with, shared with its measurer. Each change moves `generation` on, so a font cache
 /// made before it is dropped.
@@ -175,6 +179,11 @@ impl Renderer {
 
     pub(crate) fn get_or_create_font(&mut self, font_size: f32, font_weight: u16, italic: bool, underline: bool, strikeout: bool) -> HFONT {
         let font_h = -(font_size * self.scale_factor).round() as i32;
+        self.font_at(font_h, font_weight, italic, underline, strikeout)
+    }
+
+    /// The sans font at `font_h` pixels (negative, GDI's character height), cached by its style.
+    pub(crate) fn font_at(&mut self, font_h: i32, font_weight: u16, italic: bool, underline: bool, strikeout: bool) -> HFONT {
         if let Some(&hf) = self.font_cache.get(&(font_h, font_weight, italic, underline, strikeout)) {
             return hf;
         }
@@ -189,13 +198,14 @@ impl Renderer {
         font_size: f32,
         font_weight: u16,
         line_height_ratio: f32,
+        letter_spacing: f32,
         max_width: Option<f32>,
     ) -> (f32, f32) {
         if text.is_empty() {
             return (0.0, (font_size * line_height_ratio.max(0.85)).ceil());
         }
-        let font = self.get_or_create_font(font_size, font_weight, false, false, false);
-        measure_drawn_text(self.mem_dc, font, self.scale_factor, text, font_size, line_height_ratio, max_width)
+        let design = self.font_at(-DESIGN_PX, font_weight, false, false, false);
+        measure_drawn_text(self.mem_dc, design, self.scale_factor, text, font_size, line_height_ratio, letter_spacing, max_width)
     }
 
     /// A text measure for the engine's synchronous layouts. It owns a memory DC and font cache, so it
@@ -209,7 +219,7 @@ impl Renderer {
             generation: self.sans.borrow().generation,
             scale: Rc::clone(&self.scale),
         };
-        Box::new(move |t, fs, fw, lh, mw| text.measure(t, fs, fw, lh, mw))
+        Box::new(move |t, fs, fw, lh, ls, mw| text.measure(t, fs, fw, lh, ls, mw))
     }
 
     pub fn render(&mut self, commands: &[DisplayCommand], clear_color: Color) {
@@ -293,9 +303,9 @@ impl Renderer {
                         }
                         self.draw_quad(rect, style, clip, rclip);
                     }
-                    DisplayCommand::Text { rect, text, font_size, font_weight, rotation, italic, underline, strikeout, line_height, color, align } => {
+                    DisplayCommand::Text { rect, text, font_size, font_weight, rotation, italic, underline, strikeout, line_height, letter_spacing, color, align } => {
                         let clip = self.current_clip(&clip_stack);
-                        self.draw_text_gdi(rect, text, *font_size, *font_weight, *rotation, *italic, *underline, *strikeout, *line_height, *color, *align, clip);
+                        self.draw_text_gdi(rect, text, *font_size, *font_weight, *rotation, *italic, *underline, *strikeout, *line_height, *letter_spacing, *color, *align, clip);
                     }
                     DisplayCommand::Image {
                         rect,
@@ -388,45 +398,34 @@ fn create_font(family: &str, font_h: i32, weight: u16, italic: bool, underline: 
     }
 }
 
-/// Measures `text` drawn with `font` on `dc`, in logical units at `scale`. Shared by the renderer and its measure.
+/// Measures `text` in the design font `design` on `dc`, at `scale` device pixels per CSS pixel. The advances, letter
+/// spacing and wrap are those `draw_text_gdi` uses, so the measured lines are the drawn ones. Returns CSS pixels.
 fn measure_drawn_text(
     dc: HDC,
-    font: HFONT,
+    design: HFONT,
     scale: f32,
     text: &str,
     font_size: f32,
     line_height_ratio: f32,
+    letter_spacing: f32,
     max_width: Option<f32>,
 ) -> (f32, f32) {
     let min_lh = font_size * line_height_ratio.max(0.85);
-    unsafe {
-        let old = SelectObject(dc, HGDIOBJ(font.0));
-        let mut wide = to_wide_vec(text);
-        let right_px = max_width.map(|mw| (mw * scale).ceil().max(1.0) as i32).unwrap_or(100_000);
-        let mut rc = RECT { left: 0, top: 0, right: right_px, bottom: 0 };
-        let flags = if max_width.is_some() {
-            DT_CALCRECT | DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX
-        } else {
-            DT_CALCRECT | DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX
-        };
-        DrawTextW(dc, &mut wide, &mut rc, flags);
-        let mut metrics = TEXTMETRICW::default();
-        let measured = GetTextMetricsW(dc, &mut metrics).as_bool();
-        SelectObject(dc, old);
-        let w = (rc.right as f32 / scale).ceil();
-        let h = if measured && metrics.tmHeight > 0 && rc.bottom == metrics.tmHeight {
-            min_lh.ceil()
-        } else {
-            (rc.bottom as f32 / scale).max(min_lh).ceil()
-        };
-        (w, h)
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut advances = unit_advances(dc, design, &units, font_size * scale);
+    for advance in &mut advances {
+        *advance += letter_spacing * scale;
     }
+    let lines = wrap_lines(&units, &advances, max_width.map(|mw| mw * scale));
+    let width = lines.iter().fold(0.0f32, |w, line| w.max(line.width));
+    (width / scale, (lines.len() as f32 * min_lh).ceil())
 }
 
 /// The measurer's own DC and fonts, which `Renderer::measurer` hands to the engine.
 struct GdiText {
     dc: HDC,
-    fonts: HashMap<(i32, u16), HFONT>,
+    /// The design font per weight, which is all a measure needs.
+    fonts: HashMap<u16, HFONT>,
     sans: Rc<RefCell<SansFamily>>,
     /// The generation `fonts` were made at. A different one means the sans family or a face changed.
     generation: u32,
@@ -434,7 +433,7 @@ struct GdiText {
 }
 
 impl GdiText {
-    fn measure(&mut self, text: &str, font_size: f32, font_weight: u16, line_height_ratio: f32, max_width: Option<f32>) -> (f32, f32) {
+    fn measure(&mut self, text: &str, font_size: f32, font_weight: u16, line_height_ratio: f32, letter_spacing: f32, max_width: Option<f32>) -> (f32, f32) {
         let scale = self.scale.get();
         if text.is_empty() {
             return (0.0, (font_size * line_height_ratio.max(0.85)).ceil());
@@ -448,13 +447,12 @@ impl GdiText {
             }
             self.generation = generation;
         }
-        let font_h = -(font_size * scale).round() as i32;
-        if !self.fonts.contains_key(&(font_h, font_weight)) {
-            let font = create_font(&self.sans.borrow().name, font_h, font_weight, false, false, false);
-            self.fonts.insert((font_h, font_weight), font);
+        if !self.fonts.contains_key(&font_weight) {
+            let font = create_font(&self.sans.borrow().name, -DESIGN_PX, font_weight, false, false, false);
+            self.fonts.insert(font_weight, font);
         }
-        let font = self.fonts[&(font_h, font_weight)];
-        measure_drawn_text(self.dc, font, scale, text, font_size, line_height_ratio, max_width)
+        let design = self.fonts[&font_weight];
+        measure_drawn_text(self.dc, design, scale, text, font_size, line_height_ratio, letter_spacing, max_width)
     }
 }
 

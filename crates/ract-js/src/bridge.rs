@@ -718,9 +718,9 @@ pub(crate) fn layout_nums(layout: &aura_core::element::LayoutBox) -> [f64; 12] {
 }
 
 /// Stand-in measure for unit tests and headless runs without a window: 0.55em per character, 1.2em lines,
-/// wrapped at `max_width`. shortcut: real glyph widths need a renderer; upgrade by installing its measure.
-pub(crate) fn fallback_measure(text: &str, font_size: f32, _weight: u16, _line_height: f32, max_width: Option<f32>) -> (f32, f32) {
-    let char_w = font_size * 0.55;
+/// wrapped at `max_width`, letter spacing added to each character. shortcut: real glyph widths need a renderer; upgrade by installing its measure.
+pub(crate) fn fallback_measure(text: &str, font_size: f32, _weight: u16, _line_height: f32, letter_spacing: f32, max_width: Option<f32>) -> (f32, f32) {
+    let char_w = font_size * 0.55 + letter_spacing;
     let chars = text.chars().count();
     let per_line = match max_width {
         Some(mw) if mw > 0.0 => ((mw / char_w).floor() as usize).max(1),
