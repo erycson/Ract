@@ -171,6 +171,19 @@ fn font_shorthand_reads_a_var_chain_and_ignores_system_keywords() {
 }
 
 #[test]
+fn font_shorthand_follows_a_compound_token_whose_family_is_a_var_chain() {
+    // Compound's semibold body font: its weight and size are vars, and its family is a var that holds another var.
+    let sheet = CssStylesheet::parse(
+        ":root { --cpd-font-weight-semibold: 600; --cpd-font-size-body-md: 15px; --cpd-font-line-height-regular: 1.5; \
+         --emoji: \"Apple Color Emoji\", \"Segoe UI Emoji\"; --cpd-font-family-sans: \"Inter\", var(--emoji), sans-serif; \
+         --cpd-font-body-md-semibold: var(--cpd-font-weight-semibold) var(--cpd-font-size-body-md)/var(--cpd-font-line-height-regular) var(--cpd-font-family-sans) }\n\
+         .x { font: var(--cpd-font-body-md-semibold) }",
+    );
+    let x = sheet.resolve("div", Some("x"), None);
+    assert_eq!((x.font_weight, x.font_size), (600, 15.0));
+}
+
+#[test]
 fn overflow_shorthand_and_axes_combine_into_one_mode() {
     assert_eq!(apply("overflow", "hidden auto").overflow, OverflowMode::Scroll);
     assert_eq!(apply("overflow", "hidden hidden").overflow, OverflowMode::Hidden);
