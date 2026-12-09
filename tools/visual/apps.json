@@ -1,0 +1,46 @@
+{
+  "_doc": "Apps the visual check runs. dir is relative to the core folder. ref is in refs/. kind: browser = captured from the app's real web build with ref-shot.py, the truth Ract must match; baseline = a Ract capture accepted as correct, so the check shows what a change moved. refShot says how the browser reference was made.",
+  "apps": [
+    {
+      "name": "ElementWeb",
+      "dir": "../apps/element-web/apps/web/dist-ract",
+      "kind": "browser",
+      "ref": "ElementWeb.png",
+      "refShot": "serve ../apps/element-web/apps/web/webapp on :8799 (language en), python ref-shot.py http://127.0.0.1:8799/#/welcome refs/ElementWeb.png 6000"
+    },
+    {
+      "name": "Cinny",
+      "dir": "../apps/cinny/dist-ract",
+      "kind": "browser",
+      "ref": "Cinny.png",
+      "refShot": "serve ../apps/cinny/dist on :8801, python ref-shot.py http://127.0.0.1:8801/ refs/Cinny.png 6000"
+    },
+    {
+      "name": "Actual",
+      "dir": "../apps/actual/packages/desktop-client/dist-ract",
+      "kind": "browser",
+      "ref": "Actual.png",
+      "refShot": "python coi-server.py 8802 ../apps/actual/packages/desktop-client/build, python ref-shot.py http://127.0.0.1:8802/ refs/Actual.png 10000 \"Connect to a sync server\""
+    },
+    {
+      "name": "Heroic",
+      "dir": "../apps/heroic/dist-ract",
+      "kind": "baseline",
+      "ref": "Heroic.png",
+      "preload": "preloads/heroic.js"
+    },
+    {
+      "name": "Bruno",
+      "dir": "../apps/bruno/packages/bruno-app/dist-ract",
+      "kind": "baseline",
+      "ref": "Bruno.png",
+      "preload": "preloads/bruno.js"
+    },
+    {
+      "name": "Notely",
+      "dir": "../notely/dist-ract",
+      "kind": "baseline",
+      "ref": "Notely.png"
+    }
+  ]
+}
