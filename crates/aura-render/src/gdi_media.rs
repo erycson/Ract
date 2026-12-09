@@ -168,7 +168,8 @@ impl Renderer {
         unsafe {
             for py in y0..y1 {
                 let ly = (py as f32 + 0.5) - cy;
-                let v = (((py as f32 + 0.5) - ry) / rh).clamp(0.0, 1.0) * (sh as f32 - 1.0);
+                // Texel centres sit at half pixels, so a bitmap drawn at its own size maps each pixel onto one texel.
+                let v = ((py as f32 + 0.5 - ry) / rh * sh as f32 - 0.5).clamp(0.0, sh as f32 - 1.0);
                 let sy0 = (v.floor() as u32).min(sh - 1);
                 let sy1 = (sy0 + 1).min(sh - 1);
                 let fy = v - sy0 as f32;
@@ -183,7 +184,7 @@ impl Renderer {
                     if fill_alpha <= 0.002 {
                         continue;
                     }
-                    let u = (((px as f32 + 0.5) - rx) / rw).clamp(0.0, 1.0) * (sw as f32 - 1.0);
+                    let u = ((px as f32 + 0.5 - rx) / rw * sw as f32 - 0.5).clamp(0.0, sw as f32 - 1.0);
                     let sx0 = (u.floor() as u32).min(sw - 1);
                     let sx1 = (sx0 + 1).min(sw - 1);
                     let fx = u - sx0 as f32;
