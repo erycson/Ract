@@ -237,6 +237,48 @@ mod tests {
     }
 
     #[test]
+    fn links_are_underlined_in_a_paragraph_and_as_a_block_unless_the_author_sets_none() {
+        let js = r#"
+            function App() {
+                return Ract.createElement(
+                    Ract.View, null,
+                    Ract.createElement("p", null,
+                        "Read ",
+                        Ract.createElement("a", { href: "https://example.com/" }, "the docs"),
+                        " or ",
+                        Ract.createElement("a", { href: "https://example.com/", style: { textDecoration: "none" } }, "skip")
+                    ),
+                    Ract.createElement("a", { href: "https://example.com/", style: { display: "block" } }, "block link")
+                );
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let Element::Div { children, .. } = el else {
+            panic!("expected the view as a Div");
+        };
+        let Element::Paragraph { runs, .. } = &children[0] else {
+            panic!("expected the paragraph");
+        };
+        // Runs with the same style merge, so the un-underlined link shares the run of the text after "or".
+        let underlined = |text: &str| {
+            runs.iter().find(|r| r.text.contains(text)).unwrap_or_else(|| panic!("no run holds {text:?}")).style.text_underline
+        };
+        assert!(underlined("the docs"), "a link's text in a paragraph is underlined");
+        assert!(!underlined("Read "), "text around a link is not underlined");
+        assert!(!underlined("skip"), "an author text-decoration none reaches the link's run");
+        let Element::Button { children: kids, .. } = &children[1] else {
+            panic!("expected the block link as a button");
+        };
+        let text = kids.iter().find_map(|k| match k {
+            Element::Span { style, text } => Some((style.text_underline, text.as_str())),
+            _ => None,
+        });
+        assert_eq!(text, Some((true, "block link")), "a block link's text is underlined");
+    }
+    #[test]
     fn browser_apis_local_storage_and_timers_work() {
         let js = r#"
             const params = new URLSearchParams("?q=one+two&q=a%3Db");

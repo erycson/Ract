@@ -2638,8 +2638,10 @@ fn table_cell_with_inline_text_and_a_link_is_one_paragraph_in_its_column() {
     let text: String = runs.iter().map(|run| run.text.as_str()).collect();
     assert_eq!(text, "Hello world");
     let boxes = aura_core::runner::layout_text_boxes(&el, 400.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max));
-    let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text == painted).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
-    let (line, b) = (rect_of("Hello world"), rect_of("b"));
+    // The link is underlined, so its run is painted as its own box beside "Hello ".
+    let rect_of = |painted: &str| boxes.iter().find(|(text, _)| text.starts_with(painted)).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{painted:?} is not painted"));
+    let (line, b) = (rect_of("Hello"), rect_of("b"));
+    assert_eq!(rect_of("world").y, line.y, "the link's run sits on the paragraph's line: {boxes:?}");
     assert!(b.x >= 110.0, "the second column starts after the 110px paragraph cell ({})", b.x);
     assert_eq!(b.y, line.y, "the second cell is on the same row as the paragraph: {boxes:?}");
 }

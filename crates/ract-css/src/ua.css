@@ -1,7 +1,7 @@
 /* The user-agent sheet: the part of the HTML rendering rules (https://html.spec.whatwg.org/multipage/rendering.html)
    that this engine draws. Every author declaration beats it. Not included: monospace fonts, which Style cannot
-   name; pre's white-space; a, which keeps its own look; and display: block for the other block boxes, since ract
-   lays those out as flex columns and taffy's block layout would change every page. */
+   name; pre's white-space; an a without href, which keeps its own look; and display: block for the other block
+   boxes, since ract lays those out as flex columns and taffy's block layout would change every page. */
 
 template, script, style, head { display: none; }
 p, footer { display: block; }
@@ -28,6 +28,7 @@ ol { list-style-type: decimal; }
 b, strong { font-weight: bold; }
 em, i, cite, var, dfn, address { font-style: italic; }
 u, ins { text-decoration: underline; }
+a[href] { text-decoration: underline; }
 s, del, strike { text-decoration: line-through; }
 small, sub, sup { font-size: 0.833em; }
 

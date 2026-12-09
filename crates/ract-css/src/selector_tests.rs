@@ -880,3 +880,18 @@ fn body_font_shorthand_names_the_primary_family() {
     );
     assert_eq!(sheet.primary_font_family.as_deref(), Some("Inter"));
 }
+
+#[test]
+fn a_link_with_href_is_underlined_until_an_author_rule_turns_it_off() {
+    let mut tree = Tree::default();
+    let root = tree.add(None, "div", &[], false);
+    tree.add(Some(root), "a", &[("data-n", "link"), ("href", "https://example.com/")], false);
+    tree.add(Some(root), "a", &[("data-n", "anchor")], false);
+    let underlined = |css: &str, name: &str| {
+        let sheet = CssStylesheet::parse(css);
+        sheet.resolve_element(&tree.at(named(&tree, name)), Style::default()).text_underline
+    };
+    assert!(underlined("", "link"), "the user-agent sheet underlines a link");
+    assert!(!underlined("", "anchor"), "an a without href keeps its own look");
+    assert!(!underlined("a[href] { text-decoration: none }", "link"), "an author none beats the user-agent underline");
+}
