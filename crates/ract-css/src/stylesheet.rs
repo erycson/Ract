@@ -821,7 +821,8 @@ impl CssStylesheet {
                         continue;
                     }
                     rule_keys.insert(fnv1a64(selector.as_bytes()));
-                    if selector == "body" || selector == ":root" {
+                    // The page font is the root's, which a list such as Actual's `html,body,button,input` names too.
+                    if selector.split(',').any(|s| matches!(s.trim(), "body" | ":root" | "html")) {
                         for decl in body.split(';') {
                             if let Some((p, v)) = decl.split_once(':') {
                                 // The `font` shorthand ends with its family list, so `font: 400 15px/1.5 Inter` names Inter.

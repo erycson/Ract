@@ -20,7 +20,7 @@ impl CssStylesheet {
         const MAGIC: &[u8; 4] = b"RCSS";
         // postcard is positional: bump this whenever Style or a rule gains a field, or old caches misread. A value that
         // parses to a different meaning, as an em letter-spacing now does, bumps it too, or old caches keep the old one.
-        const VERSION: u32 = 17;
+        const VERSION: u32 = 18;
         // The user-agent sheet is part of every parsed sheet, so a change to it must miss the cache too.
         let h = fnv1a64(css.as_bytes()) ^ fnv1a64(UA_CSS.as_bytes());
         let len = css.len() as u64;

@@ -842,6 +842,12 @@ fn keyframe_steps_and_font_faces_are_not_nested_rules() {
 }
 
 #[test]
+fn a_selector_list_naming_the_root_sets_the_page_font_through_a_var_fallback() {
+    let sheet = CssStylesheet::parse(r#"html,body,button,input{font-family:var(--font-family,"Inter Variable", -apple-system, Arial)}"#);
+    assert_eq!(sheet.primary_font_family.as_deref(), Some("Inter Variable, Arial"));
+}
+
+#[test]
 fn a_font_face_keeps_a_data_url_whose_media_type_has_a_semicolon() {
     let sheet = CssStylesheet::parse("@font-face { font-family: 'Outfit'; src: url(data:font/woff2;base64,AAEC) format('woff2'); }");
     assert_eq!(sheet.font_faces.len(), 1);

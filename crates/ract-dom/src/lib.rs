@@ -327,6 +327,22 @@ fn load_font_face_bytes(src: &str) -> Option<Vec<u8>> {
     None
 }
 
+/// The text of each `<style>` block in `html`, in document order. The page's own styles come before the bundle's
+/// sheet in a browser, so a bundle built from a script entry still gets what index.html sets, as Actual's root font.
+pub fn inline_styles(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut pos = 0;
+    while let Some(open) = lower[pos..].find("<style").map(|i| pos + i) {
+        let Some(body) = lower[open..].find('>').map(|i| open + i + 1) else { break };
+        let Some(close) = lower[body..].find("</style").map(|i| body + i) else { break };
+        out.push_str(&html[body..close]);
+        out.push('\n');
+        pos = close;
+    }
+    out
+}
+
 pub fn run_react_app(config: WindowConfig, css_source: &str, js_source: &str) -> Result<(), String> {
     run_react_tsx_app(config, css_source, js_source, "app.js")
 }
@@ -631,6 +647,8 @@ mod font_path_tests {
         assert_eq!(root_relative_path("https://example.com/a.woff2"), None);
         assert_eq!(root_relative_path("data:font/woff2;base64,AAAA"), None);
         assert_eq!(super::load_font_face_bytes("data:font/woff2;base64,AAEC"), Some(vec![0, 1, 2]), "an embedded font decodes from its URL");
+        let html = r#"<head><STYLE type="text/css">html{font-size:13px}</STYLE><link rel=x><style>a{b:c}</style></head>"#;
+        assert_eq!(super::inline_styles(html), "html{font-size:13px}\na{b:c}\n");
         assert_eq!(root_relative_path("/?v=1"), None);
     }
 }

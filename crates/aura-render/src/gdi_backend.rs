@@ -107,12 +107,16 @@ impl Renderer {
     pub fn set_sans_serif_family(&mut self, family: &str) {
         // As a browser walks a font-family list, the first family this system has wins: Bruno's list opens with
         // -apple-system, which Windows lacks, and GDI would substitute a font of its own choosing for it.
+        // A variable font may register under its full name ("Inter Variable") or its family alone, so both are tried.
         let chosen = family
             .split(',')
             .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\''))
-            .map(|p| p.trim_end_matches("Variable").trim())
+            .flat_map(|p| [p, p.trim_end_matches("Variable").trim()])
             .find(|p| !p.is_empty() && has_family(self.mem_dc, p))
             .unwrap_or("");
+        if std::env::var_os("RACT_DEBUG").is_some() {
+            eprintln!("[RACT_DEBUG][FONT] sans family list '{family}' -> '{chosen}'");
+        }
         if !chosen.is_empty() && self.sans.borrow().name != chosen {
             self.sans.borrow_mut().name = chosen.to_string();
             self.drop_fonts();
@@ -389,7 +393,11 @@ fn has_family(dc: HDC, family: &str) -> bool {
         let _ = DeleteObject(HGDIOBJ(font.0));
     }
     let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
-    String::from_utf16_lossy(&face[..end]).eq_ignore_ascii_case(family)
+    let selected = String::from_utf16_lossy(&face[..end]);
+    if std::env::var_os("RACT_DEBUG").is_some() {
+        eprintln!("[RACT_DEBUG][FONT] GDI selects '{selected}' for '{family}'");
+    }
+    selected.eq_ignore_ascii_case(family)
 }
 
 /// The GDI family and weight that draw amily at weight. Windows registers some weights of a system font as
