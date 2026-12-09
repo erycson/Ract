@@ -164,9 +164,19 @@ impl RenderState {
         };
         let svg_w = (w_px.round() as u32).clamp(1, 4096);
         let svg_h = (h_px.round() as u32).clamp(1, 4096);
+        // The stroke is the icon's outline: a `stroke` prop sets it, and an icon with no fill is drawn as an outline in the
+        // text colour. A filled icon has none, as in a browser, so its paths are not thickened.
+        let root_stroke = match props.and_then(|p| get_str(p, "stroke")) {
+            Some(v) if v.trim().eq_ignore_ascii_case("currentcolor") => stroke_hex.clone(),
+            Some(v) => self.stylesheet.resolve_value(&v),
+            None if root_fill == "none" => stroke_hex.clone(),
+            None => "none".to_string(),
+        };
+        // `color` is what currentColor resolves to, so a fill of currentColor takes the text colour.
         let svg_xml = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" viewBox="{view_box}"{preserve_aspect} fill="{}" stroke="{stroke_hex}" stroke-width="{stroke_w}" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#,
-            escape_xml_attr(&root_fill)
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" viewBox="{view_box}"{preserve_aspect} color="{stroke_hex}" fill="{}" stroke="{}" stroke-width="{stroke_w}" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#,
+            escape_xml_attr(&root_fill),
+            escape_xml_attr(&root_stroke)
         );
 
         let mut hasher = DefaultHasher::new();

@@ -3561,6 +3561,66 @@ mod tests {
     }
 
     #[test]
+    fn filled_svg_icon_draws_in_its_text_colour_without_an_outline() {
+        // Element's dropdown chevron: a path with no fill of its own, under fill="currentColor" and no stroke.
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(
+                r#"
+                __ract_set_root(function Chevron() {
+                    return Ract.createElement("svg", { viewBox: "0 0 24 24", width: 18, height: 18, fill: "currentColor",
+                        style: { color: "rgb(101, 109, 119)" } },
+                        Ract.createElement("path", { d: "M12 14.95q-.2 0-.375-.062a.9.9 0 0 1-.325-.213l-4.6-4.6a.95.95 0 0 1-.275-.7q0-.425.275-.7a.95.95 0 0 1 .7-.275q.425 0 .7.275l3.9 3.9 3.9-3.9a.95.95 0 0 1 .7-.275q.425 0 .7.275a.95.95 0 0 1 .275.7.95.95 0 0 1-.275.7l-4.6 4.6q-.15.15-.325.212a1.1 1.1 0 0 1-.375.063" }));
+                });
+                "#,
+            )
+            .unwrap();
+        render_until(&engine, "the chevron", |el| find_image(el).is_some());
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let image = find_image(&el).unwrap();
+        let opaque: Vec<[u8; 3]> = image.rgba.chunks_exact(4).filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect();
+        assert!(!opaque.is_empty(), "the chevron has solid ink");
+        assert!(opaque.iter().all(|p| *p == [101, 109, 119]), "solid ink is the text colour, not black or an outline");
+        let inked = image.rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(inked * 10 < (image.width * image.height) as usize, "a chevron covers under a tenth of its box: {inked} pixels");
+    }
+
+    /// The style of the first text run that reads `text` in a render tree.
+    fn text_style(el: &Element, text: &str) -> Option<aura_core::Style> {
+        match el {
+            Element::Span { style, text: t } if t == text => Some(style.clone()),
+            Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => {
+                children.iter().find_map(|c| text_style(c, text))
+            }
+            Element::Measured(inner, _) | Element::Background(inner, _) => text_style(inner, text),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn text_takes_its_ancestors_font_weight_unless_its_own_is_set() {
+        // Element's language menu: an option's text has no weight of its own, so it reads the select's semibold.
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(
+                r#"
+                __ract_set_root(function Menu() {
+                    return Ract.createElement("div", { style: { fontWeight: 600 } },
+                        Ract.createElement("div", null, "Cymraeg"),
+                        Ract.createElement("div", { style: { fontWeight: 400 } }, "Deutsch"));
+                });
+                "#,
+            )
+            .unwrap();
+        render_until(&engine, "the menu", |el| text_style(el, "Cymraeg").is_some());
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        assert_eq!(text_style(&el, "Cymraeg").unwrap().font_weight, 600);
+        assert_eq!(text_style(&el, "Deutsch").unwrap().font_weight, 400);
+    }
+
+    #[test]
     fn data_uri_img_decodes_once_across_renders() {
         let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
         engine

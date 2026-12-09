@@ -43,6 +43,7 @@ impl RenderState {
             s.color = inherited_style.color;
             s.font_size = inherited_style.font_size;
             s.line_height = inherited_style.line_height;
+            s.font_weight = inherited_style.font_weight;
             s.text_align = inherited_style.text_align;
             return Element::span(s, text);
         }
@@ -389,6 +390,8 @@ impl RenderState {
         idx: u32,
     ) -> (Style, HoverStyles) {
         let mut style = self.default_tag_style(tag, inherited_style.color, inherited_style.font_size);
+        // font-weight is inherited, so a box starts at its parent's weight; a tag with its own weight (th) or a rule sets another.
+        style.font_weight = inherited_style.font_weight;
         style.text_align = inherited_style.text_align;
         // list-style-type is inherited, so a list item takes its list's marker unless its own rules set one.
         style.list_style = inherited_style.list_style;

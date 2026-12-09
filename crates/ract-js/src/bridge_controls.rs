@@ -202,7 +202,8 @@ impl RenderState {
         if on_click.is_none()
             && !children.is_empty()
             && children.iter().all(|c| match c {
-                Element::Span { style: cs, .. } => cs.font_weight == 400,
+                // Plain text inherits the weight of its box, so a run in a bold box is plain too; a <strong> run is not.
+                Element::Span { style: cs, .. } => cs.font_weight == style.font_weight,
                 _ => false,
             })
         {

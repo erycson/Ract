@@ -779,7 +779,8 @@ pub(crate) fn propagate_text_style(parent_style: &Style, children: Vec<Element>)
                     style.white_space_nowrap = true;
                     style.flex_shrink = 0.0;
                 }
-                let kids = propagate_text_style(parent_style, children);
+                // A box's own text takes the box's style, so a weight the box sets is not overwritten by an ancestor's.
+                let kids = propagate_text_style(&style, children);
                 Element::Div { style, hover_style, ancestor_hover_style, hover_anchor, on_click, children: kids }
             }
             other => other,
