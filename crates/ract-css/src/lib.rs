@@ -58,6 +58,7 @@ pub(crate) const BIT_FONT_SIZE: u32 = 1 << 20;
 pub(crate) const BIT_FONT_STYLE: u32 = 1 << 21;
 pub(crate) const BIT_TEXT_DECORATION: u32 = 1 << 22;
 pub(crate) const BIT_LIST_POSITION: u32 = 1 << 23;
+pub(crate) const BIT_LINE_HEIGHT: u32 = 1 << 24;
 
 pub(crate) fn debug_log_missing(category: &str, item: &str) {
     if std::env::var_os("RACT_DEBUG").is_none() {
@@ -98,6 +99,8 @@ pub(crate) struct RelLen {
     /// Top, right, bottom, left. None where the block sets no `em` margin on that side.
     pub margin_em: [Option<f32>; 4],
     pub font: Option<FontRel>,
+    /// A px or rem line height, which the cascade turns into a ratio of the element's final font size.
+    pub line_px: Option<f32>,
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -528,6 +531,26 @@ mod tests {
         assert_eq!((gap.margin.top, gap.margin.left), (Val::Px(5.0), Val::Px(2.0)));
         // A later px margin on the same side replaces the em one.
         assert_eq!(sheet.resolve("div", Some("a b"), parent(10.0)).margin.top, Val::Px(3.0));
+    }
+
+    #[test]
+    fn a_px_line_height_is_a_ratio_of_the_final_font_size() {
+        let sheet = CssStylesheet::parse(
+            ".px { line-height: 35px } .rem { line-height: 2.1875rem } .sized { font-size: 12px; line-height: 24px } \
+             .unitless { line-height: 1.5 } .later { line-height: 35px; line-height: 1.5 }",
+        );
+        let parent = |px: f32| Some(Style { font_size: px, ..Style::default() });
+        // 35px is 35 / 15 of a 15px inherited size, not of the 16px default it is written against.
+        assert!((sheet.resolve("div", Some("px"), parent(15.0)).line_height - 35.0 / 15.0).abs() < 1e-4);
+        assert!((sheet.resolve("div", Some("rem"), parent(15.0)).line_height - 35.0 / 15.0).abs() < 1e-4);
+        // The size the box ends with counts, including one it declares itself.
+        assert!((sheet.resolve("div", Some("sized"), parent(16.0)).line_height - 2.0).abs() < 1e-4);
+        // A unitless ratio is taken as it is, and a later one replaces an earlier px value.
+        assert_eq!(sheet.resolve("div", Some("unitless"), parent(15.0)).line_height, 1.5);
+        assert_eq!(sheet.resolve("div", Some("later"), parent(15.0)).line_height, 1.5);
+        // A font shorthand later in the cascade sets the line height too: 22.5px of its 15px font is 1.5.
+        let font = CssStylesheet::parse(".a { line-height: 35px } .b { font: 600 15px/22.5px sans-serif }");
+        assert_eq!(font.resolve("div", Some("a b"), parent(16.0)).line_height, 1.5);
     }
 
     #[test]

@@ -4052,4 +4052,33 @@ mod tests {
         };
         assert_eq!(style.line_height, 1.25, "a text node inherits its block's line height, as a browser does");
     }
+
+    #[test]
+    fn a_nested_box_inherits_the_line_height_of_its_ancestor() {
+        let js = r#"
+            function App() {
+                return Ract.createElement(Ract.View, null,
+                    Ract.createElement("div", { style: { fontSize: 24, lineHeight: 1.25 } },
+                        Ract.createElement("div", null, "Be in your element")));
+            }
+            __ract_set_root(App);
+        "#;
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        engine.borrow_mut().eval_script(js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let Element::Div { children, .. } = el else {
+            panic!("expected the view as a Div");
+        };
+        let Element::Div { children: block, .. } = &children[0] else {
+            panic!("expected the block as a Div");
+        };
+        let Element::Div { style, children: inner, .. } = &block[0] else {
+            panic!("expected the nested box as a Div");
+        };
+        assert_eq!(style.line_height, 1.25, "a box inherits its ancestor's line height, as a browser does");
+        let Element::Span { style, .. } = &inner[0] else {
+            panic!("expected the text as a span");
+        };
+        assert_eq!(style.line_height, 1.25, "the text under a nested box keeps the line height too");
+    }
 }

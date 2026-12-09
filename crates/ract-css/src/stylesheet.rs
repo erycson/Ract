@@ -399,6 +399,14 @@ fn rel_of(body: &str) -> Option<Box<RelLen>> {
             if let Some(size) = crate::properties::font_shorthand_size(value) {
                 rel.font = em_number(&size).map(FontRel::Em);
             }
+            // The shorthand sets the line height too, to the ratio it parsed, so it replaces an earlier px one.
+            rel.line_px = None;
+            continue;
+        }
+        if prop == "line-height" {
+            // An absolute line height is a length, not a ratio: a later one replaces it, and a unitless one clears it.
+            let absolute = value.ends_with("px") || value.ends_with("rem");
+            rel.line_px = if absolute { crate::values::parse_px(value) } else { None };
             continue;
         }
         let parts: Vec<Option<f32>> = split_ws(value).into_iter().map(em_number).collect();
@@ -430,7 +438,7 @@ fn rel_of(body: &str) -> Option<Box<RelLen>> {
             }
         }
     }
-    let any = rel.font.is_some() || rel.margin_em.iter().any(Option::is_some);
+    let any = rel.font.is_some() || rel.line_px.is_some() || rel.margin_em.iter().any(Option::is_some);
     any.then(|| Box::new(rel))
 }
 

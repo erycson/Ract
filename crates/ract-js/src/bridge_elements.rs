@@ -396,6 +396,13 @@ impl RenderState {
         style.text_align = inherited_style.text_align;
         // letter-spacing is inherited too: body sets it once and every label under it spaces the same.
         style.letter_spacing = inherited_style.letter_spacing;
+        // line-height is inherited too, so a box's text keeps its ancestor's leading. A form control sets its own font
+        // in the browser's user-agent sheet, which resets the leading, so it keeps the default.
+        // shortcut: line-height is stored as a ratio, so a px value passes on as its ratio, not as px, and a child with
+        // another font size gets a different px leading. Upgrade when Style keeps line-height in px.
+        if !matches!(tag, "button" | "input" | "select" | "textarea") {
+            style.line_height = inherited_style.line_height;
+        }
         // list-style-type is inherited, so a list item takes its list's marker unless its own rules set one.
         style.list_style = inherited_style.list_style;
         style.list_inside = inherited_style.list_inside;

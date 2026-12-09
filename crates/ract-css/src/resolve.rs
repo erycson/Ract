@@ -12,7 +12,7 @@ use crate::{
     BIT_FLEX_DIR, BIT_FONT_SIZE, BIT_FONT_STYLE, BIT_FONT_WEIGHT, BIT_MARGIN, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
     BIT_MARGIN_RIGHT, BIT_MARGIN_TOP, BIT_MAX_WIDTH, BIT_PADDING, BIT_PADDING_BOTTOM,
     BIT_PADDING_LEFT, BIT_PADDING_RIGHT, BIT_PADDING_TOP, BIT_TEXT_DECORATION,
-    BIT_CLEAR_BACKGROUND_IMAGE, BIT_CLEAR_SHADOW, BIT_COLOR_INHERIT, BIT_LIST_POSITION, BIT_POSITION,
+    BIT_CLEAR_BACKGROUND_IMAGE, BIT_CLEAR_SHADOW, BIT_COLOR_INHERIT, BIT_LINE_HEIGHT, BIT_LIST_POSITION, BIT_POSITION,
 };
 
 pub fn apply_declarations(style: &mut Style, decls: &str) {
@@ -119,6 +119,7 @@ pub fn apply_declarations_with_vars(
             "text-decoration" => mask |= BIT_TEXT_DECORATION,
             "position" => mask |= BIT_POSITION,
             "list-style" | "list-style-position" => mask |= BIT_LIST_POSITION,
+            "line-height" => mask |= BIT_LINE_HEIGHT,
             _ => {}
         }
         let raw_clean = raw_val.trim();
@@ -150,7 +151,7 @@ pub fn apply_declarations_with_vars(
         }
         // A font shorthand with a size resets the size, weight and style, so it owns them as a font-size declaration does.
         if prop == "font" && crate::properties::font_shorthand_size(&resolved).is_some() {
-            mask |= BIT_FONT_SIZE | BIT_FONT_WEIGHT | BIT_FONT_STYLE;
+            mask |= BIT_FONT_SIZE | BIT_FONT_WEIGHT | BIT_FONT_STYLE | BIT_LINE_HEIGHT;
         }
         if prop == "display" && matches!(resolved.trim(), "flex" | "inline-flex" | "grid") {
             is_flex_display = true;
@@ -292,7 +293,9 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
             target.border_widths[i] = src.border_widths[i];
         }
     }
-    if (src.line_height - def.line_height).abs() > 0.01 { target.line_height = src.line_height; }
+    if (m & BIT_LINE_HEIGHT) != 0 || (src.line_height - def.line_height).abs() > 0.01 {
+        target.line_height = src.line_height;
+    }
     if src.letter_spacing != 0.0 { target.letter_spacing = src.letter_spacing; }
     if src.text_align != def.text_align { target.text_align = src.text_align; }
     if src.list_style.is_some() { target.list_style = src.list_style; }

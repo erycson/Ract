@@ -18,8 +18,8 @@ use crate::resolve::{apply_declarations_with_vars, merge_rule, resolve_css_vars}
 use crate::selector_match::{compound_matches, matches_complex, ElementState, MatchEnv, SelectorElement};
 use crate::selector_parse::{Complex, Compound, Pseudo, PseudoKind, Simple};
 use crate::{
-    CssRule, CssStylesheet, FontRel, BIT_COLOR_INHERIT, BIT_FLEX_DIR, BIT_FONT_SIZE, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
-    BIT_MARGIN_RIGHT, BIT_MARGIN_TOP,
+    CssRule, CssStylesheet, FontRel, BIT_COLOR_INHERIT, BIT_FLEX_DIR, BIT_FONT_SIZE, BIT_LINE_HEIGHT, BIT_MARGIN_BOTTOM,
+    BIT_MARGIN_LEFT, BIT_MARGIN_RIGHT, BIT_MARGIN_TOP,
 };
 
 /// The parts of an `::after` rule that restyle a box already made: `:checked::after` moves it or recolours it.
@@ -367,6 +367,7 @@ impl CssStylesheet {
         // element's own.
         let parent_font = out.font_size;
         let mut font_em: Option<f32> = None;
+        let mut line_px: Option<f32> = None;
         let mut margin_em: [Option<f32>; 4] = [None; 4];
         let mut explicit_dir = None;
         const MARGIN_BITS: [u32; 4] = [BIT_MARGIN_TOP, BIT_MARGIN_RIGHT, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT];
@@ -382,6 +383,9 @@ impl CssStylesheet {
                 }
                 if block.mask & BIT_COLOR_INHERIT != 0 {
                     out.color = inherited;
+                }
+                if block.mask & BIT_LINE_HEIGHT != 0 {
+                    line_px = block.rel.as_ref().and_then(|rel| rel.line_px);
                 }
                 if block.mask & BIT_FONT_SIZE != 0 {
                     font_em = None;
@@ -407,6 +411,10 @@ impl CssStylesheet {
         }
         if let Some(em) = font_em {
             out.font_size = em * parent_font;
+        }
+        // A px line height is divided by the size the element ends with, which an inherited size can set.
+        if let Some(px) = line_px.filter(|_| out.font_size > 0.0) {
+            out.line_height = (px / out.font_size).clamp(0.85, 3.0);
         }
         let [top, right, bottom, left] = margin_em;
         let margin = &mut out.margin;
