@@ -344,7 +344,8 @@ pub(crate) fn collect_commands(
                 line_height: text_style.line_height,
                 letter_spacing: text_style.letter_spacing,
                 align: text_style.text_align,
-                color: text_style.color,
+                // The element's opacity fades its text as it fades its box, so the text alpha carries it.
+                color: Color { a: text_style.color.a * text_style.opacity, ..text_style.color },
             });
             if is_focused {
                 let lh_px = style.font_size * style.line_height.max(0.85);
@@ -463,7 +464,7 @@ pub(crate) fn collect_commands(
                         line_height: text_style.line_height,
                         letter_spacing: text_style.letter_spacing,
                         align: Align::Start,
-                        color: text_style.color,
+                        color: Color { a: text_style.color.a * text_style.opacity, ..text_style.color },
                     });
                     if let Some(cb) = &run.on_click {
                         ctx.hits.push(HitTarget { index: ctx.hit_counter, rect: seg_rect, on_click: Rc::clone(cb) });
@@ -514,7 +515,7 @@ pub(crate) fn collect_commands(
                 line_height: style.line_height,
                 letter_spacing: style.letter_spacing,
                 align: style.text_align,
-                color: style.color,
+                color: Color { a: style.color.a * style.opacity, ..style.color },
             });
         }
     }
@@ -1539,5 +1540,21 @@ mod tests {
         assert!((link_x - lead_end).abs() < 2.0, "the link starts at {link_x}, the lead ends at {lead_end}");
         let link_end = link_x + rounded_measure(link, 0.0, 0, 0.0, 0.0, None).0;
         assert!((tail_x - link_end).abs() < 2.0, "the tail starts at {tail_x}, the link ends at {link_end}");
+    }
+
+    #[test]
+    fn text_is_painted_at_its_elements_opacity() {
+        // A label at opacity 0.75 is drawn 75% over the card, as a browser composites it.
+        let el = Element::Span { style: Style { opacity: 0.75, color: Color::BLACK, ..Default::default() }, text: "Homeserver".into() };
+        let (tree, root) = crate::runner::layout_frame(&el, 800.0, 400.0, &mut rounded_measure).unwrap();
+        let (commands, _) = paint_with(&root, &tree, &InteractionState::default(), &mut rounded_measure);
+        let alpha = commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DisplayCommand::Text { color, .. } => Some(color.a),
+                _ => None,
+            })
+            .expect("a text command");
+        assert!((alpha - 0.75).abs() < 1e-6, "the text alpha is {alpha}");
     }
 }
