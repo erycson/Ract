@@ -410,7 +410,6 @@ fn weight_face(family: &str, weight: u16) -> (String, u16) {
     let suffix = match weight {
         300 => "Light",
         350 => "Semilight",
-        500 => "Medium",
         600 => "Semibold",
         900 => "Black",
         _ => return (family.to_string(), weight),
