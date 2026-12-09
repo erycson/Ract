@@ -73,8 +73,8 @@ pub(crate) fn wrap_lines(units: &[u16], advances: &[f32], max_width: Option<f32>
     lines
 }
 
-/// The advances of `units`, measured one run at a time by `measure`. A control character (a line feed, a tab) is zero
-/// wide and ends a run, because GDI measures a run that holds one with widths wrong for every glyph in it.
+/// The advances of `units`, measured one run at a time by `measure`. A control character ends a run, because GDI
+/// measures a run that holds one with widths wrong for every glyph in it; it is zero wide, except a tab.
 pub(crate) fn advances_by_run(units: &[u16], mut measure: impl FnMut(&[u16]) -> Vec<f32>) -> Vec<f32> {
     let mut advances = Vec::with_capacity(units.len());
     let mut runs = units.split(|&unit| unit < 0x20).peekable();
@@ -83,7 +83,10 @@ pub(crate) fn advances_by_run(units: &[u16], mut measure: impl FnMut(&[u16]) -> 
             advances.extend(measure(run));
         }
         if runs.peek().is_some() {
-            advances.push(0.0);
+            // shortcut: a tab is 8 spaces wide (tab-size's default) rather than reaching the next tab stop; upgrade
+            // when a page with tab-aligned pre text needs columns.
+            let unit = units[advances.len()];
+            advances.push(if unit == 0x09 { 8.0 * measure(&[0x20]).first().copied().unwrap_or(0.0) } else { 0.0 });
         }
     }
     advances
@@ -144,6 +147,8 @@ mod advance_run_tests {
         assert_eq!(runs, vec![3]);
         assert!(advances_by_run(&[] as &[u16], |_| vec![]).is_empty());
         assert_eq!(advances_by_run(&[0x0A], |_| vec![]), vec![0.0]);
+        let tabbed: Vec<u16> = "a\tb".encode_utf16().collect();
+        assert_eq!(advances_by_run(&tabbed, |run| vec![2.0; run.len()]), vec![2.0, 16.0, 2.0]);
     }
 }
 
