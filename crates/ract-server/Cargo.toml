@@ -1,0 +1,15 @@
+[package]
+name = "ract-server"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["backend-wgpu"]
+backend-wgpu = ["aura-core/backend-wgpu"]
+backend-win32-gdi = ["aura-core/backend-win32-gdi"]
+
+[dependencies]
+aura-core = { path = "../aura-core", default-features = false }
+ract-dom = { path = "../ract-dom" }
+ract-net = { path = "../ract-net" }
+ract-remote = { path = "../ract-remote" }

@@ -4,9 +4,9 @@
 
 use std::rc::Rc;
 
-use aura_core::runner::FrameState;
+use aura_core::runner::{FrameState, FrameText};
 use aura_core::{ElementState, HookContext, MouseButton, Element, TextFonts, WindowEvent};
-use ract_remote::{Button, Event, FrameSender, FrameUpdate, ImageMsg, ImageSender, InputEvent, InputGate, WireError};
+use ract_remote::{Button, Event, FrameSender, ImageSender, InputEvent, InputGate, ServerMsg, WireError};
 
 use crate::{engine_root, startup_fonts, tick_app, AppHost, AppSource, JsEngine};
 
@@ -21,6 +21,39 @@ pub struct Session {
     gate: InputGate,
     images: ImageSender,
     frames: FrameSender,
+    /// The fonts and sans family the client has not been sent yet, in the order they were registered.
+    fonts: Vec<ServerMsg>,
+}
+
+/// The window's text handling, with each font and sans family it takes noted in `fonts`, so that the session can send
+/// them on to the client.
+struct Recording<'a> {
+    text: &'a mut TextFonts,
+    fonts: &'a mut Vec<ServerMsg>,
+}
+
+impl FrameText for Recording<'_> {
+    fn load_font(&mut self, data: Vec<u8>) {
+        self.fonts.push(ServerMsg::Font { data: data.clone() });
+        self.text.load_font(data);
+    }
+
+    fn use_sans_family(&mut self, family: &str) {
+        self.fonts.push(ServerMsg::Sans { family: family.to_string() });
+        self.text.use_sans_family(family);
+    }
+
+    fn measure(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_weight: u16,
+        line_height_ratio: f32,
+        letter_spacing: f32,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
+        self.text.measure(text, font_size, font_weight, line_height_ratio, letter_spacing, max_width)
+    }
 }
 
 impl Session {
@@ -37,11 +70,14 @@ impl Session {
         let mut text = TextFonts::new();
         text.set_scale(scale);
         let (faces, sans_family) = startup_fonts(&host);
+        let mut fonts = Vec::new();
         for data in faces {
+            fonts.push(ServerMsg::Font { data: data.clone() });
             text.register_font_bytes(data);
         }
         if let Some(family) = sans_family {
             text.set_sans_serif_family(&family);
+            fonts.push(ServerMsg::Sans { family });
         }
         let frame = FrameState::new();
         host.attach_window(text.measurer(), Rc::clone(&frame.interaction.scroll_offsets), Rc::clone(&frame.fonts));
@@ -55,6 +91,7 @@ impl Session {
             gate: InputGate::default(),
             images: ImageSender::default(),
             frames: FrameSender::default(),
+            fonts,
         })
     }
 
@@ -94,16 +131,21 @@ impl Session {
         tick_app(&self.host)
     }
 
-    /// The next frame: the update that brings the client's list to the app as it is now, and the images the client has
-    /// not been sent yet. The update is numbered even when nothing changed, so the client never sees a gap.
-    pub fn next_frame(&mut self) -> (FrameUpdate, Vec<ImageMsg>) {
-        let (mut commands, refocus) = self.frame.draw(&mut *self.root, &mut self.text, self.size, self.scale);
+    /// The messages that bring the client up to the app as it is now, in the order to send them: the fonts registered
+    /// since the last call, the images the client has not been sent yet, and the frame. The frame is numbered even when
+    /// nothing changed, so the client never sees a gap. Call it only when the messages will be sent: each call moves the
+    /// session's record of what the client holds.
+    pub fn next_frame(&mut self) -> Vec<ServerMsg> {
+        let mut text = Recording { text: &mut self.text, fonts: &mut self.fonts };
+        let (mut commands, refocus) = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale);
         if refocus {
             // Focus moved while painting. The window draws again on its next redraw, so the session does the same.
-            commands = self.frame.draw(&mut *self.root, &mut self.text, self.size, self.scale).0;
+            commands = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale).0;
         }
-        let images = self.images.take_new(&commands);
-        (self.frames.update(&commands), images)
+        let mut out = std::mem::take(&mut self.fonts);
+        out.extend(self.images.take_new(&commands).into_iter().map(ServerMsg::Image));
+        out.push(ServerMsg::Frame(self.frames.update(&commands)));
+        out
     }
 }
 
@@ -118,7 +160,7 @@ fn mouse_button(button: Button) -> MouseButton {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ract_remote::{Cmd, Screen};
+    use ract_remote::{Cmd, FrameUpdate, Screen};
 
     const APP: &str = r#"
         function App() {
@@ -155,14 +197,26 @@ mod tests {
         panic!("no text {label:?} on screen");
     }
 
+    /// The frame among `msgs`, which must hold exactly one, and no image: this app draws none.
+    fn frame_of(msgs: &[ServerMsg]) -> &FrameUpdate {
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::Image(_))), "this app draws no images");
+        let mut frames = msgs.iter().filter_map(|m| match m {
+            ServerMsg::Frame(update) => Some(update),
+            _ => None,
+        });
+        let frame = frames.next().expect("a frame");
+        assert!(frames.next().is_none(), "one frame per call");
+        frame
+    }
+
     #[test]
     fn a_headless_session_draws_its_first_frame_and_the_next_after_a_click() {
         let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
         let mut screen = Screen::default();
 
-        let (first, images) = session.next_frame();
-        assert!(images.is_empty(), "this app draws no images");
-        screen.apply(&first).unwrap();
+        let msgs = session.next_frame();
+        assert!(matches!(msgs.last(), Some(ServerMsg::Frame(_))), "the frame comes last");
+        screen.apply(frame_of(&msgs)).unwrap();
         assert!(texts(screen.commands()).contains(&"Count 0".to_string()), "first frame: {:?}", texts(screen.commands()));
 
         let (x, y) = centre_of(&screen, "Click");
@@ -170,12 +224,13 @@ mod tests {
         assert!(session.apply(&click).unwrap(), "a click asks for a frame");
         session.pump();
 
-        let (second, _) = session.next_frame();
+        let msgs = session.next_frame();
+        let second = frame_of(&msgs);
         assert!(
             second.replace.iter().any(|cmd| matches!(cmd, Cmd::Text { text, .. } if text == "Count 1")),
             "the update carries the new count"
         );
-        screen.apply(&second).unwrap();
+        screen.apply(second).unwrap();
         assert!(texts(screen.commands()).contains(&"Count 1".to_string()));
     }
 }

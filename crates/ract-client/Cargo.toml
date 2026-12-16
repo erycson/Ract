@@ -1,0 +1,23 @@
+[package]
+name = "ract-client"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["backend-wgpu"]
+backend-wgpu = ["aura-render/backend-wgpu"]
+backend-win32-gdi = ["aura-render/backend-win32-gdi"]
+
+[dependencies]
+aura-layout = { path = "../aura-layout" }
+aura-pal = { path = "../aura-pal" }
+aura-render = { path = "../aura-render", default-features = false }
+ract-net = { path = "../ract-net" }
+ract-remote = { path = "../ract-remote" }
+
+[target.'cfg(windows)'.dependencies]
+aura-pal-win32 = { path = "../aura-pal-win32" }
+windows.workspace = true
+
+[dev-dependencies]
+ract-server = { path = "../ract-server" }

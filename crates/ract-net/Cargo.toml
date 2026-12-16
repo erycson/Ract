@@ -1,0 +1,8 @@
+[package]
+name = "ract-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ract-remote = { path = "../ract-remote" }
+tungstenite = "0.30"

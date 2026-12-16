@@ -45,6 +45,16 @@ pub struct InputGate {
     last: u64,
 }
 
+/// Checks a window size and scale factor: each side from 1 to 16384 pixels, and a finite scale above 0 up to 8. The
+/// client's `Hello` and its resizes both pass through here.
+pub fn check_resize(width: u32, height: u32, scale: f32) -> Result<(), WireError> {
+    let sides_ok = (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height);
+    if !sides_ok || !(scale.is_finite() && scale > 0.0 && scale <= MAX_SCALE) {
+        return Err(WireError::BadResize { width, height, scale });
+    }
+    Ok(())
+}
+
 impl InputGate {
     /// `Ok(true)` if the event should run, `Ok(false)` if it is a repeat, and an error if a value is out of range. An
     /// event refused for its value does not count as seen.
@@ -53,10 +63,7 @@ impl InputGate {
             return Ok(false);
         }
         if let Event::Resize { width, height, scale } = input.event {
-            let sides_ok = (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height);
-            if !sides_ok || !(scale.is_finite() && scale > 0.0 && scale <= MAX_SCALE) {
-                return Err(WireError::BadResize { width, height, scale });
-            }
+            check_resize(width, height, scale)?;
         }
         self.last = input.seq;
         Ok(true)

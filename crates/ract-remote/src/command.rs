@@ -2,6 +2,7 @@
 //! once per connection.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, Style};
 use aura_render::DisplayCommand;
@@ -148,10 +149,74 @@ impl ImageSender {
     }
 }
 
+impl Cmd {
+    /// The display command this one draws, for the client's renderer. An image whose key has no pixels on this connection,
+    /// or whose size differs from the pixels, gives `None`, and the command is left out. The server sends images before the
+    /// frame that uses them, so this only happens with a peer that broke that rule.
+    pub fn to_display(&self, images: &ImageStore) -> Option<DisplayCommand> {
+        Some(match self {
+            Cmd::Quad { rect, style } => DisplayCommand::Quad { rect: rect.0, style: style.clone() },
+            Cmd::Text {
+                rect,
+                text,
+                font_size,
+                font_weight,
+                rotation,
+                italic,
+                underline,
+                strikeout,
+                line_height,
+                letter_spacing,
+                align,
+                color,
+            } => DisplayCommand::Text {
+                rect: rect.0,
+                text: text.clone(),
+                font_size: *font_size,
+                font_weight: *font_weight,
+                rotation: *rotation,
+                italic: *italic,
+                underline: *underline,
+                strikeout: *strikeout,
+                line_height: *line_height,
+                letter_spacing: *letter_spacing,
+                align: *align,
+                color: *color,
+            },
+            Cmd::Image { rect, key, width, height, border_radius, opacity } => {
+                let stored = images.get(*key)?;
+                if stored.width != *width || stored.height != *height {
+                    return None;
+                }
+                DisplayCommand::Image {
+                    rect: rect.0,
+                    key: *key,
+                    rgba: Arc::clone(&stored.rgba),
+                    width: *width,
+                    height: *height,
+                    border_radius: *border_radius,
+                    opacity: *opacity,
+                }
+            }
+            Cmd::PushClip { rect } => DisplayCommand::PushClip(rect.0),
+            Cmd::PushRoundedClip { rect, radius } => DisplayCommand::PushRoundedClip(rect.0, *radius),
+            Cmd::PopClip => DisplayCommand::PopClip,
+        })
+    }
+}
+
+/// An image as the client holds it: the size it was sent at, and its pixels, shared with the commands that draw it.
+#[derive(Debug, Clone)]
+pub struct StoredImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
 /// Client side: the image pixels received on this connection, by key.
 #[derive(Debug, Default)]
 pub struct ImageStore {
-    images: HashMap<u64, ImageMsg>,
+    images: HashMap<u64, StoredImage>,
 }
 
 impl ImageStore {
@@ -164,11 +229,12 @@ impl ImageStore {
         if self.images.contains_key(&msg.key) {
             return Err(WireError::ImageAlreadySent { key: msg.key });
         }
-        self.images.insert(msg.key, msg);
+        let stored = StoredImage { width: msg.width, height: msg.height, rgba: Arc::new(msg.rgba) };
+        self.images.insert(msg.key, stored);
         Ok(())
     }
 
-    pub fn get(&self, key: u64) -> Option<&ImageMsg> {
+    pub fn get(&self, key: u64) -> Option<&StoredImage> {
         self.images.get(&key)
     }
 
@@ -336,5 +402,33 @@ mod tests {
         let huge = ImageMsg { key: 9, width: u32::MAX, height: u32::MAX, rgba: vec![0; 16] };
         assert_eq!(store.insert(huge), Err(WireError::BadImage { key: 9 }));
         assert!(store.get(8).is_none() && store.get(9).is_none());
+    }
+
+    #[test]
+    fn a_wire_command_converts_back_and_an_image_without_pixels_is_left_out() {
+        let mut store = ImageStore::default();
+        let msg = ImageSender::default().take_new(&[image(7, 2)]).remove(0);
+        store.insert(msg).unwrap();
+
+        let drawn = Cmd::Image { rect: rect(0.0).into(), key: 7, width: 2, height: 2, border_radius: 1.0, opacity: 0.5 };
+        match drawn.to_display(&store) {
+            Some(DisplayCommand::Image { key, width, height, rgba, border_radius, opacity, .. }) => {
+                assert_eq!((key, width, height, border_radius, opacity), (7, 2, 2, 1.0, 0.5));
+                assert_eq!(rgba.len(), 16);
+            }
+            other => panic!("expected an image: {other:?}"),
+        }
+
+        // No pixels for the key, or a size that differs from the pixels, is skipped rather than panicking.
+        let missing = Cmd::Image { rect: rect(0.0).into(), key: 8, width: 2, height: 2, border_radius: 0.0, opacity: 1.0 };
+        assert!(missing.to_display(&store).is_none());
+        let wrong_size = Cmd::Image { rect: rect(0.0).into(), key: 7, width: 4, height: 4, border_radius: 0.0, opacity: 1.0 };
+        assert!(wrong_size.to_display(&store).is_none());
+
+        assert!(matches!(Cmd::PopClip.to_display(&store), Some(DisplayCommand::PopClip)));
+        assert!(matches!(
+            Cmd::PushRoundedClip { rect: rect(1.0).into(), radius: 2.0 }.to_display(&store),
+            Some(DisplayCommand::PushRoundedClip(r, radius)) if r.x == 1.0 && radius == 2.0
+        ));
     }
 }

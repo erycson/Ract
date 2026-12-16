@@ -1,21 +1,25 @@
 //! Wire protocol of remote rendering (step 1 of `core/docs/REMOTE.md`): the display list of an app goes to a client that
-//! draws it, and the client's input comes back. This crate has the types and their encoding only, with no socket.
+//! draws it, and the client's input comes back. This crate has the types and their encoding only, with no socket: the
+//! transport is `ract-net`.
 //!
-//! The server sends `ServerMsg`s. Each image's pixels go once per connection as an `ImageMsg` (`ImageSender`). Then comes
-//! one `FrameUpdate` per display list (`FrameSender`), which refers to images by key and carries no pixels. The client
-//! sends `InputEvent`s, and the server runs them through an `InputGate`.
+//! The server sends `ServerMsg`s. The fonts the app loads and its sans family go first, as `Font` and `Sans`. Each image's
+//! pixels go once per connection as an `ImageMsg` (`ImageSender`). Then comes one `FrameUpdate` per display list
+//! (`FrameSender`), which refers to images by key and carries no pixels. The client sends `ClientMsg`s: a `Hello` with its
+//! window size first, then `InputEvent`s, which the server runs through an `InputGate`.
 //!
 //! Messages are encoded with postcard, the format `ract-css` already uses. `encode` and `decode` refuse anything over
 //! `MAX_MESSAGE_BYTES`, and a decoded message is checked again by the receiver (`Screen::apply`, `ImageStore::insert`,
-//! `InputGate::admit`), since the peer is untrusted.
+//! `InputGate::admit`, `check_resize`), since the peer is untrusted.
 
 mod command;
 mod frame;
 mod input;
+mod mirror;
 
-pub use command::{Cmd, ImageMsg, ImageSender, ImageStore, Rect};
+pub use command::{Cmd, ImageMsg, ImageSender, ImageStore, Rect, StoredImage};
 pub use frame::{FrameSender, FrameUpdate, Screen};
-pub use input::{Button, Event, InputEvent, InputGate};
+pub use input::{check_resize, Button, Event, InputEvent, InputGate};
+pub use mirror::Mirror;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -27,6 +31,19 @@ pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub enum ServerMsg {
     Image(ImageMsg),
     Frame(FrameUpdate),
+    /// Font file bytes, as the app's `@font-face` gave them (WOFF and WOFF2 included), in the order the server registered
+    /// them. The client registers them in the same order, before the frame that draws with them.
+    Font { data: Vec<u8> },
+    /// The sans-serif family to draw with from now on.
+    Sans { family: String },
+}
+
+/// A message from the client to the server. The first one must be `Hello`, which gives the window the session lays out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClientMsg {
+    /// The window's size in device pixels and its scale factor.
+    Hello { width: u32, height: u32, scale: f32 },
+    Input(InputEvent),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +148,19 @@ mod tests {
         let frame = frame_with(text("a".repeat(MAX_MESSAGE_BYTES / 2)));
         let bytes = encode(&frame).unwrap();
         assert_eq!(decode::<ServerMsg>(&bytes).unwrap(), frame);
+    }
+
+    #[test]
+    fn fonts_the_sans_family_and_the_hello_round_trip() {
+        let msgs = [
+            ServerMsg::Font { data: vec![0, 1, 2, 255] },
+            ServerMsg::Sans { family: "Inter, Arial".to_string() },
+        ];
+        for msg in msgs {
+            assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
+        }
+        let hello = ClientMsg::Hello { width: 1600, height: 1000, scale: 1.25 };
+        assert_eq!(decode::<ClientMsg>(&encode(&hello).unwrap()).unwrap(), hello);
     }
 
     #[test]

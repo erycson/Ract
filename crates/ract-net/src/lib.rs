@@ -1,0 +1,228 @@
+//! The transport of remote rendering: a WebSocket (RFC 6455) over TCP, synchronous, with no async runtime. The handshake
+//! blocks, then the socket is nonblocking and carries the binary messages of `ract_remote`.
+//!
+//! There is no TLS and no authentication here. The server binds loopback unless it is told otherwise (`ract-server`), and
+//! the protocol is only safe for a peer on that same machine until those exist.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use ract_remote::MAX_MESSAGE_BYTES;
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{Message, WebSocket};
+
+/// How long a handshake may take before it is abandoned.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The limits of every connection: a message is at most `MAX_MESSAGE_BYTES`, and a write buffer holds one message and
+/// its frame header, since a message is written only once the one before it has been flushed.
+fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES))
+        .max_write_buffer_size(2 * MAX_MESSAGE_BYTES)
+}
+
+#[derive(Debug)]
+pub enum NetError {
+    Io(io::Error),
+    WebSocket(tungstenite::Error),
+    Handshake(String),
+    /// The peer closed the connection.
+    Closed,
+    /// The peer sent something other than a binary message.
+    Protocol(String),
+}
+
+impl fmt::Display for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NetError::Io(e) => write!(f, "socket: {e}"),
+            NetError::WebSocket(e) => write!(f, "websocket: {e}"),
+            NetError::Handshake(e) => write!(f, "handshake: {e}"),
+            NetError::Closed => write!(f, "the connection is closed"),
+            NetError::Protocol(e) => write!(f, "protocol: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for NetError {}
+
+impl From<io::Error> for NetError {
+    fn from(e: io::Error) -> Self {
+        NetError::Io(e)
+    }
+}
+
+impl From<tungstenite::Error> for NetError {
+    fn from(e: tungstenite::Error) -> Self {
+        match e {
+            tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => NetError::Closed,
+            other => NetError::WebSocket(other),
+        }
+    }
+}
+
+fn is_would_block(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(io) if io.kind() == ErrorKind::WouldBlock)
+}
+
+/// One WebSocket connection, nonblocking after its handshake. Messages are queued with `queue`, written by `service`, and
+/// read by `recv`. Neither blocks.
+pub struct Link {
+    ws: WebSocket<TcpStream>,
+    outbox: VecDeque<Vec<u8>>,
+    /// Whether the library holds bytes of the last message written that the socket has not taken yet.
+    in_flight: bool,
+}
+
+impl Link {
+    /// Connects to a server at `addr` and does the handshake.
+    pub fn connect(addr: SocketAddr) -> Result<Self, NetError> {
+        let stream = TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT)?;
+        prepare(&stream)?;
+        let (ws, _response) = tungstenite::client::client_with_config(format!("ws://{addr}/"), stream, Some(config()))
+            .map_err(|e| NetError::Handshake(e.to_string()))?;
+        Self::finish(ws)
+    }
+
+    /// Does the server's side of the handshake on an accepted connection.
+    pub fn accept(stream: TcpStream) -> Result<Self, NetError> {
+        prepare(&stream)?;
+        let ws = tungstenite::accept_with_config(stream, Some(config())).map_err(|e| NetError::Handshake(e.to_string()))?;
+        Self::finish(ws)
+    }
+
+    fn finish(mut ws: WebSocket<TcpStream>) -> Result<Self, NetError> {
+        let stream = ws.get_mut();
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        stream.set_nonblocking(true)?;
+        Ok(Self { ws, outbox: VecDeque::new(), in_flight: false })
+    }
+
+    /// Queues one binary message. It goes out on the next `service` calls, one message at a time.
+    pub fn queue(&mut self, bytes: Vec<u8>) {
+        self.outbox.push_back(bytes);
+    }
+
+    /// Whether everything queued has been taken by the socket. A sender that wants a new message out waits for this, so
+    /// that a slow peer makes the sender skip work rather than queue it.
+    pub fn is_idle(&self) -> bool {
+        self.outbox.is_empty() && !self.in_flight
+    }
+
+    /// Writes queued messages as far as the socket takes them, without blocking. It also sends any pong the library owes.
+    pub fn service(&mut self) -> Result<(), NetError> {
+        loop {
+            match self.ws.flush() {
+                Ok(()) => self.in_flight = false,
+                Err(e) if is_would_block(&e) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+            let Some(bytes) = self.outbox.pop_front() else {
+                return Ok(());
+            };
+            match self.ws.write(Message::Binary(bytes.into())) {
+                Ok(()) => {}
+                // The frame is already in the library's buffer; the flush above finishes it.
+                Err(e) if is_would_block(&e) => {}
+                Err(e) => return Err(e.into()),
+            }
+            self.in_flight = true;
+        }
+    }
+
+    /// The next binary message, or `None` if none has arrived yet. Pings are answered by the library. A close from the peer
+    /// is `NetError::Closed`, and any text message is a protocol error.
+    pub fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
+        loop {
+            match self.ws.read() {
+                Ok(Message::Binary(bytes)) => return Ok(Some(bytes.into())),
+                Ok(Message::Text(_)) => return Err(NetError::Protocol("a text message".to_string())),
+                Ok(Message::Close(_)) => return Err(NetError::Closed),
+                Ok(_) => continue,
+                Err(e) if is_would_block(&e) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+fn prepare(stream: &TcpStream) -> Result<(), NetError> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    /// Polls until `recv` yields a message, or fails after a few seconds.
+    fn recv_wait(link: &mut Link) -> Vec<u8> {
+        for _ in 0..5000 {
+            if let Some(bytes) = link.recv().unwrap() {
+                return bytes;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("no message arrived");
+    }
+
+    #[test]
+    fn messages_cross_a_loopback_connection_in_both_directions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut link = Link::connect(addr).unwrap();
+            link.queue(b"hello".to_vec());
+            link.queue(b"second".to_vec());
+            while !link.is_idle() {
+                link.service().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            recv_wait(&mut link)
+        });
+
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Link::accept(stream).unwrap();
+        assert_eq!(recv_wait(&mut server), b"hello");
+        assert_eq!(recv_wait(&mut server), b"second");
+        server.queue(b"back".to_vec());
+        while !server.is_idle() {
+            server.service().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(client.join().unwrap(), b"back");
+    }
+
+    #[test]
+    fn a_closed_peer_is_reported_as_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let _link = Link::connect(addr).unwrap();
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Link::accept(stream).unwrap();
+        client.join().unwrap();
+        let mut result = Ok(None);
+        for _ in 0..5000 {
+            result = server.recv();
+            if !matches!(result, Ok(None)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        // A peer that drops the socket without a close frame may show up as a protocol error or as `Closed`.
+        assert!(result.is_err(), "got {result:?}");
+    }
+}

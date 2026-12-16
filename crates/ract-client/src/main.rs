@@ -1,0 +1,90 @@
+#[cfg(windows)]
+mod window;
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use ract_client::measure::{self, Options};
+
+const HELP: &str = "\
+ract-client: shows an app that a ract-server runs, in a window, or measures it with no window.
+
+Usage:
+  ract-client <ws-address>                          open a window (Windows only)
+  ract-client <ws-address> --headless [options]     print the measurements, with no window
+
+Options for --headless:
+  --samples N           events of each kind to measure (default 9)
+  --sessions N          sessions open at once, the measured one included (default 1)
+  --hold SECONDS        keep the sessions open afterwards, for sampling the server's memory (default 0)
+  --click-text TEXT     the text to click (default: the first text on screen)
+  --width W --height H  window size in device pixels (default 1600 x 1000)
+  --scale S             scale factor (default 1.25)
+
+The server has no authentication and no TLS yet: connect only to a server on this machine.
+";
+
+fn main() {
+    if let Err(message) = run() {
+        eprintln!("ract-client: {message}");
+        eprintln!("Run `ract-client --help` for usage.");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{HELP}");
+        return Ok(());
+    }
+    let addr: SocketAddr = args[0].parse().map_err(|e| format!("{}: {e}", args[0]))?;
+
+    if !args.iter().any(|a| a == "--headless") {
+        return open_window(addr);
+    }
+
+    let mut opts = Options {
+        addr,
+        width: 1600,
+        height: 1000,
+        scale: 1.25,
+        samples: 9,
+        sessions: 1,
+        hold: Duration::ZERO,
+        click_text: None,
+    };
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
+        let mut value = |name: &str| rest.next().ok_or(format!("{name} needs a value")).cloned();
+        match arg.as_str() {
+            "--headless" => {}
+            "--samples" => opts.samples = positive(&value("--samples")?, "--samples")?,
+            "--sessions" => opts.sessions = positive(&value("--sessions")?, "--sessions")?,
+            "--hold" => {
+                let secs: f64 = value("--hold")?.parse().map_err(|_| "--hold expects seconds".to_string())?;
+                opts.hold = Duration::try_from_secs_f64(secs).map_err(|_| "--hold expects seconds".to_string())?;
+            }
+            "--click-text" => opts.click_text = Some(value("--click-text")?),
+            "--width" => opts.width = positive(&value("--width")?, "--width")? as u32,
+            "--height" => opts.height = positive(&value("--height")?, "--height")? as u32,
+            "--scale" => opts.scale = value("--scale")?.parse().map_err(|_| "--scale expects a number".to_string())?,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    measure::run(&opts)
+}
+
+fn positive(text: &str, name: &str) -> Result<usize, String> {
+    text.parse::<usize>().ok().filter(|n| *n >= 1).ok_or(format!("{name} expects a number of at least 1"))
+}
+
+#[cfg(windows)]
+fn open_window(addr: SocketAddr) -> Result<(), String> {
+    window::run(addr)
+}
+
+#[cfg(not(windows))]
+fn open_window(_addr: SocketAddr) -> Result<(), String> {
+    Err("the window needs Windows; use --headless to measure without one".to_string())
+}
