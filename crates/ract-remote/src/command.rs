@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, Style};
+use aura_render::hover::HoverSlot;
 use aura_render::DisplayCommand;
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,16 @@ pub enum Cmd {
         radius: f32,
     },
     PopClip,
+    /// The hover state of an element, as `DisplayCommand::Hover`: its id and anchors are the hit-counter ids of the frame.
+    Hover {
+        id: u64,
+        region: Option<Rect>,
+        anchors: Vec<u64>,
+        base: Style,
+        hover: Option<Style>,
+        ancestor: Option<Style>,
+        local: bool,
+    },
 }
 
 impl Cmd {
@@ -113,6 +124,15 @@ impl Cmd {
                 Cmd::PushRoundedClip { rect: (*rect).into(), radius: *radius }
             }
             DisplayCommand::PopClip => Cmd::PopClip,
+            DisplayCommand::Hover(slot) => Cmd::Hover {
+                id: slot.id as u64,
+                region: slot.region.map(Rect::from),
+                anchors: slot.anchors.iter().map(|a| *a as u64).collect(),
+                base: slot.base.clone(),
+                hover: slot.hover.clone(),
+                ancestor: slot.ancestor.clone(),
+                local: slot.local,
+            },
         }
     }
 }
@@ -201,6 +221,15 @@ impl Cmd {
             Cmd::PushClip { rect } => DisplayCommand::PushClip(rect.0),
             Cmd::PushRoundedClip { rect, radius } => DisplayCommand::PushRoundedClip(rect.0, *radius),
             Cmd::PopClip => DisplayCommand::PopClip,
+            Cmd::Hover { id, region, anchors, base, hover, ancestor, local } => DisplayCommand::Hover(Box::new(HoverSlot {
+                id: *id as usize,
+                region: region.as_ref().map(|r| r.0),
+                anchors: anchors.iter().map(|a| *a as usize).collect(),
+                base: base.clone(),
+                hover: hover.clone(),
+                ancestor: ancestor.clone(),
+                local: *local,
+            })),
         })
     }
 }

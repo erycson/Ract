@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use aura_layout::ComputedRect;
+use aura_render::hover::hovered_ids;
 
 use crate::element::{ClickHandler, TextChangeHandler};
 
@@ -61,7 +62,12 @@ pub struct InteractionState {
     // (quad index, rect) of every element with a hover style, in paint order. Filled by paint.
     // Kept apart from HitTarget: an element's hover must not depend on whether it is clickable.
     hover_regions: RefCell<Vec<(usize, ComputedRect)>>,
+    // The ids of the hover-anchor ancestors of the quad paint is at, outermost first. Filled by paint.
+    hover_anchors: RefCell<Vec<usize>>,
     hovered: HashSet<usize>,
+    /// Whether paint marks each hover-capable element with a `DisplayCommand::Hover`, so a client can resolve the hover
+    /// state itself. Only a remote session asks for them; the local window draws without.
+    pub hover_slots: bool,
     /// The area the last hover or scroll changed, in CSS pixels, for the runner to repaint alone. None when no narrower
     /// area is known. Taken after each interaction.
     repaint_hint: Option<ComputedRect>,
@@ -103,11 +109,7 @@ impl InteractionState {
         self.cursor_pos = (x, y);
         self.repaint_hint = None;
         let regions = self.hover_regions.borrow();
-        let hovered: HashSet<usize> = regions
-            .iter()
-            .filter(|(_, rect)| rect.contains(x, y))
-            .map(|(index, _)| *index)
-            .collect();
+        let hovered = hovered_ids(regions.iter().copied(), x, y);
         let deepest = regions
             .iter()
             .rev()
@@ -145,6 +147,19 @@ impl InteractionState {
 
     pub(crate) fn add_hover_region(&self, index: usize, rect: ComputedRect) {
         self.hover_regions.borrow_mut().push((index, rect));
+    }
+
+    /// The ids of the hover anchors paint is inside of, outermost first.
+    pub(crate) fn hover_anchor_ids(&self) -> Vec<usize> {
+        self.hover_anchors.borrow().clone()
+    }
+
+    pub(crate) fn push_hover_anchor(&self, index: usize) {
+        self.hover_anchors.borrow_mut().push(index);
+    }
+
+    pub(crate) fn pop_hover_anchor(&self) {
+        self.hover_anchors.borrow_mut().pop();
     }
 
     pub fn handle_click(

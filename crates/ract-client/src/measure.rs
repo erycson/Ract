@@ -75,14 +75,22 @@ pub fn run(opts: &Options) -> Result<(), String> {
     println!("hover: alternating between ({:.0}, {:.0}) and ({:.0}, {:.0})", hover_a.0, hover_a.1, hover_b.0, hover_b.1);
     println!("click: at ({:.0}, {:.0}), on {}", click_at.0, click_at.1, opts.click_text.as_deref().unwrap_or("the first text"));
 
+    // A move the client can resolve by itself sends nothing: it counts as zero bytes, and its time is the client's own work.
     let mut hover = Vec::new();
+    let mut hover_sent = 0;
     for i in 0..opts.samples {
         let (x, y) = if i % 2 == 0 { hover_b } else { hover_a };
         let sent = Instant::now();
-        client.send(Event::PointerMove { x, y })?;
-        hover.push(sample(&mut client, sent));
+        match client.move_pointer(x, y)? {
+            Some(_) => {
+                hover_sent += 1;
+                hover.push(sample(&mut client, sent));
+            }
+            None => hover.push(Some((0, millis(sent.elapsed())))),
+        }
     }
     println!("{}", summary("hover", &hover));
+    println!("hover: {hover_sent} of {} moves sent a pointer message", opts.samples);
 
     let mut click = Vec::new();
     for _ in 0..opts.samples {

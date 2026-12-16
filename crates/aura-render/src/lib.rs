@@ -23,6 +23,7 @@ mod wgpu_commands;
 pub use wgpu_backend::{Renderer, TextFonts};
 
 pub mod damage;
+pub mod hover;
 mod kerning;
 pub mod perf;
 mod text_layout;
@@ -66,6 +67,9 @@ pub enum DisplayCommand {
     PushClip(ComputedRect),
     PushRoundedClip(ComputedRect, f32),
     PopClip,
+    /// The hover state of the element whose quad follows, for a client to resolve without the server. Only a frame that
+    /// asks for it has these (see `hover`). Renderers draw nothing for it.
+    Hover(Box<hover::HoverSlot>),
 }
 
 pub fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {

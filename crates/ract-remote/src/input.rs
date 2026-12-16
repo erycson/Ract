@@ -23,7 +23,8 @@ pub enum Event {
     PointerMove { x: f32, y: f32 },
     PointerDown { button: Button, x: f32, y: f32 },
     PointerUp { button: Button, x: f32, y: f32 },
-    Wheel { dx: f32, dy: f32 },
+    /// A wheel turn at the pointer (x, y). The position comes with it, as the client need not send every pointer move.
+    Wheel { x: f32, y: f32, dx: f32, dy: f32 },
     /// A key going down or up. `virtual_key` is the platform's key code, as `aura_pal` gives it.
     Key { virtual_key: u32, down: bool },
     /// A character typed, after the keyboard layout.
@@ -91,7 +92,7 @@ mod tests {
             Event::PointerMove { x: 1.5, y: -2.0 },
             Event::PointerDown { button: Button::Left, x: 3.0, y: 4.0 },
             Event::PointerUp { button: Button::Right, x: 0.5, y: 0.25 },
-            Event::Wheel { dx: 0.0, dy: -120.0 },
+            Event::Wheel { x: 3.0, y: 4.0, dx: 0.0, dy: -120.0 },
             Event::Key { virtual_key: 0x41, down: true },
             Event::Key { virtual_key: 0x41, down: false },
             Event::Char { ch: 'ç' },

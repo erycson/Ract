@@ -72,7 +72,13 @@ pub fn run(addr: SocketAddr) -> Result<(), String> {
                 scale = scale_factor;
                 send(&mut client, Event::Resize { width, height, scale: scale_factor });
             }
-            WindowEvent::CursorMoved { x, y } => send(&mut client, Event::PointerMove { x, y }),
+            WindowEvent::CursorMoved { x, y } => {
+                // The hover states the client resolves change here, at once. The server hears the pointer only if it must.
+                client.move_pointer(x, y).unwrap_or_else(|e| fatal(&e));
+                if client.mirror_mut().take_frame_changed() {
+                    invalidate(hwnd);
+                }
+            }
             WindowEvent::MouseInput { button, state, x, y } => {
                 if let Some(button) = button_of(button) {
                     let event = match state {
@@ -82,7 +88,11 @@ pub fn run(addr: SocketAddr) -> Result<(), String> {
                     send(&mut client, event);
                 }
             }
-            WindowEvent::MouseWheel { delta_x, delta_y } => send(&mut client, Event::Wheel { dx: delta_x, dy: delta_y }),
+            WindowEvent::MouseWheel { delta_x, delta_y } => {
+                // The wheel carries the pointer, which the server may not have heard.
+                let (x, y) = client.pointer().unwrap_or((0.0, 0.0));
+                send(&mut client, Event::Wheel { x, y, dx: delta_x, dy: delta_y })
+            }
             WindowEvent::CharInput(ch) => send(&mut client, Event::Char { ch }),
             WindowEvent::KeyInput { virtual_key, state } => {
                 send(&mut client, Event::Key { virtual_key, down: state == ElementState::Pressed })

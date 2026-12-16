@@ -130,8 +130,24 @@ pub struct Client {
     /// Input that the session may not have run yet, bounded by `queue_limit`. After a resume the ones the session already ran
     /// are dropped, and the rest go out again.
     pending: VecDeque<InputEvent>,
+    /// Where the pointer is, in CSS pixels, as the last event that carried a position said.
+    pointer: Option<(f32, f32)>,
+    /// Where the server's pointer is: the last position it was sent. The server hears the pointer only when some hover
+    /// state needs it, so this can be behind `pointer`.
+    server_pointer: Option<(f32, f32)>,
     overlay: Overlay,
     on_state: Option<Box<dyn FnMut(ConnState)>>,
+}
+
+/// The pointer position that an event carries, if it carries one.
+fn position_of(event: &Event) -> Option<(f32, f32)> {
+    match *event {
+        Event::PointerMove { x, y }
+        | Event::PointerDown { x, y, .. }
+        | Event::PointerUp { x, y, .. }
+        | Event::Wheel { x, y, .. } => Some((x, y)),
+        _ => None,
+    }
 }
 
 impl Client {
@@ -155,6 +171,8 @@ impl Client {
             mirror: Mirror::default(),
             seq: 0,
             pending: VecDeque::new(),
+            pointer: None,
+            server_pointer: None,
             overlay: Box::new(banner),
             on_state: None,
         }
@@ -205,6 +223,10 @@ impl Client {
         if let Event::Resize { width, height, scale } = event {
             self.size = (width, height, scale);
         }
+        let at = position_of(&event);
+        if let Some((x, y)) = at {
+            self.locate(x, y);
+        }
         self.seq += 1;
         let seq = self.seq;
         let online = self.link.is_some();
@@ -212,6 +234,8 @@ impl Client {
         if !online && !kept {
             return Ok(Delivery::Discarded);
         }
+        // The position goes with the event, so the server's pointer is where the event says from here on.
+        self.server_pointer = at.or(self.server_pointer);
         let input = InputEvent { seq, event };
         if online {
             let bytes = encode(&ClientMsg::Input(input.clone())).map_err(|e| e.to_string())?;
@@ -229,6 +253,34 @@ impl Client {
         Ok(Delivery::Queued(seq))
     }
 
+    /// Moves the pointer to (x, y), in CSS pixels. The hover states the client can resolve change at once, in the mirror, and
+    /// the server hears the pointer only when some hover state needs it. Returns the delivery when the pointer was sent, None
+    /// when it was not.
+    pub fn move_pointer(&mut self, x: f32, y: f32) -> Result<Option<Delivery>, String> {
+        self.locate(x, y);
+        self.sync_pointer()
+    }
+
+    /// Where the pointer is, in CSS pixels, once it has been known. The wheel carries it.
+    pub fn pointer(&self) -> Option<(f32, f32)> {
+        self.pointer
+    }
+
+    /// Records where the pointer is, and resolves the hover states it changes in the mirror.
+    fn locate(&mut self, x: f32, y: f32) {
+        self.pointer = Some((x, y));
+        self.mirror.pointer(x, y);
+    }
+
+    /// Sends the pointer to the server, if the server needs it and does not have it yet. Returns the delivery, if it sent one.
+    fn sync_pointer(&mut self) -> Result<Option<Delivery>, String> {
+        let Some((x, y)) = self.pointer else { return Ok(None) };
+        if !self.mirror.needs_pointer() || self.server_pointer == Some((x, y)) {
+            return Ok(None);
+        }
+        self.send(Event::PointerMove { x, y }).map(Some)
+    }
+
     /// Does what is due on the connection: makes the attempt in progress finish, sends the pings, and applies what the server
     /// sent. A drop is not an error: the client notices it, shows it, and reconnects. Only a message that breaks the protocol
     /// is an error.
@@ -237,6 +289,10 @@ impl Client {
         self.collect_attempt();
         if self.link.is_some() {
             self.pump(&mut got)?;
+            // A new frame may have brought a hover state that only the server can paint, which needs the pointer.
+            if got.frames > 0 {
+                self.sync_pointer()?;
+            }
         } else {
             self.start_attempt();
         }

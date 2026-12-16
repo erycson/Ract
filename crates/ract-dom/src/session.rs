@@ -81,7 +81,9 @@ impl Session {
             text.set_sans_serif_family(&family);
             fonts.push(ServerMsg::Sans { family });
         }
-        let frame = FrameState::new();
+        let mut frame = FrameState::new();
+        // The client resolves the hover states that need no server, from the slots of each frame (see `Mirror::pointer`).
+        frame.interaction.hover_slots = true;
         host.attach_window(text.measurer(), Rc::clone(&frame.interaction.scroll_offsets), Rc::clone(&frame.fonts));
         Ok(Self {
             root: Box::new(engine_root(Rc::clone(&host))),
@@ -117,6 +119,18 @@ impl Session {
         if !self.gate.admit(input)? {
             return Ok(false);
         }
+        // The client does not send every pointer move, so a press or a wheel turn brings the pointer with it. The server's
+        // pointer is moved there first, so its hover state is the one the client shows.
+        let mut moved = false;
+        let at = match input.event {
+            Event::PointerDown { x, y, .. } | Event::PointerUp { x, y, .. } | Event::Wheel { x, y, .. } => Some((x, y)),
+            _ => None,
+        };
+        if let Some((x, y)) = at {
+            if self.frame.interaction.cursor_pos != (x, y) {
+                moved = self.frame.input(&WindowEvent::CursorMoved { x, y }).0;
+            }
+        }
         let event = match input.event {
             Event::PointerMove { x, y } => WindowEvent::CursorMoved { x, y },
             Event::PointerDown { button, x, y } => {
@@ -125,7 +139,7 @@ impl Session {
             Event::PointerUp { button, x, y } => {
                 WindowEvent::MouseInput { button: mouse_button(button), state: ElementState::Released, x, y }
             }
-            Event::Wheel { dx, dy } => WindowEvent::MouseWheel { delta_x: dx, delta_y: dy },
+            Event::Wheel { dx, dy, .. } => WindowEvent::MouseWheel { delta_x: dx, delta_y: dy },
             Event::Key { virtual_key, down } => WindowEvent::KeyInput {
                 virtual_key,
                 state: if down { ElementState::Pressed } else { ElementState::Released },
@@ -139,7 +153,7 @@ impl Session {
             }
         };
         let (redraw, _hint) = self.frame.input(&event);
-        Ok(redraw || self.frame.dirty.get())
+        Ok(moved || redraw || self.frame.dirty.get())
     }
 
     /// Runs the app's timers and jobs, and any reload, as the window does on each tick. Returns whether a frame should follow.
@@ -273,5 +287,112 @@ mod tests {
 
         // The click that already ran is a repeat, and the gate does not run it again.
         assert!(!session.apply(&click).unwrap());
+    }
+
+    /// A card with its own hover colour, and a row whose hover colours the box inside it: both need no server.
+    const HOVER_CSS: &str = r#"
+        .card { width: 120px; height: 40px; background-color: #ffffff; }
+        .card:hover { background-color: #ff0000; }
+        .row { width: 200px; height: 60px; background-color: #eeeeee; }
+        .row:hover .inner { background-color: #00ff00; }
+        .inner { width: 50px; height: 20px; background-color: #ffffff; }
+    "#;
+    const HOVER_APP: &str = r#"
+        function App() {
+            return (
+                <div>
+                    <div className="card">Card</div>
+                    <div className="row"><div className="inner">Inner</div></div>
+                </div>
+            );
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    /// The same card, hovered with a z-index: only the server can paint that, so the pointer has to reach it.
+    const SERVER_HOVER_CSS: &str = r#"
+        .card { width: 120px; height: 40px; background-color: #ffffff; }
+        .card:hover { background-color: #ff0000; z-index: 2; }
+    "#;
+    const CARD_APP: &str = r#"
+        function App() {
+            return <div><div className="card">Card</div></div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    /// Applies what a session sends to a client's mirror and to a screen that holds the server's own commands.
+    fn deliver(msgs: Vec<ServerMsg>, mirror: &mut ract_remote::Mirror, screen: &mut Screen) {
+        for msg in msgs {
+            if let ServerMsg::Frame(update) = &msg {
+                screen.apply(update).unwrap();
+            }
+            mirror.apply(msg).unwrap();
+        }
+    }
+
+    /// The colour of the quad of the card, which is the one drawn at the text's centre.
+    fn quad_under(screen: &Screen, label: &str) -> Option<aura_core::Color> {
+        let (x, y) = centre_of(screen, label);
+        screen.commands().iter().rev().find_map(|cmd| match cmd {
+            Cmd::Quad { rect, style } if rect.0.contains(x, y) => Some(style.background_color),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_hover_the_client_resolves_is_what_the_server_paints_for_the_same_pointer() {
+        let mut session = Session::new(HOVER_CSS, HOVER_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut mirror = ract_remote::Mirror::default();
+        let mut screen = Screen::default();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+
+        let (card, inner) = (centre_of(&screen, "Card"), centre_of(&screen, "Inner"));
+        let outside = (390.0, 290.0);
+        let mut seen = Vec::new();
+        for (step, (x, y)) in [card, inner, outside, card].into_iter().enumerate() {
+            // The client resolves the hover with no message, and the server gets none for it.
+            assert!(!mirror.needs_pointer(), "local hover needs no pointer");
+            mirror.pointer(x, y);
+            let client: Vec<Cmd> = mirror.display().iter().map(Cmd::from_display).collect();
+
+            // The server paints the same pointer, and its frame is what the client's list must equal.
+            session.apply(&InputEvent { seq: step as u64 + 1, event: Event::PointerMove { x, y } }).unwrap();
+            deliver(session.next_frame(), &mut mirror, &mut screen);
+            let server: Vec<Cmd> = screen.commands().iter().filter(|c| !matches!(c, Cmd::Hover { .. })).cloned().collect();
+            assert_eq!(client, server, "the pointer at ({x}, {y})");
+            seen.push(client);
+        }
+        assert_ne!(seen[0], seen[2], "the hover changes the paint");
+        assert_ne!(seen[0], seen[1], "the card and the inner box hover differently");
+    }
+
+    #[test]
+    fn a_hover_only_the_server_can_paint_needs_the_pointer_and_the_server_paints_it() {
+        let mut session = Session::new(SERVER_HOVER_CSS, CARD_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut mirror = ract_remote::Mirror::default();
+        let mut screen = Screen::default();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert!(mirror.needs_pointer(), "a z-index on hover changes the paint shape, so the server paints it");
+
+        let (x, y) = centre_of(&screen, "Card");
+        session.apply(&InputEvent { seq: 1, event: Event::PointerMove { x, y } }).unwrap();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert_eq!(quad_under(&screen, "Card"), Some(aura_core::Color::rgba(255, 0, 0, 1.0)));
+    }
+
+    #[test]
+    fn a_press_carries_the_pointer_so_the_server_hovers_where_the_client_shows_it() {
+        let mut session = Session::new(SERVER_HOVER_CSS, CARD_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut mirror = ract_remote::Mirror::default();
+        let mut screen = Screen::default();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        let (x, y) = centre_of(&screen, "Card");
+
+        // No move was sent: the press alone moves the server's pointer, and its hover is what the frame shows.
+        let press = InputEvent { seq: 1, event: Event::PointerDown { button: Button::Left, x, y } };
+        session.apply(&press).unwrap();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert_eq!(quad_under(&screen, "Card"), Some(aura_core::Color::rgba(255, 0, 0, 1.0)));
     }
 }

@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
+use aura_render::hover::{hover_variant, HoverSlot};
 use aura_render::DisplayCommand;
 
 use crate::calc_tree::CalcTree;
@@ -163,14 +164,22 @@ pub(crate) fn collect_commands(
             }
             let is_hovered = ctx.interaction.is_hovered(idx);
             // A hovered element takes its own hover style. Under a hovered anchor it takes the ancestor-hover style.
-            let variant = if is_hovered && hover_style.is_some() {
-                hover_style.as_ref()
-            } else if under_hover {
-                ancestor_hover_style.as_ref()
+            let effective_style =
+                hover_variant(style, hover_style.as_ref(), ancestor_hover_style.as_ref(), is_hovered, under_hover).clone();
+            // A frame that asks for hover slots marks the element. A slot the client can resolve goes right before its quad.
+            // One it cannot stands alone, so the pointer is sent to the server, and it goes before the element's early return.
+            let slot = if ctx.interaction.hover_slots {
+                hover_slot(ctx.interaction, idx, rect, style, hover_style.as_ref(), ancestor_hover_style.as_ref(), *hover_anchor)
             } else {
                 None
             };
-            let effective_style = variant.unwrap_or(style).clone();
+            let (server_slot, local_slot) = match slot {
+                Some(slot) if !slot.local => (Some(slot), None),
+                other => (None, other),
+            };
+            if let Some(slot) = server_slot {
+                ctx.commands.push(DisplayCommand::Hover(Box::new(slot)));
+            }
 
             if effective_style.opacity <= 0.001 {
                 return;
@@ -187,6 +196,9 @@ pub(crate) fn collect_commands(
                 // An inset ring is drawn as a border, but layout gave it no space, so only the drawn width takes it.
                 let mut quad_style = effective_style;
                 quad_style.border_width = quad_style.border_width.max(quad_style.inset_ring);
+                if let Some(slot) = local_slot {
+                    ctx.commands.push(DisplayCommand::Hover(Box::new(slot)));
+                }
                 ctx.commands.push(DisplayCommand::Quad { rect, style: quad_style });
                 paint_background(ctx.commands, rect, node);
                 if let Some(cb) = on_click {
@@ -236,8 +248,14 @@ pub(crate) fn collect_commands(
                 ctx.commands.push(DisplayCommand::Quad { rect: after_rect, style: after_style });
             }
             let child_under_hover = under_hover || (is_hovered && *hover_anchor);
+            if *hover_anchor {
+                ctx.interaction.push_hover_anchor(idx);
+            }
             for child in &node.children {
                 collect_child(ctx, child, rect.x, rect.y, child_under_hover);
+            }
+            if *hover_anchor {
+                ctx.interaction.pop_hover_anchor();
             }
             // The layers over this content paint inside its clip, so they go in before the clip ends.
             if context {
@@ -529,6 +547,52 @@ pub(crate) fn collect_commands(
     }
 }
 
+/// The hover slot of a quad, or None when no hover style, ancestor-hover style or anchor role can change its paint. The
+/// slot is local when every variant paints the same commands as the base (see `same_paint_shape`), so a client can switch
+/// the quad's style itself.
+fn hover_slot(
+    interaction: &InteractionState,
+    id: usize,
+    rect: ComputedRect,
+    base: &Style,
+    hover: Option<&Style>,
+    ancestor: Option<&Style>,
+    anchor: bool,
+) -> Option<HoverSlot> {
+    if hover.is_none() && ancestor.is_none() && !anchor {
+        return None;
+    }
+    // The quad's style as paint draws it: an inset ring is a border.
+    let drawn = |style: &Style| {
+        let mut quad = style.clone();
+        quad.border_width = quad.border_width.max(quad.inset_ring);
+        quad
+    };
+    let local = base.opacity > 0.001
+        && hover.map_or(true, |v| same_paint_shape(base, v))
+        && ancestor.map_or(true, |v| same_paint_shape(base, v));
+    Some(HoverSlot {
+        id,
+        region: (!base.visibility_hidden && (hover.is_some() || anchor)).then_some(rect),
+        anchors: interaction.hover_anchor_ids(),
+        base: drawn(base),
+        hover: hover.map(drawn),
+        ancestor: ancestor.map(drawn),
+        local,
+    })
+}
+
+/// Whether a hover variant paints the same commands as the base in every state: it stays visible at the same opacity or
+/// above, stacks and clips the same way, keeps its visibility, and has the same after box. Then only the quad's own
+/// style differs between the two, and a client can switch it.
+fn same_paint_shape(base: &Style, variant: &Style) -> bool {
+    variant.opacity > 0.001
+        && variant.z_index == base.z_index
+        && (variant.overflow != OverflowMode::Visible) == (base.overflow != OverflowMode::Visible)
+        && variant.visibility_hidden == base.visibility_hidden
+        && variant.after_box == base.after_box
+}
+
 fn paint_background(commands: &mut Vec<DisplayCommand>, rect: ComputedRect, node: &BuiltNode) {
     let Some(image) = &node.background else { return };
     let (x, y) = image.style.background_position.unwrap_or((Val::Px(0.0), Val::Px(0.0)));
@@ -729,12 +793,6 @@ mod tests {
     fn ancestor_hover_style_applies_under_a_hovered_anchor_only() {
         // outer > [row (an anchor) > btn, block]. Hovering the row reaches btn, but hovering the block beside it does not.
         let red = Color::rgba(200, 0, 0, 1.0);
-        let boxed = |w: f32, h: f32| Style {
-            width: Val::Px(w),
-            height: Val::Px(h),
-            display: aura_layout::DisplayMode::Block,
-            ..Default::default()
-        };
         let btn = Element::Div {
             style: boxed(40.0, 40.0),
             hover_style: None,
@@ -779,6 +837,92 @@ mod tests {
         interaction.update_hover(10.0, 150.0, &hits);
         let (commands, _) = paint(&root, &tree, &interaction);
         assert_ne!(btn_colour(&commands), Some(red), "the block beside the row does not hover it");
+    }
+
+    fn boxed(w: f32, h: f32) -> Style {
+        Style { width: Val::Px(w), height: Val::Px(h), display: aura_layout::DisplayMode::Block, ..Default::default() }
+    }
+
+    /// The row and button of the ancestor-hover test, with `btn` given `btn_hover` as its hover style.
+    fn anchored_row(btn_hover: Option<Style>) -> Element {
+        let btn = Element::Div {
+            style: boxed(40.0, 40.0),
+            hover_style: btn_hover,
+            ancestor_hover_style: Some(Style { background_color: Color::rgba(200, 0, 0, 1.0), ..Default::default() }),
+            hover_anchor: false,
+            on_click: None,
+            children: Vec::new(),
+        };
+        let row = Element::Div {
+            style: Style {
+                padding: aura_layout::Edges { top: Val::Px(60.0), left: Val::Px(60.0), ..Default::default() },
+                ..boxed(100.0, 100.0)
+            },
+            hover_style: None,
+            ancestor_hover_style: None,
+            hover_anchor: true,
+            on_click: None,
+            children: vec![btn],
+        };
+        Element::div(boxed(200.0, 200.0), None, vec![row])
+    }
+
+    #[test]
+    fn a_frame_asking_for_hover_slots_marks_each_hover_element_before_its_quad() {
+        let outer = anchored_row(None);
+        let (tree, root) = crate::runner::layout_frame(&outer, 400.0, 400.0, &mut fake_measure).unwrap();
+        let slots_of = |commands: &[DisplayCommand]| -> Vec<HoverSlot> {
+            commands.iter().filter_map(|c| match c {
+                DisplayCommand::Hover(slot) => Some((**slot).clone()),
+                _ => None,
+            }).collect()
+        };
+
+        // Off by default: the local window's list has no markers, so its pixels do not change.
+        let (plain, _) = paint(&root, &tree, &InteractionState::default());
+        assert!(slots_of(&plain).is_empty());
+
+        let mut interaction = InteractionState::default();
+        interaction.hover_slots = true;
+        let (commands, hits) = paint(&root, &tree, &interaction);
+        let slots = slots_of(&commands);
+        assert_eq!(slots.len(), 2, "the anchor and the button");
+        // Ids are the quad's paint index: the outer box is 0, the row (the anchor) is 1, the button is 2.
+        // The anchor has no anchors above it, and its paint has no variants, so it is local.
+        assert_eq!((slots[0].id, slots[0].anchors.clone(), slots[0].local), (1, vec![], true));
+        assert!(slots[0].region.is_some());
+        // The button is under the anchor: its region is none (no hover style, no anchor role), and its ancestor style is the variant.
+        assert_eq!((slots[1].id, slots[1].anchors.clone(), slots[1].local), (2, vec![1], true));
+        assert!(slots[1].region.is_none() && slots[1].hover.is_none() && slots[1].ancestor.is_some());
+        // A local slot is followed by its quad, and the button's quad is the base style.
+        let at = commands.iter().position(|c| matches!(c, DisplayCommand::Hover(s) if s.id == 2)).unwrap();
+        assert!(matches!(commands[at + 1], DisplayCommand::Quad { rect, .. } if rect.x == 60.0 && rect.y == 60.0));
+
+        // Hovered under the anchor, the client's style is the one the server would paint.
+        interaction.update_hover(10.0, 10.0, &hits);
+        let (commands, _) = paint(&root, &tree, &interaction);
+        let quad_at = commands.iter().position(|c| matches!(c, DisplayCommand::Quad { rect, .. } if rect.x == 60.0 && rect.y == 60.0)).unwrap();
+        assert!(matches!(&commands[quad_at], DisplayCommand::Quad { style, .. } if style.background_color == Color::rgba(200, 0, 0, 1.0)));
+    }
+
+    #[test]
+    fn a_hover_that_changes_the_paint_shape_is_left_to_the_server() {
+        // A z-index on hover makes a stacking context only while hovered, so the client cannot switch the quad alone.
+        let hover = Style { background_color: Color::rgba(0, 0, 200, 1.0), z_index: 2, ..Default::default() };
+        let outer = anchored_row(Some(hover));
+        let (tree, root) = crate::runner::layout_frame(&outer, 400.0, 400.0, &mut fake_measure).unwrap();
+        let mut interaction = InteractionState::default();
+        interaction.hover_slots = true;
+        let (commands, _) = paint(&root, &tree, &interaction);
+        let btn = commands
+            .iter()
+            .find_map(|c| match c {
+                DisplayCommand::Hover(slot) if slot.id == 2 => Some((**slot).clone()),
+                _ => None,
+            })
+            .expect("the button's slot (paint index 2)");
+        assert!(!btn.local, "the server must paint this one");
+        assert!(btn.hover.is_some() && btn.region.is_some(), "a hover style makes the button a hover region");
     }
 
     #[test]
