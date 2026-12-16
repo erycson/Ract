@@ -48,6 +48,31 @@ pub fn thumb(rect: ComputedRect, border: [f32; 3], max_bottom: f32, scroll_y: f3
     Some(ComputedRect { x: right - BAR_WIDTH + 2.0, y: bar_y, width: 5.0, height: bar_h })
 }
 
+/// A scroll view as the frame marks it, for a client that moves its content itself (`DisplayCommand::Scroll`). The view's
+/// own background is drawn before the mark, the content is `first..end` counted from the mark, its `PopClip` is at `end`,
+/// and its thumb, if it has one, is the command after that.
+#[derive(Debug, Clone)]
+pub struct ScrollMark {
+    pub id: String,
+    /// The view's place among the frame's views in the order paint collects them, which is the order a wheel turn asks them.
+    pub order: u32,
+    pub rect: ComputedRect,
+    /// The view's border as [top, right, bottom], as `thumb` takes it.
+    pub border: [f32; 3],
+    /// The bottom of the content in the view's own coordinates, as `content_height` takes it.
+    pub max_bottom: f32,
+    /// The offset the server painted the content at.
+    pub offset: f32,
+    /// Whether a client may move this view's content itself: nothing in it needs the server (see paint).
+    pub local: bool,
+    /// The first command of the content, counted from this mark.
+    pub first: u32,
+    /// The command that ends the content, a `PopClip`, counted from this mark.
+    pub end: u32,
+    /// Whether the view has a thumb, the command after `end`.
+    pub thumb: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

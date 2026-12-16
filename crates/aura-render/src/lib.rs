@@ -78,6 +78,9 @@ pub enum DisplayCommand {
     /// The region of a box that takes a pointer handler, so that a client knows where the pointer must reach the server. Only
     /// a frame that asks for pointer slots has these (`InteractionState::pointer_slots`). Renderers draw nothing for it.
     Pointer(ComputedRect),
+    /// A scroll view, marked for a client that moves its content itself (see `scroll::ScrollMark`). Renderers draw nothing
+    /// for it. Only a frame that asks for scroll regions has these (`InteractionState::scroll_regions`).
+    Scroll(Box<scroll::ScrollMark>),
 }
 
 pub fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {

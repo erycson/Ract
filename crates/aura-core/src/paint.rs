@@ -116,6 +116,28 @@ pub(crate) fn content_bottom(tree: &CalcTree<TextMeasure>, node: &BuiltNode) -> 
     bottom
 }
 
+/// Whether `node` or a box under it needs the server to hear the pointer or to lay it out: a handler, a select, a text
+/// input, a nested view, or a box placed against the window (a fixed box does not move with its scroll view). Paint
+/// records most of these as state it leaves behind, and `paint` checks that too. These are the ones it does not.
+fn pinned(node: &BuiltNode) -> bool {
+    if node.on_layout.is_some() || node.on_pointer.is_some() || built_style(&node.kind).position_fixed {
+        return true;
+    }
+    let own = match &node.kind {
+        BuiltKind::Quad { hover_style, ancestor_hover_style, hover_anchor, on_click, select, .. } => {
+            hover_style.is_some()
+                || ancestor_hover_style.is_some()
+                || *hover_anchor
+                || on_click.is_some()
+                || select.is_some()
+        }
+        BuiltKind::Paragraph { on_click, .. } | BuiltKind::Image { on_click, .. } => on_click.is_some(),
+        BuiltKind::Scroll { .. } | BuiltKind::TextInput { .. } => true,
+        _ => false,
+    };
+    own || node.children.iter().any(pinned)
+}
+
 /// Paints a child box. A fixed box is placed against the window, so the origin of its parent does not move it.
 fn collect_child(ctx: &mut CollectCtx<'_>, child: &BuiltNode, parent_x: f32, parent_y: f32, under_hover: bool) {
     let (x, y) = if built_style(&child.kind).position_fixed { (0.0, 0.0) } else { (parent_x, parent_y) };
@@ -240,7 +262,7 @@ pub(crate) fn collect_commands(
                     ctx.interaction.add_hover_region(idx, rect);
                 }
                 if let Some((slot, on_choose)) = select_target {
-                    let marks = ctx.interaction.select_marks(ctx.hits.len(), ctx.scrolls.len(), ctx.inputs.len());
+                    let marks = ctx.interaction.paint_marks(ctx.hits.len(), ctx.scrolls.len(), ctx.inputs.len());
                     ctx.interaction.add_select(slot, on_choose, marks);
                 }
             }
@@ -305,25 +327,38 @@ pub(crate) fn collect_commands(
             }
         }
         BuiltKind::Scroll { id, style } => {
+            // The mark is the view's first command when the frame asks for scroll regions. It is written last, once the
+            // content's range is known, so the placeholder pushed here is replaced below.
+            let marked = ctx.interaction.scroll_regions;
+            let mark_at = ctx.commands.len();
+            if marked {
+                ctx.commands.push(DisplayCommand::PopClip);
+            }
             ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
             paint_background(ctx.commands, rect, node);
             let scroll_y = ctx.interaction.scroll_offsets.borrow().get(id).copied().unwrap_or(0.0);
             // Taffy's overflow rect would count a clipped child's content too, so the extent is walked here. The end
             // padding is kept, as Taffy 0.7's content_size had it.
             let max_bottom = content_bottom(ctx.tree, node) + layout.padding.bottom;
+            let order = ctx.scrolls.len() as u32;
             ctx.scrolls.push(ScrollTarget {
                 id: id.clone(),
                 rect,
                 content_height: scroll::content_height(max_bottom),
             });
             ctx.commands.push(DisplayCommand::PushClip(rect));
+            let content = ctx.commands.len();
+            let before = ctx.interaction.paint_marks(ctx.hits.len(), ctx.scrolls.len(), ctx.inputs.len());
+            let layers_before = ctx.layers.above.len() + ctx.layers.below.len();
             for child in &node.children {
                 collect_child(ctx, child, rect.x, rect.y - scroll_y, under_hover);
             }
+            let close = ctx.commands.len();
             ctx.commands.push(DisplayCommand::PopClip);
 
             let border = [layout.border.top, layout.border.right, layout.border.bottom];
-            if let Some(bar) = scroll::thumb(rect, border, max_bottom, scroll_y) {
+            let bar = scroll::thumb(rect, border, max_bottom, scroll_y);
+            if let Some(bar) = bar {
                 ctx.commands.push(DisplayCommand::Quad {
                     rect: bar,
                     style: Style {
@@ -332,6 +367,37 @@ pub(crate) fn collect_commands(
                         ..Default::default()
                     },
                 });
+            }
+            if marked {
+                // A client moves the content itself only when nothing in it needs the server: no listener, no state that
+                // paint left behind, no marker of another kind, no layer that paints elsewhere. Those are checked here,
+                // as paint found them, and `pinned` checks what paint does not record.
+                let after = ctx.interaction.paint_marks(ctx.hits.len(), ctx.scrolls.len(), ctx.inputs.len());
+                let layers_after = ctx.layers.above.len() + ctx.layers.below.len();
+                let marker_inside = ctx.commands[content..close].iter().any(|cmd| {
+                    matches!(
+                        cmd,
+                        DisplayCommand::Hover(_) | DisplayCommand::Select(_) | DisplayCommand::Pointer(_) | DisplayCommand::Scroll(_)
+                    )
+                });
+                let local = node.on_layout.is_none()
+                    && node.on_pointer.is_none()
+                    && !node.children.iter().any(pinned)
+                    && after == before
+                    && layers_after == layers_before
+                    && !marker_inside;
+                ctx.commands[mark_at] = DisplayCommand::Scroll(Box::new(scroll::ScrollMark {
+                    id: id.clone(),
+                    order,
+                    rect,
+                    border,
+                    max_bottom,
+                    offset: scroll_y,
+                    local,
+                    first: (content - mark_at) as u32,
+                    end: (close - mark_at) as u32,
+                    thumb: bar.is_some(),
+                }));
             }
         }
         BuiltKind::TextInput {

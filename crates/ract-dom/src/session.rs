@@ -90,6 +90,8 @@ impl Session {
         frame.interaction.select_slots = true;
         // And the boxes that take a pointer handler are marked, so the client knows where the pointer must reach the server.
         frame.interaction.pointer_slots = true;
+        // And each scroll view is marked, so the client can move the content of those with no listener itself.
+        frame.interaction.scroll_regions = true;
         host.attach_window(text.measurer(), Rc::clone(&frame.interaction.scroll_offsets), Rc::clone(&frame.fonts));
         Ok(Self {
             root: Box::new(engine_root(Rc::clone(&host))),
@@ -115,6 +117,7 @@ impl Session {
         self.frame.interaction.hover_slots = events;
         self.frame.interaction.select_slots = events;
         self.frame.interaction.pointer_slots = events;
+        self.frame.interaction.scroll_regions = events;
         self.stream = !events;
     }
 
@@ -193,6 +196,15 @@ impl Session {
                 self.size = (width, height);
                 self.scale = scale;
                 self.text.set_scale(scale);
+                return Ok(true);
+            }
+            // The client moved this view's content itself, and says where to. The frame that follows is the server's view at
+            // that offset, which the client checks its own against. A value that is not a number is no scroll.
+            Event::Scroll { ref id, offset } => {
+                if !offset.is_finite() {
+                    return Ok(false);
+                }
+                self.frame.interaction.scroll_offsets.borrow_mut().insert(id.clone(), offset);
                 return Ok(true);
             }
         };
@@ -789,5 +801,194 @@ mod tests {
         let slot = remote.mirror.selects()[0].clone();
         let lay = aura_render::select::layout(&slot);
         assert!(lay.box_rect.y + lay.box_rect.height <= slot.rect.y, "the popup ends above the select: {lay:?} {:?}", slot.rect);
+    }
+
+    /// A list of rows in a scroll view, with no handler in it: the client may move its content itself.
+    const LIST_CSS: &str = r#"
+        .list { width: 160px; height: 100px; overflow: scroll; background-color: #ffffff; }
+        .row { height: 30px; background-color: #eeeeee; }
+    "#;
+    const LIST_APP: &str = r#"
+        function App() {
+            const rows = [];
+            for (let i = 0; i < 12; i++) rows.push(<div className="row" key={i}>Row {i}</div>);
+            return <div className="list">{rows}</div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+    /// The same list, one row of which has a handler, so the server must keep the list.
+    const LIST_CLICK_APP: &str = r#"
+        function App() {
+            const rows = [];
+            for (let i = 0; i < 12; i++) {
+                rows.push(<div className="row" key={i} onClick={() => {}}>Row {i}</div>);
+            }
+            return <div className="list">{rows}</div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    /// The scroll views of a frame, as the client reads them: (id, movable by the client, offset the server painted).
+    fn views(commands: &[Cmd]) -> Vec<(String, bool, f32)> {
+        commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Cmd::Scroll { id, local, offset, .. } => Some((id.clone(), *local, *offset)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The box of a command, if it has one, as (x, y, width, height), and the command apart from that box.
+    fn boxed(cmd: &Cmd) -> (Option<[f32; 4]>, String) {
+        let mut plain = cmd.clone();
+        let box_of = match &mut plain {
+            Cmd::Quad { rect, .. }
+            | Cmd::Text { rect, .. }
+            | Cmd::Image { rect, .. }
+            | Cmd::PushClip { rect }
+            | Cmd::PushRoundedClip { rect, .. } => {
+                let r = &mut rect.0;
+                let bx = [r.x, r.y, r.width, r.height];
+                r.x = 0.0;
+                r.y = 0.0;
+                r.width = 0.0;
+                r.height = 0.0;
+                Some(bx)
+            }
+            _ => None,
+        };
+        (box_of, format!("{plain:?}"))
+    }
+
+    /// What the client draws, as wire commands.
+    fn client_drawn(mirror: &ract_remote::Mirror) -> Vec<Cmd> {
+        mirror.display().iter().map(Cmd::from_display).collect()
+    }
+
+    /// What the server draws in its frame: its commands apart from the markers a client reads and does not draw.
+    fn server_drawn(screen: &Screen) -> Vec<Cmd> {
+        screen
+            .commands()
+            .iter()
+            .filter(|cmd| !matches!(cmd, Cmd::Hover { .. } | Cmd::Select { .. } | Cmd::Pointer { .. } | Cmd::Scroll { .. }))
+            .cloned()
+            .collect()
+    }
+
+    /// Asserts that two lists draw the same: the same commands in the same order, each box within `tol` of the other.
+    /// Returns the largest difference between two boxes.
+    fn assert_draws_alike(client: &[Cmd], server: &[Cmd], tol: f32) -> f32 {
+        assert_eq!(client.len(), server.len(), "the same number of commands");
+        let mut worst = 0.0f32;
+        for (i, (c, s)) in client.iter().zip(server).enumerate() {
+            let (cb, ct) = boxed(c);
+            let (sb, st) = boxed(s);
+            assert_eq!(ct, st, "command {i} differs apart from its box");
+            match (cb, sb) {
+                (Some(a), Some(b)) => {
+                    for (p, q) in a.iter().zip(b.iter()) {
+                        worst = worst.max((p - q).abs());
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("command {i} has a box on one side only"),
+            }
+        }
+        assert!(worst <= tol, "the largest difference between boxes is {worst}");
+        worst
+    }
+
+    #[test]
+    fn a_scroll_view_the_client_moves_draws_what_the_server_paints_at_that_offset() {
+        let mut session = Session::new(LIST_CSS, LIST_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        let mut mirror = ract_remote::Mirror::default();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert_eq!(views(screen.commands()), vec![("list".to_string(), true, 0.0)], "a plain list is the client's to move");
+
+        // The client moves the list with no message: what it draws is the list at 40.
+        assert!(mirror.scroll("list", 40.0), "the client moves the list");
+        let moved = client_drawn(&mirror);
+        assert_eq!(mirror.take_scroll_syncs(), vec![("list".to_string(), 40.0)], "the server is told where the list is");
+
+        // The server paints the list at 40 in the frame that follows its own hearing of that offset.
+        assert!(session.apply(&InputEvent { seq: 1, event: Event::Scroll { id: "list".into(), offset: 40.0 } }).unwrap());
+        session.pump();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert_eq!(views(screen.commands())[0].2, 40.0, "the server's view is at 40");
+        assert_draws_alike(&moved, &server_drawn(&screen), 1e-3);
+
+        // The client and the server now agree: the frame that came back changes nothing, and nothing is sent.
+        assert!(mirror.take_scroll_syncs().is_empty(), "the server has the client's offset");
+        assert_draws_alike(&client_drawn(&mirror), &server_drawn(&screen), 1e-3);
+    }
+
+    #[test]
+    fn a_frame_that_is_late_does_not_move_a_list_the_client_has_moved() {
+        let mut session = Session::new(LIST_CSS, LIST_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        let mut mirror = ract_remote::Mirror::default();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        // A frame the server made at 0 before the client moved is still on its way. It must not move the list back.
+        let late = session.next_frame();
+        assert!(mirror.scroll("list", 40.0));
+        let moved = client_drawn(&mirror);
+        assert_eq!(mirror.take_scroll_syncs(), vec![("list".to_string(), 40.0)]);
+        deliver(late, &mut mirror, &mut screen);
+        assert_draws_alike(&client_drawn(&mirror), &moved, 0.0);
+        assert!(mirror.take_scroll_syncs().is_empty(), "the late frame is not a new offset from the server");
+
+        // The server hears the offset, and its next frame agrees, so the list stays where it is.
+        assert!(session.apply(&InputEvent { seq: 1, event: Event::Scroll { id: "list".into(), offset: 40.0 } }).unwrap());
+        session.pump();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert_draws_alike(&client_drawn(&mirror), &moved, 1e-3);
+        assert!(mirror.take_scroll_syncs().is_empty());
+    }
+
+    /// The same list with a fixed child. The engine paints a fixed box at the window, outside its scroll view, so the list's
+    /// own content can still move on the client, and the fixed box must not move with it.
+    const LIST_FIXED_CSS: &str = r#"
+        .list { width: 160px; height: 100px; overflow: scroll; background-color: #ffffff; }
+        .row { height: 30px; background-color: #eeeeee; }
+        .pin { position: fixed; top: 0px; left: 0px; width: 40px; height: 20px; background-color: #000000; }
+    "#;
+    const LIST_FIXED_APP: &str = r#"
+        function App() {
+            const rows = [<div className="pin" key="pin">Pin</div>];
+            for (let i = 0; i < 12; i++) rows.push(<div className="row" key={i}>Row {i}</div>);
+            return <div className="list">{rows}</div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    #[test]
+    fn a_fixed_child_stays_where_it_is_when_the_client_moves_the_list() {
+        let mut session = Session::new(LIST_FIXED_CSS, LIST_FIXED_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        let mut mirror = ract_remote::Mirror::default();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert_eq!(views(screen.commands()), vec![("list".to_string(), true, 0.0)], "the list's own content is the client's to move");
+
+        assert!(mirror.scroll("list", 40.0), "the client moves the list");
+        let moved = client_drawn(&mirror);
+        assert!(moved.iter().any(|c| matches!(c, Cmd::Text { text, .. } if text == "Pin")), "the fixed box is still drawn");
+
+        assert!(session.apply(&InputEvent { seq: 1, event: Event::Scroll { id: "list".into(), offset: 40.0 } }).unwrap());
+        session.pump();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert_draws_alike(&moved, &server_drawn(&screen), 1e-3);
+    }
+
+    #[test]
+    fn a_list_with_a_handler_in_it_stays_on_the_server() {
+        let mut session = Session::new(LIST_CSS, LIST_CLICK_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        let mut mirror = ract_remote::Mirror::default();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert_eq!(views(screen.commands()), vec![("list".to_string(), false, 0.0)], "a handler keeps the list on the server");
+        assert!(!mirror.scroll("list", 40.0), "the client does not move it");
+        assert!(mirror.take_scroll_syncs().is_empty(), "there is nothing to tell the server");
     }
 }

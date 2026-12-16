@@ -1,8 +1,9 @@
 //! The client's copy of what the server sends: fonts to register, the images, and the display list to draw.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use aura_render::hover::{hover_variant, hovered_ids, HoverSlot};
+use aura_render::scroll::{self, ScrollMark};
 use aura_render::select::{self, Outcome, PopupState, SelectPopup, SelectSlot};
 use aura_layout::ComputedRect;
 use aura_render::DisplayCommand;
@@ -54,6 +55,34 @@ struct Slot {
     quad: Option<usize>,
 }
 
+/// What the client knows of one scroll view: the offset the server last painted it at (`seen`), the offset the client shows
+/// it at (`local`), and the offsets the client has sent since that the server has not painted yet, in order (`sent`).
+#[derive(Debug)]
+struct ScrollState {
+    seen: f32,
+    local: f32,
+    sent: Vec<f32>,
+}
+
+/// Moves a command's box down by `by`. False for a command with no box of its own to move (a marker), which a client
+/// cannot place itself.
+fn shift(cmd: &mut DisplayCommand, by: f32) -> bool {
+    match cmd {
+        DisplayCommand::Quad { rect, .. } | DisplayCommand::Image { rect, .. } => rect.y += by,
+        // A text's rotation pivot is an absolute point, the centre of its box, so it moves with the box.
+        DisplayCommand::Text { rect, rotation, .. } => {
+            rect.y += by;
+            rotation.2 += by;
+        }
+        DisplayCommand::PushClip(rect) | DisplayCommand::PushRoundedClip(rect, _) => rect.y += by,
+        DisplayCommand::PopClip => {}
+        DisplayCommand::Hover(_) | DisplayCommand::Select(_) | DisplayCommand::Pointer(_) | DisplayCommand::Scroll(_) => {
+            return false
+        }
+    }
+    true
+}
+
 /// Client side, one per connection. `apply` takes each message the server sends, in order. Fonts and the sans family are
 /// queued until the renderer takes them (`take_fonts`, `take_sans`), and `display` is the list to draw.
 ///
@@ -87,6 +116,8 @@ pub struct Mirror {
     fonts_to_skip: usize,
     sans: Option<String>,
     frame_changed: bool,
+    /// The scroll views of the last frame that was drawn, by id: what the server painted each at, and what the client shows.
+    scrolls: BTreeMap<String, ScrollState>,
 }
 
 impl Mirror {
@@ -98,6 +129,15 @@ impl Mirror {
         self.fonts_to_skip = if resumed { self.fonts_total } else { 0 };
         // A press or a key from the old connection has no release or key up to pair with on this one.
         self.popup.reset_input();
+        // A sent offset may never have arrived, so it is sent again if the view still differs; a new connection starts its
+        // views again from the server's.
+        if resumed {
+            for state in self.scrolls.values_mut() {
+                state.sent.clear();
+            }
+        } else {
+            self.scrolls.clear();
+        }
     }
 
     /// Applies one message. A message that is not valid for this connection is an error and changes nothing. The welcome
@@ -108,35 +148,11 @@ impl Mirror {
             ServerMsg::Welcome { .. } | ServerMsg::Ack { .. } => Ok(()),
             ServerMsg::Image(image) => self.images.insert(image),
             ServerMsg::Frame(update) => {
-                let commands = self.screen.apply(&update)?;
-                let mut display = Vec::with_capacity(commands.len());
-                let mut slots = Vec::new();
-                let mut selects = Vec::new();
-                let mut regions = Vec::new();
-                for cmd in commands {
-                    match cmd.to_display(&self.images) {
-                        Some(DisplayCommand::Hover(slot)) => {
-                            // A local slot's quad is the next command drawn, so it is at the index the list has now.
-                            let quad = slot.local.then_some(display.len());
-                            slots.push(Slot { slot: *slot, quad });
-                        }
-                        Some(DisplayCommand::Select(slot)) => selects.push(*slot),
-                        Some(DisplayCommand::Pointer(rect)) => regions.push(rect),
-                        Some(cmd) => display.push(cmd),
-                        None => {}
-                    }
+                self.screen.apply(&update)?;
+                // A frame the client cannot draw as the server painted it (see `rebuild`) keeps the last one on screen.
+                if self.rebuild() {
+                    self.frame_changed = true;
                 }
-                // An open popup stays open over a frame that leaves its select as it was. A frame that changes the select
-                // (its options, its state, where it is) closes the popup, as the server's own popup would not survive it.
-                self.popup.retain(&selects);
-                self.selects = selects;
-                self.frame_len = display.len();
-                self.display = display;
-                self.slots = slots;
-                self.regions = regions;
-                self.compose();
-                self.resolve();
-                self.frame_changed = true;
                 Ok(())
             }
             ServerMsg::Font { data } => {
@@ -168,6 +184,42 @@ impl Mirror {
     /// Whether a frame arrived since the last call. The window redraws when it has.
     pub fn take_frame_changed(&mut self) -> bool {
         std::mem::take(&mut self.frame_changed)
+    }
+
+    /// Moves the content of the scroll view `id` to `offset` on the client, with no round trip. Returns whether it moved. A
+    /// view the frame does not let the client move, an unknown id, or the offset the view is at already changes nothing.
+    pub fn scroll(&mut self, id: &str, offset: f32) -> bool {
+        let Some(state) = self.scrolls.get_mut(id) else { return false };
+        if state.local == offset {
+            return false;
+        }
+        let before = std::mem::replace(&mut state.local, offset);
+        if self.rebuild() {
+            self.frame_changed = true;
+            return true;
+        }
+        if let Some(state) = self.scrolls.get_mut(id) {
+            state.local = before;
+        }
+        false
+    }
+
+    /// The scroll views whose offset the server must hear, as `(id, offset)` to send in `Event::Scroll`. A view is due when
+    /// the client shows it at an offset the server has not been sent, and each due offset is taken here as sent, so it is not
+    /// offered again until the server has painted it. A connection that drops takes them back (see `begin`).
+    pub fn take_scroll_syncs(&mut self) -> Vec<(String, f32)> {
+        let mut due = Vec::new();
+        for (id, state) in self.scrolls.iter_mut() {
+            let needed = match state.sent.last() {
+                Some(last) => *last != state.local,
+                None => state.seen != state.local,
+            };
+            if needed {
+                state.sent.push(state.local);
+                due.push((id.clone(), state.local));
+            }
+        }
+        due
     }
 
     /// The display list to draw: the last frame, with any image left out that the connection has no pixels for.
@@ -311,6 +363,111 @@ impl Mirror {
         }
         changed
     }
+
+    /// Reads the server's offset of each view in a frame. An offset the client sent that the server has now painted is the
+    /// client's own, and the server is caught up to it. Any other change of the server's offset is the server's, and the
+    /// client takes it.
+    fn reconcile(&mut self, views: &[(usize, ScrollMark)]) {
+        for (_, mark) in views {
+            let state = self
+                .scrolls
+                .entry(mark.id.clone())
+                .or_insert_with(|| ScrollState { seen: mark.offset, local: mark.offset, sent: Vec::new() });
+            if mark.offset != state.seen {
+                match state.sent.iter().position(|sent| *sent == mark.offset) {
+                    Some(at) => {
+                        state.sent.drain(..=at);
+                    }
+                    None => {
+                        state.local = mark.offset;
+                        state.sent.clear();
+                    }
+                }
+                state.seen = mark.offset;
+            }
+        }
+        self.scrolls.retain(|id, _| views.iter().any(|(_, mark)| mark.id == *id));
+    }
+
+    /// Sets `display` from the last frame, with each scroll view the client has moved drawn at the client's offset. Returns
+    /// false, and changes nothing shown, when a view the client has moved cannot be moved here: the frame does not mark it
+    /// movable (a listener or a nested view is in it), or a second view has its id. The last display stays until the
+    /// server's view agrees with the client's.
+    fn rebuild(&mut self) -> bool {
+        let items: Vec<Option<DisplayCommand>> =
+            self.screen.commands().iter().map(|cmd| cmd.to_display(&self.images)).collect();
+        let views: Vec<(usize, ScrollMark)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(at, item)| match item {
+                Some(DisplayCommand::Scroll(mark)) => Some((at, (**mark).clone())),
+                _ => None,
+            })
+            .collect();
+        self.reconcile(&views);
+
+        // A view's content is painted at the server's offset, so the client moves it by the difference to its own. The
+        // content is the commands `first..end` from the mark, and the thumb is the command after `end`.
+        let mut moves: Vec<(usize, usize, f32)> = Vec::new();
+        let mut thumbs: Vec<(usize, ComputedRect)> = Vec::new();
+        for (at, mark) in &views {
+            let local = self.scrolls[&mark.id].local;
+            if local == mark.offset {
+                continue;
+            }
+            let unique = views.iter().filter(|(_, other)| other.id == mark.id).count() == 1;
+            if !(mark.local && unique) {
+                return false;
+            }
+            moves.push((at + mark.first as usize, at + mark.end as usize, mark.offset - local));
+            if mark.thumb {
+                if let Some(bar) = scroll::thumb(mark.rect, mark.border, mark.max_bottom, local) {
+                    thumbs.push((at + mark.end as usize + 1, bar));
+                }
+            }
+        }
+
+        let mut display = Vec::with_capacity(items.len());
+        let mut slots = Vec::new();
+        let mut selects = Vec::new();
+        let mut regions = Vec::new();
+        for (at, item) in items.into_iter().enumerate() {
+            let Some(mut cmd) = item else { continue };
+            if matches!(cmd, DisplayCommand::Scroll(_)) {
+                continue;
+            }
+            if let Some((_, bar)) = thumbs.iter().find(|(thumb, _)| *thumb == at) {
+                if let DisplayCommand::Quad { rect, .. } = &mut cmd {
+                    *rect = *bar;
+                }
+            }
+            let by: f32 = moves.iter().filter(|m| m.0 <= at && at < m.1).map(|m| m.2).sum();
+            if by != 0.0 && !shift(&mut cmd, by) {
+                return false;
+            }
+            match cmd {
+                DisplayCommand::Hover(slot) => {
+                    // A local slot's quad is the next command drawn, so it is at the index the list has now.
+                    let quad = slot.local.then_some(display.len());
+                    slots.push(Slot { slot: *slot, quad });
+                }
+                DisplayCommand::Select(slot) => selects.push(*slot),
+                DisplayCommand::Pointer(rect) => regions.push(rect),
+                cmd => display.push(cmd),
+            }
+        }
+        // An open popup stays open over a frame that leaves its select as it was. A frame that changes the select
+        // (its options, its state, where it is) closes the popup, as the server's own popup would not survive it.
+        self.popup.retain(&selects);
+        self.selects = selects;
+        self.frame_len = display.len();
+        self.display = display;
+        self.slots = slots;
+        self.regions = regions;
+        self.compose();
+        self.resolve();
+        true
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +502,67 @@ mod tests {
         assert_eq!(mirror.display().len(), 2);
         assert!(mirror.take_frame_changed());
         assert!(!mirror.take_frame_changed(), "the change is taken once");
+    }
+
+    /// A scroll view as the server frames it at `offset`: its viewport clip, then its one content clip, which is painted at
+    /// `10 - offset`, then the end of the content.
+    fn view(offset: f32, local: bool) -> Vec<DisplayCommand> {
+        let mark = ScrollMark {
+            id: "list".into(),
+            order: 0,
+            rect: ComputedRect { x: 0.0, y: 0.0, width: 100.0, height: 50.0 },
+            border: [0.0; 3],
+            max_bottom: 200.0,
+            offset,
+            local,
+            first: 2,
+            end: 3,
+            thumb: false,
+        };
+        let content = DisplayCommand::PushClip(ComputedRect { x: 0.0, y: 10.0 - offset, width: 1.0, height: 1.0 });
+        vec![DisplayCommand::Scroll(Box::new(mark)), clip(0.0), content, DisplayCommand::PopClip]
+    }
+
+    fn content_y(mirror: &Mirror) -> f32 {
+        match &mirror.display()[1] {
+            DisplayCommand::PushClip(rect) => rect.y,
+            other => panic!("the content clip is at 1: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_view_the_client_moved_is_held_when_a_frame_cannot_move_it_and_drawn_when_the_server_agrees() {
+        let mut sender = FrameSender::default();
+        let mut mirror = Mirror::default();
+        mirror.apply(ServerMsg::Frame(sender.update(&view(0.0, true)))).unwrap();
+        assert!(mirror.take_frame_changed());
+
+        assert!(mirror.scroll("list", 40.0));
+        assert!(mirror.take_frame_changed());
+        assert_eq!(content_y(&mirror), -30.0, "the client draws the content at 40");
+        assert_eq!(mirror.take_scroll_syncs(), vec![("list".to_string(), 40.0)]);
+
+        // The next frame marks the view as not movable, and the server is still at 0. The client keeps the list it shows,
+        // and draws nothing new.
+        mirror.apply(ServerMsg::Frame(sender.update(&view(0.0, false)))).unwrap();
+        assert!(!mirror.take_frame_changed(), "a held frame draws nothing new");
+        assert_eq!(content_y(&mirror), -30.0, "the held display stays at the client's offset");
+
+        // The server hears 40, and its frame at 40 is drawn as the server draws it.
+        mirror.apply(ServerMsg::Frame(sender.update(&view(40.0, false)))).unwrap();
+        assert!(mirror.take_frame_changed());
+        assert_eq!(content_y(&mirror), -30.0, "the server's own frame at 40 is what is drawn");
+        assert!(mirror.take_scroll_syncs().is_empty(), "the server has the offset");
+    }
+
+    #[test]
+    fn a_view_the_client_cannot_move_is_not_moved_and_the_scroll_is_refused() {
+        let mut sender = FrameSender::default();
+        let mut mirror = Mirror::default();
+        mirror.apply(ServerMsg::Frame(sender.update(&view(0.0, false)))).unwrap();
+        assert!(!mirror.scroll("list", 40.0), "the server's frame does not let the client move the list");
+        assert_eq!(content_y(&mirror), 10.0);
+        assert!(mirror.take_scroll_syncs().is_empty());
     }
 
     #[test]

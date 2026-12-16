@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, Style};
 use aura_render::hover::HoverSlot;
+use aura_render::scroll::ScrollMark;
 use aura_render::select::{Look, SelectSlot};
 use aura_render::DisplayCommand;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,20 @@ pub enum Cmd {
     Pointer {
         rect: Rect,
     },
+    /// A scroll view, as `DisplayCommand::Scroll` (see `ScrollMark` for what each field is). Last in the enum, so the earlier
+    /// commands keep their numbers on the wire.
+    Scroll {
+        id: String,
+        order: u32,
+        rect: Rect,
+        border: [f32; 3],
+        max_bottom: f32,
+        offset: f32,
+        local: bool,
+        first: u32,
+        end: u32,
+        thumb: bool,
+    },
 }
 
 impl Cmd {
@@ -150,6 +165,18 @@ impl Cmd {
                 local: slot.local,
             },
             DisplayCommand::Pointer(rect) => Cmd::Pointer { rect: (*rect).into() },
+            DisplayCommand::Scroll(mark) => Cmd::Scroll {
+                id: mark.id.clone(),
+                order: mark.order,
+                rect: mark.rect.into(),
+                border: mark.border,
+                max_bottom: mark.max_bottom,
+                offset: mark.offset,
+                local: mark.local,
+                first: mark.first,
+                end: mark.end,
+                thumb: mark.thumb,
+            },
             DisplayCommand::Select(slot) => Cmd::Select {
                 id: slot.id as u64,
                 rect: slot.rect.into(),
@@ -256,6 +283,20 @@ impl Cmd {
                 local: *local,
             })),
             Cmd::Pointer { rect } => DisplayCommand::Pointer(rect.0),
+            Cmd::Scroll { id, order, rect, border, max_bottom, offset, local, first, end, thumb } => {
+                DisplayCommand::Scroll(Box::new(ScrollMark {
+                    id: id.clone(),
+                    order: *order,
+                    rect: rect.0,
+                    border: *border,
+                    max_bottom: *max_bottom,
+                    offset: *offset,
+                    local: *local,
+                    first: *first,
+                    end: *end,
+                    thumb: *thumb,
+                }))
+            }
             Cmd::Select { id, rect, options, selected, viewport, look } => {
                 DisplayCommand::Select(Box::new(SelectSlot {
                     id: *id as usize,

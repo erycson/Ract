@@ -467,7 +467,7 @@ impl Renderer {
                         rounded_stack.pop();
                     }
                     // A hover, select or pointer marker is for the remote client's mirror; nothing is drawn for it here.
-                    DisplayCommand::Hover(_) | DisplayCommand::Select(_) | DisplayCommand::Pointer(_) => {}
+                    DisplayCommand::Hover(_) | DisplayCommand::Select(_) | DisplayCommand::Pointer(_) | DisplayCommand::Scroll(_) => {}
                     DisplayCommand::Quad { rect, style } => {
                         let clip = clip_within(self.current_clip(&clip_stack), fill);
                         let rclip = rounded_stack.last().copied().flatten();

@@ -96,6 +96,9 @@ pub struct InteractionState {
     /// Whether paint marks each box that takes a pointer handler with a `DisplayCommand::Pointer`, so a client knows where
     /// the pointer must reach the server. Only a remote session asks for them.
     pub pointer_slots: bool,
+    /// Whether paint marks each scroll view with a `DisplayCommand::Scroll`, so a client can move a view's content itself
+    /// (see `aura_render::scroll::ScrollMark`). Only a remote session asks for them.
+    pub scroll_regions: bool,
     /// The window in CSS pixels, as the last draw laid it out. An open select's popup keeps inside it.
     pub(crate) viewport: (f32, f32),
     /// The selects the last paint found that a client may open, in paint order.
@@ -333,9 +336,9 @@ impl InteractionState {
         self.select_targets.get_mut().clear();
     }
 
-    /// The marks a select takes as paint reaches it, after its own hit target and hover region: the counts of what paint
-    /// has pushed so far, for `finish_selects` to look at what came after.
-    pub(crate) fn select_marks(&self, hits: usize, scrolls: usize, inputs: usize) -> [usize; 4] {
+    /// The counts of what paint has pushed so far: hit targets, scroll views, text inputs and hover regions. Paint takes
+    /// these before a box's children and again after, to see whether the children left a listener behind.
+    pub(crate) fn paint_marks(&self, hits: usize, scrolls: usize, inputs: usize) -> [usize; 4] {
         [hits, scrolls, inputs, self.hover_regions.borrow().len()]
     }
 

@@ -38,6 +38,10 @@ pub enum Event {
     /// inside a box the path crossed, so that the server runs the enter and leave of every box on the way. Last in the enum,
     /// so the earlier events keep their numbers on the wire.
     PointerPath { x: f32, y: f32, via: Vec<(f32, f32)> },
+    /// The offset a client has moved the scroll view `id` to, on its own, so that the server's view of it agrees with the
+    /// client's before a press that depends on where the content is. Last in the enum, so the earlier events keep their
+    /// numbers on the wire.
+    Scroll { id: String, offset: f32 },
 }
 
 /// An event with its sequence number. The client numbers them from 1, and never reuses a number.
@@ -107,6 +111,7 @@ mod tests {
             Event::Choose { select: 7, index: 2, value: "b".into(), x: 12.0, y: 30.0 },
             Event::Char { ch: 'ç' },
             Event::Resize { width: 1280, height: 720, scale: 1.25 },
+            Event::Scroll { id: "list".into(), offset: 40.5 },
         ];
         for (i, event) in events.into_iter().enumerate() {
             let sent = input(i as u64 + 1, event);
