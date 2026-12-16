@@ -234,7 +234,10 @@ impl Session {
     pub fn next_frame(&mut self) -> Vec<ServerMsg> {
         let mut text = Recording { text: &mut self.text, fonts: &mut self.fonts };
         let (mut commands, refocus) = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale);
-        if refocus {
+        // A view the client moved brings its hover regions under the pointer, which did not move: the hover state is taken
+        // again at the pointer over this draw's regions, and the frame is drawn with it.
+        let rehover = self.scrolled && self.frame.interaction.rehover();
+        if refocus || rehover {
             // Focus moved while painting. The window draws again on its next redraw, so the session does the same.
             commands = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale).0;
         }
@@ -251,7 +254,8 @@ impl Session {
     fn draw_targets(&mut self) {
         let mut text = Recording { text: &mut self.text, fonts: &mut self.fonts };
         let (_, refocus) = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale);
-        if refocus {
+        let rehover = self.scrolled && self.frame.interaction.rehover();
+        if refocus || rehover {
             let _ = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale);
         }
         self.scrolled = false;
@@ -1083,6 +1087,66 @@ mod tests {
         assert_eq!(views(screen.commands()), vec![("list".to_string(), false, 0.0)], "a hover keeps the list on the server");
         assert!(!mirror.scroll("list", 40.0), "the client does not move it");
         assert!(mirror.take_scroll_syncs().is_empty(), "there is nothing to tell the server");
+    }
+
+    /// A list whose rows take a CSS hover. The client resolves that hover itself, so it may move the list.
+    const HOVER_LIST_CSS: &str = r#"
+        .list { width: 160px; height: 100px; overflow: scroll; }
+        .row { height: 30px; background-color: #eeeeee; }
+        .row:hover { background-color: #ff0000; }
+    "#;
+    const HOVER_LIST_APP: &str = r#"
+        function App() {
+            const rows = [];
+            for (let i = 0; i < 12; i++) rows.push(<div className="row" key={i}>{`Row ${i}`}</div>);
+            return <div className="list">{rows}</div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    /// The background of the quad under the centre of the text `label`, the last one drawn there.
+    fn background_under(commands: &[Cmd], label: &str) -> aura_core::Color {
+        let (x, y) = centre_drawn(commands, label);
+        commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                Cmd::Quad { rect, style } if rect.0.contains(x, y) => Some(style.background_color),
+                _ => None,
+            })
+            .expect("a quad under the text")
+    }
+
+    #[test]
+    fn a_list_whose_rows_take_a_css_hover_moves_on_the_client_and_hovers_the_row_under_the_pointer() {
+        let red = aura_core::Color::rgba(255, 0, 0, 1.0);
+        let grey = aura_core::Color::rgba(238, 238, 238, 1.0);
+        let mut remote = Remote::start(HOVER_LIST_CSS, HOVER_LIST_APP);
+        assert_eq!(views(remote.screen.commands()), vec![("list".to_string(), true, 0.0)], "a CSS hover keeps no list on the server");
+        assert!(!remote.mirror.needs_pointer(), "the client resolves the hover, so the pointer is not sent");
+
+        // The pointer rests on the centre of row 0, the top row, which takes the hover.
+        let (x, y) = centre_drawn(&client_drawn(&remote.mirror), "Row 0");
+        assert!(remote.mirror.pointer(x, y), "the hover is resolved in the client");
+        assert_eq!(background_under(&client_drawn(&remote.mirror), "Row 0"), red);
+
+        // The list moves 45 px under the still pointer. Nothing goes up, and row 2 is now the row under the pointer.
+        assert!(remote.mirror.scroll("list", 45.0), "the client moves the list");
+        assert!(remote.sent.is_empty(), "the scroll sends no message: {:?}", remote.sent);
+        let moved = client_drawn(&remote.mirror);
+        assert_eq!(background_under(&moved, "Row 2"), red, "row 2 is the row under the pointer now");
+        assert_eq!(background_under(&moved, "Row 0"), grey, "row 0 has left the view, so it takes no hover");
+
+        // The server, told the offset and the pointer, draws the list as the client shows it.
+        for (id, offset) in remote.mirror.take_scroll_syncs() {
+            remote.seq += 1;
+            remote.session.apply(&InputEvent { seq: remote.seq, event: Event::Scroll { id, offset } }).unwrap();
+        }
+        remote.seq += 1;
+        remote.session.apply(&InputEvent { seq: remote.seq, event: Event::PointerMove { x, y } }).unwrap();
+        remote.session.pump();
+        deliver(remote.session.next_frame(), &mut remote.mirror, &mut remote.screen);
+        assert_draws_alike(&client_drawn(&remote.mirror), &server_drawn(&remote.screen), 1e-3);
     }
 
     #[test]

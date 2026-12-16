@@ -48,9 +48,25 @@ pub fn hover_variant<'a>(
     base
 }
 
+/// Whether a hover region takes the point. A region with no area, such as one clipped away from its view, takes nothing.
+pub fn region_contains(rect: &ComputedRect, x: f32, y: f32) -> bool {
+    rect.width > 0.0 && rect.height > 0.0 && rect.contains(x, y)
+}
+
 /// The ids of the regions that contain the point. A region is an element's box with its id.
 pub fn hovered_ids(regions: impl IntoIterator<Item = (usize, ComputedRect)>, x: f32, y: f32) -> HashSet<usize> {
-    regions.into_iter().filter(|(_, rect)| rect.contains(x, y)).map(|(id, _)| id).collect()
+    regions.into_iter().filter(|(_, rect)| region_contains(rect, x, y)).map(|(id, _)| id).collect()
+}
+
+/// The part of a hover region that a clip box shows: the two boxes' overlap, with no area when they do not meet. The server
+/// clips each region it records to the scroll views around it, and a client that moves a view clips the same way, so both
+/// take the pointer over the same part of a box.
+pub fn clip_region(region: ComputedRect, clip: ComputedRect) -> ComputedRect {
+    let x = region.x.max(clip.x);
+    let y = region.y.max(clip.y);
+    let right = (region.x + region.width).min(clip.x + clip.width);
+    let bottom = (region.y + region.height).min(clip.y + clip.height);
+    ComputedRect { x, y, width: (right - x).max(0.0), height: (bottom - y).max(0.0) }
 }
 
 #[cfg(test)]
@@ -79,5 +95,20 @@ mod tests {
         let regions = [(0, rect(0.0, 0.0, 100.0, 100.0)), (1, rect(10.0, 10.0, 20.0, 20.0)), (2, rect(200.0, 0.0, 5.0, 5.0))];
         assert_eq!(hovered_ids(regions, 15.0, 15.0), HashSet::from([0, 1]));
         assert_eq!(hovered_ids(regions, 300.0, 300.0), HashSet::new());
+    }
+
+    #[test]
+    fn a_region_takes_the_pointer_only_where_its_clip_shows_it() {
+        let rect = |x, y, w, h| ComputedRect { x, y, width: w, height: h };
+        let clip = rect(0.0, 100.0, 200.0, 100.0);
+        // A row half above the view: only its lower half, inside the view, takes the pointer.
+        let row = clip_region(rect(10.0, 60.0, 100.0, 60.0), clip);
+        assert_eq!((row.x, row.y, row.width, row.height), (10.0, 100.0, 100.0, 20.0));
+        assert!(!hovered_ids([(0, row)], 50.0, 90.0).contains(&0), "above the view is not the row");
+        assert!(hovered_ids([(0, row)], 50.0, 110.0).contains(&0));
+        // A row wholly outside the view has no area to take the pointer with.
+        let gone = clip_region(rect(10.0, 300.0, 100.0, 30.0), clip);
+        assert_eq!((gone.width, gone.height), (100.0, 0.0));
+        assert!(!hovered_ids([(1, gone)], 50.0, 300.0).contains(&1));
     }
 }

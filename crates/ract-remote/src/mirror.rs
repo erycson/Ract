@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use aura_render::hover::{hover_variant, hovered_ids, HoverSlot};
+use aura_render::hover::{clip_region, hover_variant, hovered_ids, HoverSlot};
 use aura_render::scroll::{self, ScrollMark};
 use aura_render::select::{self, Outcome, PopupState, SelectPopup, SelectSlot};
 use aura_layout::ComputedRect;
@@ -48,11 +48,31 @@ fn inside_part(rect: &ComputedRect, a: (f32, f32), b: (f32, f32)) -> Option<(f32
     Some((t0, t1))
 }
 
-/// One hover slot of the frame, and the index in `display` of the quad it resolves, when the client resolves it.
+/// One hover slot of the frame, and the index in `display` of the quad it resolves, when the client resolves it. `clip` is
+/// the box its region is cut to: the scroll views the slot is inside of, as the server clips its own regions to them.
 #[derive(Debug)]
 struct Slot {
     slot: HoverSlot,
     quad: Option<usize>,
+    clip: Option<ComputedRect>,
+}
+
+/// The hover regions of a frame's slots, each as the pointer takes them: the slot's box, cut to the views around it.
+fn hit_regions(slots: &[Slot]) -> impl Iterator<Item = (usize, ComputedRect)> + '_ {
+    slots.iter().filter_map(|entry| {
+        let region = entry.slot.region?;
+        Some((entry.slot.id, entry.clip.map_or(region, |clip| clip_region(region, clip))))
+    })
+}
+
+/// The box a command at `at` in the frame is clipped to by the scroll views whose content it is in: their boxes, cut to one
+/// another. None when no view holds it.
+fn clip_at(views: &[(usize, ScrollMark)], at: usize) -> Option<ComputedRect> {
+    views
+        .iter()
+        .filter(|(start, mark)| start + mark.first as usize <= at && at < start + mark.end as usize)
+        .map(|(_, mark)| mark.rect)
+        .reduce(clip_region)
 }
 
 /// What the client knows of one scroll view: the offset the server last painted it at (`seen`), the offset the client shows
@@ -109,6 +129,9 @@ pub struct Mirror {
     popup: SelectPopup,
     /// The ids of the hover regions under the pointer, as the server's paint would see them.
     hovered: HashSet<usize>,
+    /// Where the pointer is, in the frame's coordinates, as the last `pointer` call put it. A view the client moves brings
+    /// its regions under a pointer that did not move, so the hover state is taken again from here.
+    pointer_at: Option<(f32, f32)>,
     fonts: Vec<Vec<u8>>,
     /// Font files this client has received and queued for registration, on every connection so far.
     fonts_total: usize,
@@ -278,8 +301,8 @@ impl Mirror {
     pub fn pointer(&mut self, x: f32, y: f32) -> bool {
         self.popup.pointer_move(x, y);
         let mut changed = self.popup.take_changed();
-        let regions = self.slots.iter().filter_map(|entry| entry.slot.region.map(|rect| (entry.slot.id, rect)));
-        let hovered = hovered_ids(regions, x, y);
+        self.pointer_at = Some((x, y));
+        let hovered = hovered_ids(hit_regions(&self.slots), x, y);
         if hovered != self.hovered {
             self.hovered = hovered;
             changed |= self.resolve();
@@ -493,18 +516,31 @@ impl Mirror {
                 }
             }
             let by: f32 = moves.iter().filter(|m| m.0 <= at && at < m.1).map(|m| m.2).sum();
-            if by != 0.0 && !shift(&mut cmd, by) {
+            // A hover slot moves its region with its box, and the region is cut to the views around it below.
+            if let DisplayCommand::Hover(slot) = &mut cmd {
+                if let Some(region) = slot.region.as_mut() {
+                    region.y += by;
+                }
+            } else if by != 0.0 && !shift(&mut cmd, by) {
                 return false;
             }
             match cmd {
                 DisplayCommand::Hover(slot) => {
                     // A local slot's quad is the next command drawn, so it is at the index the list has now.
                     let quad = slot.local.then_some(display.len());
-                    slots.push(Slot { slot: *slot, quad });
+                    let clip = clip_at(&views, at);
+                    slots.push(Slot { slot: *slot, quad, clip });
                 }
                 DisplayCommand::Select(slot) => selects.push(*slot),
                 DisplayCommand::Pointer(rect) => regions.push(rect),
                 cmd => display.push(cmd),
+            }
+        }
+        // A view the client moved carries its hover regions with it, so the pointer, which did not move, may now be over other
+        // rows. The hover state is the one under the pointer over the regions as they are now.
+        if !moves.is_empty() {
+            if let Some((x, y)) = self.pointer_at {
+                self.hovered = hovered_ids(hit_regions(&slots), x, y);
             }
         }
         // An open popup stays open over a frame that leaves its select as it was. A frame that changes the select

@@ -121,18 +121,30 @@ pub(crate) fn content_bottom(tree: &CalcTree<TextMeasure>, node: &BuiltNode) -> 
 /// scroll view). Paint records most of these as state it leaves behind, and `paint` checks that too. These are the ones it
 /// does not. A click handler is not one of them: a press carries the view's offset to the server before it, and the server's
 /// click targets are at that offset when the press is tested against them.
-fn pinned(node: &BuiltNode) -> bool {
+fn pinned(node: &BuiltNode, hover_slots: bool) -> bool {
     if node.on_layout.is_some() || node.on_pointer.is_some() || built_style(&node.kind).position_fixed {
         return true;
     }
     let own = match &node.kind {
-        BuiltKind::Quad { hover_style, ancestor_hover_style, hover_anchor, select, .. } => {
-            hover_style.is_some() || ancestor_hover_style.is_some() || *hover_anchor || select.is_some()
+        BuiltKind::Quad { style, hover_style, ancestor_hover_style, hover_anchor, select, .. } => {
+            // A hover the client resolves from its slot pins nothing: the slot travels with the view. Without slots the
+            // client cannot resolve any hover, so every one pins.
+            let hover = hover_style.is_some() || ancestor_hover_style.is_some() || *hover_anchor;
+            let client_hover = hover_slots && hover_is_local(style, hover_style.as_ref(), ancestor_hover_style.as_ref());
+            (hover && !client_hover) || select.is_some()
         }
         BuiltKind::Scroll { .. } | BuiltKind::TextInput { .. } => true,
         _ => false,
     };
-    own || node.children.iter().any(pinned)
+    own || node.children.iter().any(|child| pinned(child, hover_slots))
+}
+
+/// Whether a client can resolve an element's hover states itself: every variant paints the same commands as the base, so
+/// only the quad's own style changes between them (see `same_paint_shape`). Such a variant is one its slot can carry.
+fn hover_is_local(base: &Style, hover: Option<&Style>, ancestor: Option<&Style>) -> bool {
+    base.opacity > 0.001
+        && hover.map_or(true, |v| same_paint_shape(base, v))
+        && ancestor.map_or(true, |v| same_paint_shape(base, v))
 }
 
 /// Paints a child box. A fixed box is placed against the window, so the origin of its parent does not move it.
@@ -350,6 +362,8 @@ pub(crate) fn collect_commands(
             for child in &node.children {
                 collect_child(ctx, child, rect.x, rect.y - scroll_y, under_hover);
             }
+            // A hover region the content recorded takes the pointer only inside this view, as a client's copy of it does.
+            ctx.interaction.clip_hover_regions(before[3], rect);
             let close = ctx.commands.len();
             ctx.commands.push(DisplayCommand::PopClip);
 
@@ -371,18 +385,22 @@ pub(crate) fn collect_commands(
                 // as paint found them, and `pinned` checks what paint does not record.
                 let after = ctx.interaction.paint_marks(ctx.hits.len(), ctx.scrolls.len(), ctx.inputs.len());
                 let layers_after = ctx.layers.above.len() + ctx.layers.below.len();
-                let marker_inside = ctx.commands[content..close].iter().any(|cmd| {
-                    matches!(
-                        cmd,
-                        DisplayCommand::Hover(_) | DisplayCommand::Select(_) | DisplayCommand::Pointer(_) | DisplayCommand::Scroll(_)
-                    )
+                // A client-resolvable hover slot inside the view is carried with it. Any other hover marker, a select, a pointer
+                // box or a nested view is not, so it keeps the view on the server.
+                let marker_inside = ctx.commands[content..close].iter().any(|cmd| match cmd {
+                    DisplayCommand::Hover(slot) => !slot.local,
+                    DisplayCommand::Select(_) | DisplayCommand::Pointer(_) | DisplayCommand::Scroll(_) => true,
+                    _ => false,
                 });
                 // The hit targets are not compared: a click target inside the view is at the offset the client sends before a
-                // press, so it needs no client copy. Scroll views, inputs and hover regions are compared, as paint left them.
+                // press, so it needs no client copy. Scroll views and inputs are compared, as paint left them. Hover regions are
+                // not: each one left by a local slot is in the frame as that slot's box, and the client moves it with the view.
+                let hover_slots = ctx.interaction.hover_slots;
                 let local = node.on_layout.is_none()
                     && node.on_pointer.is_none()
-                    && !node.children.iter().any(pinned)
-                    && after[1..] == before[1..]
+                    && !node.children.iter().any(|child| pinned(child, hover_slots))
+                    && after[1] == before[1]
+                    && after[2] == before[2]
                     && layers_after == layers_before
                     && !marker_inside;
                 ctx.commands[mark_at] = DisplayCommand::Scroll(Box::new(scroll::ScrollMark {
@@ -657,9 +675,7 @@ fn hover_slot(
         quad.border_width = quad.border_width.max(quad.inset_ring);
         quad
     };
-    let local = base.opacity > 0.001
-        && hover.map_or(true, |v| same_paint_shape(base, v))
-        && ancestor.map_or(true, |v| same_paint_shape(base, v));
+    let local = hover_is_local(base, hover, ancestor);
     Some(HoverSlot {
         id,
         region: (!base.visibility_hidden && (hover.is_some() || anchor)).then_some(rect),

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use aura_layout::ComputedRect;
-use aura_render::hover::hovered_ids;
+use aura_render::hover::{clip_region, hovered_ids, region_contains};
 use aura_render::scroll;
 use aura_render::select::{self, SelectPopup, SelectSlot};
 use aura_render::DisplayCommand;
@@ -76,6 +76,8 @@ pub struct InteractionState {
     pub focused_input: Option<String>,
     pub scroll_offsets: ScrollOffsets,
     pub cursor_pos: (f32, f32),
+    /// Whether the pointer has been over the frame, so `cursor_pos` is a position and not the default.
+    pointer_known: bool,
     mounted_inputs: HashSet<String>,
     // (quad index, rect) of every element with a hover style, in paint order. Filled by paint.
     // Kept apart from HitTarget: an element's hover must not depend on whether it is clickable.
@@ -187,13 +189,14 @@ impl InteractionState {
     /// `hovered_index` keeps the deepest one. Click targets are not consulted here.
     pub fn update_hover(&mut self, x: f32, y: f32, _hits: &[HitTarget]) -> bool {
         self.cursor_pos = (x, y);
+        self.pointer_known = true;
         self.repaint_hint = None;
         let regions = self.hover_regions.borrow();
         let hovered = hovered_ids(regions.iter().copied(), x, y);
         let deepest = regions
             .iter()
             .rev()
-            .find(|(_, rect)| rect.contains(x, y))
+            .find(|(_, rect)| region_contains(rect, x, y))
             .map(|(index, _)| *index);
         let changed = hovered != self.hovered || deepest != self.hovered_index;
         if changed {
@@ -315,6 +318,24 @@ impl InteractionState {
 
     pub(crate) fn add_hover_region(&self, index: usize, rect: ComputedRect) {
         self.hover_regions.borrow_mut().push((index, rect));
+    }
+
+    /// Clips the hover regions recorded since the `from`th to `clip`, the box of the scroll view they are inside. A region
+    /// takes the pointer only where its view shows it, so a row half out of the view is hovered only in its visible part.
+    pub(crate) fn clip_hover_regions(&self, from: usize, clip: ComputedRect) {
+        for (_, rect) in self.hover_regions.borrow_mut().iter_mut().skip(from) {
+            *rect = clip_region(*rect, clip);
+        }
+    }
+
+    /// Moves the hover state to the pointer's position over the regions of the last draw. A scroll moves the regions under a
+    /// pointer that did not move, so the server asks again where the pointer is. Returns whether the hovered set changed.
+    pub fn rehover(&mut self) -> bool {
+        if !self.pointer_known {
+            return false;
+        }
+        let (x, y) = self.cursor_pos;
+        self.update_hover(x, y, &[])
     }
 
     /// The ids of the hover anchors paint is inside of, outermost first.
