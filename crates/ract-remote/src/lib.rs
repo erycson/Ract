@@ -51,12 +51,22 @@ pub enum Resume {
     Expired,
 }
 
+/// How the input reaches the server, as the server is set up (`ract-server --pointer`). `Events` is the default: the client
+/// resolves the hover states and the selects it can, and sends the server the pointer only where a box takes it. `Stream`
+/// sends every input as it happens, and the server paints every state: the client resolves nothing itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PointerMode {
+    #[default]
+    Events,
+    Stream,
+}
+
 /// A message from the server to the client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ServerMsg {
-    /// The first message of every connection: the session's token, how the session began, and the last input number the
-    /// session has run (0 for a new one).
-    Welcome { token: Token, resume: Resume, input_seq: u64 },
+    /// The first message of every connection: the session's token, how the session began, the last input number the
+    /// session has run (0 for a new one), and how the input reaches the server.
+    Welcome { token: Token, resume: Resume, input_seq: u64, pointer: PointerMode },
     Image(ImageMsg),
     Frame(FrameUpdate),
     /// Font file bytes, as the app's `@font-face` gave them (WOFF and WOFF2 included), in the order the server registered
@@ -187,7 +197,18 @@ mod tests {
             ServerMsg::Font { data: vec![0, 1, 2, 255] },
             ServerMsg::Sans { family: "Inter, Arial".to_string() },
             ServerMsg::Ack { seq: 12 },
-            ServerMsg::Welcome { token: Token(vec![7; TOKEN_BYTES]), resume: Resume::Resumed, input_seq: 9 },
+            ServerMsg::Welcome {
+                token: Token(vec![7; TOKEN_BYTES]),
+                resume: Resume::Resumed,
+                input_seq: 9,
+                pointer: PointerMode::Events,
+            },
+            ServerMsg::Welcome {
+                token: Token(vec![7; TOKEN_BYTES]),
+                resume: Resume::New,
+                input_seq: 0,
+                pointer: PointerMode::Stream,
+            },
         ];
         for msg in msgs {
             assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
@@ -201,7 +222,10 @@ mod tests {
     #[test]
     fn a_token_is_not_printed() {
         let token = Token(vec![0xAB; TOKEN_BYTES]);
-        let shown = format!("{token:?} {:?}", ServerMsg::Welcome { token: token.clone(), resume: Resume::New, input_seq: 0 });
+        let shown = format!(
+            "{token:?} {:?}",
+            ServerMsg::Welcome { token: token.clone(), resume: Resume::New, input_seq: 0, pointer: PointerMode::Events }
+        );
         assert!(!shown.contains("ab") && !shown.contains("AB") && !shown.contains("171"), "{shown}");
         assert!(shown.contains("redacted"));
     }

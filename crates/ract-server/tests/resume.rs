@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link};
-use ract_remote::{decode, encode, Button, ClientMsg, Event, InputEvent, Mirror, Resume, ServerMsg, Token};
+use ract_remote::{decode, encode, Button, ClientMsg, Event, InputEvent, Mirror, PointerMode, Resume, ServerMsg, Token};
 use ract_server::{serve, AppSpec, Options};
 
 const APP: &str = r#"
@@ -36,7 +36,13 @@ fn start(options: Options) -> SocketAddr {
 }
 
 fn options() -> Options {
-    Options { max_connections: 4, park_for: Duration::from_secs(60), max_parked: 4, heartbeat: Heartbeat::default() }
+    Options {
+        max_connections: 4,
+        park_for: Duration::from_secs(60),
+        max_parked: 4,
+        heartbeat: Heartbeat::default(),
+        pointer: PointerMode::Events,
+    }
 }
 
 /// What the server said about a connection's session in its welcome.
@@ -64,7 +70,7 @@ impl Peer {
         let deadline = Instant::now() + Duration::from_secs(10);
         let msg = peer.next(deadline)?.ok_or_else(|| "no welcome in time".to_string())?;
         match msg {
-            ServerMsg::Welcome { token, resume, input_seq } => {
+            ServerMsg::Welcome { token, resume, input_seq, .. } => {
                 peer.mirror.begin(resume == Resume::Resumed);
                 Ok((peer, Welcome { token, resume, input_seq }))
             }

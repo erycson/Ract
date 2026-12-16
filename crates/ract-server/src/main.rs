@@ -2,12 +2,13 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ract_remote::PointerMode;
 use ract_server::{load_app, serve, Options, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED, DEFAULT_PARK_FOR};
 
 const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
-Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N]
+Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream]
 
 The folder holds bundle.css and bundle.js, as ract-runner loads them. index.html styles and the file named by RACT_PRELOAD
 are read as the runner reads them.
@@ -18,6 +19,9 @@ Options:
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.
   --park-secs S         seconds a dropped client's session is kept for it to come back (default 180).
   --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
+  --pointer MODE        how the input reaches the server: events (default) or stream. Events: the client resolves the hover
+                        states and selects it can, and sends the pointer only where a box takes it. Stream: every input is
+                        sent as it happens, and the server paints every state.
   -h, --help            show this help
 
 Security: there is no authentication and no TLS yet. Anyone who can reach the address can run the app and send it input.
@@ -71,6 +75,14 @@ fn run() -> Result<(), String> {
                 let value = rest.next().ok_or("--max-parked needs a number")?;
                 options.max_parked = value.parse().map_err(|_| format!("--max-parked {value}: expected a number"))?;
             }
+            "--pointer" => {
+                let value = rest.next().ok_or("--pointer needs events or stream")?;
+                options.pointer = match value.as_str() {
+                    "events" => PointerMode::Events,
+                    "stream" => PointerMode::Stream,
+                    _ => return Err(format!("--pointer {value}: expected events or stream")),
+                };
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             path => {
                 if folder.replace(PathBuf::from(path)).is_some() {
@@ -93,11 +105,12 @@ fn run() -> Result<(), String> {
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;
     eprintln!(
-        "ract-server: serving {} on {addr}, up to {} clients; a dropped session waits {} s, {} at most",
+        "ract-server: serving {} on {addr}, up to {} clients; a dropped session waits {} s, {} at most; pointer {:?}",
         folder.display(),
         options.max_connections,
         options.park_for.as_secs(),
         options.max_parked,
+        options.pointer,
     );
     serve(listener, app, options).map_err(|e| e.to_string())
 }

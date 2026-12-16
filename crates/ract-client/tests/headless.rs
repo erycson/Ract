@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_client::{text_centre, texts, Client};
-use ract_remote::{Button, Event};
+use ract_remote::{Button, Event, PointerMode};
 use ract_server::{serve, AppSpec, Options};
 
 const APP: &str = r#"
@@ -68,11 +68,16 @@ const POINTER_APP: &str = r#"
 
 /// A client connected to a server running `app`, with its first frame received.
 fn connected(app: &str) -> Client {
+    connected_with(app, Options::default())
+}
+
+/// A client connected to a server running `app` with `options`, with its first frame received.
+fn connected_with(app: &str, options: Options) -> Client {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().unwrap();
     let app = AppSpec { css: String::new(), source: app.to_string(), filename: "App.tsx".to_string() };
     thread::spawn(move || {
-        let _ = serve(listener, app, Options::default());
+        let _ = serve(listener, app, options);
     });
     let mut client = Client::connect(addr, 400, 300, 1.0).expect("connect to the server");
     client.wait_frame(Duration::from_secs(60)).expect("the first frame");
@@ -142,4 +147,69 @@ fn a_burst_of_crossings_keeps_one_message_unanswered_and_loses_no_enter_or_leave
     // The server's pointer is already where this move puts it, so nothing goes up.
     client.move_pointer(below.0, below.1).unwrap();
     assert_eq!(client.pointer_sent(), 2);
+}
+
+fn streamed(app: &str) -> Client {
+    connected_with(app, Options { pointer: PointerMode::Stream, ..Options::default() })
+}
+
+#[test]
+fn a_stream_client_sends_every_move_whatever_the_element_under_the_pointer() {
+    let mut client = streamed(POINTER_APP);
+    assert_eq!(client.pointer_mode(), PointerMode::Stream, "the welcome says the server streams its input");
+    let (x, y) = text_centre(client.mirror().display(), "Plain").expect("the plain element is drawn");
+    for step in 0..20 {
+        client.move_pointer(x + step as f32, y).unwrap();
+    }
+    assert_eq!(client.pointer_sent(), 20, "stream mode sends each movement, though no element here takes the pointer");
+}
+
+/// A select of two options, with its choice shown above it. Its `onChange` is an ordinary handler.
+const SELECT_APP: &str = r#"
+    function App() {
+        const [choice, setChoice] = React.useState("a");
+        return (
+            <div>
+                <span>Choice {choice}</span>
+                <select value={choice} onChange={(e) => setChoice(e.target.value)}>
+                    <option value="a">Apple</option>
+                    <option value="b">Banana</option>
+                </select>
+            </div>
+        );
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+#[test]
+fn an_events_client_opens_a_select_itself_and_sends_nothing() {
+    let mut client = connected(SELECT_APP);
+    assert_eq!(client.pointer_mode(), PointerMode::Events, "the default server is told to resolve the states in the client");
+    let (x, y) = text_centre(client.mirror().display(), "Apple  v").expect("the select is drawn");
+    assert_eq!(client.input(Event::PointerDown { button: Button::Left, x, y }).unwrap(), None, "the press opens the popup");
+    assert_eq!(client.input(Event::PointerUp { button: Button::Left, x, y }).unwrap(), None, "the release is the popup's");
+    assert!(client.mirror().popup_open(), "the select is open in the client");
+    assert_eq!(client.pointer_sent(), 0);
+}
+
+#[test]
+fn a_stream_client_sends_a_select_click_and_the_server_runs_it() {
+    let mut client = streamed(SELECT_APP);
+    let (x, y) = text_centre(client.mirror().display(), "Apple  v").expect("the select is drawn");
+    assert!(matches!(client.input(Event::PointerDown { button: Button::Left, x, y }), Ok(Some(_))), "the press goes up");
+    assert!(matches!(client.input(Event::PointerUp { button: Button::Left, x, y }), Ok(Some(_))), "the release goes up");
+    wait_for(&mut client, "Choice b");
+    assert!(!client.mirror().popup_open(), "no popup is opened in the client");
+}
+
+#[test]
+fn a_stream_client_leaves_the_state_to_the_server_and_shows_the_enter_and_the_leave() {
+    let mut client = streamed(POINTER_APP);
+    let (x, y) = text_centre(client.mirror().display(), "Box").expect("the box is drawn");
+    let (_, below) = across_the_box(&client);
+    client.move_pointer(x, y).unwrap();
+    wait_for(&mut client, "Enters 1 Leaves 0");
+    client.move_pointer(below.0, below.1).unwrap();
+    wait_for(&mut client, "Enters 1 Leaves 1");
+    assert_eq!(client.pointer_sent(), 2, "each move went up on its own");
 }

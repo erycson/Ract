@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link, NetError};
-pub use ract_remote::Resume;
+pub use ract_remote::{PointerMode, Resume};
 use ract_remote::{decode, encode, ClientMsg, Event, InputEvent, Mirror, ServerMsg, Token};
 
 pub use banner::banner;
@@ -147,6 +147,8 @@ pub struct Client {
     pointer_unknown: bool,
     /// How many pointer messages have gone up, which the tests count.
     pointer_sent: u64,
+    /// How the server takes the input, as its welcome said. `Events` until a connection says otherwise.
+    pointer_mode: PointerMode,
     /// What the polls of `connect` took in. `connect` returns without them, so the first `wait_frame` reports them: a first
     /// frame that arrives while the client connects is not lost.
     unreported: Received,
@@ -194,6 +196,7 @@ impl Client {
             pointer_wait: Vec::new(),
             pointer_unknown: false,
             pointer_sent: 0,
+            pointer_mode: PointerMode::Events,
             unreported: Received::default(),
             overlay: Box::new(banner),
             on_state: None,
@@ -251,8 +254,14 @@ impl Client {
         if let Some((x, y)) = at {
             self.locate(x, y);
         }
-        // A pointer move joins the path to the server, as `move_pointer` sends it, rather than going up as it is.
         if let Event::PointerMove { x, y } = event {
+            if self.pointer_mode == PointerMode::Stream {
+                return Ok(match self.stream_move(x, y)? {
+                    Some(seq) => Delivery::Sent(seq),
+                    None => Delivery::Discarded,
+                });
+            }
+            // A pointer move joins the path to the server, as `move_pointer` sends it, rather than going up as it is.
             if self.link.is_none() {
                 return Ok(Delivery::Discarded);
             }
@@ -262,8 +271,8 @@ impl Client {
             });
         }
         // A press, wheel turn or choice moves the server's pointer to its own position, so the path to that position goes up
-        // first, and the event after it.
-        if let Some(at) = at {
+        // first, and the event after it. In stream mode every move has gone up already, and the event carries its position.
+        if let (Some(at), PointerMode::Events) = (at, self.pointer_mode) {
             self.reach(at, prev, true)?;
         }
         self.seq += 1;
@@ -293,20 +302,36 @@ impl Client {
     /// Takes one input event of the window. An open select's popup takes what is its own, with no message, and a choice is
     /// the only thing it sends. Anything else is sent as `send` sends it. Returns the delivery when an event went up.
     pub fn input(&mut self, event: Event) -> Result<Option<Delivery>, String> {
+        // In stream mode the client resolves nothing: the server takes every input, a select's popup included.
+        if self.pointer_mode == PointerMode::Stream {
+            return self.send(event).map(Some);
+        }
         match self.mirror.route(event) {
             Some(event) => self.send(event).map(Some),
             None => Ok(None),
         }
     }
 
-    /// Moves the pointer to (x, y), in CSS pixels. The hover states the client can resolve change at once, in the mirror. The
-    /// server hears the pointer only when the move reaches a box that takes a pointer, or when a hover state needs it: then
-    /// the move goes up with the points of the boxes it crosses, and at most one is unanswered at a time. Returns the
-    /// delivery when a message was sent now, None when none was.
+    /// Moves the pointer to (x, y), in CSS pixels. In events mode the hover states the client can resolve change at once, in
+    /// the mirror. The server hears the pointer only when the move reaches a box that takes a pointer, or when a hover state
+    /// needs it: then the move goes up with the points of the boxes it crosses, and at most one is unanswered at a time. In
+    /// stream mode every move goes up as it happens. Returns the delivery when a message was sent now, None when none was.
     pub fn move_pointer(&mut self, x: f32, y: f32) -> Result<Option<Delivery>, String> {
         let prev = self.pointer;
         self.locate(x, y);
+        if self.pointer_mode == PointerMode::Stream {
+            return Ok(self.stream_move(x, y)?.map(Delivery::Sent));
+        }
         Ok(self.reach((x, y), prev, false)?.map(Delivery::Sent))
+    }
+
+    /// Sends a pointer move as it happens, with no wait for the answer to the one before it. Nothing goes up while the
+    /// connection is down: a pointer move is not kept.
+    fn stream_move(&mut self, x: f32, y: f32) -> Result<Option<u64>, String> {
+        if self.link.is_none() {
+            return Ok(None);
+        }
+        self.put(Event::PointerMove { x, y }).map(Some)
     }
 
     /// Where the pointer is, in CSS pixels, once it has been known. The wheel carries it.
@@ -317,11 +342,23 @@ impl Client {
     /// Records where the pointer is, and resolves the hover states it changes in the mirror.
     fn locate(&mut self, x: f32, y: f32) {
         self.pointer = Some((x, y));
-        self.mirror.pointer(x, y);
+        // In stream mode the server resolves the hover states, so the mirror does not.
+        if self.pointer_mode == PointerMode::Events {
+            self.mirror.pointer(x, y);
+        }
     }
 
     /// Sends the pointer to the server, if the server needs it and does not have it yet. Returns the delivery, if it sent one.
     fn sync_pointer(&mut self) -> Result<Option<Delivery>, String> {
+        if self.pointer_mode == PointerMode::Stream {
+            // Every move goes up as it happens, so the server only lacks the pointer after a resume, when the moves made while
+            // away were not kept. Then the position goes up once.
+            if !std::mem::take(&mut self.pointer_unknown) {
+                return Ok(None);
+            }
+            let Some((x, y)) = self.pointer else { return Ok(None) };
+            return self.put(Event::PointerMove { x, y }).map(|seq| Some(Delivery::Sent(seq)));
+        }
         let Some(to) = self.pointer else { return Ok(None) };
         Ok(self.reach(to, Some(to), false)?.map(Delivery::Sent))
     }
@@ -413,6 +450,11 @@ impl Client {
     /// How many pointer messages have gone up on this client's connections. The tests count them.
     pub fn pointer_sent(&self) -> u64 {
         self.pointer_sent
+    }
+
+    /// How the server takes the input, as its welcome said.
+    pub fn pointer_mode(&self) -> PointerMode {
+        self.pointer_mode
     }
 
     /// Does what is due on the connection: makes the attempt in progress finish, sends the pings, and applies what the server
@@ -588,9 +630,10 @@ impl Client {
 
     /// A connection is up: the session it names is resumed, or a new one has started. Then the input kept while away goes out.
     fn adopt(&mut self, link: Link, welcome: ServerMsg) {
-        let ServerMsg::Welcome { token, resume, input_seq } = welcome else {
+        let ServerMsg::Welcome { token, resume, input_seq, pointer } = welcome else {
             return;
         };
+        self.pointer_mode = pointer;
         self.token = Some(token);
         self.had_session = true;
         self.link = Some(link);

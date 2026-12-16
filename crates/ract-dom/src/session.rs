@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use aura_core::runner::{FrameState, FrameText};
 use aura_core::{ElementState, HookContext, MouseButton, Element, TextFonts, WindowEvent};
-use ract_remote::{Button, Event, FrameSender, ImageSender, InputEvent, InputGate, ServerMsg, WireError};
+use ract_remote::{Button, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError};
 
 use crate::{engine_root, startup_fonts, tick_app, AppHost, AppSource, JsEngine};
 
@@ -25,6 +25,8 @@ pub struct Session {
     fonts: Vec<ServerMsg>,
     /// How many of `fonts` the current connection has been sent.
     fonts_sent: usize,
+    /// Whether the session is in `PointerMode::Stream`: every input that runs gets a frame, whether or not the app changed.
+    stream: bool,
 }
 
 /// The window's text handling, with each font and sans family it takes noted in `fonts`, so that the session can send
@@ -101,7 +103,19 @@ impl Session {
             frames: FrameSender::default(),
             fonts,
             fonts_sent: 0,
+            stream: false,
         })
+    }
+
+    /// Sets how the input reaches this session. `Events` is the default: the frame marks the hover states, the selects and the
+    /// pointer boxes that the client resolves. `Stream` marks none of them, so the client resolves nothing and the server
+    /// paints every state, and every input that runs gets a frame.
+    pub fn set_pointer_mode(&mut self, mode: PointerMode) {
+        let events = mode == PointerMode::Events;
+        self.frame.interaction.hover_slots = events;
+        self.frame.interaction.select_slots = events;
+        self.frame.interaction.pointer_slots = events;
+        self.stream = !events;
     }
 
     /// The last input number run, 0 if none. A resumed connection tells its client this.
@@ -123,8 +137,16 @@ impl Session {
         if !self.gate.admit(input)? {
             return Ok(false);
         }
-        // The client does not send every pointer move, so a press or a wheel turn brings the pointer with it. The server's
-        // pointer is moved there first, so its hover state is the one the client shows.
+        let redraw = self.run(input)?;
+        // In stream mode every input that runs is painted, whether or not it changed the app.
+        Ok(redraw || self.stream)
+    }
+
+    /// Runs an input event the gate admitted. Returns whether the event asked for a frame, or the app's state changed while
+    /// it ran.
+    fn run(&mut self, input: &InputEvent) -> Result<bool, WireError> {
+        // A press or a wheel turn carries its pointer. In events mode the client does not send every move, so the server's
+        // pointer is moved there first, and its hover state is the one the client shows.
         let mut moved = false;
         let at = match input.event {
             Event::PointerDown { x, y, .. }
@@ -462,6 +484,36 @@ mod tests {
         let (x, y) = centre_of(&screen, "Count 0");
         let moved = InputEvent { seq: 1, event: Event::PointerMove { x, y } };
         assert!(!session.apply(&moved).unwrap(), "no pointer handler and no hover change: no frame");
+    }
+
+    #[test]
+    fn a_stream_session_gives_every_input_a_frame_and_marks_nothing_for_the_client() {
+        let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
+        session.set_pointer_mode(PointerMode::Stream);
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        let (x, y) = centre_of(&screen, "Count 0");
+        // Over a box with no handler a move changes nothing, but in stream mode it is run and its frame follows.
+        let moved = InputEvent { seq: 1, event: Event::PointerMove { x, y } };
+        assert!(session.apply(&moved).unwrap(), "stream mode: every input that runs is painted");
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert!(
+            !screen.commands().iter().any(|c| matches!(c, Cmd::Hover { .. } | Cmd::Select { .. } | Cmd::Pointer { .. })),
+            "the client is given no marker to resolve anything with"
+        );
+    }
+
+    #[test]
+    fn a_stream_session_paints_the_hover_state_itself() {
+        let mut session = Session::new(SERVER_HOVER_CSS, CARD_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        session.set_pointer_mode(PointerMode::Stream);
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        let (x, y) = centre_of(&screen, "Card");
+        session.apply(&InputEvent { seq: 1, event: Event::PointerMove { x, y } }).unwrap();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert_eq!(quad_under(&screen, "Card"), Some(aura_core::Color::rgba(255, 0, 0, 1.0)));
+        assert!(!screen.commands().iter().any(|c| matches!(c, Cmd::Hover { .. })), "the server's paint is the state, no marker");
     }
 
     #[test]

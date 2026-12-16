@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ract_dom::session::Session;
 use ract_net::{Heartbeat, Link, NetError};
-use ract_remote::{check_resize, decode, encode, ClientMsg, Event, Resume, ServerMsg, Token, TOKEN_BYTES};
+use ract_remote::{check_resize, decode, encode, ClientMsg, Event, PointerMode, Resume, ServerMsg, Token, TOKEN_BYTES};
 
 /// How often the app's timers and jobs are run, as the runner's window ticks.
 const TICK: Duration = Duration::from_millis(16);
@@ -51,6 +51,8 @@ pub struct Options {
     pub max_parked: usize,
     /// The ping and silence limits that tell a vanished client from a slow one.
     pub heartbeat: Heartbeat,
+    /// How the input reaches the server: `Events` (the default) or `Stream`. Told to each client in its Welcome.
+    pub pointer: PointerMode,
 }
 
 impl Default for Options {
@@ -60,6 +62,7 @@ impl Default for Options {
             park_for: DEFAULT_PARK_FOR,
             max_parked: DEFAULT_MAX_PARKED,
             heartbeat: Heartbeat::default(),
+            pointer: PointerMode::default(),
         }
     }
 }
@@ -275,7 +278,8 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
     }
 
     let token = new_token()?;
-    let session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
+    let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
+    session.set_pointer_mode(shared.options.pointer);
     shared.insert_live(&token);
     own(link, Some(slot), session, token, kind, shared)
 }
@@ -291,7 +295,12 @@ fn own(
     shared: &Shared,
 ) -> Result<(), String> {
     loop {
-        let welcome = ServerMsg::Welcome { token: Token(token.clone()), resume: kind, input_seq: session.input_seq() };
+        let welcome = ServerMsg::Welcome {
+            token: Token(token.clone()),
+            resume: kind,
+            input_seq: session.input_seq(),
+            pointer: shared.options.pointer,
+        };
         link.queue(encode(&welcome).map_err(|e| e.to_string())?);
         if kind == Resume::Resumed {
             session.resync();

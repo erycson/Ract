@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ract_client::{text_centre, texts, Client, ClientOptions, ConnState, Delivery};
 use ract_net::Heartbeat;
-use ract_remote::{Button, Event};
+use ract_remote::{Button, Event, PointerMode};
 use ract_server::{serve, AppSpec, Options};
 
 const APP: &str = r#"
@@ -108,10 +108,14 @@ fn pump(mut from: TcpStream, mut to: TcpStream, mode: Arc<Mutex<Mode>>) {
 
 /// Starts a server that keeps a dropped session for `park_for`, and returns its address.
 fn start_server(park_for: Duration) -> SocketAddr {
+    start_app(APP, Options { park_for, ..Options::default() })
+}
+
+/// Starts a server running `source` with `options`, and returns its address.
+fn start_app(source: &str, options: Options) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().expect("the listener's address");
-    let app = AppSpec { css: String::new(), source: APP.to_string(), filename: "App.tsx".to_string() };
-    let options = Options { park_for, ..Options::default() };
+    let app = AppSpec { css: String::new(), source: source.to_string(), filename: "App.tsx".to_string() };
     thread::spawn(move || {
         let _ = serve(listener, app, options);
     });
@@ -264,6 +268,40 @@ fn a_silent_connection_is_noticed_by_the_client_which_reconnects_and_resumes() {
 
     let seen = states.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(seen, vec![ConnState::Online, ConnState::Reconnecting, ConnState::Online], "the states the client went through");
+}
+
+/// A box that counts its enters, with a plain element below it.
+const HOVER_APP: &str = r#"
+    function App() {
+        const [enters, setEnters] = React.useState(0);
+        return (
+            <div>
+                <span>Enters {enters}</span>
+                <div onMouseEnter={() => setEnters((n) => n + 1)}>Box</div>
+            </div>
+        );
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+#[test]
+fn a_stream_client_gives_the_server_its_pointer_once_a_session_resumes() {
+    let server = Options { park_for: Duration::from_secs(30), pointer: PointerMode::Stream, ..Options::default() };
+    let proxy = Proxy::start(start_app(HOVER_APP, server));
+    let mut client = Client::start(proxy.addr, 400, 300, 1.0, options(16));
+    drive_until(&mut client, "the first frame", |c| c.state() == ConnState::Online && on_screen(c, "Enters 0"));
+
+    proxy.set(Mode::Refuse);
+    proxy.cut();
+    drive_until(&mut client, "the drop", |c| c.state() == ConnState::Reconnecting);
+
+    // The pointer reaches the box while the client is away. The move is not kept, so the server has not heard it.
+    let (x, y) = text_centre(client.mirror().display(), "Box").expect("the box is drawn");
+    client.move_pointer(x, y).unwrap();
+
+    // After the resume the pointer's position goes up once, and the server runs the enter the move made.
+    proxy.set(Mode::Forward);
+    drive_until(&mut client, "the resume", |c| c.state() == ConnState::Online && on_screen(c, "Enters 1"));
 }
 
 #[test]
