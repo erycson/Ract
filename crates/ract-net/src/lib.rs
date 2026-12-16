@@ -2,7 +2,8 @@
 //! blocks, then the socket is nonblocking and carries the binary messages of `ract_remote`.
 //!
 //! There is no TLS and no authentication here. The server binds loopback unless it is told otherwise (`ract-server`), and
-//! the protocol is only safe for a peer on that same machine until those exist.
+//! the protocol is only safe for a peer on that same machine until those exist. A handshake that carries an `Origin`
+//! header is refused, so a web page open in a browser cannot drive the server; the native client sends none.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -11,6 +12,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use ract_remote::MAX_MESSAGE_BYTES;
+use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tungstenite::http::header::ORIGIN;
+use tungstenite::http::StatusCode;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
@@ -89,10 +93,20 @@ impl Link {
         Self::finish(ws)
     }
 
-    /// Does the server's side of the handshake on an accepted connection.
+    /// Does the server's side of the handshake on an accepted connection. A handshake with an `Origin` header is refused
+    /// with 403: a browser always sends one, and a web page must not reach the app through a socket on this machine.
     pub fn accept(stream: TcpStream) -> Result<Self, NetError> {
         prepare(&stream)?;
-        let ws = tungstenite::accept_with_config(stream, Some(config())).map_err(|e| NetError::Handshake(e.to_string()))?;
+        let refuse_origin = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+            if request.headers().contains_key(ORIGIN) {
+                let mut refused = ErrorResponse::new(Some("an Origin header is refused".to_string()));
+                *refused.status_mut() = StatusCode::FORBIDDEN;
+                return Err(refused);
+            }
+            Ok(response)
+        };
+        let ws = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(config()))
+            .map_err(|e| NetError::Handshake(e.to_string()))?;
         Self::finish(ws)
     }
 
@@ -224,5 +238,36 @@ mod tests {
         }
         // A peer that drops the socket without a close frame may show up as a protocol error or as `Closed`.
         assert!(result.is_err(), "got {result:?}");
+    }
+
+    #[test]
+    fn a_handshake_with_an_origin_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // What a web page does: the browser sends an Origin header on the handshake.
+        let page = thread::spawn(move || {
+            let stream = TcpStream::connect(addr).unwrap();
+            let uri: tungstenite::http::Uri = format!("ws://{addr}/").parse().unwrap();
+            let request = tungstenite::ClientRequestBuilder::new(uri).with_header("Origin", "http://page.example");
+            tungstenite::client::client_with_config(request, stream, None).is_err()
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let refused = match Link::accept(stream) {
+            Ok(_) => panic!("a handshake with an Origin header was served"),
+            Err(e) => e.to_string(),
+        };
+        assert!(refused.contains("403"), "refused, but not with 403: {refused}");
+        assert!(page.join().unwrap(), "the client that sent an Origin header was not refused");
+    }
+
+    #[test]
+    fn a_handshake_without_an_origin_is_served() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The native client sends no Origin header.
+        let native = thread::spawn(move || Link::connect(addr).is_ok());
+        let (stream, _) = listener.accept().unwrap();
+        assert!(Link::accept(stream).is_ok(), "a handshake without an Origin header was refused");
+        assert!(native.join().unwrap(), "the native client was refused");
     }
 }
