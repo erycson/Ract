@@ -26,6 +26,7 @@ pub mod damage;
 pub mod hover;
 mod kerning;
 pub mod perf;
+pub mod scroll;
 pub mod select;
 mod text_layout;
 

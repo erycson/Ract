@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use aura_layout::ComputedRect;
 use aura_render::hover::hovered_ids;
+use aura_render::scroll;
 use aura_render::select::{self, SelectPopup, SelectSlot};
 use aura_render::DisplayCommand;
 
@@ -447,17 +448,15 @@ impl InteractionState {
         self.repaint_hint = None;
         for s in scrolls.iter().rev() {
             if s.rect.contains(x, y) {
-                let max_scroll = (s.content_height - s.rect.height).max(0.0);
                 let cur = self.scroll_offsets.borrow().get(&s.id).copied().unwrap_or(0.0);
-                let next = (cur - delta_y).clamp(0.0, max_scroll);
-                if (next - cur).abs() > 0.01 {
-                    self.scroll_offsets.borrow_mut().insert(s.id.clone(), next);
-                    // The scrolled box is the area the runner repaints for this scroll. Anything the scroll changes outside
-                    // it is still repainted, since the frame's diff finds it.
-                    self.repaint_hint = Some(s.rect);
-                    return true;
-                }
-                return false;
+                let Some(next) = scroll::wheel_offset(cur, delta_y, s.content_height, s.rect.height) else {
+                    return false;
+                };
+                self.scroll_offsets.borrow_mut().insert(s.id.clone(), next);
+                // The scrolled box is the area the runner repaints for this scroll. Anything the scroll changes outside
+                // it is still repainted, since the frame's diff finds it.
+                self.repaint_hint = Some(s.rect);
+                return true;
             }
         }
         false

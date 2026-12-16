@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
 use aura_render::hover::{hover_variant, HoverSlot};
+use aura_render::scroll;
 use aura_render::select::{Look, SelectSlot};
 use aura_render::DisplayCommand;
 
@@ -13,11 +14,6 @@ use crate::element::LayoutBox;
 use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
 use crate::inline::{layout_paragraph, WrapMode};
 use crate::layout_tree::{built_style, BuiltKind, BuiltNode, TextMeasure};
-use crate::runner::SCROLLBAR_WIDTH;
-
-/// The arrow area at each end of a scroll bar's track, in CSS px. The thumb runs between the two, as in Chrome's
-/// thin bar.
-const SCROLLBAR_ARROW: f32 = 13.0;
 
 pub(crate) struct CollectCtx<'a> {
     pub tree: &'a CalcTree<TextMeasure>,
@@ -318,7 +314,7 @@ pub(crate) fn collect_commands(
             ctx.scrolls.push(ScrollTarget {
                 id: id.clone(),
                 rect,
-                content_height: max_bottom + 12.0,
+                content_height: scroll::content_height(max_bottom),
             });
             ctx.commands.push(DisplayCommand::PushClip(rect));
             for child in &node.children {
@@ -326,22 +322,10 @@ pub(crate) fn collect_commands(
             }
             ctx.commands.push(DisplayCommand::PopClip);
 
-            if max_bottom > rect.height && rect.height > 10.0 {
-                // The thumb sits in the gutter that layout reserved inside the right border, between the arrow areas.
-                let right = rect.x + rect.width - layout.border.right;
-                let track_top = rect.y + layout.border.top + SCROLLBAR_ARROW;
-                let track = rect.height - layout.border.top - layout.border.bottom - 2.0 * SCROLLBAR_ARROW;
-                let ratio = (rect.height / max_bottom).clamp(0.1, 1.0);
-                let bar_h = track * ratio;
-                let max_scroll = (max_bottom - rect.height).max(1.0);
-                let bar_y = track_top + (scroll_y / max_scroll) * (track - bar_h);
+            let border = [layout.border.top, layout.border.right, layout.border.bottom];
+            if let Some(bar) = scroll::thumb(rect, border, max_bottom, scroll_y) {
                 ctx.commands.push(DisplayCommand::Quad {
-                    rect: ComputedRect {
-                        x: right - SCROLLBAR_WIDTH + 2.0,
-                        y: bar_y,
-                        width: 5.0,
-                        height: bar_h,
-                    },
+                    rect: bar,
                     style: Style {
                         background_color: Color::rgba(204, 204, 204, 1.0),
                         border_radius: 2.5,

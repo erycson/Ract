@@ -601,7 +601,7 @@ pub(crate) fn layout_frame(
 
 /// Width of a vertical scroll bar in CSS px: the thin bar a browser draws on Windows, reserved inside a scroll box's
 /// border.
-pub(crate) const SCROLLBAR_WIDTH: f32 = 10.0;
+pub(crate) const SCROLLBAR_WIDTH: f32 = aura_render::scroll::BAR_WIDTH;
 
 /// Reserves the bar's width in each scroll box whose content runs past its height, as a browser does for
 /// `overflow: auto`. Taffy reserves that width in every scroll box, and a bar's height along the bottom too, so a
