@@ -268,6 +268,7 @@ impl Cmd {
                     height: *height,
                     border_radius: *border_radius,
                     opacity: *opacity,
+                    file: None,
                 }
             }
             Cmd::PushClip { rect } => DisplayCommand::PushClip(rect.0),
@@ -473,6 +474,7 @@ mod tests {
             height: side,
             border_radius: 0.0,
             opacity: 1.0,
+            file: None,
         }
     }
 

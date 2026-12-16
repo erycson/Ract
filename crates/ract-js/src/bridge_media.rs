@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use aura_core::{decode_image_bytes, rasterize_svg, ClickHandler, Element, ImageProps, Style};
+use aura_core::{decode_image_bytes, rasterize_svg, AssetFile, ClickHandler, Element, ImageProps, Style};
 use rquickjs::function::IntoArgs;
 use rquickjs::{Ctx, Function, JsLifetime, Object, Result as QjsResult, TypedArray, Value};
 
@@ -211,6 +211,7 @@ impl RenderState {
                     height: rh,
                     style: img_style,
                     on_click: None,
+                    file: None,
                 });
                 let mut wrap_style = style;
                 if matches!(wrap_style.width, aura_core::Val::Auto) {
@@ -246,6 +247,7 @@ impl RenderState {
                     height: rh,
                     style: img_style,
                     on_click: None,
+                    file: None,
                 })
             }
         } else {
@@ -531,6 +533,8 @@ struct Decoded {
     rgba: Vec<u8>,
     /// The SVG source, kept so the image can be rasterized again at the size it is drawn at.
     svg: Option<String>,
+    /// The public file the bitmap decodes, for a raster image in the app's folder (see `aura_render::AssetFile`).
+    file: Option<AssetFile>,
 }
 
 struct Entry {
@@ -621,7 +625,7 @@ impl ImageCache {
         if let (Some(svg), Some((w, h))) = (&entry.svg, target) {
             if entry.sized.as_ref().map(|(size, _)| *size) != Some((w, h)) {
                 let fresh = aura_core::rasterize_svg(svg, w, h).map(|(rw, rh, rgba)| {
-                    let image = ImageProps { key: image_key(&key, Some((w, h))), rgba: Arc::new(rgba), width: rw, height: rh, style: Style::default(), on_click: None };
+                    let image = ImageProps { key: image_key(&key, Some((w, h))), rgba: Arc::new(rgba), width: rw, height: rh, style: Style::default(), on_click: None, file: None };
                     ((w, h), image)
                 });
                 let before = entry.sized.as_ref().map_or(0, |(_, s)| s.rgba.len());
@@ -638,7 +642,7 @@ impl ImageCache {
 
     /// Stores a finished fetch and returns the bitmap's size, or None when the fetch failed.
     fn settle(&mut self, url: String, decoded: Option<Decoded>) -> Option<(u32, u32)> {
-        let Decoded { width, height, rgba, svg } = decoded?;
+        let Decoded { width, height, rgba, svg, file } = decoded?;
         let key = cache_key(&url).into_owned();
         if let Some(old) = self.entries.remove(&key) {
             self.order.remove(&old.stamp);
@@ -647,7 +651,7 @@ impl ImageCache {
         let stamp = self.next_stamp();
         // Stamped with the current frame, so the bitmap survives until the frame that draws it.
         let entry = Entry {
-            image: ImageProps { key: image_key(&key, None), rgba: Arc::new(rgba), width, height, style: Style::default(), on_click: None },
+            image: ImageProps { key: image_key(&key, None), rgba: Arc::new(rgba), width, height, style: Style::default(), on_click: None, file: file.map(Arc::new) },
             svg: svg.map(Arc::from),
             sized: None,
             stamp,
@@ -718,11 +722,11 @@ fn decode_data_uri(src: &str) -> Option<Decoded> {
             None => percent_decode_utf8(rest.split_once(',')?.1),
         };
         let (width, height, rgba) = aura_core::rasterize_svg_intrinsic(&svg)?;
-        return Some(Decoded { width, height, rgba, svg: Some(svg) });
+        return Some(Decoded { width, height, rgba, svg: Some(svg), file: None });
     }
     let (_, b64) = src.split_once("base64,")?;
     let (width, height, rgba) = decode_image_bytes(&decode_base64(b64)?)?;
-    Some(Decoded { width, height, rgba, svg: None })
+    Some(Decoded { width, height, rgba, svg: None, file: None })
 }
 
 /// The renderer's cache key for a bitmap: its URL, plus the size an SVG was rasterized at.
@@ -789,8 +793,8 @@ fn native_image_size<'js>(ctx: Ctx<'js>, url: String) -> Option<Vec<u32>> {
         return Some(vec![image.width, image.height]);
     }
     let base = with_images(&ctx, |c| c.public_dir.clone())?;
-    let (key, path, svg) = public_file(&url, &base)?;
-    let loaded = load_cached(&ctx, &key, None, || decode_public_file(&std::fs::read(&path).ok()?, svg));
+    let (key, path, svg, rel) = public_file(&url, &base)?;
+    let loaded = load_cached(&ctx, &key, None, || decode_public_file(&std::fs::read(&path).ok()?, svg, &rel));
     Some(loaded.map_or(Vec::new(), |image| vec![image.width, image.height]))
 }
 
@@ -848,10 +852,10 @@ fn decode_remote_image(bytes: &[u8], content_type: &str) -> Option<Decoded> {
     if content_type.contains("svg") || head.trim_start().starts_with("<svg") {
         let source = String::from_utf8_lossy(bytes).into_owned();
         let (width, height, rgba) = aura_core::rasterize_svg_intrinsic(&source)?;
-        return Some(Decoded { width, height, rgba, svg: Some(source) });
+        return Some(Decoded { width, height, rgba, svg: Some(source), file: None });
     }
     let (width, height, rgba) = decode_image_bytes(bytes)?;
-    Some(Decoded { width, height, rgba, svg: None })
+    Some(Decoded { width, height, rgba, svg: None, file: None })
 }
 
 /// The pixel size an element draws at. An SVG is rasterized at twice that, as the data-URI path does. None when the
@@ -916,14 +920,14 @@ fn load_cached(
 
 /// A relative `src` in the public directory, drawn at `target` pixels (None keeps the intrinsic size). See `public_file`.
 fn public_file_image(ctx: &Ctx<'_>, src: &str, target: Option<(u32, u32)>, base: Option<&std::path::Path>) -> Option<ImageProps> {
-    let (key, path, svg) = public_file(src, base?)?;
-    load_cached(ctx, &key, target, || decode_public_file(&std::fs::read(&path).ok()?, svg))
+    let (key, path, svg, rel) = public_file(src, base?)?;
+    load_cached(ctx, &key, target, || decode_public_file(&std::fs::read(&path).ok()?, svg, &rel))
 }
 
 /// The file a relative `src` names in the public directory `base`, as (cache key, path, is an SVG), or None. The key holds
 /// the path, mtime and size, so an edited file shows on the next render, and a render that hits the cache costs one stat.
 // shortcut: the mtime check is one stat per public image per frame; upgrade to a check at most once a second if a profile shows it.
-fn public_file(src: &str, base: &std::path::Path) -> Option<(String, std::path::PathBuf, bool)> {
+fn public_file(src: &str, base: &std::path::Path) -> Option<(String, std::path::PathBuf, bool, String)> {
     if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
         return None;
     }
@@ -938,20 +942,22 @@ fn public_file(src: &str, base: &std::path::Path) -> Option<(String, std::path::
     let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     // The path as joined, not canonical: base and rel are fixed for the process, and canonicalizing opens the file each frame.
     let key = format!("file:{}:{}:{}", path.display(), mtime, meta.len());
-    Some((key, path.clone(), rel.ends_with(".svg")))
+    Some((key, path.clone(), rel.ends_with(".svg"), rel.to_string()))
 }
 
 /// Decodes a public file's bytes. An SVG keeps its source, so the cache rasterizes it at the size it is drawn at.
-fn decode_public_file(bytes: &[u8], svg: bool) -> Option<Decoded> {
+fn decode_public_file(bytes: &[u8], svg: bool, rel: &str) -> Option<Decoded> {
     #[cfg(test)]
     note_decode();
     if svg {
         let xml = String::from_utf8(bytes.to_vec()).ok()?;
         let (width, height, rgba) = aura_core::rasterize_svg_intrinsic(&xml)?;
-        return Some(Decoded { width, height, rgba, svg: Some(xml) });
+        return Some(Decoded { width, height, rgba, svg: Some(xml), file: None });
     }
     let (width, height, rgba) = decode_image_bytes(bytes)?;
-    Some(Decoded { width, height, rgba, svg: None })
+    // The file is named only when its path stays inside the folder, so a client can read it from its own copy.
+    let file = rel.split('/').all(|part| !part.is_empty() && part != "." && part != "..").then(|| AssetFile::of(rel.to_string(), bytes));
+    Some(Decoded { width, height, rgba, svg: None, file })
 }
 
 /// Calls a global hook from web_apis.js. A runtime without the loader has no hooks, so a missing one is skipped.

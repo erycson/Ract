@@ -36,6 +36,31 @@ pub type TextMeasurer = Box<dyn FnMut(&str, f32, u16, f32, f32, Option<f32>) -> 
 
 use aura_layout::{Align, Color, ComputedRect, Style};
 
+/// A file the app loaded from its own folder (an image or a font), named by its path under that folder (`img/logo.png`)
+/// and by the SHA-256 of its bytes. A remote session sends the path and the digest where it would send the bytes, and the
+/// client fetches the file from wherever the developer placed it (see `ract-remote`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetFile {
+    pub path: String,
+    pub digest: [u8; 32],
+}
+
+impl AssetFile {
+    /// The file at `path`, whose bytes are `bytes`.
+    pub fn of(path: String, bytes: &[u8]) -> Self {
+        Self { path, digest: content_digest(bytes) }
+    }
+}
+
+/// The SHA-256 of `bytes`: the digest an `AssetFile` carries, and the one a client checks a fetched file against.
+pub fn content_digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hash);
+    out
+}
+
 #[derive(Debug, Clone)]
 pub enum DisplayCommand {
     Quad {
@@ -65,6 +90,9 @@ pub enum DisplayCommand {
         height: u32,
         border_radius: f32,
         opacity: f32,
+        /// The file in the app's folder these pixels were decoded from, when it has one (a raster image from a public
+        /// file). A remote session may send this instead of the pixels.
+        file: Option<std::sync::Arc<AssetFile>>,
     },
     PushClip(ComputedRect),
     PushRoundedClip(ComputedRect, f32),

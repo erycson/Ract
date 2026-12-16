@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use aura_core::{
     events::ScrollOffsets,
-    runner::{run_app_with_viewport, FontInbox},
+    runner::{run_app_with_viewport, FontFile, FontInbox},
     Element, HookContext, Style, TextMeasurer, WindowConfig,
 };
 pub use ract_js::{JsEngine, NativeValue};
@@ -299,10 +299,11 @@ fn root_relative_path(src: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-fn load_font_face_bytes(src: &str) -> Option<Vec<u8>> {
-    // A font embedded in the sheet, as Heroic's Outfit is, carries its bytes in the URL.
+fn load_font_face_bytes(src: &str) -> Option<FontFile> {
+    // A font embedded in the sheet, as Heroic's Outfit is, carries its bytes in the URL, so it is no file of the app.
     if let Some(data) = src.strip_prefix("data:") {
-        return ract_js::decode_base64(data.split_once("base64,")?.1);
+        let data = ract_js::decode_base64(data.split_once("base64,")?.1)?;
+        return Some(FontFile { file: None, data });
     }
     let rel = root_relative_path(src)?;
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
@@ -328,7 +329,9 @@ fn load_font_face_bytes(src: &str) -> Option<Vec<u8>> {
     for root in roots {
         let p = root.join(&rel);
         if let Ok(bytes) = std::fs::read(&p) {
-            return Some(bytes);
+            // The path is the one under the served root, which `root_relative_path` keeps inside it.
+            let file = aura_core::AssetFile::of(rel.clone(), &bytes);
+            return Some(FontFile { file: Some(file), data: bytes });
         }
     }
     None
@@ -418,7 +421,7 @@ struct FontFaceLoader {
 
 impl FontFaceLoader {
     /// The bytes of the engine's faces not offered yet, in source order.
-    fn take_new(&mut self, eng: &JsEngine) -> Vec<Vec<u8>> {
+    fn take_new(&mut self, eng: &JsEngine) -> Vec<FontFile> {
         let mut fresh = Vec::new();
         for ff in &eng.stylesheet().font_faces {
             // shortcut: GDI cannot pick a face by unicode-range, so only faces covering basic Latin load; upgrade when text outside Latin needs its own subset.
@@ -435,7 +438,7 @@ impl FontFaceLoader {
                     eprintln!(
                         "[RACT_DEBUG][FONT] @font-face '{}' loaded {} bytes from {}",
                         ff.family,
-                        bytes.len(),
+                        bytes.data.len(),
                         ff.src.chars().take(80).collect::<String>()
                     );
                 }
@@ -457,7 +460,7 @@ fn resize_reuses_render(scale_same: bool, styles_change: bool, reads_at_render: 
 }
 
 /// The fonts an app starts with: the @font-face files its first engine offers, and the sans family its sheet names.
-fn startup_fonts(host: &AppHost) -> (Vec<Vec<u8>>, Option<String>) {
+fn startup_fonts(host: &AppHost) -> (Vec<FontFile>, Option<String>) {
     let engine = host.current();
     let eng = engine.borrow();
     let faces = host.faces.borrow_mut().take_new(&eng);
@@ -557,7 +560,7 @@ fn engine_root(host: Rc<AppHost>) -> impl FnMut(&mut HookContext, f64, f64, f64)
 
 fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), String> {
     let (custom_fonts, sans_family) = startup_fonts(&host);
-    config.custom_fonts.extend(custom_fonts);
+    config.custom_fonts.extend(custom_fonts.into_iter().map(|font| font.data));
     if config.sans_serif_family.is_none() {
         config.sans_serif_family = sans_family;
     }
@@ -708,7 +711,9 @@ mod font_path_tests {
     fn a_remote_data_or_empty_font_url_names_no_file() {
         assert_eq!(root_relative_path("https://example.com/a.woff2"), None);
         assert_eq!(root_relative_path("data:font/woff2;base64,AAAA"), None);
-        assert_eq!(super::load_font_face_bytes("data:font/woff2;base64,AAEC"), Some(vec![0, 1, 2]), "an embedded font decodes from its URL");
+        let embedded = super::load_font_face_bytes("data:font/woff2;base64,AAEC").expect("an embedded font decodes from its URL");
+        assert_eq!(embedded.data, vec![0, 1, 2], "an embedded font decodes from its URL");
+        assert!(embedded.file.is_none(), "an embedded font is no file of the app");
         let html = r#"<head><STYLE type="text/css">html{font-size:13px}</STYLE><link rel=x><style>a{b:c}</style></head>"#;
         assert_eq!(super::inline_styles(html), "html{font-size:13px}\na{b:c}\n");
         assert_eq!(root_relative_path("/?v=1"), None);

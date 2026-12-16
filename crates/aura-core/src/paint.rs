@@ -520,7 +520,7 @@ pub(crate) fn collect_commands(
                 on_key_down: on_key_down.clone(),
             });
         }
-        BuiltKind::Image { key, rgba, width, height, style, on_click } => {
+        BuiltKind::Image { key, rgba, width, height, style, on_click, file } => {
             ctx.commands.push(DisplayCommand::Image {
                 rect,
                 key: *key,
@@ -529,6 +529,7 @@ pub(crate) fn collect_commands(
                 height: *height,
                 border_radius: style.border_radius,
                 opacity: style.opacity,
+                file: file.clone(),
             });
             if let Some(cb) = on_click {
                 ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: Rc::clone(cb) });
@@ -722,6 +723,7 @@ fn paint_background(commands: &mut Vec<DisplayCommand>, rect: ComputedRect, node
         height: image.height,
         border_radius: 0.0,
         opacity: image.style.opacity,
+        file: image.file.clone(),
     });
     commands.push(DisplayCommand::PopClip);
 }
@@ -831,6 +833,7 @@ mod tests {
                 height: 2,
                 style: Style { width: Val::Px(50.0), height: Val::Px(50.0), ..Default::default() },
                 on_click,
+                file: None,
             })
         };
         let mut tree: CalcTree<TextMeasure> = CalcTree::new();
@@ -1474,6 +1477,7 @@ mod tests {
             height: 10,
             style: contents.clone(),
             on_click: None,
+            file: None,
         });
         let input = Element::TextInput(crate::element::TextInputProps {
             id: "field".into(),

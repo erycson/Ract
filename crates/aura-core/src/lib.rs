@@ -14,7 +14,9 @@ pub use aura_layout::{
     Style, Val,
 };
 pub use aura_pal::{Backdrop, ElementState, MouseButton, WindowConfig, WindowEvent};
-pub use aura_render::{decode_image_bytes, perf, rasterize_svg, rasterize_svg_intrinsic, TextFonts, TextMeasurer};
+pub use aura_render::{
+    content_digest, decode_image_bytes, perf, rasterize_svg, rasterize_svg_intrinsic, AssetFile, TextFonts, TextMeasurer,
+};
 pub use element::{
     ClickHandler, Element, ImageProps, InlineRun, PointerHandler, PointerKind, PointerSpec, ScrollViewProps, SelectInfo,
     TextChangeHandler, TextInputProps,

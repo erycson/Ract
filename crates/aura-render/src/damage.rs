@@ -264,6 +264,7 @@ pub fn same_command(a: &DisplayCommand, b: &DisplayCommand) -> bool {
                 height: ha,
                 border_radius: ra_r,
                 opacity: oa,
+                ..
             },
             DisplayCommand::Image {
                 rect: rb,
@@ -273,6 +274,7 @@ pub fn same_command(a: &DisplayCommand, b: &DisplayCommand) -> bool {
                 height: hb,
                 border_radius: rb_r,
                 opacity: ob,
+                ..
             },
         ) => {
             same_rect(ra, rb)

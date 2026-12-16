@@ -17,6 +17,7 @@ image.workspace = true
 resvg.workspace = true
 wuff = "0.2"
 ttf-parser = "0.25"
+sha2 = "0.11"
 
 wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }

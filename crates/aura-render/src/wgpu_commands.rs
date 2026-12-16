@@ -86,6 +86,7 @@ pub(crate) fn build_draw_batches(
                 height: img_h,
                 border_radius,
                 opacity,
+                ..
             } => {
                 let dw = ((rect.width * scale_factor).round() as u32).max(1);
                 let dh = ((rect.height * scale_factor).round() as u32).max(1);

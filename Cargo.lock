@@ -253,6 +253,7 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "serde",
+ "sha2",
  "ttf-parser 0.25.1",
  "wgpu",
  "windows 0.58.0",

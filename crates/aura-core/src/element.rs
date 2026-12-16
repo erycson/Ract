@@ -88,6 +88,8 @@ pub struct ImageProps {
     /// Hit-tested like a Div's click handler, so an image with `onClick` is clickable.
     // shortcut: an image has no hover style, unlike a Div, and aura-core has no cursor; upgrade by adding hover_style here.
     pub on_click: Option<ClickHandler>,
+    /// The file in the app's folder the pixels came from, if any (see `aura_render::AssetFile`).
+    pub file: Option<std::sync::Arc<aura_render::AssetFile>>,
 }
 
 /// One styled piece of an `Element::Paragraph`.

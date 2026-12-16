@@ -37,12 +37,20 @@ where
     run_app_with_viewport(config, on_tick, move |cx, _, _, _| root_component(cx), |_, _, _| {})
 }
 
+/// A font file an app's @font-face loaded: its bytes, and the file in the app's folder they came from, if any. A font
+/// embedded in the sheet as a data: URL has no file.
+#[derive(Debug, Clone)]
+pub struct FontFile {
+    pub file: Option<aura_render::AssetFile>,
+    pub data: Vec<u8>,
+}
+
 /// Fonts an app finds while it renders, for the window to register before that frame lays out. The app fills it from
 /// inside `root_component`, and the window takes it right after.
 #[derive(Default)]
 pub struct FontInbox {
-    /// Font file bytes to register, in order.
-    pub faces: Vec<Vec<u8>>,
+    /// Font files to register, in order.
+    pub faces: Vec<FontFile>,
     /// The sans family to draw with from now on.
     pub sans_family: Option<String>,
 }
@@ -207,14 +215,14 @@ where
 /// The text a frame draws with: the fonts a render brings, and the measure layout runs with. A window's `Renderer` and a
 /// headless session's `TextFonts` both give it, so a frame lays out the same with either.
 pub trait FrameText {
-    fn load_font(&mut self, data: Vec<u8>);
+    fn load_font(&mut self, font: FontFile);
     fn use_sans_family(&mut self, family: &str);
     fn measure(&mut self, text: &str, font_size: f32, font_weight: u16, line_height_ratio: f32, letter_spacing: f32, max_width: Option<f32>) -> (f32, f32);
 }
 
 impl FrameText for Renderer {
-    fn load_font(&mut self, data: Vec<u8>) {
-        self.register_font_bytes(data);
+    fn load_font(&mut self, font: FontFile) {
+        self.register_font_bytes(font.data);
     }
 
     fn use_sans_family(&mut self, family: &str) {
@@ -227,8 +235,8 @@ impl FrameText for Renderer {
 }
 
 impl FrameText for TextFonts {
-    fn load_font(&mut self, data: Vec<u8>) {
-        self.register_font_bytes(data);
+    fn load_font(&mut self, font: FontFile) {
+        self.register_font_bytes(font.data);
     }
 
     fn use_sans_family(&mut self, family: &str) {
@@ -414,8 +422,8 @@ impl FrameState {
         if !inbox.faces.is_empty() || inbox.sans_family.is_some() {
             self.frame_layout.key = None;
         }
-        for data in inbox.faces {
-            text.load_font(data);
+        for font in inbox.faces {
+            text.load_font(font);
         }
         if let Some(family) = inbox.sans_family {
             text.use_sans_family(&family);
@@ -758,7 +766,7 @@ mod popup_tests {
     struct FixedText;
 
     impl FrameText for FixedText {
-        fn load_font(&mut self, _data: Vec<u8>) {}
+        fn load_font(&mut self, _font: FontFile) {}
         fn use_sans_family(&mut self, _family: &str) {}
         fn measure(&mut self, text: &str, font_size: f32, _font_weight: u16, line_height_ratio: f32, _letter_spacing: f32, _max_width: Option<f32>) -> (f32, f32) {
             (text.chars().count() as f32 * font_size * 0.5, font_size * line_height_ratio)

@@ -54,6 +54,7 @@ pub(crate) enum BuiltKind {
         height: u32,
         style: Style,
         on_click: Option<ClickHandler>,
+        file: Option<Arc<aura_render::AssetFile>>,
     },
 }
 
@@ -321,6 +322,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                     height: props.height,
                     style: props.style.clone(),
                     on_click: props.on_click.clone(),
+                    file: props.file.clone(),
                 },
                 children: Vec::new(),
             }]
@@ -1582,6 +1584,7 @@ mod image_tests {
             height: natural_h,
             style,
             on_click: None,
+            file: None,
         });
         let root = Element::div(Style::default(), None, vec![image]);
         let (taffy, built) = layout_frame(&root, 400.0, 400.0, &mut |_: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>| (0.0, 0.0))

@@ -492,6 +492,7 @@ impl Renderer {
                         height,
                         border_radius,
                         opacity,
+                        ..
                     } => {
                         let clip = clip_within(self.current_clip(&clip_stack), fill);
                         let dw = (rect.width * s).round().max(1.0) as u32;

@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use aura_core::runner::{FrameState, FrameText};
+use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::{ElementState, HookContext, MouseButton, Element, TextFonts, WindowEvent};
 use ract_remote::{Button, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError};
 
@@ -40,9 +40,9 @@ struct Recording<'a> {
 }
 
 impl FrameText for Recording<'_> {
-    fn load_font(&mut self, data: Vec<u8>) {
-        self.fonts.push(ServerMsg::Font { data: data.clone() });
-        self.text.load_font(data);
+    fn load_font(&mut self, font: FontFile) {
+        self.fonts.push(ServerMsg::Font { data: font.data.clone() });
+        self.text.load_font(font);
     }
 
     fn use_sans_family(&mut self, family: &str) {
@@ -78,9 +78,9 @@ impl Session {
         text.set_scale(scale);
         let (faces, sans_family) = startup_fonts(&host);
         let mut fonts = Vec::new();
-        for data in faces {
-            fonts.push(ServerMsg::Font { data: data.clone() });
-            text.register_font_bytes(data);
+        for font in faces {
+            fonts.push(ServerMsg::Font { data: font.data.clone() });
+            text.register_font_bytes(font.data);
         }
         if let Some(family) = sans_family {
             text.set_sans_serif_family(&family);

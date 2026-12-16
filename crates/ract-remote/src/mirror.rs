@@ -662,6 +662,7 @@ mod tests {
             height: 2,
             border_radius: 0.0,
             opacity: 1.0,
+            file: None,
         };
         let list = [image];
         let pixels = ImageSender::default().take_new(&list).remove(0);
