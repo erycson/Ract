@@ -778,6 +778,21 @@ fn perform_http_request(
     })
 }
 
+/// Whether `url` names the app's virtual origin, `http://localhost` on port 80, where the app's own files live.
+/// Scheme and host compare without case, a trailing dot on the host is ignored, and userinfo is skipped. Any other
+/// port, and every other host such as 127.0.0.1, is a real server and stays on the network.
+fn is_virtual_origin(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let (host, port) = host_port.rsplit_once(':').unwrap_or((host_port, ""));
+    scheme.eq_ignore_ascii_case("http")
+        && host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        && (port.is_empty() || port.parse::<u16>() == Ok(80))
+}
+
 /// `__ract_http_fetch(url, method, flatHeaders, body, id)`: starts a request; its reply is queued by id.
 /// `flatHeaders` is `[name, value, name, value, ...]`; `body` is a `Uint8Array` or `null`.
 fn native_http_fetch<'js>(
@@ -797,7 +812,8 @@ fn native_http_fetch<'js>(
     let id = cb_id as usize;
 
     let queue = with_state(&ctx, |st| st.pending_fetches.clone());
-    if !url.starts_with("http://") && !url.starts_with("https://") || url.starts_with("http://localhost/") {
+    let virtual_origin = is_virtual_origin(&url);
+    if virtual_origin || !url.starts_with("http://") && !url.starts_with("https://") {
         let rel = url
             .strip_prefix("http://localhost/")
             .unwrap_or(&url)
@@ -835,6 +851,13 @@ fn native_http_fetch<'js>(
                     }
                 }
             }
+        }
+        if virtual_origin {
+            // Nothing is sent: the app's origin has no server behind it, so a miss fails as a refused connection does.
+            if let Ok(mut q) = queue.lock() {
+                q.push(FetchReply { id, result: Err("connection refused".to_string()) });
+            }
+            return Ok(());
         }
     }
 
@@ -1011,7 +1034,7 @@ pub fn seed_reload_state(ctx: &Ctx<'_>, state: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::external_url_allowed;
+    use super::{external_url_allowed, is_virtual_origin, with_state};
 
     #[test]
     fn scripts_reach_only_web_and_mail_phone_schemes_of_the_os() {
@@ -1020,6 +1043,80 @@ mod tests {
         }
         for url in ["javascript:void 0", "blob:http://localhost/a", "data:text/html,hi", "file:///C:/x", "ms-msdt:/id x"] {
             assert!(!external_url_allowed(url), "{url} must stay refused");
+        }
+    }
+
+    #[test]
+    fn only_localhost_on_port_80_is_the_virtual_origin() {
+        for url in ["http://localhost", "http://localhost/", "HTTP://LocalHost:80/a?b", "http://u:p@localhost/x", "http://localhost./x"] {
+            assert!(is_virtual_origin(url), "{url} is the app's own origin");
+        }
+        for url in ["http://localhost:8080/", "http://127.0.0.1/", "https://localhost/", "http://localhost2/", "http://example.com/localhost/"] {
+            assert!(!is_virtual_origin(url), "{url} must reach the network");
+        }
+    }
+
+    #[test]
+    fn a_virtual_origin_miss_is_refused_at_once_and_other_hosts_still_connect() {
+        let mut engine = crate::JsEngine::new("").unwrap();
+        // A refusal is queued before the call returns. A request that reached the network is queued later, by its thread.
+        for (id, url) in [
+            (1, "http://localhost/no-such-file.png"),
+            (2, "HTTP://LOCALHOST/no-such-file.png"),
+            (3, "http://localhost:80/no-such-file.png"),
+            (4, "http://localhost"),
+            (5, "http://localhost/../no-such-file.png"),
+        ] {
+            engine.eval_script(&format!("globalThis.__ract_http_fetch(\"{url}\", \"GET\", [], null, {id});")).unwrap();
+        }
+        let queued = engine.ctx.with(|q| {
+            with_state(&q, |st| {
+                let fetches = st.pending_fetches.lock().unwrap();
+                fetches.iter().map(|r| (r.id, r.result.is_err())).collect::<Vec<_>>()
+            })
+        });
+        for id in 1..=5 {
+            assert!(queued.contains(&(id, true)), "fetch {id} was not refused at once: {queued:?}");
+        }
+
+        // The same miss through fetch() rejects with the TypeError a refused connection gives.
+        engine
+            .eval_script(
+                r#"
+                globalThis.__miss = "pending";
+                fetch("http://localhost/no-such-file.png").then(
+                    () => { globalThis.__miss = "resolved"; },
+                    (e) => { globalThis.__miss = e instanceof TypeError ? "TypeError" : "other"; });
+            "#,
+            )
+            .unwrap();
+        for _ in 0..400 {
+            engine.tick();
+            if engine.eval_script("if (globalThis.__miss === 'pending') throw Error('pending');").is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        engine
+            .eval_script("if (globalThis.__miss !== 'TypeError') throw Error('fetch settled as ' + globalThis.__miss);")
+            .unwrap();
+
+        // 127.0.0.1 and localhost on another port are real servers: the request reaches the listener.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for (id, host) in [(6, "127.0.0.1"), (7, "localhost")] {
+            engine
+                .eval_script(&format!("globalThis.__ract_http_fetch(\"http://{host}:{port}/x\", \"GET\", [], null, {id});"))
+                .unwrap();
+            let reached = (0..400).any(|_| match listener.accept() {
+                Ok(_) => true,
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    false
+                }
+            });
+            assert!(reached, "fetch {id} to http://{host}:{port} never reached its server");
         }
     }
 }
