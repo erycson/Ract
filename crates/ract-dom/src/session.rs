@@ -772,7 +772,13 @@ mod tests {
         let mut remote = Remote::start("", SELECT_PLAIN_APP);
         assert!(remote.mirror.selects().is_empty(), "a select nothing on the server changes is not the client's to open");
         let (x, y) = centre_of(&remote.screen, "Banana  v");
-        assert!(remote.click(x, y), "the click goes up to the server");
+        assert!(remote.click(x, y), "the press and the release go up to the server");
+        assert!(!remote.mirror.popup_open(), "the client draws no popup of its own");
+
+        // The server opened the popup on the press, and paints it in the frame it sends.
+        remote.draw();
+        let drawn = texts(remote.screen.commands());
+        assert!(drawn.contains(&"Apple".to_string()), "the server's popup is in the frame: {drawn:?}");
     }
 
     #[test]

@@ -167,15 +167,6 @@ impl RenderState {
             .get(cur_idx)
             .map(|(_, l)| format!("{l}  v"))
             .unwrap_or_else(|| "v".to_string());
-        let next_val = if !opts.is_empty() {
-            opts[(cur_idx + 1) % opts.len()].0.clone()
-        } else {
-            String::new()
-        };
-        // The choice handler is kept for the open popup a remote client draws; the click cycle takes the handler itself.
-        let on_choose = on_change.clone();
-        let cycle_click: Option<ClickHandler> =
-            on_change.map(|cb| Rc::new(move || cb(next_val.clone())) as ClickHandler);
         let mut sel_style = style;
         sel_style.flex_direction = aura_layout::FlexDir::Row;
         sel_style.align_items = aura_layout::Align::Center;
@@ -186,10 +177,12 @@ impl RenderState {
         txt_style.font_size = sel_style.font_size;
         txt_style.font_weight = sel_style.font_weight;
         txt_style.white_space_nowrap = true;
-        let mut element = Element::button(sel_style, cycle_click, vec![Element::span(txt_style, label)]);
-        if let (Element::Button { select, .. }, Some(on_choose)) = (&mut element, on_choose) {
+        // A click opens the select's popup (see `SelectInfo`), so the box itself takes no click handler. The popup's choice
+        // runs `on_change`, if the select has one.
+        let mut element = Element::button(sel_style, None, vec![Element::span(txt_style, label)]);
+        if let Element::Button { select, .. } = &mut element {
             if !opts.is_empty() {
-                *select = Some(SelectInfo { options: opts, selected: cur_idx, on_choose });
+                *select = Some(SelectInfo { options: opts, selected: cur_idx, on_choose: on_change });
             }
         }
         element

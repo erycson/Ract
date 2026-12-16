@@ -209,10 +209,11 @@ pub(crate) fn collect_commands(
                 if let Some(slot) = local_slot {
                     ctx.commands.push(DisplayCommand::Hover(Box::new(slot)));
                 }
-                // A select a client may open goes before its quad, with the handler a choice calls. Only a remote frame asks for
-                // these. Paint drops the marker again if a later target covers the select (see `finish_selects`).
+                // Every select with options is one the window can open (see `add_select`). A remote frame that asks for select
+                // slots also gets a marker before the quad, for a client to open, which needs a handler to choose into. Paint
+                // drops the marker again if a later target covers the select (see `finish_selects`).
                 let mut select_target = None;
-                if let Some(info) = select.as_ref().filter(|info| ctx.interaction.select_slots && !info.options.is_empty()) {
+                if let Some(info) = select.as_ref().filter(|info| !info.options.is_empty()) {
                     let slot = SelectSlot {
                         id: idx,
                         rect,
@@ -229,8 +230,10 @@ pub(crate) fn collect_commands(
                             letter_spacing: style.letter_spacing,
                         },
                     };
-                    ctx.commands.push(DisplayCommand::Select(Box::new(slot.clone())));
-                    select_target = Some((slot, Rc::clone(&info.on_choose)));
+                    if ctx.interaction.select_slots && info.on_choose.is_some() {
+                        ctx.commands.push(DisplayCommand::Select(Box::new(slot.clone())));
+                    }
+                    select_target = Some((slot, info.on_choose.clone()));
                 }
                 ctx.commands.push(DisplayCommand::Quad { rect, style: quad_style });
                 paint_background(ctx.commands, rect, node);

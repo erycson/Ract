@@ -3,11 +3,26 @@
 use std::collections::HashSet;
 
 use aura_render::hover::{hover_variant, hovered_ids, HoverSlot};
-use aura_render::select::{self, PopupState, SelectSlot};
+use aura_render::select::{self, Outcome, PopupState, SelectPopup, SelectSlot};
 use aura_layout::ComputedRect;
 use aura_render::DisplayCommand;
 
 use crate::{Button, Event, ImageStore, Screen, ServerMsg, WireError};
+
+/// What a popup's outcome sends on: the input itself, nothing, or the choice as `Event::Choose`.
+fn passed(outcome: Outcome, event: Event) -> Option<Event> {
+    match outcome {
+        Outcome::Pass => Some(event),
+        Outcome::Taken => None,
+        Outcome::Chose(choice) => Some(Event::Choose {
+            select: choice.select as u64,
+            index: choice.index as u32,
+            value: choice.value,
+            x: choice.at.0,
+            y: choice.at.1,
+        }),
+    }
+}
 
 /// The part of the segment from `a` to `b` inside `rect`, as its parameters along the segment (0 at `a`, 1 at `b`), if any.
 /// The edges count as inside, as `ComputedRect::contains` counts them.
@@ -39,23 +54,6 @@ struct Slot {
     quad: Option<usize>,
 }
 
-/// The popup of an open select: the select's frame slot, and the popup's state.
-#[derive(Debug)]
-struct Popup {
-    slot: SelectSlot,
-    state: PopupState,
-}
-
-/// What a pointer press went to, until its release. A press the popup took is released to the popup; any other is released
-/// to the server, which had the press.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Press {
-    #[default]
-    None,
-    Server,
-    Popup,
-}
-
 /// Client side, one per connection. `apply` takes each message the server sends, in order. Fonts and the sans family are
 /// queued until the renderer takes them (`take_fonts`, `take_sans`), and `display` is the list to draw.
 ///
@@ -78,14 +76,8 @@ pub struct Mirror {
     regions: Vec<ComputedRect>,
     /// The selects of the last frame that a client may open, in paint order.
     selects: Vec<SelectSlot>,
-    popup: Option<Popup>,
-    /// The last pointer position, in the frame's coordinates.
-    pointer_at: (f32, f32),
-    press: Press,
-    /// Keys the popup took the press of, so that their release is taken too.
-    swallowed_keys: HashSet<u32>,
-    /// Set when Enter or Escape closed the popup: the control character the key types comes next, and is dropped.
-    after_key_char: bool,
+    /// The popup of an open select, driven by the input the window gives (see `aura_render::select::SelectPopup`).
+    popup: SelectPopup,
     /// The ids of the hover regions under the pointer, as the server's paint would see them.
     hovered: HashSet<usize>,
     fonts: Vec<Vec<u8>>,
@@ -105,9 +97,7 @@ impl Mirror {
         self.screen = Screen::default();
         self.fonts_to_skip = if resumed { self.fonts_total } else { 0 };
         // A press or a key from the old connection has no release or key up to pair with on this one.
-        self.press = Press::None;
-        self.swallowed_keys.clear();
-        self.after_key_char = false;
+        self.popup.reset_input();
     }
 
     /// Applies one message. A message that is not valid for this connection is an error and changes nothing. The welcome
@@ -138,7 +128,7 @@ impl Mirror {
                 }
                 // An open popup stays open over a frame that leaves its select as it was. A frame that changes the select
                 // (its options, its state, where it is) closes the popup, as the server's own popup would not survive it.
-                self.popup = self.popup.take().filter(|popup| selects.iter().any(|s| s.same(&popup.slot)));
+                self.popup.retain(&selects);
                 self.selects = selects;
                 self.frame_len = display.len();
                 self.display = display;
@@ -188,16 +178,8 @@ impl Mirror {
     /// Moves the pointer to (x, y), in the frame's coordinates, and resolves the hover states that change. Returns whether
     /// a drawn quad changed. Nothing goes to the server: `needs_pointer` says when it must hear the pointer.
     pub fn pointer(&mut self, x: f32, y: f32) -> bool {
-        self.pointer_at = (x, y);
-        let mut changed = false;
-        if let Some(popup) = &mut self.popup {
-            if let Some(index) = select::option_at(&popup.slot, &popup.state, x, y) {
-                if index != popup.state.highlighted {
-                    popup.state.highlight(&popup.slot, index);
-                    changed = true;
-                }
-            }
-        }
+        self.popup.pointer_move(x, y);
+        let mut changed = self.popup.take_changed();
         let regions = self.slots.iter().filter_map(|entry| entry.slot.region.map(|rect| (entry.slot.id, rect)));
         let hovered = hovered_ids(regions, x, y);
         if hovered != self.hovered {
@@ -213,7 +195,7 @@ impl Mirror {
     /// Whether the server has to hear the pointer: some element's hover state is one only the server can paint. While a
     /// popup is open the pointer is the popup's, and nothing goes up for it.
     pub fn needs_pointer(&self) -> bool {
-        self.popup.is_none() && self.slots.iter().any(|entry| !entry.slot.local)
+        !self.popup.is_open() && self.slots.iter().any(|entry| !entry.slot.local)
     }
 
     /// The points that bring the server's pointer from `from` to `to`, in order, the last being `to`: where the server's
@@ -221,7 +203,7 @@ impl Mirror {
     /// either end inside it gets one point of its own inside it, so that the server runs its enter and its leave. None when
     /// the path touches no box that takes a pointer, so that nothing needs to go up. Nothing goes up while a popup is open.
     pub fn pointer_path(&self, from: Option<(f32, f32)>, to: (f32, f32)) -> Option<Vec<(f32, f32)>> {
-        if self.popup.is_some() {
+        if self.popup.is_open() {
             return None;
         }
         let inside = |(x, y): (f32, f32)| self.regions.iter().any(|region| region.contains(x, y));
@@ -254,12 +236,12 @@ impl Mirror {
 
     /// Whether a select's popup is open.
     pub fn popup_open(&self) -> bool {
-        self.popup.is_some()
+        self.popup.is_open()
     }
 
     /// The id and state of the open popup, if one is open.
     pub fn popup(&self) -> Option<(usize, PopupState)> {
-        self.popup.as_ref().map(|popup| (popup.slot.id, popup.state))
+        self.popup.opened().map(|open| (open.slot.id, open.state))
     }
 
     /// The selects of the last frame that a client may open, in paint order.
@@ -271,155 +253,29 @@ impl Mirror {
     /// popup or a select took it: then nothing goes to the server. A choice comes back as `Event::Choose`, the only event
     /// a select sends.
     pub fn route(&mut self, event: Event) -> Option<Event> {
-        let after_key = std::mem::take(&mut self.after_key_char);
-        match event {
-            Event::PointerDown { button, x, y } => self.press_down(button, x, y),
-            Event::PointerUp { button, x, y } => self.press_up(button, x, y),
-            Event::Wheel { x, y, dx, dy } => self.wheel(x, y, dx, dy),
-            Event::Key { virtual_key, down: true } if self.popup.is_some() => self.popup_key(virtual_key),
+        let out = match event {
+            Event::PointerDown { button, x, y } => {
+                let outcome = self.popup.press_down(button == Button::Left, x, y, &self.selects);
+                passed(outcome, Event::PointerDown { button, x, y })
+            }
+            Event::PointerUp { button, x, y } => {
+                passed(self.popup.press_up(button == Button::Left, x, y), Event::PointerUp { button, x, y })
+            }
+            Event::Wheel { x, y, dx, dy } => passed(self.popup.wheel(x, y, dy), Event::Wheel { x, y, dx, dy }),
+            Event::Key { virtual_key, down: true } => passed(self.popup.key_down(virtual_key), Event::Key { virtual_key, down: true }),
             Event::Key { virtual_key, down: false } => {
-                if self.swallowed_keys.remove(&virtual_key) {
-                    None
-                } else {
-                    Some(Event::Key { virtual_key, down: false })
-                }
+                passed(self.popup.key_up(virtual_key), Event::Key { virtual_key, down: false })
             }
-            // The control character Enter or Escape types is the key's own, and the popup took the key.
-            Event::Char { ch } if self.popup.is_some() || (after_key && ch.is_control()) => None,
-            other => Some(other),
-        }
-    }
-
-    /// A press: it opens a select under it, or closes the open popup and is taken, or goes to the server.
-    fn press_down(&mut self, button: Button, x: f32, y: f32) -> Option<Event> {
-        self.pointer_at = (x, y);
-        if let Some(popup) = &self.popup {
-            // A left press on the popup is its own. Any other press closes the popup, and is taken with it.
-            self.press = Press::Popup;
-            if button == Button::Left && select::in_box(&popup.slot, x, y) {
-                return None;
+            Event::Char { ch } => passed(self.popup.char(ch), Event::Char { ch }),
+            other => {
+                self.popup.other_input();
+                Some(other)
             }
-            self.close();
-            return None;
-        }
-        if button == Button::Left && self.open_at(x, y) {
-            self.press = Press::Popup;
-            return None;
-        }
-        self.press = Press::Server;
-        Some(Event::PointerDown { button, x, y })
-    }
-
-    /// A release: a press the popup took ends there, and a choice is made if it is on an option other than the selected one.
-    /// A press the server had goes on to the server.
-    fn press_up(&mut self, button: Button, x: f32, y: f32) -> Option<Event> {
-        self.pointer_at = (x, y);
-        match std::mem::take(&mut self.press) {
-            Press::Popup => {
-                if button != Button::Left {
-                    return None;
-                }
-                let index = self.popup.as_ref().and_then(|popup| select::option_at(&popup.slot, &popup.state, x, y));
-                index.and_then(|index| self.finish(Some(index)))
-            }
-            Press::None | Press::Server => Some(Event::PointerUp { button, x, y }),
-        }
-    }
-
-    /// A wheel turn: inside the popup it scrolls the list; outside it closes the popup, and the page scrolls as it would.
-    fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> Option<Event> {
-        self.pointer_at = (x, y);
-        let on_popup = match &self.popup {
-            Some(popup) => select::in_box(&popup.slot, x, y),
-            None => return Some(Event::Wheel { x, y, dx, dy }),
         };
-        if !on_popup {
-            self.close();
-            return Some(Event::Wheel { x, y, dx, dy });
-        }
-        if let Some(popup) = &mut self.popup {
-            // A wheel notch moves about as many rows as it moves pixels, as the server's own scroll does. Negative `dy` is
-            // toward the later rows, as it is for the server's scroll offset.
-            let row_h = select::layout(&popup.slot).row_h;
-            let rows = (dy.abs() / row_h).round().max(1.0) as isize;
-            popup.state.scroll_by(&popup.slot, if dy > 0.0 { -rows } else { rows });
-        }
-        self.popup_changed();
-        None
-    }
-
-    /// A key down while the popup is open. Arrows, Home, End and the page keys move the highlight; Enter chooses it; Escape
-    /// closes; Tab closes and goes on to the page. Any other key is taken, so the page does not see it.
-    fn popup_key(&mut self, key: u32) -> Option<Event> {
-        match key {
-            // Tab moves on from the select: the popup closes, and the key is not taken.
-            0x09 => {
-                self.close();
-                Some(Event::Key { virtual_key: key, down: true })
-            }
-            // Enter chooses the highlighted option.
-            0x0D => {
-                self.after_key_char = true;
-                self.swallowed_keys.insert(key);
-                let highlighted = self.popup.as_ref().map(|popup| popup.state.highlighted);
-                self.finish(highlighted)
-            }
-            0x1B => {
-                self.after_key_char = true;
-                self.swallowed_keys.insert(key);
-                self.close();
-                None
-            }
-            _ => {
-                self.swallowed_keys.insert(key);
-                self.move_highlight(key);
-                None
-            }
-        }
-    }
-
-    /// Moves the popup's highlight for an arrow, Home, End or page key. Any other key does nothing.
-    fn move_highlight(&mut self, key: u32) {
-        let Some(popup) = &mut self.popup else { return };
-        let (current, page) = (popup.state.highlighted, select::rows_shown(&popup.slot));
-        let last = popup.slot.options.len().saturating_sub(1);
-        let target = match key {
-            0x26 => current.saturating_sub(1),
-            0x28 => current + 1,
-            0x24 => 0,
-            0x23 => last,
-            0x21 => current.saturating_sub(page),
-            0x22 => current + page,
-            _ => return,
-        };
-        popup.state.highlight(&popup.slot, target.min(last));
-        self.popup_changed();
-    }
-
-    /// Opens the select under (x, y), the topmost one, with its selected option highlighted. Returns whether one was there.
-    fn open_at(&mut self, x: f32, y: f32) -> bool {
-        let Some(slot) = self.selects.iter().rev().find(|s| s.rect.contains(x, y)).cloned() else { return false };
-        let state = PopupState::opened(&slot);
-        self.popup = Some(Popup { slot, state });
-        self.popup_changed();
-        true
-    }
-
-    /// Closes the popup without a choice.
-    fn close(&mut self) {
-        if self.popup.take().is_some() {
+        if self.popup.take_changed() {
             self.popup_changed();
         }
-    }
-
-    /// Closes the popup. The choice of an option other than the selected one is returned: the event that sends it.
-    fn finish(&mut self, index: Option<usize>) -> Option<Event> {
-        let popup = self.popup.take()?;
-        self.popup_changed();
-        let index = index.filter(|&i| i != popup.slot.selected && i < popup.slot.options.len())?;
-        let value = popup.slot.options[index].0.clone();
-        let (x, y) = self.pointer_at;
-        Some(Event::Choose { select: popup.slot.id as u64, index: index as u32, value, x, y })
+        out
     }
 
     /// Redraws after the popup's state changed.
@@ -431,8 +287,8 @@ impl Mirror {
     /// Sets `display` to the frame's commands followed by the open popup's, if there is one.
     fn compose(&mut self) {
         self.display.truncate(self.frame_len);
-        if let Some(popup) = &self.popup {
-            self.display.extend(select::commands(&popup.slot, &popup.state));
+        if let Some(open) = self.popup.opened() {
+            self.display.extend(select::commands(&open.slot, &open.state));
         }
     }
 

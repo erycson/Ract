@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use aura_layout::ComputedRect;
 use aura_render::hover::hovered_ids;
-use aura_render::select::SelectSlot;
+use aura_render::select::{self, SelectPopup, SelectSlot};
 use aura_render::DisplayCommand;
 
 use crate::element::{ClickHandler, PointerHandler, PointerKind, PointerSpec, TextChangeHandler};
@@ -54,12 +54,12 @@ pub struct TextInputTarget {
     pub on_key_down: Option<TextChangeHandler>,
 }
 
-/// A select a client may open itself: its slot as the frame paints it, the handler a choice calls, and how many targets
-/// paint had when the select was painted. A target painted after it that overlaps it means a click on it would not reach it
-/// on the server, so such a select is not one a client may open (see `finish_selects`).
+/// A select the window can open: its slot as the frame paints it, the handler a choice calls (if it has one), and how many
+/// targets paint had when the select was painted. A target painted after it that overlaps it means a press on it would not
+/// reach it, so such a select is not opened (see `finish_selects`).
 pub(crate) struct SelectTarget {
     pub slot: SelectSlot,
-    pub on_choose: TextChangeHandler,
+    pub on_choose: Option<TextChangeHandler>,
     /// The counts of hit targets, scroll views, text inputs and hover regions when the select was painted.
     marks: [usize; 4],
 }
@@ -85,9 +85,13 @@ pub struct InteractionState {
     /// Whether paint marks each hover-capable element with a `DisplayCommand::Hover`, so a client can resolve the hover
     /// state itself. Only a remote session asks for them; the local window draws without.
     pub hover_slots: bool,
-    /// Whether paint marks each select a client may open with a `DisplayCommand::Select`. Like `hover_slots`, only a remote
-    /// session asks for them; the local window draws the select with its click cycle as before.
+    /// Whether paint marks each select a client may open with a `DisplayCommand::Select`: those with a handler to choose into.
+    /// Like `hover_slots`, only a remote session asks for them. Every select with options opens, in the window and in
+    /// a session alike (see `popup`).
     pub select_slots: bool,
+    /// The popup of the open select, if one is open. A press on a select opens it, and its input is run here (see
+    /// `aura_render::select::SelectPopup`), in the window and in a remote session alike.
+    pub popup: SelectPopup,
     /// Whether paint marks each box that takes a pointer handler with a `DisplayCommand::Pointer`, so a client knows where
     /// the pointer must reach the server. Only a remote session asks for them.
     pub pointer_slots: bool,
@@ -334,13 +338,37 @@ impl InteractionState {
         [hits, scrolls, inputs, self.hover_regions.borrow().len()]
     }
 
-    pub(crate) fn add_select(&self, slot: SelectSlot, on_choose: TextChangeHandler, marks: [usize; 4]) {
+    pub(crate) fn add_select(&self, slot: SelectSlot, on_choose: Option<TextChangeHandler>, marks: [usize; 4]) {
         self.select_targets.borrow_mut().push(SelectTarget { slot, on_choose, marks });
     }
 
-    /// Ends a paint pass. A select that a target painted after it overlaps is not one a client may open: a click on it
-    /// would reach that target on the server, which the client cannot know. Such a select loses its marker from
-    /// `commands`, and it stays a server click. The rest keep their markers.
+    /// The selects the last paint found that the window can open, as their slots.
+    pub(crate) fn open_selects(&self) -> Vec<SelectSlot> {
+        self.select_targets.borrow().iter().map(|t| t.slot.clone()).collect()
+    }
+
+    /// Closes the open popup if the last paint no longer has its select as it was. Called after a paint, once the selects
+    /// that paint kept are known.
+    pub(crate) fn close_stale_popup(&mut self) {
+        if self.popup.is_open() {
+            let slots = self.open_selects();
+            self.popup.retain(&slots);
+        }
+    }
+
+    /// Appends the open popup to the frame's commands, over the page. A remote session that asks for pointer slots also
+    /// marks the popup's box, so that the client sends the pointer over it to the server, which runs the popup.
+    pub(crate) fn paint_popup(&self, commands: &mut Vec<DisplayCommand>) {
+        let Some(open) = self.popup.opened() else { return };
+        if self.pointer_slots {
+            commands.push(DisplayCommand::Pointer(select::layout(&open.slot).box_rect));
+        }
+        commands.extend(select::commands(&open.slot, &open.state));
+    }
+
+    /// Ends a paint pass. A select that a target painted after it overlaps is not one the window may open: a press on it
+    /// would reach that target instead, so it is dropped from the selects, and its marker from `commands`. The rest keep
+    /// their markers.
     pub(crate) fn finish_selects(
         &self,
         commands: &mut Vec<DisplayCommand>,
@@ -370,8 +398,9 @@ impl InteractionState {
         self.select_targets.borrow().iter().find(|t| t.slot.id == id).map(|t| t.slot.clone())
     }
 
-    /// Runs a choice a client made in an open select: option `index` of the select `id`, whose value must be `value` as the
-    /// last paint drew it. Returns whether the choice ran; one that does not match the frame is dropped.
+    /// Runs a choice made in an open select: option `index` of the select `id`, whose value must be `value` as the last paint
+    /// drew it. Returns whether the choice matched the frame; one that does not is dropped. A select with no handler accepts
+    /// a choice and runs nothing.
     pub fn choose(&self, id: usize, index: usize, value: &str) -> bool {
         let handler = {
             let targets = self.select_targets.borrow();
@@ -379,9 +408,11 @@ impl InteractionState {
             if target.slot.options.get(index).map(|(v, _)| v.as_str()) != Some(value) {
                 return false;
             }
-            Rc::clone(&target.on_choose)
+            target.on_choose.clone()
         };
-        handler(value.to_string());
+        if let Some(handler) = handler {
+            handler(value.to_string());
+        }
         true
     }
 

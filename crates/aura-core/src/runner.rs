@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use aura_layout::{Color, ComputedRect, Style, Val};
 use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
+use aura_render::select::Outcome;
 use aura_render::{DisplayCommand, Renderer, TextFonts, TextMeasurer};
 use taffy::compute_leaf_layout;
 use taffy::prelude::*;
@@ -284,9 +285,18 @@ impl FrameState {
 
     /// Runs a pointer, wheel, text or key event against the last frame's targets. Returns whether the frame has to be
     /// drawn again, and the box that a hover or scroll changed, which is all that needs repainting when nothing else did.
+    /// The popup of an open select sees the input first, as in a browser; what it leaves goes on to the page.
     pub fn input(&mut self, event: &WindowEvent) -> (bool, Option<ComputedRect>) {
+        let (redraw, hint) = self.input_event(event);
+        // A popup that opened, moved its highlight or closed needs the whole frame drawn again.
+        let popup = self.interaction.popup.take_changed();
+        (redraw || popup, if popup { None } else { hint })
+    }
+
+    fn input_event(&mut self, event: &WindowEvent) -> (bool, Option<ComputedRect>) {
         match *event {
             WindowEvent::CursorMoved { x, y } => {
+                self.interaction.popup.pointer_move(x, y);
                 // Pointer handlers run first. One that changed state needs a frame, and then no narrower repaint applies.
                 let pointer_redraw = self.interaction.update_pointer(x, y);
                 if self.interaction.update_hover(x, y, &self.hits) {
@@ -296,37 +306,85 @@ impl FrameState {
                     return (true, None);
                 }
             }
-            WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Released, x, y } => {
-                return (self.interaction.handle_click(x, y, &self.hits, &self.inputs), None);
+            WindowEvent::MouseInput { button, state: ElementState::Pressed, x, y } => {
+                let selects = self.interaction.open_selects();
+                let outcome = self.interaction.popup.press_down(matches!(button, MouseButton::Left), x, y, &selects);
+                if let Some(redraw) = self.popup_outcome(outcome) {
+                    // A press the popup takes moves focus off a text input, as a press on a select does in a browser.
+                    if self.interaction.popup.is_open() {
+                        self.interaction.focused_input = None;
+                    }
+                    return (redraw, None);
+                }
+            }
+            WindowEvent::MouseInput { button, state: ElementState::Released, x, y } => {
+                let outcome = self.interaction.popup.press_up(matches!(button, MouseButton::Left), x, y);
+                if let Some(redraw) = self.popup_outcome(outcome) {
+                    return (redraw, None);
+                }
+                if matches!(button, MouseButton::Left) {
+                    return (self.interaction.handle_click(x, y, &self.hits, &self.inputs), None);
+                }
             }
             WindowEvent::MouseWheel { delta_y, .. } => {
+                let (x, y) = self.interaction.cursor_pos;
+                let outcome = self.interaction.popup.wheel(x, y, delta_y);
+                if let Some(redraw) = self.popup_outcome(outcome) {
+                    return (redraw, None);
+                }
                 if self.interaction.handle_wheel(delta_y, &self.scrolls) {
                     return (true, self.interaction.take_repaint_hint());
                 }
             }
             WindowEvent::CharInput(ch) => {
+                let outcome = self.interaction.popup.char(ch);
+                if let Some(redraw) = self.popup_outcome(outcome) {
+                    return (redraw, None);
+                }
                 return (self.interaction.handle_char(ch, &self.inputs), None);
             }
-            WindowEvent::KeyInput { virtual_key, state: ElementState::Pressed } => {
-                let key = match virtual_key {
-                    0x08 => Some("Backspace"),
-                    0x09 => Some("Tab"),
-                    0x0D => Some("Enter"),
-                    0x1B => Some("Escape"),
-                    0x25 => Some("ArrowLeft"),
-                    0x26 => Some("ArrowUp"),
-                    0x27 => Some("ArrowRight"),
-                    0x28 => Some("ArrowDown"),
-                    0x2E => Some("Delete"),
-                    _ => None,
+            WindowEvent::KeyInput { virtual_key, state } => {
+                let outcome = match state {
+                    ElementState::Pressed => self.interaction.popup.key_down(virtual_key),
+                    ElementState::Released => self.interaction.popup.key_up(virtual_key),
                 };
-                if let Some(key) = key {
-                    return (self.interaction.handle_key_down(key, &self.inputs), None);
+                if let Some(redraw) = self.popup_outcome(outcome) {
+                    return (redraw, None);
+                }
+                if let ElementState::Pressed = state {
+                    let key = match virtual_key {
+                        0x08 => Some("Backspace"),
+                        0x09 => Some("Tab"),
+                        0x0D => Some("Enter"),
+                        0x1B => Some("Escape"),
+                        0x25 => Some("ArrowLeft"),
+                        0x26 => Some("ArrowUp"),
+                        0x27 => Some("ArrowRight"),
+                        0x28 => Some("ArrowDown"),
+                        0x2E => Some("Delete"),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        return (self.interaction.handle_key_down(key, &self.inputs), None);
+                    }
                 }
             }
             _ => {}
         }
         (false, None)
+    }
+
+    /// What a popup's outcome does to the frame: `None` when the input goes on to the page, else whether the frame has to
+    /// be drawn again. A choice runs the select's handler, as a choice in a remote session does on the server.
+    fn popup_outcome(&mut self, outcome: Outcome) -> Option<bool> {
+        match outcome {
+            Outcome::Pass => None,
+            Outcome::Taken => Some(false),
+            Outcome::Chose(choice) => {
+                self.interaction.choose(choice.select, choice.index, &choice.value);
+                Some(true)
+            }
+        }
     }
 
     /// Draws one frame: the root element, then the fonts it found, then layout and paint. `size` is the window in
@@ -411,6 +469,9 @@ impl FrameState {
         } else if std::env::var_os("RACT_DEBUG").is_some() {
             eprintln!("[RACT_DEBUG] EMPTY_ROOT");
         }
+        // An open select's popup is painted over the page. A select the frame no longer has closes it first.
+        self.interaction.close_stale_popup();
+        self.interaction.paint_popup(&mut commands);
         crate::perf::note("cmds", commands.len());
         crate::perf::note("measures", measure_calls.get());
         crate::perf::note("measure_ms", format_args!("{:.2}", measure_ns.get() as f64 / 1.0e6));
@@ -684,6 +745,168 @@ mod layout_reuse_tests {
         assert!(!layout_still_holds(false, Some(key), key), "a new root is laid out again");
         assert!(!layout_still_holds(true, Some([1, 2, 4]), key), "a new scale is laid out again");
         assert!(!layout_still_holds(true, None, key), "a frame with no layout yet lays out");
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+    use crate::element::{SelectInfo, TextChangeHandler};
+    use aura_render::select::{self, SelectSlot};
+
+    /// Text whose width is its character count times its size, so that a layout is the same on every run.
+    struct FixedText;
+
+    impl FrameText for FixedText {
+        fn load_font(&mut self, _data: Vec<u8>) {}
+        fn use_sans_family(&mut self, _family: &str) {}
+        fn measure(&mut self, text: &str, font_size: f32, _font_weight: u16, line_height_ratio: f32, _letter_spacing: f32, _max_width: Option<f32>) -> (f32, f32) {
+            (text.chars().count() as f32 * font_size * 0.5, font_size * line_height_ratio)
+        }
+    }
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    /// A page with one select of three fruits, `apple` selected, whose choices go to `log` when it has a handler.
+    fn page(log: &Log, with_handler: bool) -> Element {
+        let on_choose: Option<TextChangeHandler> = with_handler.then(|| {
+            let log = Rc::clone(log);
+            Rc::new(move |value: String| log.borrow_mut().push(value)) as TextChangeHandler
+        });
+        let options = vec![
+            ("apple".to_string(), "Apple".to_string()),
+            ("banana".to_string(), "Banana".to_string()),
+            ("cherry".to_string(), "Cherry".to_string()),
+        ];
+        let mut select_box = Element::button(Style::default(), None, vec![Element::span(Style::default(), "Apple")]);
+        if let Element::Button { select, .. } = &mut select_box {
+            *select = Some(SelectInfo { options, selected: 0, on_choose });
+        }
+        Element::div(Style::default(), None, vec![select_box])
+    }
+
+    fn draw_page(frame: &mut FrameState, root: Element) -> Vec<DisplayCommand> {
+        let mut build = |_: &mut HookContext, _: f64, _: f64, _: f64| root.clone();
+        frame.draw(&mut build, &mut FixedText, (400, 300), 1.0).0
+    }
+
+    fn select_slot(frame: &FrameState) -> SelectSlot {
+        (0..8).find_map(|id| frame.interaction.select_slot(id)).expect("the page has a select")
+    }
+
+    fn centre(rect: &ComputedRect) -> (f32, f32) {
+        (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    fn press(x: f32, y: f32) -> WindowEvent {
+        WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Pressed, x, y }
+    }
+
+    fn release(x: f32, y: f32) -> WindowEvent {
+        WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Released, x, y }
+    }
+
+    fn has_text(commands: &[DisplayCommand], text: &str) -> bool {
+        commands.iter().any(|command| matches!(command, DisplayCommand::Text { text: t, .. } if t == text))
+    }
+
+    /// The point in the middle of row `row` of the popup open over `slot`, and the row the point is on.
+    fn row_point(frame: &FrameState, slot: &SelectSlot, row: usize) -> (f32, f32) {
+        let lay = select::layout(slot);
+        let at = (lay.box_rect.x + lay.box_rect.width / 2.0, lay.box_rect.y + 1.0 + lay.row_h * (row as f32 + 0.5));
+        let state = frame.interaction.popup.opened().expect("a popup is open").state;
+        assert_eq!(select::option_at(slot, &state, at.0, at.1), Some(row), "the point is on row {row}");
+        at
+    }
+
+    #[test]
+    fn a_press_opens_the_select_and_a_release_on_an_option_runs_its_handler() {
+        let log: Log = Rc::default();
+        let mut frame = FrameState::new();
+        draw_page(&mut frame, page(&log, true));
+        let slot = select_slot(&frame);
+        let (x, y) = centre(&slot.rect);
+
+        let (redraw, hint) = frame.input(&press(x, y));
+        assert!(redraw && hint.is_none(), "opening a popup redraws the whole frame");
+        assert!(frame.interaction.popup.is_open());
+        let commands = draw_page(&mut frame, page(&log, true));
+        assert!(has_text(&commands, "Cherry"), "the open popup is painted over the page");
+
+        frame.input(&release(x, y));
+        assert!(frame.interaction.popup.is_open(), "a release on the select keeps the popup open");
+
+        let at = row_point(&frame, &slot, 2);
+        frame.input(&WindowEvent::CursorMoved { x: at.0, y: at.1 });
+        frame.input(&press(at.0, at.1));
+        frame.input(&release(at.0, at.1));
+        assert!(!frame.interaction.popup.is_open());
+        assert_eq!(*log.borrow(), vec!["cherry".to_string()]);
+        let commands = draw_page(&mut frame, page(&log, true));
+        assert!(!has_text(&commands, "Cherry"), "a closed popup is not painted");
+    }
+
+    #[test]
+    fn a_select_without_a_handler_still_opens_and_a_choice_runs_nothing() {
+        let log: Log = Rc::default();
+        let mut frame = FrameState::new();
+        draw_page(&mut frame, page(&log, false));
+        let slot = select_slot(&frame);
+        let (x, y) = centre(&slot.rect);
+
+        frame.input(&press(x, y));
+        assert!(frame.interaction.popup.is_open(), "the window opens it all the same");
+        let at = row_point(&frame, &slot, 1);
+        frame.input(&WindowEvent::CursorMoved { x: at.0, y: at.1 });
+        frame.input(&press(at.0, at.1));
+        frame.input(&release(at.0, at.1));
+        assert!(!frame.interaction.popup.is_open());
+        assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_press_outside_closes_the_popup_and_the_page_does_not_see_its_release() {
+        let log: Log = Rc::default();
+        let mut frame = FrameState::new();
+        draw_page(&mut frame, page(&log, true));
+        let slot = select_slot(&frame);
+        let (x, y) = centre(&slot.rect);
+        frame.input(&press(x, y));
+
+        let (redraw, _) = frame.input(&press(390.0, 290.0));
+        assert!(redraw && !frame.interaction.popup.is_open());
+        frame.input(&release(390.0, 290.0));
+        assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn escape_closes_the_popup() {
+        let log: Log = Rc::default();
+        let mut frame = FrameState::new();
+        draw_page(&mut frame, page(&log, true));
+        let slot = select_slot(&frame);
+        let (x, y) = centre(&slot.rect);
+        frame.input(&press(x, y));
+
+        frame.input(&WindowEvent::KeyInput { virtual_key: 0x1B, state: ElementState::Pressed });
+        assert!(!frame.interaction.popup.is_open());
+        frame.input(&WindowEvent::CharInput('\u{1b}'));
+        frame.input(&WindowEvent::KeyInput { virtual_key: 0x1B, state: ElementState::Released });
+        assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_popup_closes_when_the_frame_no_longer_has_its_select() {
+        let log: Log = Rc::default();
+        let mut frame = FrameState::new();
+        draw_page(&mut frame, page(&log, true));
+        let slot = select_slot(&frame);
+        let (x, y) = centre(&slot.rect);
+        frame.input(&press(x, y));
+        assert!(frame.interaction.popup.is_open());
+
+        draw_page(&mut frame, Element::div(Style::default(), None, Vec::new()));
+        assert!(!frame.interaction.popup.is_open());
     }
 }
 

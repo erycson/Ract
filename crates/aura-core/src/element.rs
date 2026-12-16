@@ -48,13 +48,13 @@ pub struct PointerSpec {
     pub handler: PointerHandler,
 }
 
-/// What a `<select>` needs to open in a remote client: its options as (value, label), the selected one, and the handler a
-/// choice calls. A select with no handler does not carry one.
+/// What a `<select>` needs to open: its options as (value, label), the selected one, and the handler a choice calls. A select
+/// with no handler still opens, and a choice in it runs nothing.
 #[derive(Clone)]
 pub struct SelectInfo {
     pub options: Vec<(String, String)>,
     pub selected: usize,
-    pub on_choose: TextChangeHandler,
+    pub on_choose: Option<TextChangeHandler>,
 }
 
 #[derive(Clone)]

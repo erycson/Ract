@@ -3,6 +3,8 @@
 //! options and the same state they produce the same display list. The options come with the frame; only the state (the
 //! highlight and the scroll) changes on the client.
 
+use std::collections::HashSet;
+
 use aura_layout::{Align, Color, ComputedRect, Style};
 use serde::{Deserialize, Serialize};
 
@@ -206,6 +208,276 @@ pub fn commands(slot: &SelectSlot, state: &PopupState) -> Vec<DisplayCommand> {
     out
 }
 
+/// Where a press went, until its release: to the popup, to the page (`Pass`), or nowhere yet.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    #[default]
+    None,
+    Pass,
+    Popup,
+}
+
+/// An open popup: its select as the last paint drew it, and the popup's state.
+#[derive(Debug, Clone)]
+pub struct Opened {
+    pub slot: SelectSlot,
+    pub state: PopupState,
+}
+
+/// A choice made in an open popup: option `index` of the select `select`, its `value`, and the pointer position it was made at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub select: usize,
+    pub index: usize,
+    pub value: String,
+    pub at: (f32, f32),
+}
+
+/// What an open popup did with an input.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// The input is not the popup's, so it goes on to the page (or to the server).
+    Pass,
+    /// The popup took the input, so the page does not see it.
+    Taken,
+    /// A choice of an option other than the selected one.
+    Chose(Choice),
+}
+
+/// The popup of an open `<select>` as a state machine over the input a window gets. A left press on a select opens it, the
+/// pointer highlights the option under it, the wheel and the keys scroll and move the highlight, and a release on an option
+/// (or Enter) chooses it. Escape, Tab and a press outside close it. The window's engine runs it, and so does a client that
+/// opens selects itself, so the two open, highlight, scroll and choose alike. It knows only positions, keys and characters:
+/// each caller turns the `Outcome` into its own result, and calls `take_changed` to learn whether to paint again.
+#[derive(Debug, Default)]
+pub struct SelectPopup {
+    open: Option<Opened>,
+    /// Where the last press went, until its release.
+    press: Press,
+    /// Keys the popup took the press of, so that their release is taken too.
+    swallowed_keys: HashSet<u32>,
+    /// Set when Enter or Escape closed the popup: the control character the key types comes next, and is taken.
+    after_key: bool,
+    /// The last pointer position, in the frame's coordinates.
+    pointer: (f32, f32),
+    /// Whether the popup changed since `take_changed` was last called.
+    changed: bool,
+}
+
+impl SelectPopup {
+    /// The open popup, if one is open.
+    pub fn opened(&self) -> Option<&Opened> {
+        self.open.as_ref()
+    }
+
+    /// Whether a popup is open.
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Whether the popup changed since the last call, so that the frame is drawn again.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Forgets the press and the keys of a connection that ended: their releases and key ups will not come.
+    pub fn reset_input(&mut self) {
+        self.press = Press::None;
+        self.swallowed_keys.clear();
+        self.after_key = false;
+    }
+
+    /// Closes the popup if the select it is open on is not one of `selects` as they are now: the frame changed it.
+    pub fn retain(&mut self, selects: &[SelectSlot]) {
+        if let Some(open) = &self.open {
+            if !selects.iter().any(|s| s.same(&open.slot)) {
+                self.open = None;
+            }
+        }
+    }
+
+    /// Closes the popup without a choice.
+    pub fn close(&mut self) {
+        if self.open.take().is_some() {
+            self.changed = true;
+        }
+    }
+
+    /// Any input other than the ones below. The character after an Enter or Escape must come straight after its key.
+    pub fn other_input(&mut self) {
+        self.after_key = false;
+    }
+
+    /// The pointer moved to (x, y): an open popup highlights the option under it.
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        self.pointer = (x, y);
+        let Some(open) = &mut self.open else { return };
+        if let Some(index) = option_at(&open.slot, &open.state, x, y) {
+            if index != open.state.highlighted {
+                open.state.highlight(&open.slot, index);
+                self.changed = true;
+            }
+        }
+    }
+
+    /// A press at (x, y), `left` for the primary button, over the `selects` of the last paint. A left press on a select opens
+    /// its popup with the selected option highlighted, and is taken. With a popup open, a left press on it is taken and the
+    /// popup stays; any other press closes it, and is taken with it. Otherwise the press goes on.
+    pub fn press_down(&mut self, left: bool, x: f32, y: f32, selects: &[SelectSlot]) -> Outcome {
+        self.pointer = (x, y);
+        self.after_key = false;
+        if let Some(open) = &self.open {
+            let on_popup = left && in_box(&open.slot, x, y);
+            self.press = Press::Popup;
+            if !on_popup {
+                self.close();
+            }
+            return Outcome::Taken;
+        }
+        if left {
+            // The topmost select under the pointer, as paint draws them in order.
+            if let Some(slot) = selects.iter().rev().find(|s| s.rect.contains(x, y)) {
+                self.open = Some(Opened { state: PopupState::opened(slot), slot: slot.clone() });
+                self.press = Press::Popup;
+                self.changed = true;
+                return Outcome::Taken;
+            }
+        }
+        self.press = Press::Pass;
+        Outcome::Pass
+    }
+
+    /// A release at (x, y). A release that ends a press the popup took is the popup's: on an option it chooses that option,
+    /// when it is not the selected one, and closes; elsewhere the popup stays open. A press the page had goes on.
+    pub fn press_up(&mut self, left: bool, x: f32, y: f32) -> Outcome {
+        self.pointer = (x, y);
+        self.after_key = false;
+        match std::mem::take(&mut self.press) {
+            Press::Popup => {
+                if !left {
+                    return Outcome::Taken;
+                }
+                let index = self.open.as_ref().and_then(|open| option_at(&open.slot, &open.state, x, y));
+                match index {
+                    Some(index) => self.finish(Some(index)),
+                    None => Outcome::Taken,
+                }
+            }
+            Press::None | Press::Pass => Outcome::Pass,
+        }
+    }
+
+    /// A wheel turn at (x, y), `dy` as the window gives it (negative is toward the later rows). Over an open popup it scrolls
+    /// the list, and is taken. Anywhere else it closes an open popup, and goes on.
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> Outcome {
+        self.pointer = (x, y);
+        self.after_key = false;
+        let on_popup = match &self.open {
+            Some(open) => in_box(&open.slot, x, y),
+            None => return Outcome::Pass,
+        };
+        if !on_popup {
+            self.close();
+            return Outcome::Pass;
+        }
+        if let Some(open) = &mut self.open {
+            // A wheel notch moves about as many rows as it moves pixels, as the page's own scroll does. Negative `dy` is toward
+            // the later rows, as it is for the page's scroll offset.
+            let row_h = layout(&open.slot).row_h;
+            let rows = (dy.abs() / row_h).round().max(1.0) as isize;
+            open.state.scroll_by(&open.slot, if dy > 0.0 { -rows } else { rows });
+        }
+        self.changed = true;
+        Outcome::Taken
+    }
+
+    /// A key down, by its virtual key code. With no popup open the key goes on. An open popup takes it: Tab closes it and goes
+    /// on; Enter chooses the highlighted option; Escape closes; the arrows, Home, End and the page keys move the highlight;
+    /// any other key is taken, so the page does not see it.
+    pub fn key_down(&mut self, key: u32) -> Outcome {
+        self.after_key = false;
+        if self.open.is_none() {
+            return Outcome::Pass;
+        }
+        match key {
+            0x09 => {
+                self.close();
+                Outcome::Pass
+            }
+            0x0D => {
+                self.after_key = true;
+                self.swallowed_keys.insert(key);
+                let highlighted = self.open.as_ref().map(|open| open.state.highlighted);
+                self.finish(highlighted)
+            }
+            0x1B => {
+                self.after_key = true;
+                self.swallowed_keys.insert(key);
+                self.close();
+                Outcome::Taken
+            }
+            _ => {
+                self.swallowed_keys.insert(key);
+                self.move_highlight(key);
+                Outcome::Taken
+            }
+        }
+    }
+
+    /// A key release, by its virtual key code: taken when the popup took the key's press.
+    pub fn key_up(&mut self, key: u32) -> Outcome {
+        self.after_key = false;
+        if self.swallowed_keys.remove(&key) {
+            Outcome::Taken
+        } else {
+            Outcome::Pass
+        }
+    }
+
+    /// A character typed: taken while a popup is open, and when it is the control character that Enter or Escape types.
+    pub fn char(&mut self, ch: char) -> Outcome {
+        let after_key = std::mem::take(&mut self.after_key);
+        if self.open.is_some() || (after_key && ch.is_control()) {
+            Outcome::Taken
+        } else {
+            Outcome::Pass
+        }
+    }
+
+    /// Closes the popup, choosing option `index` if it is an option other than the selected one.
+    fn finish(&mut self, index: Option<usize>) -> Outcome {
+        let Some(open) = self.open.take() else { return Outcome::Taken };
+        self.changed = true;
+        match index.filter(|&i| i != open.slot.selected && i < open.slot.options.len()) {
+            Some(index) => Outcome::Chose(Choice {
+                select: open.slot.id,
+                index,
+                value: open.slot.options[index].0.clone(),
+                at: self.pointer,
+            }),
+            None => Outcome::Taken,
+        }
+    }
+
+    /// Moves the highlight for an arrow, Home, End or page key, and scrolls it into view. Other keys do nothing.
+    fn move_highlight(&mut self, key: u32) {
+        let Some(open) = &mut self.open else { return };
+        let (current, page) = (open.state.highlighted, rows_shown(&open.slot));
+        let last = open.slot.options.len().saturating_sub(1);
+        let target = match key {
+            0x26 => current.saturating_sub(1),
+            0x28 => current + 1,
+            0x24 => 0,
+            0x23 => last,
+            0x21 => current.saturating_sub(page),
+            0x22 => current + page,
+            _ => return,
+        };
+        open.state.highlight(&open.slot, target.min(last));
+        self.changed = true;
+    }
+}
+
 /// The highlight of a row: the same blue in every select, and white text on it.
 const HIGHLIGHT: Color = Color { r: 0.12, g: 0.44, b: 0.86, a: 1.0 };
 /// What a popup paints when its select has no background or border of its own.
@@ -377,5 +649,135 @@ mod tests {
         let mut relabelled = a.clone();
         relabelled.options[1].1 = "Other".into();
         assert!(!a.same(&relabelled));
+    }
+
+    /// A popup over one select of `count` options at (10, 10), with its selected option `selected`.
+    fn one(count: usize, selected: usize) -> Vec<SelectSlot> {
+        vec![slot(count, selected, at(10.0, 10.0), (800.0, 600.0))]
+    }
+
+    /// The point on row `row` of the open popup, in the middle of the row.
+    fn row_point(selects: &[SelectSlot], row: usize) -> (f32, f32) {
+        let lay = layout(&selects[0]);
+        (20.0, lay.box_rect.y + BORDER + lay.row_h * (row as f32 + 0.5))
+    }
+
+    #[test]
+    fn a_press_on_a_select_opens_it_and_a_release_on_another_option_chooses_it() {
+        let selects = one(3, 0);
+        let mut popup = SelectPopup::default();
+        assert_eq!(popup.press_down(true, 20.0, 20.0, &selects), Outcome::Taken);
+        assert!(popup.is_open() && popup.take_changed());
+
+        let at = row_point(&selects, 2);
+        popup.pointer_move(at.0, at.1);
+        assert_eq!(
+            popup.press_up(true, at.0, at.1),
+            Outcome::Chose(Choice { select: 7, index: 2, value: "v2".into(), at }),
+        );
+        assert!(!popup.is_open());
+    }
+
+    #[test]
+    fn a_release_on_the_selected_option_or_on_the_select_chooses_nothing_and_keeps_the_popup() {
+        let selects = one(3, 1);
+        let mut popup = SelectPopup::default();
+        popup.press_down(true, 20.0, 20.0, &selects);
+        let at = row_point(&selects, 1);
+        assert_eq!(popup.press_up(true, at.0, at.1), Outcome::Taken, "the selected option is no choice");
+        assert!(!popup.is_open(), "a release on the selected option still closes the popup");
+
+        popup.press_down(true, 20.0, 20.0, &selects);
+        assert_eq!(popup.press_up(true, 20.0, 20.0), Outcome::Taken, "a release on the select itself");
+        assert!(popup.is_open(), "the popup stays open");
+    }
+
+    #[test]
+    fn a_press_outside_closes_and_its_release_is_taken_too() {
+        let selects = one(3, 0);
+        let mut popup = SelectPopup::default();
+        popup.press_down(true, 20.0, 20.0, &selects);
+        assert_eq!(popup.press_down(true, 500.0, 500.0, &selects), Outcome::Taken);
+        assert!(!popup.is_open());
+        assert_eq!(popup.press_up(true, 500.0, 500.0), Outcome::Taken);
+        assert_eq!(popup.press_up(true, 500.0, 500.0), Outcome::Pass, "a later release goes on");
+    }
+
+    #[test]
+    fn a_press_that_is_not_on_a_select_or_not_left_goes_on() {
+        let selects = one(3, 0);
+        let mut popup = SelectPopup::default();
+        assert_eq!(popup.press_down(true, 500.0, 500.0, &selects), Outcome::Pass);
+        assert_eq!(popup.press_up(true, 500.0, 500.0), Outcome::Pass);
+        assert_eq!(popup.press_down(false, 20.0, 20.0, &selects), Outcome::Pass, "a right press on a select is the page's");
+        assert!(!popup.is_open());
+    }
+
+    #[test]
+    fn escape_closes_and_takes_its_release_and_the_character_it_types() {
+        let selects = one(3, 0);
+        let mut popup = SelectPopup::default();
+        popup.press_down(true, 20.0, 20.0, &selects);
+        assert_eq!(popup.key_down(0x1B), Outcome::Taken);
+        assert!(!popup.is_open());
+        assert_eq!(popup.char('\u{1b}'), Outcome::Taken, "the control character Escape types");
+        assert_eq!(popup.key_up(0x1B), Outcome::Taken);
+        assert_eq!(popup.char('a'), Outcome::Pass, "a letter after Escape is the page's");
+    }
+
+    #[test]
+    fn enter_chooses_the_highlighted_option_and_tab_closes_and_goes_on() {
+        let selects = one(3, 1);
+        let mut popup = SelectPopup::default();
+        popup.press_down(true, 20.0, 20.0, &selects);
+        assert_eq!(popup.key_down(0x28), Outcome::Taken, "Down moves the highlight");
+        assert_eq!(popup.key_up(0x28), Outcome::Taken);
+        assert_eq!(
+            popup.key_down(0x0D),
+            Outcome::Chose(Choice { select: 7, index: 2, value: "v2".into(), at: (20.0, 20.0) }),
+        );
+        assert_eq!(popup.char('\r'), Outcome::Taken);
+        assert_eq!(popup.key_up(0x0D), Outcome::Taken);
+
+        popup.press_down(true, 20.0, 20.0, &selects);
+        assert_eq!(popup.key_down(0x09), Outcome::Pass, "Tab moves on from the select");
+        assert_eq!(popup.key_up(0x09), Outcome::Pass);
+        assert!(!popup.is_open());
+    }
+
+    #[test]
+    fn with_no_popup_a_key_or_a_character_goes_on() {
+        let mut popup = SelectPopup::default();
+        assert_eq!(popup.key_down(0x41), Outcome::Pass);
+        assert_eq!(popup.key_up(0x41), Outcome::Pass);
+        assert_eq!(popup.char('x'), Outcome::Pass);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_popup_and_outside_it_closes_the_popup_and_goes_on() {
+        let selects = one(20, 0);
+        let mut popup = SelectPopup::default();
+        popup.press_down(true, 20.0, 20.0, &selects);
+        let at = row_point(&selects, 0);
+        assert_eq!(popup.wheel(at.0, at.1, 120.0), Outcome::Taken);
+        assert_eq!(popup.opened().map(|open| open.state.scroll), Some(0), "a notch toward the first row cannot pass it");
+        assert_eq!(popup.wheel(at.0, at.1, -120.0), Outcome::Taken);
+        assert!(popup.opened().is_some_and(|open| open.state.scroll > 0), "a notch up the list scrolls the rows");
+
+        assert_eq!(popup.wheel(500.0, 500.0, -120.0), Outcome::Pass, "outside the popup the page scrolls");
+        assert!(!popup.is_open());
+    }
+
+    #[test]
+    fn a_popup_whose_select_changed_closes_and_one_whose_select_stayed_stays_open() {
+        let selects = one(3, 0);
+        let mut popup = SelectPopup::default();
+        popup.press_down(true, 20.0, 20.0, &selects);
+        popup.retain(&selects);
+        assert!(popup.is_open(), "the frame left the select as it was");
+        let mut changed = selects.clone();
+        changed[0].selected = 2;
+        popup.retain(&changed);
+        assert!(!popup.is_open(), "the frame changed the select, so the popup closes");
     }
 }

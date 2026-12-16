@@ -193,13 +193,20 @@ fn an_events_client_opens_a_select_itself_and_sends_nothing() {
 }
 
 #[test]
-fn a_stream_client_sends_a_select_click_and_the_server_runs_it() {
+fn a_stream_client_sends_a_select_click_and_the_server_opens_and_runs_its_popup() {
     let mut client = streamed(SELECT_APP);
     let (x, y) = text_centre(client.mirror().display(), "Apple  v").expect("the select is drawn");
     assert!(matches!(client.input(Event::PointerDown { button: Button::Left, x, y }), Ok(Some(_))), "the press goes up");
     assert!(matches!(client.input(Event::PointerUp { button: Button::Left, x, y }), Ok(Some(_))), "the release goes up");
-    wait_for(&mut client, "Choice b");
+    // The server opened the popup on the press, and its options come down in the frame that follows.
+    wait_for(&mut client, "Banana");
     assert!(!client.mirror().popup_open(), "no popup is opened in the client");
+
+    // A press and a release on Banana's row go up, and the server chooses it and runs onChange.
+    let (x, y) = text_centre(client.mirror().display(), "Banana").expect("the server's popup lists Banana");
+    assert!(matches!(client.input(Event::PointerDown { button: Button::Left, x, y }), Ok(Some(_))), "the press goes up");
+    assert!(matches!(client.input(Event::PointerUp { button: Button::Left, x, y }), Ok(Some(_))), "the release goes up");
+    wait_for(&mut client, "Choice b");
 }
 
 #[test]
