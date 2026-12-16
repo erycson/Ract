@@ -64,6 +64,9 @@ pub enum ServerMsg {
     Font { data: Vec<u8> },
     /// The sans-serif family to draw with from now on.
     Sans { family: String },
+    /// The server has run the pointer input numbered `seq`. A client sends one pointer move at a time and waits for this
+    /// before it sends the next. Last in the enum, so the earlier messages keep their numbers on the wire.
+    Ack { seq: u64 },
 }
 
 /// A message from the client to the server. The first one must be `Hello`, which gives the window the session lays out.
@@ -183,6 +186,7 @@ mod tests {
         let msgs = [
             ServerMsg::Font { data: vec![0, 1, 2, 255] },
             ServerMsg::Sans { family: "Inter, Arial".to_string() },
+            ServerMsg::Ack { seq: 12 },
             ServerMsg::Welcome { token: Token(vec![7; TOKEN_BYTES]), resume: Resume::Resumed, input_seq: 9 },
         ];
         for msg in msgs {

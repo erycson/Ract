@@ -4,9 +4,33 @@ use std::collections::HashSet;
 
 use aura_render::hover::{hover_variant, hovered_ids, HoverSlot};
 use aura_render::select::{self, PopupState, SelectSlot};
+use aura_layout::ComputedRect;
 use aura_render::DisplayCommand;
 
 use crate::{Button, Event, ImageStore, Screen, ServerMsg, WireError};
+
+/// The part of the segment from `a` to `b` inside `rect`, as its parameters along the segment (0 at `a`, 1 at `b`), if any.
+/// The edges count as inside, as `ComputedRect::contains` counts them.
+fn inside_part(rect: &ComputedRect, a: (f32, f32), b: (f32, f32)) -> Option<(f32, f32)> {
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    let axes = [(a.0, b.0 - a.0, rect.x, rect.x + rect.width), (a.1, b.1 - a.1, rect.y, rect.y + rect.height)];
+    for (start, delta, lo, hi) in axes {
+        if delta == 0.0 {
+            if start < lo || start > hi {
+                return None;
+            }
+        } else {
+            let (enter, exit) = ((lo - start) / delta, (hi - start) / delta);
+            let (enter, exit) = if enter <= exit { (enter, exit) } else { (exit, enter) };
+            t0 = t0.max(enter);
+            t1 = t1.min(exit);
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((t0, t1))
+}
 
 /// One hover slot of the frame, and the index in `display` of the quad it resolves, when the client resolves it.
 #[derive(Debug)]
@@ -50,6 +74,8 @@ pub struct Mirror {
     /// How many commands of `display` are the frame's; the popup's follow them.
     frame_len: usize,
     slots: Vec<Slot>,
+    /// The regions of the boxes that take a pointer handler, as the last frame gave them.
+    regions: Vec<ComputedRect>,
     /// The selects of the last frame that a client may open, in paint order.
     selects: Vec<SelectSlot>,
     popup: Option<Popup>,
@@ -88,13 +114,15 @@ impl Mirror {
     /// that starts a connection is read by the client, so it does nothing here.
     pub fn apply(&mut self, msg: ServerMsg) -> Result<(), WireError> {
         match msg {
-            ServerMsg::Welcome { .. } => Ok(()),
+            // The client reads the welcome and the acks itself, so neither changes what is drawn.
+            ServerMsg::Welcome { .. } | ServerMsg::Ack { .. } => Ok(()),
             ServerMsg::Image(image) => self.images.insert(image),
             ServerMsg::Frame(update) => {
                 let commands = self.screen.apply(&update)?;
                 let mut display = Vec::with_capacity(commands.len());
                 let mut slots = Vec::new();
                 let mut selects = Vec::new();
+                let mut regions = Vec::new();
                 for cmd in commands {
                     match cmd.to_display(&self.images) {
                         Some(DisplayCommand::Hover(slot)) => {
@@ -103,6 +131,7 @@ impl Mirror {
                             slots.push(Slot { slot: *slot, quad });
                         }
                         Some(DisplayCommand::Select(slot)) => selects.push(*slot),
+                        Some(DisplayCommand::Pointer(rect)) => regions.push(rect),
                         Some(cmd) => display.push(cmd),
                         None => {}
                     }
@@ -114,6 +143,7 @@ impl Mirror {
                 self.frame_len = display.len();
                 self.display = display;
                 self.slots = slots;
+                self.regions = regions;
                 self.compose();
                 self.resolve();
                 self.frame_changed = true;
@@ -184,6 +214,42 @@ impl Mirror {
     /// popup is open the pointer is the popup's, and nothing goes up for it.
     pub fn needs_pointer(&self) -> bool {
         self.popup.is_none() && self.slots.iter().any(|entry| !entry.slot.local)
+    }
+
+    /// The points that bring the server's pointer from `from` to `to`, in order, the last being `to`: where the server's
+    /// pointer is (`from`, None when the client does not know it), and where it must go. A box the path crosses without
+    /// either end inside it gets one point of its own inside it, so that the server runs its enter and its leave. None when
+    /// the path touches no box that takes a pointer, so that nothing needs to go up. Nothing goes up while a popup is open.
+    pub fn pointer_path(&self, from: Option<(f32, f32)>, to: (f32, f32)) -> Option<Vec<(f32, f32)>> {
+        if self.popup.is_some() {
+            return None;
+        }
+        let inside = |(x, y): (f32, f32)| self.regions.iter().any(|region| region.contains(x, y));
+        let mut touched = inside(to);
+        let mut crossed = Vec::new();
+        if let Some(from) = from {
+            touched |= inside(from);
+            for region in &self.regions {
+                if region.contains(from.0, from.1) || region.contains(to.0, to.1) {
+                    continue;
+                }
+                if let Some((t0, t1)) = inside_part(region, from, to) {
+                    touched = true;
+                    // The middle of the part of the path inside the box lies inside it; the clamp keeps rounding inside too.
+                    let t = (t0 + t1) / 2.0;
+                    let x = (from.0 + (to.0 - from.0) * t).clamp(region.x, region.x + region.width);
+                    let y = (from.1 + (to.1 - from.1) * t).clamp(region.y, region.y + region.height);
+                    crossed.push((t, (x, y)));
+                }
+            }
+        }
+        if !touched {
+            return None;
+        }
+        crossed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut path: Vec<(f32, f32)> = crossed.into_iter().map(|(_, point)| point).collect();
+        path.push(to);
+        Some(path)
     }
 
     /// Whether a select's popup is open.
@@ -565,6 +631,63 @@ mod tests {
         assert!(mirror.apply(ServerMsg::Frame(FrameUpdate { seq: 2, head: 0, tail: 0, replace: vec![] })).is_err());
         mirror.apply(ServerMsg::Frame(FrameSender::default().update(&list))).unwrap();
         assert_eq!(mirror.display().len(), 2);
+    }
+
+    /// A mirror holding a frame that marks each of `regions` as a box that takes a pointer.
+    fn pointer_frame(regions: &[ComputedRect]) -> Mirror {
+        let list: Vec<DisplayCommand> = regions.iter().map(|r| DisplayCommand::Pointer(*r)).collect();
+        let mut mirror = Mirror::default();
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&list))).unwrap();
+        assert!(mirror.display().is_empty(), "a pointer marker draws nothing");
+        mirror
+    }
+
+    #[test]
+    fn a_pointer_box_survives_the_wire_and_draws_nothing() {
+        let rect = ComputedRect { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
+        let cmd = Cmd::from_display(&DisplayCommand::Pointer(rect));
+        let Some(DisplayCommand::Pointer(back)) = cmd.to_display(&ImageStore::default()) else { panic!("a pointer box") };
+        assert_eq!((back.x, back.y, back.width, back.height), (1.0, 2.0, 3.0, 4.0));
+        assert!(pointer_frame(&[rect]).display().is_empty());
+    }
+
+    #[test]
+    fn a_path_that_touches_no_pointer_box_needs_no_message() {
+        let mirror = pointer_frame(&[ComputedRect { x: 100.0, y: 100.0, width: 50.0, height: 50.0 }]);
+        assert_eq!(mirror.pointer_path(Some((0.0, 0.0)), (10.0, 10.0)), None);
+        assert_eq!(mirror.pointer_path(None, (10.0, 10.0)), None);
+    }
+
+    #[test]
+    fn a_path_into_or_out_of_a_pointer_box_ends_at_its_point() {
+        let mirror = pointer_frame(&[ComputedRect { x: 100.0, y: 100.0, width: 50.0, height: 50.0 }]);
+        assert_eq!(mirror.pointer_path(Some((0.0, 0.0)), (120.0, 120.0)), Some(vec![(120.0, 120.0)]));
+        assert_eq!(mirror.pointer_path(None, (120.0, 120.0)), Some(vec![(120.0, 120.0)]));
+        assert_eq!(mirror.pointer_path(Some((120.0, 120.0)), (0.0, 0.0)), Some(vec![(0.0, 0.0)]));
+    }
+
+    #[test]
+    fn a_path_across_a_pointer_box_gets_a_point_inside_it() {
+        let rect = ComputedRect { x: 100.0, y: 100.0, width: 50.0, height: 50.0 };
+        let mirror = pointer_frame(&[rect]);
+        // Left of the box to right of it, along y = 120: the part inside the box is x from 100 to 150.
+        let path = mirror.pointer_path(Some((0.0, 120.0)), (300.0, 120.0)).unwrap();
+        assert_eq!(path.len(), 2, "one point inside the box, then the pointer: {path:?}");
+        assert!(rect.contains(path[0].0, path[0].1), "{path:?}");
+        assert_eq!(path[1], (300.0, 120.0));
+    }
+
+    #[test]
+    fn a_path_across_two_pointer_boxes_visits_them_in_order() {
+        let first = ComputedRect { x: 100.0, y: 100.0, width: 50.0, height: 50.0 };
+        let second = ComputedRect { x: 200.0, y: 100.0, width: 50.0, height: 50.0 };
+        // The paint order is not the path's: the frame lists the second box first.
+        let mirror = pointer_frame(&[second, first]);
+        let path = mirror.pointer_path(Some((0.0, 120.0)), (300.0, 120.0)).unwrap();
+        assert_eq!(path.len(), 3, "{path:?}");
+        assert!(first.contains(path[0].0, path[0].1), "{path:?}");
+        assert!(second.contains(path[1].0, path[1].1), "{path:?}");
+        assert_eq!(path[2], (300.0, 120.0));
     }
 
     /// A frame with one select of `count` options, selected `selected`, and its quad.

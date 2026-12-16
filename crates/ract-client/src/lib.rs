@@ -28,6 +28,8 @@ pub use banner::banner;
 
 /// How long `Client::connect` waits for the first connection.
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
+/// The most points of one pointer path that wait for an ack. Past it the oldest are dropped.
+const MAX_PATH: usize = 32;
 
 /// What the client knows about its connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,9 +134,22 @@ pub struct Client {
     pending: VecDeque<InputEvent>,
     /// Where the pointer is, in CSS pixels, as the last event that carried a position said.
     pointer: Option<(f32, f32)>,
-    /// Where the server's pointer is: the last position it was sent. The server hears the pointer only when some hover
+    /// Where the server's pointer is once the pointer messages sent so far have run: the last point of them. None when the
+    /// client does not know it, as at the start of a connection. The server hears the pointer only when a box or a hover
     /// state needs it, so this can be behind `pointer`.
-    server_pointer: Option<(f32, f32)>,
+    pointer_end: Option<(f32, f32)>,
+    /// The number of the pointer message on its way to the server, until its ack comes. There is at most one.
+    pointer_in_flight: Option<u64>,
+    /// The points of the pointer path that wait for the ack, in order: the last one is where the pointer is. Only filled
+    /// while a message is in flight.
+    pointer_wait: Vec<(f32, f32)>,
+    /// Whether the server's pointer is not known, after a reconnect: the next pointer position goes up whatever the mirror says.
+    pointer_unknown: bool,
+    /// How many pointer messages have gone up, which the tests count.
+    pointer_sent: u64,
+    /// What the polls of `connect` took in. `connect` returns without them, so the first `wait_frame` reports them: a first
+    /// frame that arrives while the client connects is not lost.
+    unreported: Received,
     overlay: Overlay,
     on_state: Option<Box<dyn FnMut(ConnState)>>,
 }
@@ -143,6 +158,7 @@ pub struct Client {
 fn position_of(event: &Event) -> Option<(f32, f32)> {
     match *event {
         Event::PointerMove { x, y }
+        | Event::PointerPath { x, y, .. }
         | Event::PointerDown { x, y, .. }
         | Event::PointerUp { x, y, .. }
         | Event::Wheel { x, y, .. }
@@ -173,7 +189,12 @@ impl Client {
             seq: 0,
             pending: VecDeque::new(),
             pointer: None,
-            server_pointer: None,
+            pointer_end: None,
+            pointer_in_flight: None,
+            pointer_wait: Vec::new(),
+            pointer_unknown: false,
+            pointer_sent: 0,
+            unreported: Received::default(),
             overlay: Box::new(banner),
             on_state: None,
         }
@@ -184,7 +205,8 @@ impl Client {
         let mut client = Self::start(addr, width, height, scale, ClientOptions::default());
         let deadline = Instant::now() + CONNECT_WAIT;
         while client.state != ConnState::Online {
-            client.poll()?;
+            let got = client.poll()?;
+            client.unreported.add(got);
             if Instant::now() >= deadline {
                 return Err(format!("no connection to {addr} within {} s", CONNECT_WAIT.as_secs()));
             }
@@ -224,9 +246,25 @@ impl Client {
         if let Event::Resize { width, height, scale } = event {
             self.size = (width, height, scale);
         }
+        let prev = self.pointer;
         let at = position_of(&event);
         if let Some((x, y)) = at {
             self.locate(x, y);
+        }
+        // A pointer move joins the path to the server, as `move_pointer` sends it, rather than going up as it is.
+        if let Event::PointerMove { x, y } = event {
+            if self.link.is_none() {
+                return Ok(Delivery::Discarded);
+            }
+            return Ok(match self.reach((x, y), prev, false)? {
+                Some(seq) => Delivery::Sent(seq),
+                None => Delivery::Queued(self.seq),
+            });
+        }
+        // A press, wheel turn or choice moves the server's pointer to its own position, so the path to that position goes up
+        // first, and the event after it.
+        if let Some(at) = at {
+            self.reach(at, prev, true)?;
         }
         self.seq += 1;
         let seq = self.seq;
@@ -235,8 +273,6 @@ impl Client {
         if !online && !kept {
             return Ok(Delivery::Discarded);
         }
-        // The position goes with the event, so the server's pointer is where the event says from here on.
-        self.server_pointer = at.or(self.server_pointer);
         let input = InputEvent { seq, event };
         if online {
             let bytes = encode(&ClientMsg::Input(input.clone())).map_err(|e| e.to_string())?;
@@ -263,12 +299,14 @@ impl Client {
         }
     }
 
-    /// Moves the pointer to (x, y), in CSS pixels. The hover states the client can resolve change at once, in the mirror, and
-    /// the server hears the pointer only when some hover state needs it. Returns the delivery when the pointer was sent, None
-    /// when it was not.
+    /// Moves the pointer to (x, y), in CSS pixels. The hover states the client can resolve change at once, in the mirror. The
+    /// server hears the pointer only when the move reaches a box that takes a pointer, or when a hover state needs it: then
+    /// the move goes up with the points of the boxes it crosses, and at most one is unanswered at a time. Returns the
+    /// delivery when a message was sent now, None when none was.
     pub fn move_pointer(&mut self, x: f32, y: f32) -> Result<Option<Delivery>, String> {
+        let prev = self.pointer;
         self.locate(x, y);
-        self.sync_pointer()
+        Ok(self.reach((x, y), prev, false)?.map(Delivery::Sent))
     }
 
     /// Where the pointer is, in CSS pixels, once it has been known. The wheel carries it.
@@ -284,11 +322,97 @@ impl Client {
 
     /// Sends the pointer to the server, if the server needs it and does not have it yet. Returns the delivery, if it sent one.
     fn sync_pointer(&mut self) -> Result<Option<Delivery>, String> {
-        let Some((x, y)) = self.pointer else { return Ok(None) };
-        if !self.mirror.needs_pointer() || self.server_pointer == Some((x, y)) {
+        let Some(to) = self.pointer else { return Ok(None) };
+        Ok(self.reach(to, Some(to), false)?.map(Delivery::Sent))
+    }
+
+    /// Brings the server's pointer to `to`, which the pointer reached from `from`, when the path between them crosses a box
+    /// that takes a pointer, or a hover state needs it. `from` is the pointer's previous position. A move that touched no box
+    /// sends nothing, so the server stays where it last heard the pointer, and that place is outside every box: either the
+    /// server is at `from`, or the server is at an earlier point that is outside too. Either way the crossings of this move
+    /// are those from `from`. `positioned` is
+    /// set for a press, wheel turn or choice, which moves the server's pointer itself, so the server's position must be `to`
+    /// once it has run. At most one message is unanswered: a path that comes while one waits is added to the path that
+    /// waits, so the latest position wins and no crossing is lost. Returns the number of the message when one went up now.
+    fn reach(&mut self, to: (f32, f32), from: Option<(f32, f32)>, positioned: bool) -> Result<Option<u64>, String> {
+        if self.link.is_none() {
+            // Nothing is kept while the client is away. The next connection sends the pointer's position first.
+            self.pointer_unknown = true;
             return Ok(None);
         }
-        self.send(Event::PointerMove { x, y }).map(Some)
+        let forced = std::mem::take(&mut self.pointer_unknown);
+        if !forced && self.pointer_end == Some(to) {
+            return Ok(None);
+        }
+        let mut path = if forced {
+            Some(vec![to])
+        } else {
+            self.mirror.pointer_path(from, to).or_else(|| self.mirror.needs_pointer().then(|| vec![to]))
+        };
+        // The event moves the server's pointer to `to` now, so a path that waits must end at `to` too.
+        if positioned && path.is_none() && !self.pointer_wait.is_empty() {
+            path = Some(vec![to]);
+        }
+        let Some(path) = path else {
+            if positioned {
+                self.pointer_end = Some(to);
+            }
+            return Ok(None);
+        };
+        self.pointer_end = Some(to);
+        match self.pointer_in_flight {
+            None => self.transmit(path).map(Some),
+            Some(_) => {
+                self.pointer_wait.extend(path);
+                let excess = self.pointer_wait.len().saturating_sub(MAX_PATH);
+                self.pointer_wait.drain(..excess);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Sends a pointer path, whose last point is where the pointer is and the others are the points it crosses before that.
+    /// A path with no others is a `PointerMove`. The message is then unanswered until its ack.
+    fn transmit(&mut self, mut path: Vec<(f32, f32)>) -> Result<u64, String> {
+        let Some((x, y)) = path.pop() else {
+            return Err("a pointer path with no point".to_string());
+        };
+        let event = if path.is_empty() { Event::PointerMove { x, y } } else { Event::PointerPath { x, y, via: path } };
+        let seq = self.put(event)?;
+        self.pointer_in_flight = Some(seq);
+        Ok(seq)
+    }
+
+    /// Puts a pointer message on the connection, with the next number. Nothing is kept for it: after a reconnect the pointer's
+    /// position is sent again.
+    fn put(&mut self, event: Event) -> Result<u64, String> {
+        self.seq += 1;
+        let seq = self.seq;
+        self.pointer_sent += 1;
+        let bytes = encode(&ClientMsg::Input(InputEvent { seq, event })).map_err(|e| e.to_string())?;
+        if let Some(link) = self.link.as_mut() {
+            link.queue(bytes);
+        }
+        self.flush();
+        Ok(seq)
+    }
+
+    /// The server has run the pointer message `seq`. The path that waited for it goes up now, if one did.
+    fn acked(&mut self, seq: u64) -> Result<(), String> {
+        if self.pointer_in_flight != Some(seq) {
+            return Ok(());
+        }
+        self.pointer_in_flight = None;
+        let wait = std::mem::take(&mut self.pointer_wait);
+        if wait.is_empty() || self.link.is_none() {
+            return Ok(());
+        }
+        self.transmit(wait).map(|_| ())
+    }
+
+    /// How many pointer messages have gone up on this client's connections. The tests count them.
+    pub fn pointer_sent(&self) -> u64 {
+        self.pointer_sent
     }
 
     /// Does what is due on the connection: makes the attempt in progress finish, sends the pings, and applies what the server
@@ -309,10 +433,11 @@ impl Client {
         Ok(got)
     }
 
-    /// Polls until a frame has arrived, and returns what the polls took in on the way. Fails after `timeout`.
+    /// Polls until a frame has arrived, and returns what the polls took in on the way. A frame that `connect` took in is
+    /// reported too, so a first frame that arrives while the client connects is not lost. Fails after `timeout`.
     pub fn wait_frame(&mut self, timeout: Duration) -> Result<Received, String> {
         let deadline = Instant::now() + timeout;
-        let mut got = Received::default();
+        let mut got = std::mem::take(&mut self.unreported);
         loop {
             got.add(self.poll()?);
             if got.frames > 0 {
@@ -338,6 +463,8 @@ impl Client {
     fn pump(&mut self, got: &mut Received) -> Result<(), String> {
         let mut dropped = false;
         let mut first_frame = false;
+        // The acks that came in, applied once the link is no longer borrowed.
+        let mut acks = Vec::new();
         if let Some(link) = self.link.as_mut() {
             if link.service().is_err() {
                 dropped = true;
@@ -356,6 +483,7 @@ impl Client {
                             ServerMsg::Image(_) => got.image_bytes += len,
                             ServerMsg::Font { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
                             ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
+                            ServerMsg::Ack { seq } => acks.push(*seq),
                         }
                         self.mirror.apply(msg).map_err(|e| e.to_string())?;
                     }
@@ -370,6 +498,9 @@ impl Client {
                     dropped = true;
                 }
             }
+        }
+        for seq in acks {
+            self.acked(seq)?;
         }
         if dropped {
             self.lost();
@@ -463,6 +594,10 @@ impl Client {
         self.token = Some(token);
         self.had_session = true;
         self.link = Some(link);
+        // The pointer messages of the old connection may or may not have run, so none of them is waited for.
+        self.pointer_in_flight = None;
+        self.pointer_wait.clear();
+        self.pointer_end = None;
         self.wait = self.options.backoff;
         match resume {
             Resume::New => self.mirror.begin(false),
@@ -477,6 +612,9 @@ impl Client {
 
         // The session ran the input up to `input_seq`, so only what came after goes out, in order.
         self.pending.retain(|e| e.seq > input_seq);
+        // A resumed session may still have its pointer where the old connection left it, and kept input may move it. Then the
+        // pointer's position goes up first. A new session starts with no pointer, outside every box, and needs nothing.
+        self.pointer_unknown = resume == Resume::Resumed || !self.pending.is_empty();
         let kept: Vec<Vec<u8>> = self.pending.iter().filter_map(|e| encode(&ClientMsg::Input(e.clone())).ok()).collect();
         if let Some(link) = self.link.as_mut() {
             for bytes in kept {

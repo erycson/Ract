@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ract_dom::session::Session;
 use ract_net::{Heartbeat, Link, NetError};
-use ract_remote::{check_resize, decode, encode, ClientMsg, Resume, ServerMsg, Token, TOKEN_BYTES};
+use ract_remote::{check_resize, decode, encode, ClientMsg, Event, Resume, ServerMsg, Token, TOKEN_BYTES};
 
 /// How often the app's timers and jobs are run, as the runner's window ticks.
 const TICK: Duration = Duration::from_millis(16);
@@ -358,11 +358,23 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
             };
             busy = true;
             match decode::<ClientMsg>(&bytes) {
-                Ok(ClientMsg::Input(input)) => match session.apply(&input) {
-                    Ok(true) => due = true,
-                    Ok(false) => {}
-                    Err(e) => return Stop::Failed(e.to_string()),
-                },
+                Ok(ClientMsg::Input(input)) => {
+                    let pointer = matches!(input.event, Event::PointerMove { .. } | Event::PointerPath { .. });
+                    let applied = session.apply(&input);
+                    // A pointer move is acknowledged once it has run, whether or not it changed anything, so that the client
+                    // can send the next one. The ack goes out before any frame this input makes, on the same connection.
+                    if pointer {
+                        match encode(&ServerMsg::Ack { seq: input.seq }) {
+                            Ok(bytes) => link.queue(bytes),
+                            Err(e) => return Stop::Failed(e.to_string()),
+                        }
+                    }
+                    match applied {
+                        Ok(true) => due = true,
+                        Ok(false) => {}
+                        Err(e) => return Stop::Failed(e.to_string()),
+                    }
+                }
                 Ok(ClientMsg::Hello { .. }) => return Stop::Failed("a second Hello".to_string()),
                 Err(e) => return Stop::Failed(e.to_string()),
             }

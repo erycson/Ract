@@ -86,6 +86,8 @@ impl Session {
         frame.interaction.hover_slots = true;
         // The same goes for a select's popup: the client opens it from the options of the frame (see `Mirror::route`).
         frame.interaction.select_slots = true;
+        // And the boxes that take a pointer handler are marked, so the client knows where the pointer must reach the server.
+        frame.interaction.pointer_slots = true;
         host.attach_window(text.measurer(), Rc::clone(&frame.interaction.scroll_offsets), Rc::clone(&frame.fonts));
         Ok(Self {
             root: Box::new(engine_root(Rc::clone(&host))),
@@ -151,6 +153,16 @@ impl Session {
             },
             Event::Char { ch } => WindowEvent::CharInput(ch),
             // A choice runs the select's handler, if the last frame had that option with that value. No window event does this.
+            // A path runs each point it has in order, the pointer's own position last. Each point is a move, so every box the
+            // path crossed gets its enter and its leave.
+            Event::PointerPath { x, y, ref via } => {
+                let mut redraw = false;
+                for &(vx, vy) in via {
+                    redraw |= self.frame.input(&WindowEvent::CursorMoved { x: vx, y: vy }).0;
+                }
+                redraw |= self.frame.input(&WindowEvent::CursorMoved { x, y }).0;
+                return Ok(redraw || self.frame.dirty.get());
+            }
             Event::Choose { select, index, ref value, .. } => {
                 let ran = self.frame.choose(select as usize, index as usize, value);
                 return Ok(moved || ran || self.frame.dirty.get());
@@ -369,7 +381,7 @@ mod tests {
             // The server paints the same pointer, and its frame is what the client's list must equal.
             session.apply(&InputEvent { seq: step as u64 + 1, event: Event::PointerMove { x, y } }).unwrap();
             deliver(session.next_frame(), &mut mirror, &mut screen);
-            let server: Vec<Cmd> = screen.commands().iter().filter(|c| !matches!(c, Cmd::Hover { .. })).cloned().collect();
+            let server: Vec<Cmd> = screen.commands().iter().filter(|c| !matches!(c, Cmd::Hover { .. } | Cmd::Pointer { .. })).cloned().collect();
             assert_eq!(client, server, "the pointer at ({x}, {y})");
             seen.push(client);
         }
@@ -450,6 +462,30 @@ mod tests {
         let (x, y) = centre_of(&screen, "Count 0");
         let moved = InputEvent { seq: 1, event: Event::PointerMove { x, y } };
         assert!(!session.apply(&moved).unwrap(), "no pointer handler and no hover change: no frame");
+    }
+
+    #[test]
+    fn a_path_that_crosses_a_box_runs_its_enter_and_its_leave_on_the_server() {
+        let mut session = Session::new("", POINTER_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        let (x, y) = centre_of(&screen, "Box");
+        // The pointer comes from outside, passes the box at its centre, and ends outside. Only a move that runs the box's
+        // enter and then its leave leaves the app in its "out" state; a move to the far point alone would leave it "idle".
+        let path = InputEvent { seq: 1, event: Event::PointerPath { x: 390.0, y: 290.0, via: vec![(x, y)] } };
+        assert!(session.apply(&path).unwrap(), "the state changed, so a frame follows");
+        session.pump();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert!(texts(screen.commands()).contains(&"State out".to_string()), "{:?}", texts(screen.commands()));
+    }
+
+    #[test]
+    fn a_path_outside_every_box_changes_nothing() {
+        let mut session = Session::new("", POINTER_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        let path = InputEvent { seq: 1, event: Event::PointerPath { x: 390.0, y: 290.0, via: vec![(395.0, 5.0)] } };
+        assert!(!session.apply(&path).unwrap(), "no box is entered or left: no frame");
     }
 
     /// A select of three options, with its choice shown above it. Its `onChange` is an ordinary handler.
@@ -660,7 +696,7 @@ mod tests {
         // The server holds the same select, so it would paint the same popup from the same options and state.
         let server_slot = remote.session.frame.interaction.select_slot(id).expect("the server has the select");
         assert!(server_slot.same(&remote.mirror.selects()[0]), "the client's slot is the server's");
-        let frame: Vec<Cmd> = remote.screen.commands().iter().filter(|c| !matches!(c, Cmd::Hover { .. } | Cmd::Select { .. })).cloned().collect();
+        let frame: Vec<Cmd> = remote.screen.commands().iter().filter(|c| !matches!(c, Cmd::Hover { .. } | Cmd::Select { .. } | Cmd::Pointer { .. })).cloned().collect();
         let popup: Vec<Cmd> = aura_render::select::commands(&server_slot, &state).iter().map(Cmd::from_display).collect();
         let expected: Vec<Cmd> = frame.into_iter().chain(popup).collect();
         let client: Vec<Cmd> = remote.mirror.display().iter().map(Cmd::from_display).collect();

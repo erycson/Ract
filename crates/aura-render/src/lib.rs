@@ -74,6 +74,9 @@ pub enum DisplayCommand {
     /// A `<select>` that a client may open itself, placed before its quad. Only a frame that asks for them has these (see
     /// `select`). Renderers draw nothing for it: an open popup is drawn from the slot.
     Select(Box<select::SelectSlot>),
+    /// The region of a box that takes a pointer handler, so that a client knows where the pointer must reach the server. Only
+    /// a frame that asks for pointer slots has these (`InteractionState::pointer_slots`). Renderers draw nothing for it.
+    Pointer(ComputedRect),
 }
 
 pub fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {

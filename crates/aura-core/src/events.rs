@@ -88,6 +88,9 @@ pub struct InteractionState {
     /// Whether paint marks each select a client may open with a `DisplayCommand::Select`. Like `hover_slots`, only a remote
     /// session asks for them; the local window draws the select with its click cycle as before.
     pub select_slots: bool,
+    /// Whether paint marks each box that takes a pointer handler with a `DisplayCommand::Pointer`, so a client knows where
+    /// the pointer must reach the server. Only a remote session asks for them.
+    pub pointer_slots: bool,
     /// The window in CSS pixels, as the last draw laid it out. An open select's popup keeps inside it.
     pub(crate) viewport: (f32, f32),
     /// The selects the last paint found that a client may open, in paint order.

@@ -88,6 +88,11 @@ pub enum Cmd {
         viewport: (f32, f32),
         look: Look,
     },
+    /// The region of a box that takes a pointer handler, as `DisplayCommand::Pointer`. Last in the enum, so the earlier
+    /// commands keep their numbers on the wire.
+    Pointer {
+        rect: Rect,
+    },
 }
 
 impl Cmd {
@@ -144,6 +149,7 @@ impl Cmd {
                 ancestor: slot.ancestor.clone(),
                 local: slot.local,
             },
+            DisplayCommand::Pointer(rect) => Cmd::Pointer { rect: (*rect).into() },
             DisplayCommand::Select(slot) => Cmd::Select {
                 id: slot.id as u64,
                 rect: slot.rect.into(),
@@ -249,6 +255,7 @@ impl Cmd {
                 ancestor: ancestor.clone(),
                 local: *local,
             })),
+            Cmd::Pointer { rect } => DisplayCommand::Pointer(rect.0),
             Cmd::Select { id, rect, options, selected, viewport, look } => {
                 DisplayCommand::Select(Box::new(SelectSlot {
                     id: *id as usize,
@@ -362,6 +369,7 @@ mod tests {
             Cmd::PushClip { rect: rect(3.0).into() },
             Cmd::PushRoundedClip { rect: rect(4.0).into(), radius: 6.5 },
             Cmd::PopClip,
+            Cmd::Pointer { rect: rect(5.0).into() },
         ];
         for cmd in cmds {
             let back: Cmd = decode(&encode(&cmd).unwrap()).unwrap();

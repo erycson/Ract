@@ -34,6 +34,10 @@ pub enum Event {
     /// server runs it only if the last frame it drew has that option with that value. The pointer (x, y) comes with it, as for
     /// a press. Last in the enum, so the earlier events keep their numbers on the wire.
     Choose { select: u64, index: u32, value: String, x: f32, y: f32 },
+    /// A pointer that moved across boxes that take pointer handlers, to (x, y). The points in `via` come first, in order, each
+    /// inside a box the path crossed, so that the server runs the enter and leave of every box on the way. Last in the enum,
+    /// so the earlier events keep their numbers on the wire.
+    PointerPath { x: f32, y: f32, via: Vec<(f32, f32)> },
 }
 
 /// An event with its sequence number. The client numbers them from 1, and never reuses a number.
@@ -94,6 +98,7 @@ mod tests {
     fn every_event_round_trips_with_its_sequence_number() {
         let events = [
             Event::PointerMove { x: 1.5, y: -2.0 },
+            Event::PointerPath { x: 9.0, y: 8.0, via: vec![(2.0, 1.0), (5.5, 6.25)] },
             Event::PointerDown { button: Button::Left, x: 3.0, y: 4.0 },
             Event::PointerUp { button: Button::Right, x: 0.5, y: 0.25 },
             Event::Wheel { x: 3.0, y: 4.0, dx: 0.0, dy: -120.0 },

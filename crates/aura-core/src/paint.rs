@@ -151,6 +151,10 @@ pub(crate) fn collect_commands(
     }
     // A pointer box is the parent of what paint draws inside it, until the scope drops at the end of this box.
     let interaction = ctx.interaction;
+    // A frame that asks for pointer slots gets the box's region as a marker, the same region the pointer is tested against.
+    if interaction.pointer_slots && node.on_pointer.as_ref().is_some_and(|spec| spec.kinds != 0) {
+        ctx.commands.push(DisplayCommand::Pointer(rect));
+    }
     let _pointer = interaction.enter_pointer(node.on_pointer.as_ref(), rect);
 
     match &node.kind {
