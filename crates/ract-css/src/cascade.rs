@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use aura_layout::{Color, PseudoBox, Style, Val};
 use serde::{Deserialize, Serialize};
@@ -151,7 +152,16 @@ pub(crate) struct Index {
     anchors: Vec<Compound>,
     /// The anchors by key, so an element finds its candidate anchors without a scan.
     anchor_buckets: Buckets,
+    /// The locals scopes built so far, by the locals rules that define each one. Reset whenever the rules are filed.
+    scope_memo: ScopeMemo,
 }
+
+/// Locals scopes keyed by the ordered list of locals rules that define them. Clones of an index share it, and they hold
+/// the same variables and rules.
+type ScopeMemo = Arc<Mutex<HashMap<Vec<u32>, Arc<HashMap<String, String>>>>>;
+
+/// The most scopes kept. A scope is a copy of the sheet's variables, so a full memo is cleared rather than grown.
+const SCOPE_MEMO_LIMIT: usize = 256;
 
 /// The hover styles of one element, for the paint pass.
 #[derive(Debug, Clone, Default)]
@@ -167,6 +177,7 @@ pub struct HoverStyles {
 impl Index {
     /// Files the rules from `start` on. Rules before `start` are already filed.
     pub(crate) fn add(&mut self, rules: &[Rule], decls: &[CssRule], start: usize) {
+        self.scope_memo = ScopeMemo::default();
         for (offset, rule) in rules[start..].iter().enumerate() {
             let index = (start + offset) as u32;
             self.state_deps = self.state_deps | rule.deps;
@@ -444,7 +455,7 @@ impl CssStylesheet {
         el: &E,
         normal: &[u32],
         important: &[u32],
-    ) -> Option<HashMap<String, String>> {
+    ) -> Option<Arc<HashMap<String, String>>> {
         let uses_var = |list: &[u32], is_important: bool| {
             list.iter().any(|&i| {
                 self.rules[i as usize]
@@ -483,6 +494,19 @@ impl CssStylesheet {
         if !has_local {
             return None;
         }
+        // The scope is the sheet's variables with each locals rule defined in order, so it depends only on those rules.
+        // Elements that share a chain of them share one scope, built once. Rules without locals define nothing.
+        let key: Vec<u32> = ancestor_rules
+            .iter()
+            .flatten()
+            .copied()
+            .chain(normal.iter().chain(important.iter()).copied())
+            .filter(|&i| self.rules[i as usize].has_locals(&self.decls))
+            .collect();
+        let memo = &self.index.scope_memo;
+        if let Some(hit) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some(Arc::clone(hit));
+        }
         let mut scope = self.vars.clone();
         let decls = &self.decls;
         let define = |scope: &mut HashMap<String, String>, rule: &Rule| {
@@ -499,6 +523,12 @@ impl CssStylesheet {
         for &i in normal.iter().chain(important.iter()) {
             define(&mut scope, &self.rules[i as usize]);
         }
+        let scope = Arc::new(scope);
+        let mut cache = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= SCOPE_MEMO_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&scope));
         Some(scope)
     }
 

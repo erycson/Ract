@@ -361,6 +361,23 @@ fn gap_of(sheet: &CssStylesheet, tree: &Tree, name: &str) -> f32 {
     sheet.resolve_element(&tree.at(i), Style::default()).gap
 }
 
+/// Elements that repeat a locals chain share its scope, and a chain with other locals still gets its own variables.
+#[test]
+fn elements_that_share_a_locals_chain_share_its_scope() {
+    let mut tree = Tree::default();
+    let alpha = tree.add(None, "div", &[("class", "alpha")], false);
+    let a = tree.add(Some(alpha), "div", &[("class", "box")], false);
+    let c = tree.add(Some(alpha), "div", &[("class", "box")], false);
+    let beta = tree.add(None, "div", &[("class", "beta")], false);
+    let b = tree.add(Some(beta), "div", &[("class", "box")], false);
+    let sheet = CssStylesheet::parse(".alpha { --accent: 3px; } .beta { --accent: 9px; } .box { gap: var(--accent); }");
+    let gap = |i: usize| sheet.resolve_element(&tree.at(i), Style::default()).gap;
+    assert_eq!(gap(a), 3.0);
+    assert_eq!(gap(b), 9.0, "another chain gets its own variables");
+    assert_eq!(gap(c), 3.0, "a sibling on the same chain takes the shared scope");
+    assert_eq!(gap(a), 3.0, "a repeat of the first element is unchanged");
+}
+
 #[test]
 fn id_rule_beats_a_later_class_rule() {
     let tree = page();
