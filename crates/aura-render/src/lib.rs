@@ -11,7 +11,7 @@ mod gdi_damage;
 #[cfg(all(feature = "backend-win32-gdi", not(feature = "backend-wgpu")))]
 mod gdi_quad;
 #[cfg(all(feature = "backend-win32-gdi", not(feature = "backend-wgpu")))]
-pub use gdi_backend::Renderer;
+pub use gdi_backend::{Renderer, TextFonts};
 
 #[cfg(feature = "backend-wgpu")]
 mod wgpu_atlas;
@@ -20,7 +20,7 @@ mod wgpu_backend;
 #[cfg(feature = "backend-wgpu")]
 mod wgpu_commands;
 #[cfg(feature = "backend-wgpu")]
-pub use wgpu_backend::Renderer;
+pub use wgpu_backend::{Renderer, TextFonts};
 
 pub mod damage;
 mod kerning;

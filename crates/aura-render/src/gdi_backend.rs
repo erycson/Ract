@@ -109,8 +109,20 @@ impl Renderer {
         };
 
         let (w, h) = window.inner_size();
-        let scale_factor = window.scale_factor();
-        let mut r = Self {
+        let mut r = Self::bare(hwnd, window.scale_factor());
+        r.recreate_backbuffer(w.max(1), h.max(1));
+        Ok(r)
+    }
+
+    /// A renderer with no window, for text alone. Its back buffer is one pixel, and nothing is presented to it.
+    pub fn headless(scale_factor: f32) -> Self {
+        let mut r = Self::bare(HWND::default(), scale_factor);
+        r.recreate_backbuffer(1, 1);
+        r
+    }
+
+    fn bare(hwnd: HWND, scale_factor: f32) -> Self {
+        Self {
             hwnd,
             width: 0,
             height: 0,
@@ -124,9 +136,7 @@ impl Renderer {
             font_cache: HashMap::new(),
             image_cache: HashMap::new(),
             drawn: None,
-        };
-        r.recreate_backbuffer(w.max(1), h.max(1));
-        Ok(r)
+        }
     }
 
     pub fn register_font_bytes(&mut self, data: Vec<u8>) {
@@ -558,6 +568,47 @@ fn to_win(r: Rect) -> RECT {
 
 fn from_win(r: RECT) -> Rect {
     Rect::new(r.left, r.top, r.right, r.bottom)
+}
+
+/// The fonts and text measure of a `Renderer`, with no window. A headless session lays text out with it.
+pub struct TextFonts {
+    renderer: Renderer,
+}
+
+impl TextFonts {
+    pub fn new() -> Self {
+        Self { renderer: Renderer::headless(1.0) }
+    }
+
+    /// Sets the scale the measure works at. GDI picks its pixel font size from the scale, so the measure follows it.
+    pub fn set_scale(&mut self, scale: f32) {
+        let (width, height) = (self.renderer.width, self.renderer.height);
+        self.renderer.resize(width, height, scale);
+    }
+
+    pub fn register_font_bytes(&mut self, data: Vec<u8>) {
+        self.renderer.register_font_bytes(data);
+    }
+
+    pub fn set_sans_serif_family(&mut self, family: &str) {
+        self.renderer.set_sans_serif_family(family);
+    }
+
+    pub fn measure_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_weight: u16,
+        line_height_ratio: f32,
+        letter_spacing: f32,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
+        self.renderer.measure_text(text, font_size, font_weight, line_height_ratio, letter_spacing, max_width)
+    }
+
+    pub fn measurer(&self) -> TextMeasurer {
+        self.renderer.measurer()
+    }
 }
 
 impl Drop for Renderer {

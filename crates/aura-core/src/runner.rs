@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use aura_layout::{Color, ComputedRect, Style, Val};
 use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
-use aura_render::{DisplayCommand, Renderer, TextMeasurer};
+use aura_render::{DisplayCommand, Renderer, TextFonts, TextMeasurer};
 use taffy::compute_leaf_layout;
 use taffy::prelude::*;
 
@@ -82,14 +82,8 @@ where
         if let Some(ref fam) = sans_serif_family {
             renderer.set_sans_serif_family(fam);
         }
-        let dirty = Rc::new(Cell::new(true));
-        let mut cx = HookContext::new(Rc::clone(&dirty));
-        let mut interaction = InteractionState::default();
-        let fonts = Rc::new(RefCell::new(FontInbox::default()));
-        on_measurer(renderer.measurer(), Rc::clone(&interaction.scroll_offsets), Rc::clone(&fonts));
-        let mut hits: Vec<HitTarget> = Vec::new();
-        let mut scrolls: Vec<ScrollTarget> = Vec::new();
-        let mut inputs: Vec<TextInputTarget> = Vec::new();
+        let mut frame = FrameState::new();
+        on_measurer(renderer.measurer(), Rc::clone(&frame.interaction.scroll_offsets), Rc::clone(&frame.fonts));
         #[cfg(target_os = "windows")]
         let hwnd = window.inner_hwnd();
         let mut scale = window.scale_factor();
@@ -100,17 +94,16 @@ where
         // The event that asked for the next frame, for the RACT_PERF frame line.
         let mut pending_reason: &'static str = "start";
         let mut first_paint_seen = false;
-        // The last frame's layout, kept while the root and the window hold still.
-        let mut frame_layout = FrameLayout::default();
 
         Box::new(move |event| {
             let mut needs_redraw = false;
-            // The area a hover or scroll changed, which the window repaints alone when nothing else did.
-            let mut hint: Option<ComputedRect> = None;
             let mut reason = event_reason(&event);
             // Input is timed for RACT_PERF: the handlers it runs (clicks, keys) are JS, and their cost shows here.
             let input_start = std::time::Instant::now();
             let is_input = !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Tick);
+            // Pointer, wheel, text and key input runs against the last frame's targets. A hover or scroll names the area it changed.
+            let (input_redraw, hint) = frame.input(&event);
+            needs_redraw |= input_redraw;
             match event {
                 WindowEvent::Resized {
                     width,
@@ -126,50 +119,6 @@ where
                     scale = scale_factor;
                     renderer.resize(win_size.0, win_size.1, scale_factor);
                     needs_redraw = true;
-                }
-                WindowEvent::CursorMoved { x, y } => {
-                    if interaction.update_hover(x, y, &hits) {
-                        needs_redraw = true;
-                        hint = interaction.take_repaint_hint();
-                    }
-                }
-                WindowEvent::MouseInput {
-                    button: MouseButton::Left,
-                    state: ElementState::Released,
-                    x,
-                    y,
-                } => {
-                    if interaction.handle_click(x, y, &hits, &inputs) {
-                        needs_redraw = true;
-                    }
-                }
-                WindowEvent::MouseWheel { delta_y, .. } => {
-                    if interaction.handle_wheel(delta_y, &scrolls) {
-                        needs_redraw = true;
-                        hint = interaction.take_repaint_hint();
-                    }
-                }
-                WindowEvent::CharInput(ch) => {
-                    if interaction.handle_char(ch, &inputs) {
-                        needs_redraw = true;
-                    }
-                }
-                WindowEvent::KeyInput { virtual_key, state: ElementState::Pressed } => {
-                    let key = match virtual_key {
-                        0x08 => Some("Backspace"),
-                        0x09 => Some("Tab"),
-                        0x0D => Some("Enter"),
-                        0x1B => Some("Escape"),
-                        0x25 => Some("ArrowLeft"),
-                        0x26 => Some("ArrowUp"),
-                        0x27 => Some("ArrowRight"),
-                        0x28 => Some("ArrowDown"),
-                        0x2E => Some("Delete"),
-                        _ => None,
-                    };
-                    if let Some(key) = key {
-                        needs_redraw = interaction.handle_key_down(key, &inputs);
-                    }
                 }
                 WindowEvent::Tick => {
                     let tick_start = std::time::Instant::now();
@@ -196,82 +145,7 @@ where
                         start_time = Some(now);
                         last_step_time = Some(now);
                     }
-                    cx.reset_cursor();
-                    let ratio = f64::from(scale);
-                    let js_start = std::time::Instant::now();
-                    let root_el = root_component(
-                        &mut cx,
-                        f64::from(win_size.0) / ratio,
-                        f64::from(win_size.1) / ratio,
-                        ratio,
-                    );
-                    crate::perf::note_ms("js_ms", js_start);
-                    dirty.set(false);
-                    cx.flush_effects();
-                    // Fonts the render found are registered before layout, so this frame already measures and draws with them.
-                    let inbox = std::mem::take(&mut *fonts.borrow_mut());
-                    // Fonts change the widths the last layout measured with, so that layout is made again.
-                    if !inbox.faces.is_empty() || inbox.sans_family.is_some() {
-                        frame_layout.key = None;
-                    }
-                    for data in inbox.faces {
-                        renderer.register_font_bytes(data);
-                    }
-                    if let Some(family) = inbox.sans_family {
-                        renderer.set_sans_serif_family(&family);
-                    }
-
-                    let vp = (win_size.0 as f32 / scale, win_size.1 as f32 / scale);
-                    let mut commands = Vec::new();
-                    hits.clear();
-                    scrolls.clear();
-                    inputs.clear();
-
-                    // Layout and paint both measure, so each measure is counted and timed for RACT_PERF.
-                    let measure_calls = std::cell::Cell::new(0u32);
-                    let measure_ns = std::cell::Cell::new(0u64);
-                    let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, ls: f32, mw: Option<f32>| {
-                        let measure_start = std::time::Instant::now();
-                        let size = renderer.measure_text(t, fs, fw, lh, ls, mw);
-                        measure_calls.set(measure_calls.get() + 1);
-                        measure_ns.set(measure_ns.get() + measure_start.elapsed().as_nanos() as u64);
-                        size
-                    };
-                    let layout_start = std::time::Instant::now();
-                    let key = [vp.0.to_bits(), vp.1.to_bits(), scale.to_bits()];
-                    let reused = layout_still_holds(cx.root_unchanged(), frame_layout.key, key);
-                    if !reused {
-                        frame_layout.built = layout_frame(&root_el, vp.0, vp.1, &mut measure_fn);
-                        frame_layout.key = Some(key);
-                    }
-                    crate::perf::note("layout_reused", u8::from(reused));
-                    if let Some((taffy, root_node)) = frame_layout.built.as_ref() {
-                        crate::perf::note_ms("layout_ms", layout_start);
-                        let paint_start = std::time::Instant::now();
-                        let mut cctx = CollectCtx {
-                            tree: taffy,
-                            interaction: &interaction,
-                            commands: &mut commands,
-                            hits: &mut hits,
-                            scrolls: &mut scrolls,
-                            inputs: &mut inputs,
-                            measure_text: &mut measure_fn,
-                            hit_counter: 0,
-                            layers: Layers::default(),
-                        };
-                        paint_root(&mut cctx, root_node);
-                        crate::perf::note_ms("paint_ms", paint_start);
-                        if std::env::var_os("RACT_DEBUG").is_some() {
-                            eprintln!("[RACT_DEBUG] CMDS count={} sample={:?}", commands.len(), commands.iter().take(5).collect::<Vec<_>>());
-                        }
-                    } else if std::env::var_os("RACT_DEBUG").is_some() {
-                        eprintln!("[RACT_DEBUG] EMPTY_ROOT");
-                    }
-                    crate::perf::note("cmds", commands.len());
-                    crate::perf::note("measures", measure_calls.get());
-                    crate::perf::note("measure_ms", format_args!("{:.2}", measure_ns.get() as f64 / 1.0e6));
-
-                    let refocus = interaction.reconcile_input_focus(&inputs);
+                    let (commands, refocus) = frame.draw(&mut root_component, &mut renderer, win_size, scale);
                     if refocus {
                         reason = "focus";
                     }
@@ -285,7 +159,7 @@ where
                     if render_or_screenshot(
                         &mut renderer,
                         &commands,
-                        &hits,
+                        frame.hits(),
                         clear,
                         start_time.unwrap_or_else(std::time::Instant::now),
                         &mut script_step,
@@ -310,13 +184,13 @@ where
                     eprintln!("[perf] input kind={reason} redraw={}", u8::from(needs_redraw));
                 }
             }
-            if needs_redraw || dirty.get() {
+            if needs_redraw || frame.dirty.get() {
                 pending_reason = if needs_redraw { reason } else { "dirty" };
                 #[cfg(target_os = "windows")]
                 unsafe {
                     // A hover or scroll that changed only its own box repaints that box. Anything else repaints the window.
                     let area = match hint {
-                        Some(rect) if !dirty.get() => Some(device_rect(rect, scale)),
+                        Some(rect) if !frame.dirty.get() => Some(device_rect(rect, scale)),
                         _ => None,
                     };
                     let area_ptr = area.as_ref().map(|r| r as *const windows::Win32::Foundation::RECT);
@@ -327,6 +201,210 @@ where
             }
         })
     })
+}
+
+/// The text a frame draws with: the fonts a render brings, and the measure layout runs with. A window's `Renderer` and a
+/// headless session's `TextFonts` both give it, so a frame lays out the same with either.
+pub trait FrameText {
+    fn load_font(&mut self, data: Vec<u8>);
+    fn use_sans_family(&mut self, family: &str);
+    fn measure(&mut self, text: &str, font_size: f32, font_weight: u16, line_height_ratio: f32, letter_spacing: f32, max_width: Option<f32>) -> (f32, f32);
+}
+
+impl FrameText for Renderer {
+    fn load_font(&mut self, data: Vec<u8>) {
+        self.register_font_bytes(data);
+    }
+
+    fn use_sans_family(&mut self, family: &str) {
+        self.set_sans_serif_family(family);
+    }
+
+    fn measure(&mut self, text: &str, font_size: f32, font_weight: u16, line_height_ratio: f32, letter_spacing: f32, max_width: Option<f32>) -> (f32, f32) {
+        self.measure_text(text, font_size, font_weight, line_height_ratio, letter_spacing, max_width)
+    }
+}
+
+impl FrameText for TextFonts {
+    fn load_font(&mut self, data: Vec<u8>) {
+        self.register_font_bytes(data);
+    }
+
+    fn use_sans_family(&mut self, family: &str) {
+        self.set_sans_serif_family(family);
+    }
+
+    fn measure(&mut self, text: &str, font_size: f32, font_weight: u16, line_height_ratio: f32, letter_spacing: f32, max_width: Option<f32>) -> (f32, f32) {
+        self.measure_text(text, font_size, font_weight, line_height_ratio, letter_spacing, max_width)
+    }
+}
+
+/// What a frame keeps from the last one: the root's hook state, the interaction, the last layout and its targets. A
+/// window keeps one and a headless session keeps one; both feed it input and draw through it, so they paint alike.
+pub struct FrameState {
+    /// The hook context the root renders with.
+    pub cx: HookContext,
+    /// Set when the root's state changed, so the next frame has to be drawn.
+    pub dirty: Rc<Cell<bool>>,
+    pub interaction: InteractionState,
+    /// Fonts a render found, which the text registers before the next layout.
+    pub fonts: Rc<RefCell<FontInbox>>,
+    /// The last frame's layout, kept while the root and the window hold still.
+    frame_layout: FrameLayout,
+    hits: Vec<HitTarget>,
+    scrolls: Vec<ScrollTarget>,
+    inputs: Vec<TextInputTarget>,
+}
+
+impl FrameState {
+    pub fn new() -> Self {
+        let dirty = Rc::new(Cell::new(true));
+        Self {
+            cx: HookContext::new(Rc::clone(&dirty)),
+            dirty,
+            interaction: InteractionState::default(),
+            fonts: Rc::new(RefCell::new(FontInbox::default())),
+            frame_layout: FrameLayout::default(),
+            hits: Vec::new(),
+            scrolls: Vec::new(),
+            inputs: Vec::new(),
+        }
+    }
+
+    /// The hit targets of the last frame drawn.
+    pub fn hits(&self) -> &[HitTarget] {
+        &self.hits
+    }
+
+    /// Runs a pointer, wheel, text or key event against the last frame's targets. Returns whether the frame has to be
+    /// drawn again, and the box that a hover or scroll changed, which is all that needs repainting when nothing else did.
+    pub fn input(&mut self, event: &WindowEvent) -> (bool, Option<ComputedRect>) {
+        match *event {
+            WindowEvent::CursorMoved { x, y } => {
+                if self.interaction.update_hover(x, y, &self.hits) {
+                    return (true, self.interaction.take_repaint_hint());
+                }
+            }
+            WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Released, x, y } => {
+                return (self.interaction.handle_click(x, y, &self.hits, &self.inputs), None);
+            }
+            WindowEvent::MouseWheel { delta_y, .. } => {
+                if self.interaction.handle_wheel(delta_y, &self.scrolls) {
+                    return (true, self.interaction.take_repaint_hint());
+                }
+            }
+            WindowEvent::CharInput(ch) => {
+                return (self.interaction.handle_char(ch, &self.inputs), None);
+            }
+            WindowEvent::KeyInput { virtual_key, state: ElementState::Pressed } => {
+                let key = match virtual_key {
+                    0x08 => Some("Backspace"),
+                    0x09 => Some("Tab"),
+                    0x0D => Some("Enter"),
+                    0x1B => Some("Escape"),
+                    0x25 => Some("ArrowLeft"),
+                    0x26 => Some("ArrowUp"),
+                    0x27 => Some("ArrowRight"),
+                    0x28 => Some("ArrowDown"),
+                    0x2E => Some("Delete"),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    return (self.interaction.handle_key_down(key, &self.inputs), None);
+                }
+            }
+            _ => {}
+        }
+        (false, None)
+    }
+
+    /// Draws one frame: the root element, then the fonts it found, then layout and paint. `size` is the window in
+    /// pixels. Returns the display list, and whether focus moved while painting, in which case the frame wants one more.
+    pub fn draw<T: FrameText>(
+        &mut self,
+        root_component: &mut dyn FnMut(&mut HookContext, f64, f64, f64) -> Element,
+        text: &mut T,
+        size: (u32, u32),
+        scale: f32,
+    ) -> (Vec<DisplayCommand>, bool) {
+        self.cx.reset_cursor();
+        let ratio = f64::from(scale);
+        let js_start = std::time::Instant::now();
+        let root_el = root_component(
+            &mut self.cx,
+            f64::from(size.0) / ratio,
+            f64::from(size.1) / ratio,
+            ratio,
+        );
+        crate::perf::note_ms("js_ms", js_start);
+        self.dirty.set(false);
+        self.cx.flush_effects();
+        // Fonts the render found are registered before layout, so this frame already measures and draws with them.
+        let inbox = std::mem::take(&mut *self.fonts.borrow_mut());
+        // Fonts change the widths the last layout measured with, so that layout is made again.
+        if !inbox.faces.is_empty() || inbox.sans_family.is_some() {
+            self.frame_layout.key = None;
+        }
+        for data in inbox.faces {
+            text.load_font(data);
+        }
+        if let Some(family) = inbox.sans_family {
+            text.use_sans_family(&family);
+        }
+
+        let vp = (size.0 as f32 / scale, size.1 as f32 / scale);
+        let mut commands = Vec::new();
+        self.hits.clear();
+        self.scrolls.clear();
+        self.inputs.clear();
+
+        // Layout and paint both measure, so each measure is counted and timed for RACT_PERF.
+        let measure_calls = Cell::new(0u32);
+        let measure_ns = Cell::new(0u64);
+        let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, ls: f32, mw: Option<f32>| {
+            let measure_start = std::time::Instant::now();
+            let measured = text.measure(t, fs, fw, lh, ls, mw);
+            measure_calls.set(measure_calls.get() + 1);
+            measure_ns.set(measure_ns.get() + measure_start.elapsed().as_nanos() as u64);
+            measured
+        };
+        let layout_start = std::time::Instant::now();
+        let key = [vp.0.to_bits(), vp.1.to_bits(), scale.to_bits()];
+        let reused = layout_still_holds(self.cx.root_unchanged(), self.frame_layout.key, key);
+        if !reused {
+            self.frame_layout.built = layout_frame(&root_el, vp.0, vp.1, &mut measure_fn);
+            self.frame_layout.key = Some(key);
+        }
+        crate::perf::note("layout_reused", u8::from(reused));
+        if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
+            crate::perf::note_ms("layout_ms", layout_start);
+            let paint_start = std::time::Instant::now();
+            let mut cctx = CollectCtx {
+                tree: taffy,
+                interaction: &self.interaction,
+                commands: &mut commands,
+                hits: &mut self.hits,
+                scrolls: &mut self.scrolls,
+                inputs: &mut self.inputs,
+                measure_text: &mut measure_fn,
+                hit_counter: 0,
+                layers: Layers::default(),
+            };
+            paint_root(&mut cctx, root_node);
+            crate::perf::note_ms("paint_ms", paint_start);
+            if std::env::var_os("RACT_DEBUG").is_some() {
+                eprintln!("[RACT_DEBUG] CMDS count={} sample={:?}", commands.len(), commands.iter().take(5).collect::<Vec<_>>());
+            }
+        } else if std::env::var_os("RACT_DEBUG").is_some() {
+            eprintln!("[RACT_DEBUG] EMPTY_ROOT");
+        }
+        crate::perf::note("cmds", commands.len());
+        crate::perf::note("measures", measure_calls.get());
+        crate::perf::note("measure_ms", format_args!("{:.2}", measure_ns.get() as f64 / 1.0e6));
+
+        let refocus = self.interaction.reconcile_input_focus(&self.inputs);
+        (commands, refocus)
+    }
 }
 
 /// Lays out `root` in a `width` x `height` window and returns each painted text run with its box.

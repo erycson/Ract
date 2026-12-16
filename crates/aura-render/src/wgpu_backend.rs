@@ -179,33 +179,7 @@ impl Renderer {
             cache: None,
         });
 
-        let mut font_db = cosmic_text::fontdb::Database::new();
-        #[cfg(target_os = "windows")]
-        {
-            let win_fonts = std::path::Path::new("C:\\Windows\\Fonts");
-            for file in [
-                "segoeui.ttf", "segoeuib.ttf", "consola.ttf", "seguisym.ttf",
-            ] {
-                let p = win_fonts.join(file);
-                if p.exists() {
-                    let _ = font_db.load_font_file(p);
-                }
-            }
-        }
-        if font_db.is_empty() {
-            font_db.load_system_fonts();
-        }
-        for fallback in ["Segoe UI", "Arial", "Helvetica Neue", "Liberation Sans", "DejaVu Sans"] {
-            if font_db.faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(fallback))) {
-                font_db.set_sans_serif_family(fallback);
-                break;
-            }
-        }
-        let font_system = if font_db.is_empty() {
-            FontSystem::new()
-        } else {
-            FontSystem::new_with_locale_and_db("en-US".to_string(), font_db)
-        };
+        let font_system = new_font_system();
 
         Ok(Self {
             surface,
@@ -223,53 +197,11 @@ impl Renderer {
     }
 
     pub fn register_font_bytes(&mut self, data: Vec<u8>) {
-        if let Some(ttf) = crate::decode_font_bytes(data) {
-            let mut fonts = self.font_system.borrow_mut();
-            let before = fonts.db().len();
-            fonts.db_mut().load_font_data(ttf);
-            if std::env::var_os("RACT_DEBUG").is_some() {
-                let after = fonts.db().len();
-                let fams: Vec<String> = fonts
-                    .db()
-                    .faces()
-                    .skip(before)
-                    .filter_map(|f| f.families.first().map(|(n, _)| n.clone()))
-                    .collect();
-                eprintln!("[RACT_DEBUG][FONT] wgpu loaded {} faces: {:?}", after - before, fams);
-            }
-        } else if std::env::var_os("RACT_DEBUG").is_some() {
-            eprintln!("[RACT_DEBUG][FONT] decode_font_bytes failed");
-        }
+        load_font(&self.font_system, data);
     }
 
     pub fn set_sans_serif_family(&mut self, family: &str) {
-        let chosen = family.split(',').find_map(|part| {
-            let fam = part.trim().trim_matches(|c| c == '"' || c == '\'');
-            if fam.is_empty() {
-                return None;
-            }
-            let candidates = [
-                fam.to_string(),
-                fam.trim_end_matches("Variable").trim().to_string(),
-            ];
-            for cand in &candidates {
-                if cand.is_empty() {
-                    continue;
-                }
-                let exists = self.font_system.borrow().db().faces().any(|face| {
-                    face.families
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case(cand))
-                });
-                if exists {
-                    return Some(cand.clone());
-                }
-            }
-            None
-        });
-        if let Some(fam) = chosen {
-            self.font_system.borrow_mut().db_mut().set_sans_serif_family(fam);
-        }
+        set_sans(&self.font_system, family);
     }
 
     pub fn resize(&mut self, width: u32, height: u32, scale_factor: f32) {
@@ -463,6 +395,134 @@ impl Renderer {
         self.encode_pass(&mut encoder, &view, clear_color, &instances, &batches);
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
+    }
+}
+
+/// The font system a renderer and its measurer share: the Windows UI faces when present, else the system fonts, with the
+/// first fallback sans family found. It needs no surface, so a headless `TextFonts` builds the same one.
+fn new_font_system() -> FontSystem {
+    let mut font_db = cosmic_text::fontdb::Database::new();
+    #[cfg(target_os = "windows")]
+    {
+        let win_fonts = std::path::Path::new("C:\\Windows\\Fonts");
+        for file in [
+            "segoeui.ttf", "segoeuib.ttf", "consola.ttf", "seguisym.ttf",
+        ] {
+            let p = win_fonts.join(file);
+            if p.exists() {
+                let _ = font_db.load_font_file(p);
+            }
+        }
+    }
+    if font_db.is_empty() {
+        font_db.load_system_fonts();
+    }
+    for fallback in ["Segoe UI", "Arial", "Helvetica Neue", "Liberation Sans", "DejaVu Sans"] {
+        if font_db.faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(fallback))) {
+            font_db.set_sans_serif_family(fallback);
+            break;
+        }
+    }
+    if font_db.is_empty() {
+        FontSystem::new()
+    } else {
+        FontSystem::new_with_locale_and_db("en-US".to_string(), font_db)
+    }
+}
+
+/// Loads one font file into the font system a renderer and its measurer share.
+fn load_font(font_system: &RefCell<FontSystem>, data: Vec<u8>) {
+    if let Some(ttf) = crate::decode_font_bytes(data) {
+        let mut fonts = font_system.borrow_mut();
+        let before = fonts.db().len();
+        fonts.db_mut().load_font_data(ttf);
+        if std::env::var_os("RACT_DEBUG").is_some() {
+            let after = fonts.db().len();
+            let fams: Vec<String> = fonts
+                .db()
+                .faces()
+                .skip(before)
+                .filter_map(|f| f.families.first().map(|(n, _)| n.clone()))
+                .collect();
+            eprintln!("[RACT_DEBUG][FONT] wgpu loaded {} faces: {:?}", after - before, fams);
+        }
+    } else if std::env::var_os("RACT_DEBUG").is_some() {
+        eprintln!("[RACT_DEBUG][FONT] decode_font_bytes failed");
+    }
+}
+
+/// Makes the first face of `family`'s list that the font system has the sans-serif family.
+fn set_sans(font_system: &RefCell<FontSystem>, family: &str) {
+    let chosen = family.split(',').find_map(|part| {
+        let fam = part.trim().trim_matches(|c| c == '"' || c == '\'');
+        if fam.is_empty() {
+            return None;
+        }
+        let candidates = [
+            fam.to_string(),
+            fam.trim_end_matches("Variable").trim().to_string(),
+        ];
+        for cand in &candidates {
+            if cand.is_empty() {
+                continue;
+            }
+            let exists = font_system.borrow().db().faces().any(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(cand))
+            });
+            if exists {
+                return Some(cand.clone());
+            }
+        }
+        None
+    });
+    if let Some(fam) = chosen {
+        font_system.borrow_mut().db_mut().set_sans_serif_family(fam);
+    }
+}
+
+/// The fonts and text measure of a `Renderer`, with no surface. A headless session lays text out with it, and it builds
+/// its font system the way the renderer does, so the measure is the window's.
+pub struct TextFonts {
+    font_system: Rc<RefCell<FontSystem>>,
+}
+
+impl TextFonts {
+    pub fn new() -> Self {
+        Self { font_system: Rc::new(RefCell::new(new_font_system())) }
+    }
+
+    /// Font sizes are logical and this measure does not depend on the scale, so nothing is kept. The GDI backend picks
+    /// its pixel font size from the scale and keeps it; the two APIs match.
+    pub fn set_scale(&mut self, _scale: f32) {}
+
+    pub fn register_font_bytes(&mut self, data: Vec<u8>) {
+        load_font(&self.font_system, data);
+    }
+
+    pub fn set_sans_serif_family(&mut self, family: &str) {
+        set_sans(&self.font_system, family);
+    }
+
+    pub fn measure_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_weight: u16,
+        line_height_ratio: f32,
+        letter_spacing: f32,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
+        measure_with(&mut self.font_system.borrow_mut(), text, font_size, font_weight, line_height_ratio, letter_spacing, max_width)
+    }
+
+    /// A text measure that shares this font system, as `Renderer::measurer` does.
+    pub fn measurer(&self) -> TextMeasurer {
+        let fonts = Rc::clone(&self.font_system);
+        Box::new(move |text, size, weight, line_height_ratio, letter_spacing, max_width| {
+            measure_with(&mut fonts.borrow_mut(), text, size, weight, line_height_ratio, letter_spacing, max_width)
+        })
     }
 }
 

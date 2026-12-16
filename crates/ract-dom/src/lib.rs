@@ -6,9 +6,11 @@ use std::rc::Rc;
 use aura_core::{
     events::ScrollOffsets,
     runner::{run_app_with_viewport, FontInbox},
-    Element, Style, TextMeasurer, WindowConfig,
+    Element, HookContext, Style, TextMeasurer, WindowConfig,
 };
 pub use ract_js::{JsEngine, NativeValue};
+
+pub mod session;
 
 pub fn create_react_engine(css_source: &str, js_source: &str) -> Result<Rc<RefCell<JsEngine>>, String> {
     create_react_engine_with_filename(css_source, js_source, "app.js")
@@ -190,7 +192,10 @@ struct AppHost {
 
 impl AppHost {
     fn start(app: AppSource, config: &WindowConfig) -> Result<Rc<Self>, String> {
-        let viewport = (f64::from(config.width), f64::from(config.height), 1.0);
+        Self::start_at(app, (f64::from(config.width), f64::from(config.height), 1.0))
+    }
+
+    fn start_at(app: AppSource, viewport: (f64, f64, f64)) -> Result<Rc<Self>, String> {
         let engine = app.build(viewport, None)?;
         Ok(Rc::new(Self {
             app,
@@ -451,18 +456,26 @@ fn resize_reuses_render(scale_same: bool, styles_change: bool, reads_at_render: 
     scale_same && !styles_change && reads_now == reads_at_render
 }
 
-fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), String> {
-    {
-        let engine = host.current();
-        let eng = engine.borrow();
-        config.custom_fonts.extend(host.faces.borrow_mut().take_new(&eng));
-        if config.sans_serif_family.is_none() {
-            config.sans_serif_family = eng.stylesheet().primary_font_family.clone();
-        }
-    }
-    let tick_host = Rc::clone(&host);
-    let render_host = Rc::clone(&host);
-    let measure_host = Rc::clone(&host);
+/// The fonts an app starts with: the @font-face files its first engine offers, and the sans family its sheet names.
+fn startup_fonts(host: &AppHost) -> (Vec<Vec<u8>>, Option<String>) {
+    let engine = host.current();
+    let eng = engine.borrow();
+    let faces = host.faces.borrow_mut().take_new(&eng);
+    let family = eng.stylesheet().primary_font_family.clone();
+    (faces, family)
+}
+
+/// One tick of the app: the engine runs its jobs and timers, and a reload swaps the engine. True when a frame is due.
+fn tick_app(host: &AppHost) -> bool {
+    let dirty = host.current().borrow_mut().tick();
+    let reloaded = host.reload_if_requested();
+    dirty || reloaded
+}
+
+/// The app's root element for each frame: the engine's render, reused while nothing it reads has changed. The window and
+/// a headless session both draw through it.
+fn engine_root(host: Rc<AppHost>) -> impl FnMut(&mut HookContext, f64, f64, f64) -> Element {
+    let render_host = host;
 
     let mut cached_element: Option<Element> = None;
     let mut cached_generation = 0;
@@ -470,83 +483,90 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
     let mut cached_reads = 0.0;
     // The engine's sync-layout and CSS-rebuild counts at the last frame, so each frame notes its own share.
     let mut perf_counts = (0usize, 0usize);
+    move |cx: &mut HookContext, width: f64, height: f64, scale: f64| {
+        let eng = render_host.current();
+        let mut borrowed = eng.borrow_mut();
+        let viewport = (width, height, scale);
+        let previous = render_host.viewport.get();
+        let vp_changed = previous != viewport;
+        // Read before the sheet moves, so the answers compared are the old size's and the new size's.
+        let styles_change = vp_changed && borrowed.viewport_changes_styles(width, height);
+        if vp_changed {
+            render_host.viewport.set(viewport);
+            if let Err(err) = borrowed.set_viewport(width, height, scale) {
+                eprintln!("Ract viewport error: {err}");
+            }
+        }
+        let generation = render_host.generation.get();
+        let reusable = cached_element.is_some() && generation == cached_generation && !borrowed.is_dirty();
+        if reusable
+            && (!vp_changed
+                || resize_reuses_render(previous.2 == scale, styles_change, cached_reads, borrowed.viewport_reads()))
+        {
+            if let Some(ref cached) = cached_element {
+                aura_core::perf::note("root_cached", 1);
+                if vp_changed {
+                    // Only the window size moved: the layout runs again with it, and the render is skipped.
+                    aura_core::perf::note("viewport_skip", 1);
+                } else {
+                    // The same element as last frame, so the window reuses that frame's layout.
+                    cx.mark_root_unchanged();
+                }
+                return cached.clone();
+            }
+        }
+        // Reads from here on are the render's own, and they block the next size-only skip.
+        cached_reads = borrowed.viewport_reads();
+        let render_start = std::time::Instant::now();
+        let el = borrowed
+            .render_element(&eng)
+            .unwrap_or_else(|err| {
+                eprintln!("Ract DOM render error: {err}");
+                Element::Fragment(Vec::new())
+            });
+        aura_core::perf::note("root_cached", 0);
+        aura_core::perf::note_ms("render_ms", render_start);
+        if let Some(path) = std::env::var_os("RACT_DUMP_STYLES") {
+            let mut dump = String::new();
+            dump_element_tree(&el, 0, &mut dump);
+            if let Err(err) = std::fs::write(&path, dump) {
+                eprintln!("RACT_DUMP_STYLES: cannot write {}: {err}", path.to_string_lossy());
+            }
+        }
+        // A sheet the render merged may bring @font-face files, which the window registers before this frame lays out.
+        let fresh = render_host.faces.borrow_mut().take_new(&borrowed);
+        if !fresh.is_empty() {
+            if let Some(window_inbox) = render_host.inbox.borrow().as_ref() {
+                let mut window_inbox = window_inbox.borrow_mut();
+                window_inbox.faces.extend(fresh);
+                window_inbox.sans_family = borrowed.stylesheet().primary_font_family.clone();
+            }
+        }
+        if aura_core::perf::enabled() {
+            let counts = (borrowed.sync_layout_count(), borrowed.css_full_rebuilds());
+            // A reload starts a new engine with zero counts, so the delta saturates rather than underflows.
+            aura_core::perf::note("sync_layouts", counts.0.saturating_sub(perf_counts.0));
+            aura_core::perf::note("css_rebuilds", counts.1.saturating_sub(perf_counts.1));
+            perf_counts = counts;
+        }
+        cached_element = Some(el.clone());
+        cached_generation = generation;
+        el
+    }
+}
+
+fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), String> {
+    let (custom_fonts, sans_family) = startup_fonts(&host);
+    config.custom_fonts.extend(custom_fonts);
+    if config.sans_serif_family.is_none() {
+        config.sans_serif_family = sans_family;
+    }
+    let tick_host = Rc::clone(&host);
+    let measure_host = Rc::clone(&host);
     run_app_with_viewport(
         config,
-        move || {
-            let dirty = tick_host.current().borrow_mut().tick();
-            let reloaded = tick_host.reload_if_requested();
-            dirty || reloaded
-        },
-        move |cx, width, height, scale| {
-            let eng = render_host.current();
-            let mut borrowed = eng.borrow_mut();
-            let viewport = (width, height, scale);
-            let previous = render_host.viewport.get();
-            let vp_changed = previous != viewport;
-            // Read before the sheet moves, so the answers compared are the old size's and the new size's.
-            let styles_change = vp_changed && borrowed.viewport_changes_styles(width, height);
-            if vp_changed {
-                render_host.viewport.set(viewport);
-                if let Err(err) = borrowed.set_viewport(width, height, scale) {
-                    eprintln!("Ract viewport error: {err}");
-                }
-            }
-            let generation = render_host.generation.get();
-            let reusable = cached_element.is_some() && generation == cached_generation && !borrowed.is_dirty();
-            if reusable
-                && (!vp_changed
-                    || resize_reuses_render(previous.2 == scale, styles_change, cached_reads, borrowed.viewport_reads()))
-            {
-                if let Some(ref cached) = cached_element {
-                    aura_core::perf::note("root_cached", 1);
-                    if vp_changed {
-                        // Only the window size moved: the layout runs again with it, and the render is skipped.
-                        aura_core::perf::note("viewport_skip", 1);
-                    } else {
-                        // The same element as last frame, so the window reuses that frame's layout.
-                        cx.mark_root_unchanged();
-                    }
-                    return cached.clone();
-                }
-            }
-            // Reads from here on are the render's own, and they block the next size-only skip.
-            cached_reads = borrowed.viewport_reads();
-            let render_start = std::time::Instant::now();
-            let el = borrowed
-                .render_element(&eng)
-                .unwrap_or_else(|err| {
-                    eprintln!("Ract DOM render error: {err}");
-                    Element::Fragment(Vec::new())
-                });
-            aura_core::perf::note("root_cached", 0);
-            aura_core::perf::note_ms("render_ms", render_start);
-            if let Some(path) = std::env::var_os("RACT_DUMP_STYLES") {
-                let mut dump = String::new();
-                dump_element_tree(&el, 0, &mut dump);
-                if let Err(err) = std::fs::write(&path, dump) {
-                    eprintln!("RACT_DUMP_STYLES: cannot write {}: {err}", path.to_string_lossy());
-                }
-            }
-            // A sheet the render merged may bring @font-face files, which the window registers before this frame lays out.
-            let fresh = render_host.faces.borrow_mut().take_new(&borrowed);
-            if !fresh.is_empty() {
-                if let Some(window_inbox) = render_host.inbox.borrow().as_ref() {
-                    let mut window_inbox = window_inbox.borrow_mut();
-                    window_inbox.faces.extend(fresh);
-                    window_inbox.sans_family = borrowed.stylesheet().primary_font_family.clone();
-                }
-            }
-            if aura_core::perf::enabled() {
-                let counts = (borrowed.sync_layout_count(), borrowed.css_full_rebuilds());
-                // A reload starts a new engine with zero counts, so the delta saturates rather than underflows.
-                aura_core::perf::note("sync_layouts", counts.0.saturating_sub(perf_counts.0));
-                aura_core::perf::note("css_rebuilds", counts.1.saturating_sub(perf_counts.1));
-                perf_counts = counts;
-            }
-            cached_element = Some(el.clone());
-            cached_generation = generation;
-            el
-        },
+        move || tick_app(&tick_host),
+        engine_root(host),
         // The window's measure, scroll offsets and font inbox serve the engine. They are set before the first frame.
         move |measure, scroll, inbox| measure_host.attach_window(measure, scroll, inbox),
     )

@@ -13,8 +13,8 @@ pub use aura_layout::{
     Align, BoxShadow, Color, ComputedRect, DisplayMode, Edges, FlexDir, Justify, OverflowMode,
     Style, Val,
 };
-pub use aura_pal::{Backdrop, WindowConfig};
-pub use aura_render::{decode_image_bytes, perf, rasterize_svg, rasterize_svg_intrinsic, TextMeasurer};
+pub use aura_pal::{Backdrop, ElementState, MouseButton, WindowConfig, WindowEvent};
+pub use aura_render::{decode_image_bytes, perf, rasterize_svg, rasterize_svg_intrinsic, TextFonts, TextMeasurer};
 pub use element::{ClickHandler, Element, ImageProps, InlineRun, ScrollViewProps, TextChangeHandler, TextInputProps};
 pub use hooks::{use_effect, use_memo, use_ref, use_state, HookContext, StateSetter};
 pub use runner::{run_app, run_app_with_tick};
