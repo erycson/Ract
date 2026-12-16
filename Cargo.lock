@@ -3098,8 +3098,8 @@ version = "0.2.2"
 dependencies = [
  "aura-layout",
  "aura-render",
+ "postcard",
  "serde",
- "serde_json",
 ]
 
 [[package]]

@@ -110,8 +110,8 @@ mod tests {
         Cmd::Quad { rect: rect(x).into(), style: Style::default() }
     }
 
-    /// Sends `prev` as a full list and then `next` as a diff, both through JSON, and checks that the screen ends up
-    /// showing `next`. Returns the diff so a test can look at its size.
+    /// Sends `prev` as a full list and then `next` as a diff, both through the wire format, and checks that the screen
+    /// ends up showing `next`. Returns the diff so a test can look at its size.
     fn round_trip(prev: &[Cmd], next: &[Cmd]) -> FrameUpdate {
         let mut screen = Screen::default();
         let bytes = encode(&ServerMsg::Frame(FrameUpdate::between(1, &[], prev))).unwrap();

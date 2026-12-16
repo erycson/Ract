@@ -30,7 +30,6 @@ impl From<ComputedRect> for Rect {
 /// One draw command, as `DisplayCommand` but for the wire. An image has no pixels here: `key` names an `ImageMsg` that
 /// the connection has been sent before.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Cmd {
     Quad {
         rect: Rect,
@@ -186,6 +185,8 @@ impl ImageStore {
 mod tests {
     use std::sync::Arc;
 
+    use aura_layout::{DisplayMode, Edges, FloatSide, FlexDir, Justify, OverflowMode, TableRole, Val};
+
     use super::*;
     use crate::{decode, encode, FrameSender, ServerMsg};
 
@@ -226,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn a_quad_and_clips_round_trip_through_json() {
+    fn a_quad_and_clips_round_trip_through_the_wire() {
         let cmds = [
             Cmd::Quad { rect: rect(0.0).into(), style: Style::default() },
             Cmd::PushClip { rect: rect(3.0).into() },
@@ -236,6 +237,52 @@ mod tests {
         for cmd in cmds {
             let back: Cmd = decode(&encode(&cmd).unwrap()).unwrap();
             assert_eq!(back, cmd);
+        }
+    }
+
+    #[test]
+    fn a_quad_with_a_non_default_style_round_trips_equal() {
+        // Several fields set away from their defaults, including nested enums, options and `Val` variants with data.
+        let mut style = Style::default();
+        style.display = DisplayMode::TableRole(TableRole::Cell);
+        style.flex_direction = FlexDir::RowReverse;
+        style.justify_content = Justify::SpaceBetween;
+        style.align_items = Align::End;
+        style.align_self = Some(Align::Center);
+        style.flex_grow = 1.5;
+        style.flex_wrap = true;
+        style.flex_basis = Val::Calc(50.0, -9.0);
+        style.width = Val::Viewport { vw: 10.0, vh: 20.0, px: -3.0 };
+        style.height = Val::Percent(100.0);
+        style.float = Some(FloatSide::Left);
+        style.content_box = Some(false);
+        style.padding = Edges::xy(Val::Px(4.0), Val::Percent(2.0));
+        style.margin = Edges { top: Val::Auto, right: Val::Px(1.0), bottom: Val::Px(2.0), left: Val::Auto };
+        style.overflow = OverflowMode::Scroll;
+        style.inline = true;
+        style.z_index = -2;
+        style.gap = 8.0;
+        let cmd = Cmd::Quad { rect: rect(5.0).into(), style: style.clone() };
+
+        let back: Cmd = decode(&encode(&cmd).unwrap()).unwrap();
+        assert_eq!(back, cmd);
+        let Cmd::Quad { style: back_style, .. } = back else { panic!("expected a quad") };
+        assert_eq!(back_style, style);
+        assert_ne!(back_style, Style::default(), "the style must differ from the default to mean anything");
+    }
+
+    #[test]
+    fn a_1024_square_image_fits_in_one_message_and_round_trips() {
+        // 4 MiB of pixels, sent as they are, so the message stays under the 8 MiB limit.
+        let side = 1024u32;
+        let rgba: Vec<u8> = (0..side * side * 4).map(|i| (i % 251) as u8).collect();
+        let msg = ImageMsg { key: 42, width: side, height: side, rgba };
+        let wire = encode(&ServerMsg::Image(msg.clone())).unwrap();
+        assert!(wire.len() <= crate::MAX_MESSAGE_BYTES, "the image is {} bytes", wire.len());
+        assert!(wire.len() >= (side * side * 4) as usize, "the pixels are sent as they are");
+        match decode::<ServerMsg>(&wire).unwrap() {
+            ServerMsg::Image(back) => assert_eq!(back, msg),
+            other => panic!("expected an image: {other:?}"),
         }
     }
 
@@ -264,7 +311,6 @@ mod tests {
         let update = FrameSender::default().update(&list);
         let frame = encode(&ServerMsg::Frame(update)).unwrap();
         assert!(frame.len() < 1024, "a frame with an image is {} bytes", frame.len());
-        assert!(!String::from_utf8_lossy(&frame).contains("rgba"));
 
         // A new connection has not been sent the image yet.
         assert_eq!(ImageSender::default().take_new(&list).len(), 1);
@@ -275,7 +321,7 @@ mod tests {
         let mut images = ImageSender::default();
         let msg = images.take_new(&[image(7, 2)]).remove(0);
         let mut store = ImageStore::default();
-        // The message travels as JSON and comes back as the same pixels.
+        // The message goes through the wire format and comes back as the same pixels.
         let msg: ImageMsg = match decode::<ServerMsg>(&encode(&ServerMsg::Image(msg)).unwrap()).unwrap() {
             ServerMsg::Image(msg) => msg,
             other => panic!("expected an image: {other:?}"),

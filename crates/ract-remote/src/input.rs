@@ -19,7 +19,6 @@ pub enum Button {
 
 /// One input event, as `aura_pal::WindowEvent` reports it, plus the window's size. Coordinates are in pixels.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     PointerMove { x: f32, y: f32 },
     PointerDown { button: Button, x: f32, y: f32 },
@@ -36,7 +35,6 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputEvent {
     pub seq: u64,
-    #[serde(flatten)]
     pub event: Event,
 }
 
@@ -122,9 +120,9 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_read_from_json_is_checked_when_admitted() {
-        let wire = br#"{"seq":1,"type":"resize","width":0,"height":600,"scale":1.0}"#;
-        let input: InputEvent = decode(wire).unwrap();
-        assert!(matches!(InputGate::default().admit(&input), Err(WireError::BadResize { width: 0, .. })));
+    fn a_resize_read_from_the_wire_is_checked_when_admitted() {
+        let wire = encode(&input(1, Event::Resize { width: 0, height: 600, scale: 1.0 })).unwrap();
+        let received: InputEvent = decode(&wire).unwrap();
+        assert!(matches!(InputGate::default().admit(&received), Err(WireError::BadResize { width: 0, .. })));
     }
 }

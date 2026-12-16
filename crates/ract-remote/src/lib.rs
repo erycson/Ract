@@ -5,8 +5,9 @@
 //! one `FrameUpdate` per display list (`FrameSender`), which refers to images by key and carries no pixels. The client
 //! sends `InputEvent`s, and the server runs them through an `InputGate`.
 //!
-//! Messages are JSON. `encode` and `decode` refuse anything over `MAX_MESSAGE_BYTES`, and a decoded message is checked
-//! again by the receiver (`Screen::apply`, `ImageStore::insert`, `InputGate::admit`), since the peer is untrusted.
+//! Messages are encoded with postcard, the format `ract-css` already uses. `encode` and `decode` refuse anything over
+//! `MAX_MESSAGE_BYTES`, and a decoded message is checked again by the receiver (`Screen::apply`, `ImageStore::insert`,
+//! `InputGate::admit`), since the peer is untrusted.
 
 mod command;
 mod frame;
@@ -23,7 +24,6 @@ pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A message from the server to the client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Image(ImageMsg),
     Frame(FrameUpdate),
@@ -33,8 +33,8 @@ pub enum ServerMsg {
 pub enum WireError {
     /// A message of this many bytes is over `MAX_MESSAGE_BYTES`.
     TooLarge { len: usize },
-    /// The JSON is malformed, or does not fit the message type.
-    Json(String),
+    /// The bytes are not a valid message of the expected type: truncated, an unknown variant, or trailing data.
+    Codec(String),
     /// An update arrived out of sequence: `expected` was next, `got` came.
     OutOfOrder { expected: u64, got: u64 },
     /// An update keeps more commands than the list it applies to has.
@@ -51,7 +51,7 @@ impl std::fmt::Display for WireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WireError::TooLarge { len } => write!(f, "message of {len} bytes is over the {MAX_MESSAGE_BYTES} byte limit"),
-            WireError::Json(e) => write!(f, "invalid message: {e}"),
+            WireError::Codec(e) => write!(f, "invalid message: {e}"),
             WireError::OutOfOrder { expected, got } => write!(f, "update {got} arrived, {expected} was expected"),
             WireError::OutOfRange { head, tail, previous } => {
                 write!(f, "update keeps {head} head and {tail} tail commands of a list of {previous}")
@@ -67,22 +67,26 @@ impl std::fmt::Display for WireError {
 
 impl std::error::Error for WireError {}
 
-/// Encodes a message as JSON. A message over `MAX_MESSAGE_BYTES` is an error, so a sender cannot send what the receiver
-/// would refuse.
+/// Encodes a message with postcard. A message over `MAX_MESSAGE_BYTES` is an error, so a sender cannot send what the
+/// receiver would refuse.
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, WireError> {
-    let bytes = serde_json::to_vec(msg).map_err(|e| WireError::Json(e.to_string()))?;
+    let bytes = postcard::to_allocvec(msg).map_err(|e| WireError::Codec(e.to_string()))?;
     if bytes.len() > MAX_MESSAGE_BYTES {
         return Err(WireError::TooLarge { len: bytes.len() });
     }
     Ok(bytes)
 }
 
-/// Decodes a message. The size is checked before anything is parsed.
+/// Decodes a message. The size is checked before anything is read, and bytes left over after the message are an error.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WireError> {
     if bytes.len() > MAX_MESSAGE_BYTES {
         return Err(WireError::TooLarge { len: bytes.len() });
     }
-    serde_json::from_slice(bytes).map_err(|e| WireError::Json(e.to_string()))
+    let (msg, rest) = postcard::take_from_bytes(bytes).map_err(|e| WireError::Codec(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(WireError::Codec(format!("{} bytes after the message", rest.len())));
+    }
+    Ok(msg)
 }
 
 #[cfg(test)]
@@ -114,8 +118,8 @@ mod tests {
 
     #[test]
     fn a_message_over_the_limit_is_refused_both_ways() {
-        // Decoding checks the size before it parses anything.
-        let too_big = vec![b' '; MAX_MESSAGE_BYTES + 1];
+        // Decoding checks the size before it reads anything.
+        let too_big = vec![0u8; MAX_MESSAGE_BYTES + 1];
         assert_eq!(decode::<FrameUpdate>(&too_big), Err(WireError::TooLarge { len: MAX_MESSAGE_BYTES + 1 }));
         // Encoding refuses what the receiver would refuse.
         let frame = frame_with(text("a".repeat(MAX_MESSAGE_BYTES)));
@@ -130,8 +134,14 @@ mod tests {
     }
 
     #[test]
-    fn malformed_json_and_an_unknown_message_are_errors() {
-        assert!(matches!(decode::<FrameUpdate>(b"{\"seq\":"), Err(WireError::Json(_))));
-        assert!(matches!(decode::<ServerMsg>(br#"{"type":"nope"}"#), Err(WireError::Json(_))));
+    fn truncated_bytes_an_unknown_variant_and_trailing_bytes_are_errors() {
+        let bytes = encode(&frame_with(text("hello".to_string()))).unwrap();
+        assert!(matches!(decode::<ServerMsg>(&bytes[..bytes.len() - 1]), Err(WireError::Codec(_))), "truncated");
+        // Variant index 9 does not exist in ServerMsg.
+        assert!(matches!(decode::<ServerMsg>(&[9]), Err(WireError::Codec(_))), "unknown variant");
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(matches!(decode::<ServerMsg>(&extra), Err(WireError::Codec(_))), "trailing byte");
+        assert!(decode::<ServerMsg>(&bytes).is_ok());
     }
 }
