@@ -62,6 +62,55 @@ fn host_refs_observe_native_parent_geometry() {
 }
 
 #[test]
+fn a_moved_box_renders_only_the_component_that_read_it() {
+    let engine = create_react_engine("", r#"
+        globalThis.renders = { app: 0, reader: 0, plain: 0 };
+        globalThis.seen = null;
+        const probe = React.createRef();
+        function Reader() {
+            renders.reader++;
+            if (probe.current) seen = probe.current.offsetWidth;
+            return React.createElement("span", null, "reader");
+        }
+        function Plain() {
+            renders.plain++;
+            return React.createElement("i", null, "plain");
+        }
+        function App() {
+            renders.app++;
+            return React.createElement("div", { ref: probe }, React.createElement(Reader), React.createElement(Plain));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let layout = |width: f32| aura_core::element::LayoutBox {
+        rect: aura_core::ComputedRect { x: 0.0, y: 0.0, width, height: 30.0 },
+        padding: [0.0; 4],
+        border: [0.0; 4],
+    };
+    let Element::Measured(_, on_layout) = engine.borrow_mut().render_element(&engine).unwrap() else {
+        panic!("Expected the probe to be measured");
+    };
+    on_layout(layout(300.0));
+    // This frame reads the box, which asks for the frame that measures it: the next render is a full one.
+    engine.borrow_mut().eval_script("__ract_dirty = true").unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    let Element::Measured(_, on_layout) = engine.borrow_mut().render_element(&engine).unwrap() else {
+        panic!("Expected the probe to be measured");
+    };
+    on_layout(layout(420.0));
+    assert!(engine.borrow_mut().tick(), "a box that moved must ask for the frame its reader needs");
+    let Element::Measured(_, on_layout) = engine.borrow_mut().render_element(&engine).unwrap() else {
+        panic!("Expected the probe to be measured");
+    };
+    engine.borrow_mut().eval_script(r#"
+        if (renders.app !== 3 || renders.reader !== 4 || renders.plain !== 3) throw Error("re-rendered " + JSON.stringify(renders));
+        if (seen !== 420) throw Error("the reader saw " + seen);
+    "#).unwrap();
+    on_layout(layout(420.0));
+    assert!(!engine.borrow_mut().tick(), "a box that did not move asks for no frame");
+}
+
+#[test]
 fn dom_writes_made_while_a_frame_renders_do_not_request_another_frame() {
     let engine = create_react_engine("", r#"
         let renders = 0;

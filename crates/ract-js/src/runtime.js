@@ -13,8 +13,9 @@
   // Bumped per frame; components not reached in the latest frame are unmounted (see pruneComponents).
   let renderGen = 0;
   // Why the next frame is wanted. A frame re-renders only the components that asked for it by their own state update
-  // (markStateDirty), and expands the rest of the tree from the elements of the last frame. Any other request (a DOM
-  // write, an event, a viewport change) renders the whole tree, as does a frame that no state update asked for.
+  // (markStateDirty) or by a box they read that moved (markBoxMoved), and expands the rest of the tree from the elements
+  // of the last frame. Any other request (a DOM write, an event, a viewport change) renders the whole tree, as does a
+  // frame that no state update asked for.
   let fullRequest = false;
   let ownedRequest = false;
   let fullRender = true;
@@ -413,7 +414,7 @@
     }
     const slot = hooks[idx];
     if (depsChanged(slot.deps, deps)) {
-      pendingEffects.push({ slot, effect, deps });
+      pendingEffects.push({ slot, effect, deps, owner: currentEntry });
     }
   }
 
@@ -651,6 +652,7 @@
     for (const [path, entry] of componentStore) {
       if (entry.gen === renderGen) continue;
       componentStore.delete(path);
+      entry.dead = true;
       for (const slot of entry.hooks) {
         if (slot && typeof slot.cleanup === "function") {
           try { slot.cleanup(); } catch (_) {}
@@ -726,6 +728,7 @@
       let entry = componentStore.get(path);
       if (!entry || entry.type !== vnode.type || entry.key !== vkey) {
         if (entry) {
+          entry.dead = true;
           for (let h = 0; h < entry.hooks.length; h++) {
             const slot = entry.hooks[h];
             if (slot && typeof slot.cleanup === "function") {
@@ -1127,7 +1130,12 @@
           entries.push({ target, contentRect: content,
             borderBoxSize: [borderSize], contentBoxSize: [contentSize] });
         }
-        if (entries.length) this.callback(entries, this);
+        // The callback is user code that may change what the next frame shows (a value it keeps, not only state), so a frame that
+        // reports a size change renders the whole tree, as every moved box did before boxes that nothing reads stopped asking for one.
+        if (entries.length) {
+          markFrameDirty();
+          this.callback(entries, this);
+        }
       }, 0);
     }
   }
@@ -1635,7 +1643,8 @@
       ref: null, seq: 0, index: 0, texts: null, reactClick: null, portalFrom: null,
       observers: null, attributes: null, attrBase: null, classOverride: undefined,
       classBase: undefined, styleOverride: undefined, styleBase: null, classList: null, style: null, dataset: null,
-      imp: NO_ITEMS, clickFn: null, wantsBounds: false, inputKey: null, uncontrolled: false,
+      imp: NO_ITEMS, clickFn: null, wantsBounds: false, readers: null, unownedRead: false,
+      inputKey: null, uncontrolled: false,
       sheet: undefined, sheetCss: "",
     };
   }
@@ -2067,6 +2076,7 @@
   function boundsOf(record) {
     global.__ract_viewport_reads++;
     requestBounds(record);
+    noteBoundsRead(record);
     const scroll = global.__ract_scroll_stamp();
     if (!rendering && (record.measuredGen !== mutationGen || record.measuredScroll !== scroll)) {
       syncLayout();
@@ -2074,6 +2084,60 @@
       record.measuredScroll = scroll;
     }
     return record.bounds ?? null;
+  }
+
+  // A read belongs to the component that makes it (its render, or the effect it queued), so a box that moves re-renders
+  // that component alone. A read with no component (an event handler, a ref callback) keeps the full frame.
+  function noteBoundsRead(record) {
+    if (currentEntry) {
+      if (!record.readers) record.readers = new Set();
+      record.readers.add(currentEntry);
+    } else {
+      record.unownedRead = true;
+    }
+  }
+
+  // A layout that moved a box asks for the frame its readers need. A box that nothing read (a ref alone, or a parent
+  // measured for one) asks for the full frame once it stops moving (see deferFeedback).
+  function markBoxMoved(record) {
+    if (record.unownedRead) {
+      markFrameDirty();
+      return;
+    }
+    let read = false;
+    if (record.readers) {
+      for (const entry of record.readers) {
+        if (entry.dead) {
+          record.readers.delete(entry);
+          continue;
+        }
+        read = true;
+        entry.dirty = true;
+        ownedRequest = true;
+        dirtyFlag = true;
+      }
+    }
+    if (!read) deferFeedback();
+  }
+
+  // A drag moves such boxes at every step, and a frame for each step would render the whole tree. So their full frame
+  // waits until they have stopped: each move restarts the settle timer, and the max timer bounds the wait while they
+  // keep moving. Timers run in the tick, so the frame they ask for is rendered by the runner's next tick.
+  const FEEDBACK_SETTLE_MS = 100;
+  const FEEDBACK_MAX_MS = 500;
+  let feedbackSettle = null;
+  let feedbackMax = null;
+  function flushFeedback() {
+    if (feedbackSettle !== null) global.clearTimeout(feedbackSettle);
+    if (feedbackMax !== null) global.clearTimeout(feedbackMax);
+    feedbackSettle = null;
+    feedbackMax = null;
+    markFrameDirty();
+  }
+  function deferFeedback() {
+    if (feedbackSettle !== null) global.clearTimeout(feedbackSettle);
+    feedbackSettle = global.setTimeout(flushFeedback, FEEDBACK_SETTLE_MS);
+    if (feedbackMax === null) feedbackMax = global.setTimeout(flushFeedback, FEEDBACK_MAX_MS);
   }
 
   // The native renders and lays the tree out, then returns each measured host's box. The frame's callbacks are
@@ -2477,7 +2541,7 @@
         record.measuredScroll = global.__ract_scroll_stamp();
         if (record.bounds?.every((value, index) => value === bounds[index])) return;
         record.bounds = bounds;
-        markFrameDirty();
+        markBoxMoved(record);
         if (record.observers) for (const observer of record.observers) observer.schedule();
       });
       node.props = { ...node.props, __onLayoutId: node.layoutId };
@@ -2577,6 +2641,8 @@
     global.__ract_rendered_styles = renderedStyles.join("\n");
     for (let i = 0; i < pendingEffects.length; i++) {
       const item = pendingEffects[i];
+      // The geometry an effect reads belongs to the component that queued it (see noteBoundsRead).
+      currentEntry = item.owner;
       try {
         item.slot.deps = item.deps;
         if (typeof item.slot.cleanup === "function") {
@@ -2594,6 +2660,7 @@
       } catch (e) {
         if (typeof console !== "undefined") console.error("EFFECT_THROW:", e && e.message ? e.message : String(e), e && e.stack ? e.stack : "");
       }
+      currentEntry = null;
     }
     if (frameWrites) {
       frameWrites = false;
