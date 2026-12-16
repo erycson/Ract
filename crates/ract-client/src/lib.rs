@@ -272,8 +272,7 @@ impl Client {
         }
         // A press, wheel turn or choice moves the server's pointer to its own position, so the path to that position goes up
         // first, and the event after it. In stream mode every move has gone up already, and the event carries its position.
-        // A press, a choice or a wheel turn that goes up runs against the server's views, so the server first hears the offset of
-        // each view the client has moved, and the event lands where the client showed the content.
+        // The server first hears the offset of each view the client has moved, so the event lands where the client showed it.
         if matches!(event, Event::PointerDown { .. } | Event::PointerUp { .. } | Event::Choose { .. } | Event::Wheel { .. })
             && self.pointer_mode == PointerMode::Events
         {
@@ -435,6 +434,8 @@ impl Client {
             return Err("a pointer path with no point".to_string());
         };
         let event = if path.is_empty() { Event::PointerMove { x, y } } else { Event::PointerPath { x, y, via: path } };
+        // The server tests the path against its boxes, so the offsets the client has moved come before it, as before a press.
+        self.sync_scrolls()?;
         let seq = self.put(event)?;
         self.pointer_in_flight = Some(seq);
         Ok(seq)

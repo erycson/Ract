@@ -247,14 +247,31 @@ const LIST_APP: &str = r#"
     }
     ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 "#;
-/// The same list, with a handler in one of its rows: the server must keep the list.
+/// The same list, with a hover handler in its rows: the server paints the hover, so it must keep the list.
 const LIST_LISTENER_APP: &str = r#"
     function App() {
         const rows = [];
         for (let i = 0; i < 12; i++) {
-            rows.push(<div className="row" key={i} onClick={() => {}}>{`Row ${i}`}</div>);
+            rows.push(<div className="row" key={i} onMouseEnter={() => {}}>{`Row ${i}`}</div>);
         }
         return <div className="list">{rows}</div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+/// The same list, whose rows take a click and say which row was picked.
+const LIST_PICK_APP: &str = r#"
+    function App() {
+        const [picked, setPicked] = React.useState(-1);
+        const rows = [];
+        for (let i = 0; i < 12; i++) {
+            rows.push(<div className="row" key={i} onClick={() => setPicked(i)}>{`Row ${i}`}</div>);
+        }
+        return (
+            <div>
+                <div className="list">{rows}</div>
+                <span>{`Picked ${picked}`}</span>
+            </div>
+        );
     }
     ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 "#;
@@ -271,6 +288,22 @@ fn a_wheel_turn_over_a_list_with_no_listeners_is_taken_by_the_client_with_no_mes
     assert!((moved - (y - 40.0)).abs() < 1e-3, "the list's content moved up by the turn: {y} -> {moved}");
     assert_eq!(client.mirror().local_scroll("list"), Some(40.0));
     assert_eq!(client.mirror().server_scroll("list"), Some(0.0), "the server has not been told the offset yet");
+}
+
+#[test]
+fn a_click_on_a_row_after_a_local_turn_runs_the_handler_of_the_row_under_the_pointer() {
+    let mut client = connected_in(LIST_CSS, LIST_PICK_APP, ract_server::Options::default());
+    wait_for(&mut client, "Row 0");
+    let (x, y) = text_centre(client.mirror().display(), "Row 0").expect("row 0 is drawn");
+    assert_eq!(client.input(Event::Wheel { x, y, dx: 0.0, dy: -40.0 }).unwrap(), None, "the client moves the list itself");
+
+    // Row 4 is where the client shows it after the turn. The press goes up after the offset, and the server tests it against
+    // the list at that offset, so the row the client shows is the one whose handler runs.
+    let (rx, ry) = text_centre(client.mirror().display(), "Row 4").expect("row 4 is drawn after the turn");
+    assert!(matches!(client.input(Event::PointerDown { button: Button::Left, x: rx, y: ry }), Ok(Some(_))));
+    assert!(matches!(client.input(Event::PointerUp { button: Button::Left, x: rx, y: ry }), Ok(Some(_))));
+    wait_for(&mut client, "Picked 4");
+    assert_eq!(client.mirror().server_scroll("list"), Some(40.0), "the server painted the list at the offset the client showed");
 }
 
 #[test]

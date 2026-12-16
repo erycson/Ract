@@ -116,22 +116,19 @@ pub(crate) fn content_bottom(tree: &CalcTree<TextMeasure>, node: &BuiltNode) -> 
     bottom
 }
 
-/// Whether `node` or a box under it needs the server to hear the pointer or to lay it out: a handler, a select, a text
-/// input, a nested view, or a box placed against the window (a fixed box does not move with its scroll view). Paint
-/// records most of these as state it leaves behind, and `paint` checks that too. These are the ones it does not.
+/// Whether `node` or a box under it needs the server to hear the pointer or to lay it out: a pointer-move handler, a hover
+/// style, a select, a text input, a nested view, or a box placed against the window (a fixed box does not move with its
+/// scroll view). Paint records most of these as state it leaves behind, and `paint` checks that too. These are the ones it
+/// does not. A click handler is not one of them: a press carries the view's offset to the server before it, and the server's
+/// click targets are at that offset when the press is tested against them.
 fn pinned(node: &BuiltNode) -> bool {
     if node.on_layout.is_some() || node.on_pointer.is_some() || built_style(&node.kind).position_fixed {
         return true;
     }
     let own = match &node.kind {
-        BuiltKind::Quad { hover_style, ancestor_hover_style, hover_anchor, on_click, select, .. } => {
-            hover_style.is_some()
-                || ancestor_hover_style.is_some()
-                || *hover_anchor
-                || on_click.is_some()
-                || select.is_some()
+        BuiltKind::Quad { hover_style, ancestor_hover_style, hover_anchor, select, .. } => {
+            hover_style.is_some() || ancestor_hover_style.is_some() || *hover_anchor || select.is_some()
         }
-        BuiltKind::Paragraph { on_click, .. } | BuiltKind::Image { on_click, .. } => on_click.is_some(),
         BuiltKind::Scroll { .. } | BuiltKind::TextInput { .. } => true,
         _ => false,
     };
@@ -380,10 +377,12 @@ pub(crate) fn collect_commands(
                         DisplayCommand::Hover(_) | DisplayCommand::Select(_) | DisplayCommand::Pointer(_) | DisplayCommand::Scroll(_)
                     )
                 });
+                // The hit targets are not compared: a click target inside the view is at the offset the client sends before a
+                // press, so it needs no client copy. Scroll views, inputs and hover regions are compared, as paint left them.
                 let local = node.on_layout.is_none()
                     && node.on_pointer.is_none()
                     && !node.children.iter().any(pinned)
-                    && after == before
+                    && after[1..] == before[1..]
                     && layers_after == layers_before
                     && !marker_inside;
                 ctx.commands[mark_at] = DisplayCommand::Scroll(Box::new(scroll::ScrollMark {

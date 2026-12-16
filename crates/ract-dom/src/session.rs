@@ -27,6 +27,9 @@ pub struct Session {
     fonts_sent: usize,
     /// Whether the session is in `PointerMode::Stream`: every input that runs gets a frame, whether or not the app changed.
     stream: bool,
+    /// Whether the client has moved a view since the last draw. The hit targets are the last draw's, so until a draw they
+    /// are at the old offset, and a pointer input that tests them draws first.
+    scrolled: bool,
 }
 
 /// The window's text handling, with each font and sans family it takes noted in `fonts`, so that the session can send
@@ -106,6 +109,7 @@ impl Session {
             fonts,
             fonts_sent: 0,
             stream: false,
+            scrolled: false,
         })
     }
 
@@ -148,6 +152,11 @@ impl Session {
     /// Runs an input event the gate admitted. Returns whether the event asked for a frame, or the app's state changed while
     /// it ran.
     fn run(&mut self, input: &InputEvent) -> Result<bool, WireError> {
+        // A pointer input is tested against the last draw's targets. After the client moved a view, those are at the old
+        // offset, so the frame is drawn again first. The commands are not sent: the next frame is the one that goes up.
+        if self.scrolled && tests_targets(&input.event) {
+            self.draw_targets();
+        }
         // A press or a wheel turn carries its pointer. In events mode the client does not send every move, so the server's
         // pointer is moved there first, and its hover state is the one the client shows.
         let mut moved = false;
@@ -205,6 +214,7 @@ impl Session {
                     return Ok(false);
                 }
                 self.frame.interaction.scroll_offsets.borrow_mut().insert(id.clone(), offset);
+                self.scrolled = true;
                 return Ok(true);
             }
         };
@@ -228,12 +238,38 @@ impl Session {
             // Focus moved while painting. The window draws again on its next redraw, so the session does the same.
             commands = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale).0;
         }
+        self.scrolled = false;
         let mut out: Vec<ServerMsg> = self.fonts[self.fonts_sent..].to_vec();
         self.fonts_sent = self.fonts.len();
         out.extend(self.images.take_new(&commands).into_iter().map(ServerMsg::Image));
         out.push(ServerMsg::Frame(self.frames.update(&commands)));
         out
     }
+
+    /// Draws the frame for its hit targets alone, as `next_frame` draws it. The commands are dropped: the next `next_frame`
+    /// sends the frame, and the fonts the draw loaded are sent then with it.
+    fn draw_targets(&mut self) {
+        let mut text = Recording { text: &mut self.text, fonts: &mut self.fonts };
+        let (_, refocus) = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale);
+        if refocus {
+            let _ = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale);
+        }
+        self.scrolled = false;
+    }
+}
+
+/// Whether an event is tested against the last draw's targets: a pointer's position, a press, a release, a wheel turn, a
+/// path, or a choice in an open select.
+fn tests_targets(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PointerMove { .. }
+            | Event::PointerDown { .. }
+            | Event::PointerUp { .. }
+            | Event::Wheel { .. }
+            | Event::PointerPath { .. }
+            | Event::Choose { .. }
+    )
 }
 
 fn mouse_button(button: Button) -> MouseButton {
@@ -828,6 +864,52 @@ mod tests {
         ReactDOM.createRoot(document.getElementById("root")).render(<App />);
     "#;
 
+    /// The same list, one row of which takes the pointer's hover: the server must keep the list, since it paints the hover.
+    const LIST_HOVER_APP: &str = r#"
+        function App() {
+            const rows = [];
+            for (let i = 0; i < 12; i++) {
+                rows.push(<div className="row" key={i} onMouseEnter={() => {}}>Row {i}</div>);
+            }
+            return <div className="list">{rows}</div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+    /// Rows of 30 px in a 100 px list, so a scroll of 45 px puts each row off the rows it was at on the server.
+    const PICK_CSS: &str = r#"
+        .list { width: 200px; height: 100px; overflow: scroll; }
+        .row { height: 30px; }
+    "#;
+    /// A list whose rows take a click, and say which row was picked.
+    const PICK_APP: &str = r#"
+        function App() {
+            const [picked, setPicked] = React.useState(-1);
+            const rows = [];
+            for (let i = 0; i < 12; i++) {
+                rows.push(<div className="row" key={i} onClick={() => setPicked(i)}>{`Row ${i}`}</div>);
+            }
+            return (
+                <div>
+                    <div className="list">{rows}</div>
+                    <span>{`Picked ${picked}`}</span>
+                </div>
+            );
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    /// The centre of the first text the client draws as `label`, which is where a pointer lands on it.
+    fn centre_drawn(commands: &[Cmd], label: &str) -> (f32, f32) {
+        for cmd in commands {
+            if let Cmd::Text { rect, text, .. } = cmd {
+                if text == label {
+                    return (rect.0.x + rect.0.width / 2.0, rect.0.y + rect.0.height / 2.0);
+                }
+            }
+        }
+        panic!("the client draws no text {label:?}");
+    }
+
     /// The scroll views of a frame, as the client reads them: (id, movable by the client, offset the server painted).
     fn views(commands: &[Cmd]) -> Vec<(String, bool, f32)> {
         commands
@@ -982,13 +1064,51 @@ mod tests {
     }
 
     #[test]
-    fn a_list_with_a_handler_in_it_stays_on_the_server() {
+    fn a_list_whose_rows_take_clicks_is_moved_by_the_client() {
         let mut session = Session::new(LIST_CSS, LIST_CLICK_APP, "App.tsx", 400, 300, 1.0).unwrap();
         let mut screen = Screen::default();
         let mut mirror = ract_remote::Mirror::default();
         deliver(session.next_frame(), &mut mirror, &mut screen);
-        assert_eq!(views(screen.commands()), vec![("list".to_string(), false, 0.0)], "a handler keeps the list on the server");
+        assert_eq!(views(screen.commands()), vec![("list".to_string(), true, 0.0)], "a click does not keep the list on the server");
+        assert!(mirror.scroll("list", 40.0), "the client moves it");
+        assert_eq!(mirror.take_scroll_syncs(), vec![("list".to_string(), 40.0)], "the server is told the offset before a press");
+    }
+
+    #[test]
+    fn a_list_whose_rows_take_the_hover_stays_on_the_server() {
+        let mut session = Session::new(LIST_CSS, LIST_HOVER_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        let mut mirror = ract_remote::Mirror::default();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert_eq!(views(screen.commands()), vec![("list".to_string(), false, 0.0)], "a hover keeps the list on the server");
         assert!(!mirror.scroll("list", 40.0), "the client does not move it");
         assert!(mirror.take_scroll_syncs().is_empty(), "there is nothing to tell the server");
+    }
+
+    #[test]
+    fn a_press_after_a_local_scroll_runs_the_row_the_client_shows_under_the_pointer() {
+        let mut session = Session::new(PICK_CSS, PICK_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        let mut mirror = ract_remote::Mirror::default();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert!(mirror.scroll("list", 45.0), "the client moves the list");
+        let syncs = mirror.take_scroll_syncs();
+        assert_eq!(syncs, vec![("list".to_string(), 45.0)]);
+
+        // The client's sync goes up first, then the press where the client shows row 5. The server's targets were drawn at
+        // offset 0 until that sync, so the press is tested against the targets at the new offset.
+        let mut seq = 0;
+        for (id, offset) in syncs {
+            seq += 1;
+            session.apply(&InputEvent { seq, event: Event::Scroll { id, offset } }).unwrap();
+        }
+        let (x, y) = centre_drawn(&client_drawn(&mirror), "Row 5");
+        seq += 1;
+        session.apply(&InputEvent { seq, event: Event::PointerDown { button: Button::Left, x, y } }).unwrap();
+        seq += 1;
+        session.apply(&InputEvent { seq, event: Event::PointerUp { button: Button::Left, x, y } }).unwrap();
+        session.pump();
+        deliver(session.next_frame(), &mut mirror, &mut screen);
+        assert!(texts(screen.commands()).contains(&"Picked 5".to_string()), "the row under the pointer ran: {:?}", texts(screen.commands()));
     }
 }
