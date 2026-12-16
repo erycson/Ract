@@ -85,17 +85,17 @@ pub fn run(addr: SocketAddr) -> Result<(), String> {
                         ElementState::Pressed => Event::PointerDown { button, x, y },
                         ElementState::Released => Event::PointerUp { button, x, y },
                     };
-                    send(&mut client, event);
+                    input(&mut client, hwnd, event);
                 }
             }
             WindowEvent::MouseWheel { delta_x, delta_y } => {
                 // The wheel carries the pointer, which the server may not have heard.
                 let (x, y) = client.pointer().unwrap_or((0.0, 0.0));
-                send(&mut client, Event::Wheel { x, y, dx: delta_x, dy: delta_y })
+                input(&mut client, hwnd, Event::Wheel { x, y, dx: delta_x, dy: delta_y });
             }
-            WindowEvent::CharInput(ch) => send(&mut client, Event::Char { ch }),
+            WindowEvent::CharInput(ch) => input(&mut client, hwnd, Event::Char { ch }),
             WindowEvent::KeyInput { virtual_key, state } => {
-                send(&mut client, Event::Key { virtual_key, down: state == ElementState::Pressed })
+                input(&mut client, hwnd, Event::Key { virtual_key, down: state == ElementState::Pressed });
             }
             WindowEvent::CloseRequested => {}
         })
@@ -106,6 +106,15 @@ pub fn run(addr: SocketAddr) -> Result<(), String> {
 /// failure to encode the event is fatal.
 fn send(client: &mut Client, event: Event) {
     client.send(event).map(|_| ()).unwrap_or_else(|e| fatal(&e));
+}
+
+/// Takes one input event. An open select's popup takes what is its own, with no message to the server, and the rest is sent.
+/// The window is repainted when the popup changed.
+fn input(client: &mut Client, hwnd: HWND, event: Event) {
+    client.input(event).map(|_| ()).unwrap_or_else(|e| fatal(&e));
+    if client.mirror_mut().take_frame_changed() {
+        invalidate(hwnd);
+    }
 }
 
 fn button_of(button: MouseButton) -> Option<Button> {

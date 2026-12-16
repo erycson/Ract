@@ -276,6 +276,12 @@ impl FrameState {
         &self.hits
     }
 
+    /// Runs a choice a client made in an open select, against the last frame drawn (see `InteractionState::choose`). Returns
+    /// whether the choice ran.
+    pub fn choose(&mut self, id: usize, index: usize, value: &str) -> bool {
+        self.interaction.choose(id, index, value)
+    }
+
     /// Runs a pointer, wheel, text or key event against the last frame's targets. Returns whether the frame has to be
     /// drawn again, and the box that a hover or scroll changed, which is all that needs repainting when nothing else did.
     pub fn input(&mut self, event: &WindowEvent) -> (bool, Option<ComputedRect>) {
@@ -357,6 +363,7 @@ impl FrameState {
         self.hits.clear();
         self.scrolls.clear();
         self.inputs.clear();
+        self.interaction.begin_selects(vp);
 
         // Layout and paint both measure, so each measure is counted and timed for RACT_PERF.
         let measure_calls = Cell::new(0u32);
@@ -391,6 +398,7 @@ impl FrameState {
                 layers: Layers::default(),
             };
             paint_root(&mut cctx, root_node);
+            self.interaction.finish_selects(&mut commands, &self.hits, &self.scrolls, &self.inputs);
             crate::perf::note_ms("paint_ms", paint_start);
             if std::env::var_os("RACT_DEBUG").is_some() {
                 eprintln!("[RACT_DEBUG] CMDS count={} sample={:?}", commands.len(), commands.iter().take(5).collect::<Vec<_>>());
@@ -486,6 +494,7 @@ pub(crate) fn layout_frame(
                 ancestor_hover_style: None,
                 hover_anchor: false,
                 on_click: None,
+                select: None,
             },
             children: roots,
         })

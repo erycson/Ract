@@ -762,7 +762,7 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
             true
         }
         Element::Div { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click, children }
-        | Element::Button { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click, children } => {
+        | Element::Button { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click, children, .. } => {
             if !style.inline || !is_plain_inline(style) {
                 return false;
             }

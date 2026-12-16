@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use aura_core::{ClickHandler, Element, Style, TextChangeHandler, TextInputProps};
+use aura_core::{ClickHandler, Element, SelectInfo, Style, TextChangeHandler, TextInputProps};
 use rquickjs::{Ctx, Object, Value};
 use ract_css::ElementState;
 
@@ -172,6 +172,8 @@ impl RenderState {
         } else {
             String::new()
         };
+        // The choice handler is kept for the open popup a remote client draws; the click cycle takes the handler itself.
+        let on_choose = on_change.clone();
         let cycle_click: Option<ClickHandler> =
             on_change.map(|cb| Rc::new(move || cb(next_val.clone())) as ClickHandler);
         let mut sel_style = style;
@@ -184,7 +186,13 @@ impl RenderState {
         txt_style.font_size = sel_style.font_size;
         txt_style.font_weight = sel_style.font_weight;
         txt_style.white_space_nowrap = true;
-        Element::button(sel_style, cycle_click, vec![Element::span(txt_style, label)])
+        let mut element = Element::button(sel_style, cycle_click, vec![Element::span(txt_style, label)]);
+        if let (Element::Button { select, .. }, Some(on_choose)) = (&mut element, on_choose) {
+            if !opts.is_empty() {
+                *select = Some(SelectInfo { options: opts, selected: cur_idx, on_choose });
+            }
+        }
+        element
     }
 
     pub(crate) fn build_text_element<'js>(

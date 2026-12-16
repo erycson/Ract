@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
 use aura_render::hover::{hover_variant, HoverSlot};
+use aura_render::select::{Look, SelectSlot};
 use aura_render::DisplayCommand;
 
 use crate::calc_tree::CalcTree;
@@ -155,6 +156,7 @@ pub(crate) fn collect_commands(
             ancestor_hover_style,
             hover_anchor,
             on_click,
+            select,
         } => {
             let idx = ctx.hit_counter;
             ctx.hit_counter += 1;
@@ -199,6 +201,29 @@ pub(crate) fn collect_commands(
                 if let Some(slot) = local_slot {
                     ctx.commands.push(DisplayCommand::Hover(Box::new(slot)));
                 }
+                // A select a client may open goes before its quad, with the handler a choice calls. Only a remote frame asks for
+                // these. Paint drops the marker again if a later target covers the select (see `finish_selects`).
+                let mut select_target = None;
+                if let Some(info) = select.as_ref().filter(|info| ctx.interaction.select_slots && !info.options.is_empty()) {
+                    let slot = SelectSlot {
+                        id: idx,
+                        rect,
+                        options: info.options.clone(),
+                        selected: info.selected,
+                        viewport: ctx.interaction.viewport,
+                        look: Look {
+                            background: style.background_color,
+                            border: style.border_color,
+                            color: style.color,
+                            font_size: style.font_size,
+                            font_weight: style.font_weight,
+                            line_height: style.line_height,
+                            letter_spacing: style.letter_spacing,
+                        },
+                    };
+                    ctx.commands.push(DisplayCommand::Select(Box::new(slot.clone())));
+                    select_target = Some((slot, Rc::clone(&info.on_choose)));
+                }
                 ctx.commands.push(DisplayCommand::Quad { rect, style: quad_style });
                 paint_background(ctx.commands, rect, node);
                 if let Some(cb) = on_click {
@@ -206,6 +231,10 @@ pub(crate) fn collect_commands(
                 }
                 if hover_style.is_some() || *hover_anchor {
                     ctx.interaction.add_hover_region(idx, rect);
+                }
+                if let Some((slot, on_choose)) = select_target {
+                    let marks = ctx.interaction.select_marks(ctx.hits.len(), ctx.scrolls.len(), ctx.inputs.len());
+                    ctx.interaction.add_select(slot, on_choose, marks);
                 }
             }
             if clipped {

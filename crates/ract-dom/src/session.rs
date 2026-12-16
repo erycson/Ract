@@ -84,6 +84,8 @@ impl Session {
         let mut frame = FrameState::new();
         // The client resolves the hover states that need no server, from the slots of each frame (see `Mirror::pointer`).
         frame.interaction.hover_slots = true;
+        // The same goes for a select's popup: the client opens it from the options of the frame (see `Mirror::route`).
+        frame.interaction.select_slots = true;
         host.attach_window(text.measurer(), Rc::clone(&frame.interaction.scroll_offsets), Rc::clone(&frame.fonts));
         Ok(Self {
             root: Box::new(engine_root(Rc::clone(&host))),
@@ -123,7 +125,10 @@ impl Session {
         // pointer is moved there first, so its hover state is the one the client shows.
         let mut moved = false;
         let at = match input.event {
-            Event::PointerDown { x, y, .. } | Event::PointerUp { x, y, .. } | Event::Wheel { x, y, .. } => Some((x, y)),
+            Event::PointerDown { x, y, .. }
+            | Event::PointerUp { x, y, .. }
+            | Event::Wheel { x, y, .. }
+            | Event::Choose { x, y, .. } => Some((x, y)),
             _ => None,
         };
         if let Some((x, y)) = at {
@@ -145,6 +150,11 @@ impl Session {
                 state: if down { ElementState::Pressed } else { ElementState::Released },
             },
             Event::Char { ch } => WindowEvent::CharInput(ch),
+            // A choice runs the select's handler, if the last frame had that option with that value. No window event does this.
+            Event::Choose { select, index, ref value, .. } => {
+                let ran = self.frame.choose(select as usize, index as usize, value);
+                return Ok(moved || ran || self.frame.dirty.get());
+            }
             Event::Resize { width, height, scale } => {
                 self.size = (width, height);
                 self.scale = scale;
@@ -394,5 +404,250 @@ mod tests {
         session.apply(&press).unwrap();
         deliver(session.next_frame(), &mut mirror, &mut screen);
         assert_eq!(quad_under(&screen, "Card"), Some(aura_core::Color::rgba(255, 0, 0, 1.0)));
+    }
+
+    /// A select of three options, with its choice shown above it. Its `onChange` is an ordinary handler.
+    const SELECT_APP: &str = r#"
+        function App() {
+            const [choice, setChoice] = React.useState("b");
+            return (
+                <div>
+                    <span>Choice {choice}</span>
+                    <select value={choice} onChange={(e) => setChoice(e.target.value)}>
+                        <option value="a">Apple</option>
+                        <option value="b">Banana</option>
+                        <option value="c">Cherry</option>
+                    </select>
+                </div>
+            );
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    /// The same select with no handler: nothing on the server would change, so the client does not open it.
+    const SELECT_PLAIN_APP: &str = r#"
+        function App() {
+            return (
+                <div>
+                    <select value="b">
+                        <option value="a">Apple</option>
+                        <option value="b">Banana</option>
+                    </select>
+                </div>
+            );
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    /// A spacer that puts the select near the bottom of the 300 pixel window, so that its popup has to open above it.
+    const SELECT_LOW_CSS: &str = ".spacer { height: 240px; }";
+    const SELECT_LOW_APP: &str = r#"
+        function App() {
+            const [choice, setChoice] = React.useState("b");
+            return (
+                <div>
+                    <div className="spacer"></div>
+                    <select value={choice} onChange={(e) => setChoice(e.target.value)}>
+                        <option value="a">Apple</option>
+                        <option value="b">Banana</option>
+                        <option value="c">Cherry</option>
+                    </select>
+                </div>
+            );
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    /// A client connected to a session, as the window drives it. Each input goes through the mirror, and only what the
+    /// mirror passes on goes up, as one message, to the session.
+    struct Remote {
+        session: Session,
+        mirror: ract_remote::Mirror,
+        screen: Screen,
+        seq: u64,
+        /// The messages the client sent, in order.
+        sent: Vec<Event>,
+    }
+
+    impl Remote {
+        fn start(css: &str, app: &str) -> Self {
+            let mut remote = Remote {
+                session: Session::new(css, app, "App.tsx", 400, 300, 1.0).unwrap(),
+                mirror: ract_remote::Mirror::default(),
+                screen: Screen::default(),
+                seq: 0,
+                sent: Vec::new(),
+            };
+            remote.draw();
+            remote
+        }
+
+        /// Runs one input as the window does. Returns whether a message went up.
+        fn input(&mut self, event: Event) -> bool {
+            let Some(event) = self.mirror.route(event) else { return false };
+            self.seq += 1;
+            self.session.apply(&InputEvent { seq: self.seq, event: event.clone() }).unwrap();
+            self.sent.push(event);
+            true
+        }
+
+        /// A press and a release at (x, y). Returns whether either went up.
+        fn click(&mut self, x: f32, y: f32) -> bool {
+            let down = self.input(Event::PointerDown { button: Button::Left, x, y });
+            let up = self.input(Event::PointerUp { button: Button::Left, x, y });
+            down || up
+        }
+
+        /// Brings the client up to the session as it is now.
+        fn draw(&mut self) {
+            deliver(self.session.next_frame(), &mut self.mirror, &mut self.screen);
+        }
+
+        /// The middle of the select's box, where a click lands on it.
+        fn select_centre(&self) -> (f32, f32) {
+            let rect = self.mirror.selects()[0].rect;
+            (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+        }
+
+        /// A point on row `row` of the open popup.
+        fn row(&self, row: usize) -> (f32, f32) {
+            let lay = aura_render::select::layout(&self.mirror.selects()[0]);
+            (lay.box_rect.x + 5.0, lay.box_rect.y + 1.0 + lay.row_h * (row as f32 + 0.5))
+        }
+    }
+
+    /// The whole frame the session sends now, as a client that starts from nothing receives it.
+    fn full_frame(session: &mut Session) -> Vec<Cmd> {
+        session.resync();
+        let mut screen = Screen::default();
+        for msg in session.next_frame() {
+            if let ServerMsg::Frame(update) = &msg {
+                screen.apply(update).unwrap();
+            }
+        }
+        screen.commands().to_vec()
+    }
+
+    #[test]
+    fn a_select_opens_highlights_scrolls_and_closes_with_no_message_to_the_server() {
+        let mut remote = Remote::start("", SELECT_APP);
+        assert_eq!(remote.mirror.selects().len(), 1, "the select is one the client may open");
+
+        let (x, y) = remote.select_centre();
+        assert!(!remote.click(x, y), "a click opens the select, and nothing goes up");
+        assert!(remote.mirror.popup_open());
+
+        let (x, y) = remote.row(2);
+        assert!(remote.mirror.pointer(x, y), "the pointer moves the highlight");
+        assert!(!remote.mirror.needs_pointer(), "the pointer is not sent while the popup is open");
+        assert!(!remote.input(Event::Wheel { x, y, dx: 0.0, dy: -120.0 }), "the wheel is the popup's");
+        assert!(!remote.input(Event::Key { virtual_key: 0x26, down: true }), "an arrow is the popup's");
+        assert!(!remote.input(Event::Key { virtual_key: 0x26, down: false }), "and so is its release");
+
+        assert!(!remote.click(390.0, 290.0), "a click outside closes the popup, and is not sent");
+        assert!(!remote.mirror.popup_open());
+        assert!(remote.sent.is_empty(), "no message went up: {:?}", remote.sent);
+    }
+
+    #[test]
+    fn choosing_an_option_sends_exactly_one_message_and_the_server_runs_its_handler() {
+        let mut remote = Remote::start("", SELECT_APP);
+        let (x, y) = remote.select_centre();
+        remote.click(x, y);
+        let (x, y) = remote.row(2);
+        remote.mirror.pointer(x, y);
+        assert!(remote.click(x, y), "the release on Cherry goes up");
+
+        assert_eq!(remote.sent.len(), 1, "exactly one message: {:?}", remote.sent);
+        assert!(matches!(&remote.sent[0], Event::Choose { index: 2, value, .. } if value == "c"), "{:?}", remote.sent[0]);
+
+        remote.draw();
+        let drawn = texts(remote.screen.commands());
+        assert!(drawn.contains(&"Choice c".to_string()), "the server ran onChange: {drawn:?}");
+        assert!(drawn.contains(&"Cherry  v".to_string()), "the select shows the choice: {drawn:?}");
+        assert!(!remote.mirror.popup_open());
+    }
+
+    #[test]
+    fn the_keyboard_moves_the_highlight_and_enter_chooses_it() {
+        let mut remote = Remote::start("", SELECT_APP);
+        let (x, y) = remote.select_centre();
+        remote.click(x, y);
+        // The popup opens on the selected option, Banana, which is row 1.
+        assert_eq!(remote.mirror.popup().map(|(_, state)| state.highlighted), Some(1));
+
+        assert!(!remote.input(Event::Key { virtual_key: 0x28, down: true }), "Down moves the highlight");
+        assert!(!remote.input(Event::Key { virtual_key: 0x28, down: false }));
+        assert!(remote.input(Event::Key { virtual_key: 0x0D, down: true }), "Enter chooses");
+        assert!(matches!(remote.sent.last(), Some(Event::Choose { index: 2, .. })), "{:?}", remote.sent);
+        assert!(!remote.input(Event::Char { ch: '\r' }), "the character Enter types is taken");
+        assert!(!remote.input(Event::Key { virtual_key: 0x0D, down: false }));
+    }
+
+    #[test]
+    fn escape_closes_without_a_message_and_a_choice_the_server_does_not_have_changes_nothing() {
+        let mut remote = Remote::start("", SELECT_APP);
+        let (x, y) = remote.select_centre();
+        remote.click(x, y);
+        assert!(!remote.input(Event::Key { virtual_key: 0x1B, down: true }), "Escape closes, and is not sent");
+        assert!(!remote.mirror.popup_open());
+        assert!(remote.sent.is_empty());
+
+        // A choice that names a value the last frame does not have is refused, and the server's state is kept.
+        let select = remote.mirror.selects()[0].id as u64;
+        remote.seq += 1;
+        let stale = Event::Choose { select, index: 0, value: "zz".into(), x: 0.0, y: 0.0 };
+        remote.session.apply(&InputEvent { seq: remote.seq, event: stale }).unwrap();
+        remote.draw();
+        assert!(texts(remote.screen.commands()).contains(&"Choice b".to_string()), "the choice is refused");
+    }
+
+    #[test]
+    fn the_popup_the_client_draws_is_the_one_the_server_paints_for_the_same_state() {
+        let mut remote = Remote::start("", SELECT_APP);
+        let (x, y) = remote.select_centre();
+        remote.click(x, y);
+        let (x, y) = remote.row(0);
+        remote.mirror.pointer(x, y);
+
+        let (id, state) = remote.mirror.popup().unwrap();
+        // The server holds the same select, so it would paint the same popup from the same options and state.
+        let server_slot = remote.session.frame.interaction.select_slot(id).expect("the server has the select");
+        assert!(server_slot.same(&remote.mirror.selects()[0]), "the client's slot is the server's");
+        let frame: Vec<Cmd> = remote.screen.commands().iter().filter(|c| !matches!(c, Cmd::Hover { .. } | Cmd::Select { .. })).cloned().collect();
+        let popup: Vec<Cmd> = aura_render::select::commands(&server_slot, &state).iter().map(Cmd::from_display).collect();
+        let expected: Vec<Cmd> = frame.into_iter().chain(popup).collect();
+        let client: Vec<Cmd> = remote.mirror.display().iter().map(Cmd::from_display).collect();
+        assert_eq!(client, expected, "the client's list is the server's frame, then the popup");
+    }
+
+    #[test]
+    fn a_window_that_does_not_open_selects_paints_the_frame_it_did_before() {
+        let mut session = Session::new("", SELECT_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let remote = full_frame(&mut session);
+        session.frame.interaction.select_slots = false;
+        let local = full_frame(&mut session);
+        assert!(remote.iter().any(|c| matches!(c, Cmd::Select { .. })), "the remote frame marks the select");
+        assert!(!local.iter().any(|c| matches!(c, Cmd::Select { .. })), "the local frame has no marker");
+        let without: Vec<Cmd> = remote.into_iter().filter(|c| !matches!(c, Cmd::Select { .. })).collect();
+        assert_eq!(without, local, "apart from the marker, the frame is the same");
+    }
+
+    #[test]
+    fn a_select_without_a_handler_stays_on_the_server() {
+        let mut remote = Remote::start("", SELECT_PLAIN_APP);
+        assert!(remote.mirror.selects().is_empty(), "a select nothing on the server changes is not the client's to open");
+        let (x, y) = centre_of(&remote.screen, "Banana  v");
+        assert!(remote.click(x, y), "the click goes up to the server");
+    }
+
+    #[test]
+    fn a_popup_near_the_bottom_edge_opens_above_its_select() {
+        let mut remote = Remote::start(SELECT_LOW_CSS, SELECT_LOW_APP);
+        let (x, y) = remote.select_centre();
+        remote.click(x, y);
+        let slot = remote.mirror.selects()[0].clone();
+        let lay = aura_render::select::layout(&slot);
+        assert!(lay.box_rect.y + lay.box_rect.height <= slot.rect.y, "the popup ends above the select: {lay:?} {:?}", slot.rect);
     }
 }

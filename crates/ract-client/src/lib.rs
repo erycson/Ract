@@ -145,7 +145,8 @@ fn position_of(event: &Event) -> Option<(f32, f32)> {
         Event::PointerMove { x, y }
         | Event::PointerDown { x, y, .. }
         | Event::PointerUp { x, y, .. }
-        | Event::Wheel { x, y, .. } => Some((x, y)),
+        | Event::Wheel { x, y, .. }
+        | Event::Choose { x, y, .. } => Some((x, y)),
         _ => None,
     }
 }
@@ -251,6 +252,15 @@ impl Client {
             return Ok(Delivery::Sent(seq));
         }
         Ok(Delivery::Queued(seq))
+    }
+
+    /// Takes one input event of the window. An open select's popup takes what is its own, with no message, and a choice is
+    /// the only thing it sends. Anything else is sent as `send` sends it. Returns the delivery when an event went up.
+    pub fn input(&mut self, event: Event) -> Result<Option<Delivery>, String> {
+        match self.mirror.route(event) {
+            Some(event) => self.send(event).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Moves the pointer to (x, y), in CSS pixels. The hover states the client can resolve change at once, in the mirror, and

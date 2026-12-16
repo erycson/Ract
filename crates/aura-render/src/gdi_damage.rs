@@ -101,7 +101,7 @@ impl Painter for Renderer {
     fn paint_reach(&mut self, cmd: &DisplayCommand, clip: Rect) -> Option<Rect> {
         let s = self.scale_factor;
         let reach = match cmd {
-            DisplayCommand::PushClip(_) | DisplayCommand::PushRoundedClip(..) | DisplayCommand::PopClip | DisplayCommand::Hover(_) => Rect::default(),
+            DisplayCommand::PushClip(_) | DisplayCommand::PushRoundedClip(..) | DisplayCommand::PopClip | DisplayCommand::Hover(_) | DisplayCommand::Select(_) => Rect::default(),
             DisplayCommand::Quad { rect, style } => quad_reach(rect, style, s),
             DisplayCommand::Image { rect, .. } => image_reach(rect, s),
             DisplayCommand::Text { rect, text, font_size, font_weight, rotation, line_height, letter_spacing, color, align, .. } => {

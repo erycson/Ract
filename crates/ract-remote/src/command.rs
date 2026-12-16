@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, Style};
 use aura_render::hover::HoverSlot;
+use aura_render::select::{Look, SelectSlot};
 use aura_render::DisplayCommand;
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +78,16 @@ pub enum Cmd {
         ancestor: Option<Style>,
         local: bool,
     },
+    /// A select the client may open, as `DisplayCommand::Select`. Its options come with the frame; the popup is built on the
+    /// client from them.
+    Select {
+        id: u64,
+        rect: Rect,
+        options: Vec<(String, String)>,
+        selected: u64,
+        viewport: (f32, f32),
+        look: Look,
+    },
 }
 
 impl Cmd {
@@ -132,6 +143,14 @@ impl Cmd {
                 hover: slot.hover.clone(),
                 ancestor: slot.ancestor.clone(),
                 local: slot.local,
+            },
+            DisplayCommand::Select(slot) => Cmd::Select {
+                id: slot.id as u64,
+                rect: slot.rect.into(),
+                options: slot.options.clone(),
+                selected: slot.selected as u64,
+                viewport: slot.viewport,
+                look: slot.look,
             },
         }
     }
@@ -230,6 +249,16 @@ impl Cmd {
                 ancestor: ancestor.clone(),
                 local: *local,
             })),
+            Cmd::Select { id, rect, options, selected, viewport, look } => {
+                DisplayCommand::Select(Box::new(SelectSlot {
+                    id: *id as usize,
+                    rect: rect.0,
+                    options: options.clone(),
+                    selected: *selected as usize,
+                    viewport: *viewport,
+                    look: *look,
+                }))
+            }
         })
     }
 }

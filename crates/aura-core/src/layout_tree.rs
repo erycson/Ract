@@ -8,7 +8,7 @@ use taffy::prelude::*;
 use taffy::TrackSizingFunction;
 
 use crate::calc_tree::CalcTree;
-use crate::element::{ClickHandler, Element, ImageProps, InlineRun, LayoutHandler, TextChangeHandler};
+use crate::element::{ClickHandler, Element, ImageProps, InlineRun, LayoutHandler, SelectInfo, TextChangeHandler};
 
 pub(crate) enum BuiltKind {
     Quad {
@@ -17,6 +17,8 @@ pub(crate) enum BuiltKind {
         ancestor_hover_style: Option<Style>,
         hover_anchor: bool,
         on_click: Option<ClickHandler>,
+        /// The options of a `<select>`'s box, when it is one.
+        select: Option<SelectInfo>,
     },
     Text {
         text: String,
@@ -108,7 +110,10 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
             hover_anchor,
             on_click,
             children,
+            ..
         } => {
+            // Only a button can be a select; a div has none.
+            let select = if let Element::Button { select, .. } = el { select.clone() } else { None };
             if style.display == DisplayMode::None {
                 return Vec::new();
             }
@@ -194,6 +199,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                     ancestor_hover_style: ancestor_hover_style.clone(),
                     hover_anchor: *hover_anchor,
                     on_click: on_click.clone(),
+                    select: select.clone(),
                 },
                 children: built_children,
             }]
@@ -813,7 +819,7 @@ fn split_paragraph_cell(tree: &mut CalcTree<TextMeasure>, node: BuiltNode) -> Bu
         taffy_id: box_id,
         on_layout,
         background,
-        kind: BuiltKind::Quad { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click },
+        kind: BuiltKind::Quad { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click, select: None },
         children: vec![text_node],
     }
 }
@@ -833,6 +839,7 @@ struct PartBox<'a> {
     ancestor_hover_style: Option<&'a Style>,
     hover_anchor: bool,
     on_click: Option<&'a ClickHandler>,
+    select: Option<&'a SelectInfo>,
     background: Option<&'a ImageProps>,
     on_layout: Option<&'a LayoutHandler>,
 }
@@ -846,6 +853,10 @@ fn part_box(el: &Element) -> Option<PartBox<'_>> {
             ancestor_hover_style: ancestor_hover_style.as_ref(),
             hover_anchor: *hover_anchor,
             on_click: on_click.as_ref(),
+            select: match el {
+                Element::Button { select, .. } => select.as_ref(),
+                _ => None,
+            },
             background: None,
             on_layout: None,
         }),
@@ -894,6 +905,7 @@ fn part_box_node(
             ancestor_hover_style: part.ancestor_hover_style.cloned(),
             hover_anchor: part.hover_anchor,
             on_click: part.on_click.cloned(),
+            select: part.select.cloned(),
         },
         children: Vec::new(),
     })
@@ -955,6 +967,7 @@ fn shrink_table(tree: &mut CalcTree<TextMeasure>, style: &Style, table: BuiltNod
         on_layout: None,
         background: None,
         kind: BuiltKind::Quad {
+            select: None,
             style: Style { float: style.float, ..Style::default() },
             hover_style: None,
             ancestor_hover_style: None,
@@ -986,6 +999,7 @@ fn block_table(
         on_layout: None,
         background: None,
         kind: BuiltKind::Quad {
+            select: None,
             style: style.clone(),
             hover_style: hover.hover_style.clone(),
             ancestor_hover_style: hover.ancestor_hover_style.clone(),
@@ -1174,6 +1188,7 @@ fn build_table<'a>(
         on_layout: None,
         background: None,
         kind: BuiltKind::Quad {
+            select: None,
             style: style.clone(),
             hover_style: hover.hover_style.clone(),
             ancestor_hover_style: hover.ancestor_hover_style.clone(),

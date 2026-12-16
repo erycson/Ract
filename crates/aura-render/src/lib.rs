@@ -26,6 +26,7 @@ pub mod damage;
 pub mod hover;
 mod kerning;
 pub mod perf;
+pub mod select;
 mod text_layout;
 
 /// Text measure with the renderer's fonts, usable apart from the renderer. See `Renderer::measurer`. Its arguments are
@@ -70,6 +71,9 @@ pub enum DisplayCommand {
     /// The hover state of the element whose quad follows, for a client to resolve without the server. Only a frame that
     /// asks for it has these (see `hover`). Renderers draw nothing for it.
     Hover(Box<hover::HoverSlot>),
+    /// A `<select>` that a client may open itself, placed before its quad. Only a frame that asks for them has these (see
+    /// `select`). Renderers draw nothing for it: an open popup is drawn from the slot.
+    Select(Box<select::SelectSlot>),
 }
 
 pub fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {

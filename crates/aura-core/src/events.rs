@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use aura_layout::ComputedRect;
 use aura_render::hover::hovered_ids;
+use aura_render::select::SelectSlot;
+use aura_render::DisplayCommand;
 
 use crate::element::{ClickHandler, TextChangeHandler};
 
@@ -52,6 +54,21 @@ pub struct TextInputTarget {
     pub on_key_down: Option<TextChangeHandler>,
 }
 
+/// A select a client may open itself: its slot as the frame paints it, the handler a choice calls, and how many targets
+/// paint had when the select was painted. A target painted after it that overlaps it means a click on it would not reach it
+/// on the server, so such a select is not one a client may open (see `finish_selects`).
+pub(crate) struct SelectTarget {
+    pub slot: SelectSlot,
+    pub on_choose: TextChangeHandler,
+    /// The counts of hit targets, scroll views, text inputs and hover regions when the select was painted.
+    marks: [usize; 4],
+}
+
+/// Whether two boxes share an area.
+fn overlaps(a: ComputedRect, b: ComputedRect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
 #[derive(Default)]
 pub struct InteractionState {
     pub hovered_index: Option<usize>,
@@ -68,6 +85,13 @@ pub struct InteractionState {
     /// Whether paint marks each hover-capable element with a `DisplayCommand::Hover`, so a client can resolve the hover
     /// state itself. Only a remote session asks for them; the local window draws without.
     pub hover_slots: bool,
+    /// Whether paint marks each select a client may open with a `DisplayCommand::Select`. Like `hover_slots`, only a remote
+    /// session asks for them; the local window draws the select with its click cycle as before.
+    pub select_slots: bool,
+    /// The window in CSS pixels, as the last draw laid it out. An open select's popup keeps inside it.
+    pub(crate) viewport: (f32, f32),
+    /// The selects the last paint found that a client may open, in paint order.
+    select_targets: RefCell<Vec<SelectTarget>>,
     /// The area the last hover or scroll changed, in CSS pixels, for the runner to repaint alone. None when no narrower
     /// area is known. Taken after each interaction.
     repaint_hint: Option<ComputedRect>,
@@ -160,6 +184,69 @@ impl InteractionState {
 
     pub(crate) fn pop_hover_anchor(&self) {
         self.hover_anchors.borrow_mut().pop();
+    }
+
+    /// Starts a paint pass in a window of `viewport`: the selects of the last pass are forgotten.
+    pub(crate) fn begin_selects(&mut self, viewport: (f32, f32)) {
+        self.viewport = viewport;
+        self.select_targets.get_mut().clear();
+    }
+
+    /// The marks a select takes as paint reaches it, after its own hit target and hover region: the counts of what paint
+    /// has pushed so far, for `finish_selects` to look at what came after.
+    pub(crate) fn select_marks(&self, hits: usize, scrolls: usize, inputs: usize) -> [usize; 4] {
+        [hits, scrolls, inputs, self.hover_regions.borrow().len()]
+    }
+
+    pub(crate) fn add_select(&self, slot: SelectSlot, on_choose: TextChangeHandler, marks: [usize; 4]) {
+        self.select_targets.borrow_mut().push(SelectTarget { slot, on_choose, marks });
+    }
+
+    /// Ends a paint pass. A select that a target painted after it overlaps is not one a client may open: a click on it
+    /// would reach that target on the server, which the client cannot know. Such a select loses its marker from
+    /// `commands`, and it stays a server click. The rest keep their markers.
+    pub(crate) fn finish_selects(
+        &self,
+        commands: &mut Vec<DisplayCommand>,
+        hits: &[HitTarget],
+        scrolls: &[ScrollTarget],
+        inputs: &[TextInputTarget],
+    ) {
+        let regions = self.hover_regions.borrow();
+        let mut targets = self.select_targets.borrow_mut();
+        targets.retain(|t| {
+            let rect = t.slot.rect;
+            let [h, s, i, r] = t.marks;
+            let covered = hits[h..].iter().any(|hit| overlaps(hit.rect, rect))
+                || scrolls[s..].iter().any(|scroll| overlaps(scroll.rect, rect))
+                || inputs[i..].iter().any(|input| overlaps(input.rect, rect))
+                || regions[r..].iter().any(|(_, region)| overlaps(*region, rect));
+            !covered
+        });
+        commands.retain(|cmd| match cmd {
+            DisplayCommand::Select(slot) => targets.iter().any(|t| t.slot.id == slot.id),
+            _ => true,
+        });
+    }
+
+    /// The slot of the select `id` as the last paint drew it, if a client may open it.
+    pub fn select_slot(&self, id: usize) -> Option<SelectSlot> {
+        self.select_targets.borrow().iter().find(|t| t.slot.id == id).map(|t| t.slot.clone())
+    }
+
+    /// Runs a choice a client made in an open select: option `index` of the select `id`, whose value must be `value` as the
+    /// last paint drew it. Returns whether the choice ran; one that does not match the frame is dropped.
+    pub fn choose(&self, id: usize, index: usize, value: &str) -> bool {
+        let handler = {
+            let targets = self.select_targets.borrow();
+            let Some(target) = targets.iter().find(|t| t.slot.id == id) else { return false };
+            if target.slot.options.get(index).map(|(v, _)| v.as_str()) != Some(value) {
+                return false;
+            }
+            Rc::clone(&target.on_choose)
+        };
+        handler(value.to_string());
+        true
     }
 
     pub fn handle_click(

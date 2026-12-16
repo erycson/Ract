@@ -30,6 +30,10 @@ pub enum Event {
     /// A character typed, after the keyboard layout.
     Char { ch: char },
     Resize { width: u32, height: u32, scale: f32 },
+    /// A choice made in a `<select>` the client opened itself: option `index` of the select `select`, with its `value`. The
+    /// server runs it only if the last frame it drew has that option with that value. The pointer (x, y) comes with it, as for
+    /// a press. Last in the enum, so the earlier events keep their numbers on the wire.
+    Choose { select: u64, index: u32, value: String, x: f32, y: f32 },
 }
 
 /// An event with its sequence number. The client numbers them from 1, and never reuses a number.
@@ -95,6 +99,7 @@ mod tests {
             Event::Wheel { x: 3.0, y: 4.0, dx: 0.0, dy: -120.0 },
             Event::Key { virtual_key: 0x41, down: true },
             Event::Key { virtual_key: 0x41, down: false },
+            Event::Choose { select: 7, index: 2, value: "b".into(), x: 12.0, y: 30.0 },
             Event::Char { ch: 'ç' },
             Event::Resize { width: 1280, height: 720, scale: 1.25 },
         ];

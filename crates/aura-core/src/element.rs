@@ -18,6 +18,15 @@ pub struct LayoutBox {
     pub border: [f32; 4],
 }
 
+/// What a `<select>` needs to open in a remote client: its options as (value, label), the selected one, and the handler a
+/// choice calls. A select with no handler does not carry one.
+#[derive(Clone)]
+pub struct SelectInfo {
+    pub options: Vec<(String, String)>,
+    pub selected: usize,
+    pub on_choose: TextChangeHandler,
+}
+
 #[derive(Clone)]
 pub struct TextInputProps {
     pub id: String,
@@ -90,6 +99,8 @@ pub enum Element {
         hover_anchor: bool,
         on_click: Option<ClickHandler>,
         children: Vec<Element>,
+        /// Set on a `<select>`'s box. The server marks it for a client to open, when the frame asks for that.
+        select: Option<SelectInfo>,
     },
     ScrollView(ScrollViewProps),
     TextInput(TextInputProps),
@@ -126,6 +137,7 @@ impl Element {
             hover_anchor: false,
             on_click,
             children,
+            select: None,
         }
     }
 }
