@@ -1,0 +1,137 @@
+//! Wire protocol of remote rendering (step 1 of `core/docs/REMOTE.md`): the display list of an app goes to a client that
+//! draws it, and the client's input comes back. This crate has the types and their encoding only, with no socket.
+//!
+//! The server sends `ServerMsg`s. Each image's pixels go once per connection as an `ImageMsg` (`ImageSender`). Then comes
+//! one `FrameUpdate` per display list (`FrameSender`), which refers to images by key and carries no pixels. The client
+//! sends `InputEvent`s, and the server runs them through an `InputGate`.
+//!
+//! Messages are JSON. `encode` and `decode` refuse anything over `MAX_MESSAGE_BYTES`, and a decoded message is checked
+//! again by the receiver (`Screen::apply`, `ImageStore::insert`, `InputGate::admit`), since the peer is untrusted.
+
+mod command;
+mod frame;
+mod input;
+
+pub use command::{Cmd, ImageMsg, ImageSender, ImageStore, Rect};
+pub use frame::{FrameSender, FrameUpdate, Screen};
+pub use input::{Button, Event, InputEvent, InputGate};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+/// The largest encoded message `encode` produces and `decode` reads, in bytes.
+pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A message from the server to the client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Image(ImageMsg),
+    Frame(FrameUpdate),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WireError {
+    /// A message of this many bytes is over `MAX_MESSAGE_BYTES`.
+    TooLarge { len: usize },
+    /// The JSON is malformed, or does not fit the message type.
+    Json(String),
+    /// An update arrived out of sequence: `expected` was next, `got` came.
+    OutOfOrder { expected: u64, got: u64 },
+    /// An update keeps more commands than the list it applies to has.
+    OutOfRange { head: u32, tail: u32, previous: usize },
+    /// The pixels of an image do not match its width and height.
+    BadImage { key: u64 },
+    /// An image arrived a second time on the same connection.
+    ImageAlreadySent { key: u64 },
+    /// A resize with a width, height or scale outside the accepted range.
+    BadResize { width: u32, height: u32, scale: f32 },
+}
+
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WireError::TooLarge { len } => write!(f, "message of {len} bytes is over the {MAX_MESSAGE_BYTES} byte limit"),
+            WireError::Json(e) => write!(f, "invalid message: {e}"),
+            WireError::OutOfOrder { expected, got } => write!(f, "update {got} arrived, {expected} was expected"),
+            WireError::OutOfRange { head, tail, previous } => {
+                write!(f, "update keeps {head} head and {tail} tail commands of a list of {previous}")
+            }
+            WireError::BadImage { key } => write!(f, "pixels of image {key} do not match its size"),
+            WireError::ImageAlreadySent { key } => write!(f, "image {key} was already sent on this connection"),
+            WireError::BadResize { width, height, scale } => {
+                write!(f, "resize to {width}x{height} at scale {scale} is out of range")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
+
+/// Encodes a message as JSON. A message over `MAX_MESSAGE_BYTES` is an error, so a sender cannot send what the receiver
+/// would refuse.
+pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, WireError> {
+    let bytes = serde_json::to_vec(msg).map_err(|e| WireError::Json(e.to_string()))?;
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        return Err(WireError::TooLarge { len: bytes.len() });
+    }
+    Ok(bytes)
+}
+
+/// Decodes a message. The size is checked before anything is parsed.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WireError> {
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        return Err(WireError::TooLarge { len: bytes.len() });
+    }
+    serde_json::from_slice(bytes).map_err(|e| WireError::Json(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use aura_layout::{Align, Color};
+
+    use super::*;
+
+    fn text(text: String) -> Cmd {
+        Cmd::Text {
+            rect: Rect::default(),
+            text,
+            font_size: 12.0,
+            font_weight: 400,
+            rotation: (0.0, 0.0, 0.0),
+            italic: false,
+            underline: false,
+            strikeout: false,
+            line_height: 1.0,
+            letter_spacing: 0.0,
+            align: Align::Start,
+            color: Color::BLACK,
+        }
+    }
+
+    fn frame_with(cmd: Cmd) -> ServerMsg {
+        ServerMsg::Frame(FrameUpdate { seq: 1, head: 0, tail: 0, replace: vec![cmd] })
+    }
+
+    #[test]
+    fn a_message_over_the_limit_is_refused_both_ways() {
+        // Decoding checks the size before it parses anything.
+        let too_big = vec![b' '; MAX_MESSAGE_BYTES + 1];
+        assert_eq!(decode::<FrameUpdate>(&too_big), Err(WireError::TooLarge { len: MAX_MESSAGE_BYTES + 1 }));
+        // Encoding refuses what the receiver would refuse.
+        let frame = frame_with(text("a".repeat(MAX_MESSAGE_BYTES)));
+        assert!(matches!(encode(&frame), Err(WireError::TooLarge { len }) if len > MAX_MESSAGE_BYTES));
+    }
+
+    #[test]
+    fn a_message_under_the_limit_round_trips() {
+        let frame = frame_with(text("a".repeat(MAX_MESSAGE_BYTES / 2)));
+        let bytes = encode(&frame).unwrap();
+        assert_eq!(decode::<ServerMsg>(&bytes).unwrap(), frame);
+    }
+
+    #[test]
+    fn malformed_json_and_an_unknown_message_are_errors() {
+        assert!(matches!(decode::<FrameUpdate>(b"{\"seq\":"), Err(WireError::Json(_))));
+        assert!(matches!(decode::<ServerMsg>(br#"{"type":"nope"}"#), Err(WireError::Json(_))));
+    }
+}

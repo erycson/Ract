@@ -3093,6 +3093,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ract-remote"
+version = "0.2.2"
+dependencies = [
+ "aura-layout",
+ "aura-render",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ract_js_app"
 version = "0.2.2"
 dependencies = [

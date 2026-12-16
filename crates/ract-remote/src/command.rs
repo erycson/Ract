@@ -1,0 +1,294 @@
+//! The display list on the wire: `Cmd` mirrors `aura_render::DisplayCommand`, and `ImageMsg` carries the pixels of an image
+//! once per connection.
+
+use std::collections::{HashMap, HashSet};
+
+use aura_layout::{Align, Color, ComputedRect, Style};
+use aura_render::DisplayCommand;
+use serde::{Deserialize, Serialize};
+
+use crate::WireError;
+
+/// A rectangle, compared bit for bit so that a diff can use `==`. Its wire form is that of `ComputedRect`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Rect(pub ComputedRect);
+
+impl PartialEq for Rect {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (self.0, other.0);
+        [a.x, a.y, a.width, a.height].map(f32::to_bits) == [b.x, b.y, b.width, b.height].map(f32::to_bits)
+    }
+}
+
+impl From<ComputedRect> for Rect {
+    fn from(rect: ComputedRect) -> Self {
+        Rect(rect)
+    }
+}
+
+/// One draw command, as `DisplayCommand` but for the wire. An image has no pixels here: `key` names an `ImageMsg` that
+/// the connection has been sent before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Cmd {
+    Quad {
+        rect: Rect,
+        style: Style,
+    },
+    Text {
+        rect: Rect,
+        text: String,
+        font_size: f32,
+        font_weight: u16,
+        rotation: (f32, f32, f32),
+        italic: bool,
+        underline: bool,
+        strikeout: bool,
+        line_height: f32,
+        letter_spacing: f32,
+        align: Align,
+        color: Color,
+    },
+    Image {
+        rect: Rect,
+        key: u64,
+        width: u32,
+        height: u32,
+        border_radius: f32,
+        opacity: f32,
+    },
+    PushClip {
+        rect: Rect,
+    },
+    PushRoundedClip {
+        rect: Rect,
+        radius: f32,
+    },
+    PopClip,
+}
+
+impl Cmd {
+    /// The wire form of one command. An image keeps its key and size; its pixels are left to `ImageSender`.
+    pub fn from_display(cmd: &DisplayCommand) -> Self {
+        match cmd {
+            DisplayCommand::Quad { rect, style } => Cmd::Quad { rect: (*rect).into(), style: style.clone() },
+            DisplayCommand::Text {
+                rect,
+                text,
+                font_size,
+                font_weight,
+                rotation,
+                italic,
+                underline,
+                strikeout,
+                line_height,
+                letter_spacing,
+                align,
+                color,
+            } => Cmd::Text {
+                rect: (*rect).into(),
+                text: text.clone(),
+                font_size: *font_size,
+                font_weight: *font_weight,
+                rotation: *rotation,
+                italic: *italic,
+                underline: *underline,
+                strikeout: *strikeout,
+                line_height: *line_height,
+                letter_spacing: *letter_spacing,
+                align: *align,
+                color: *color,
+            },
+            DisplayCommand::Image { rect, key, width, height, border_radius, opacity, .. } => Cmd::Image {
+                rect: (*rect).into(),
+                key: *key,
+                width: *width,
+                height: *height,
+                border_radius: *border_radius,
+                opacity: *opacity,
+            },
+            DisplayCommand::PushClip(rect) => Cmd::PushClip { rect: (*rect).into() },
+            DisplayCommand::PushRoundedClip(rect, radius) => {
+                Cmd::PushRoundedClip { rect: (*rect).into(), radius: *radius }
+            }
+            DisplayCommand::PopClip => Cmd::PopClip,
+        }
+    }
+}
+
+/// The pixels of one image: `width * height * 4` bytes of straight RGBA, as `DisplayCommand::Image` holds them. Sent
+/// once per connection, before the first frame that uses `key`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageMsg {
+    pub key: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Server side, one per connection: the images this connection has been sent, so that each goes out once.
+#[derive(Debug, Default)]
+pub struct ImageSender {
+    sent: HashSet<u64>,
+}
+
+impl ImageSender {
+    /// The images in `list` that this connection has not had yet. They are marked as sent, so the messages must go out
+    /// before the frame that uses them.
+    pub fn take_new(&mut self, list: &[DisplayCommand]) -> Vec<ImageMsg> {
+        let mut out = Vec::new();
+        for cmd in list {
+            if let DisplayCommand::Image { key, width, height, rgba, .. } = cmd {
+                if self.sent.insert(*key) {
+                    out.push(ImageMsg { key: *key, width: *width, height: *height, rgba: rgba.to_vec() });
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Client side: the image pixels received on this connection, by key.
+#[derive(Debug, Default)]
+pub struct ImageStore {
+    images: HashMap<u64, ImageMsg>,
+}
+
+impl ImageStore {
+    /// Stores an image. The pixels must match the size, and a key already stored is refused.
+    pub fn insert(&mut self, msg: ImageMsg) -> Result<(), WireError> {
+        let size = (msg.width as usize).checked_mul(msg.height as usize).and_then(|n| n.checked_mul(4));
+        if size != Some(msg.rgba.len()) {
+            return Err(WireError::BadImage { key: msg.key });
+        }
+        if self.images.contains_key(&msg.key) {
+            return Err(WireError::ImageAlreadySent { key: msg.key });
+        }
+        self.images.insert(msg.key, msg);
+        Ok(())
+    }
+
+    pub fn get(&self, key: u64) -> Option<&ImageMsg> {
+        self.images.get(&key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.images.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{decode, encode, FrameSender, ServerMsg};
+
+    fn rect(x: f32) -> ComputedRect {
+        ComputedRect { x, y: 2.0, width: 30.0, height: 40.0 }
+    }
+
+    #[test]
+    fn a_text_command_keeps_every_field_of_its_display_form() {
+        let display = DisplayCommand::Text {
+            rect: rect(1.0),
+            text: "olá".to_string(),
+            font_size: 14.5,
+            font_weight: 600,
+            rotation: (0.1, 0.2, 0.3),
+            italic: true,
+            underline: false,
+            strikeout: true,
+            line_height: 1.5,
+            letter_spacing: 0.25,
+            align: Align::Center,
+            color: Color::rgba(10, 20, 30, 0.5),
+        };
+        let wire = Cmd::from_display(&display);
+        let Cmd::Text { rect: r, text, font_size, font_weight, rotation, italic, underline, strikeout, align, color, .. } =
+            &wire
+        else {
+            panic!("expected a text command: {wire:?}");
+        };
+        assert_eq!(r.0.x, 1.0);
+        assert_eq!(text, "olá");
+        assert_eq!((*font_size, *font_weight, *rotation), (14.5, 600, (0.1, 0.2, 0.3)));
+        assert_eq!((*italic, *underline, *strikeout), (true, false, true));
+        assert_eq!((*align, *color), (Align::Center, Color::rgba(10, 20, 30, 0.5)));
+        // The wire form encodes and decodes to the same command.
+        let back: Cmd = decode(&encode(&wire).unwrap()).unwrap();
+        assert_eq!(back, wire);
+    }
+
+    #[test]
+    fn a_quad_and_clips_round_trip_through_json() {
+        let cmds = [
+            Cmd::Quad { rect: rect(0.0).into(), style: Style::default() },
+            Cmd::PushClip { rect: rect(3.0).into() },
+            Cmd::PushRoundedClip { rect: rect(4.0).into(), radius: 6.5 },
+            Cmd::PopClip,
+        ];
+        for cmd in cmds {
+            let back: Cmd = decode(&encode(&cmd).unwrap()).unwrap();
+            assert_eq!(back, cmd);
+        }
+    }
+
+    fn image(key: u64, side: u32) -> DisplayCommand {
+        DisplayCommand::Image {
+            rect: rect(0.0),
+            key,
+            rgba: Arc::new(vec![9u8; (side * side * 4) as usize]),
+            width: side,
+            height: side,
+            border_radius: 0.0,
+            opacity: 1.0,
+        }
+    }
+
+    #[test]
+    fn an_image_is_sent_once_per_connection_and_never_in_a_frame() {
+        let list = [image(7, 64)];
+        let mut images = ImageSender::default();
+        let first = images.take_new(&list);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].rgba.len(), 64 * 64 * 4);
+        assert!(images.take_new(&list).is_empty(), "the second frame must not send the pixels again");
+
+        // A frame that uses the image carries the key, not the 16 KiB of pixels.
+        let update = FrameSender::default().update(&list);
+        let frame = encode(&ServerMsg::Frame(update)).unwrap();
+        assert!(frame.len() < 1024, "a frame with an image is {} bytes", frame.len());
+        assert!(!String::from_utf8_lossy(&frame).contains("rgba"));
+
+        // A new connection has not been sent the image yet.
+        assert_eq!(ImageSender::default().take_new(&list).len(), 1);
+    }
+
+    #[test]
+    fn the_client_stores_an_image_once_and_checks_its_size() {
+        let mut images = ImageSender::default();
+        let msg = images.take_new(&[image(7, 2)]).remove(0);
+        let mut store = ImageStore::default();
+        // The message travels as JSON and comes back as the same pixels.
+        let msg: ImageMsg = match decode::<ServerMsg>(&encode(&ServerMsg::Image(msg)).unwrap()).unwrap() {
+            ServerMsg::Image(msg) => msg,
+            other => panic!("expected an image: {other:?}"),
+        };
+        store.insert(msg.clone()).unwrap();
+        assert_eq!(store.get(7).map(|m| m.rgba.len()), Some(16));
+        assert_eq!(store.insert(msg), Err(WireError::ImageAlreadySent { key: 7 }));
+        assert_eq!(store.len(), 1);
+
+        let short = ImageMsg { key: 8, width: 2, height: 2, rgba: vec![0; 15] };
+        assert_eq!(store.insert(short), Err(WireError::BadImage { key: 8 }));
+        let huge = ImageMsg { key: 9, width: u32::MAX, height: u32::MAX, rgba: vec![0; 16] };
+        assert_eq!(store.insert(huge), Err(WireError::BadImage { key: 9 }));
+        assert!(store.get(8).is_none() && store.get(9).is_none());
+    }
+}
