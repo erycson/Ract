@@ -73,9 +73,14 @@ fn connected(app: &str) -> Client {
 
 /// A client connected to a server running `app` with `options`, with its first frame received.
 fn connected_with(app: &str, options: Options) -> Client {
+    connected_in("", app, options)
+}
+
+/// A client connected to a server running `app`, styled by `css`, with `options`, with its first frame received.
+fn connected_in(css: &str, app: &str, options: Options) -> Client {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().unwrap();
-    let app = AppSpec { css: String::new(), source: app.to_string(), filename: "App.tsx".to_string() };
+    let app = AppSpec { css: css.to_string(), source: app.to_string(), filename: "App.tsx".to_string() };
     thread::spawn(move || {
         let _ = serve(listener, app, options);
     });
@@ -219,4 +224,85 @@ fn a_stream_client_leaves_the_state_to_the_server_and_shows_the_enter_and_the_le
     client.move_pointer(below.0, below.1).unwrap();
     wait_for(&mut client, "Enters 1 Leaves 1");
     assert_eq!(client.pointer_sent(), 2, "each move went up on its own");
+}
+
+/// A list of twelve rows, 100 px tall, with a button under it: the button is what a press lands on after the list moves.
+const LIST_CSS: &str = r#"
+    .list { width: 160px; height: 100px; overflow: scroll; background-color: #ffffff; }
+    .row { height: 30px; background-color: #eeeeee; }
+    .go { width: 80px; height: 30px; background-color: #cccccc; }
+"#;
+const LIST_APP: &str = r#"
+    function App() {
+        const [clicks, setClicks] = React.useState(0);
+        const rows = [];
+        for (let i = 0; i < 12; i++) rows.push(<div className="row" key={i}>{`Row ${i}`}</div>);
+        return (
+            <div>
+                <div className="list">{rows}</div>
+                <button className="go" onClick={() => setClicks(clicks + 1)}>Go</button>
+                <span>Clicks {clicks}</span>
+            </div>
+        );
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+/// The same list, with a handler in one of its rows: the server must keep the list.
+const LIST_LISTENER_APP: &str = r#"
+    function App() {
+        const rows = [];
+        for (let i = 0; i < 12; i++) {
+            rows.push(<div className="row" key={i} onClick={() => {}}>{`Row ${i}`}</div>);
+        }
+        return <div className="list">{rows}</div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+#[test]
+fn a_wheel_turn_over_a_list_with_no_listeners_is_taken_by_the_client_with_no_message() {
+    let mut client = connected_in(LIST_CSS, LIST_APP, ract_server::Options::default());
+    wait_for(&mut client, "Row 0");
+    let (x, y) = text_centre(client.mirror().display(), "Row 0").expect("row 0 is drawn");
+    assert_eq!(client.input(Event::Wheel { x, y, dx: 0.0, dy: -40.0 }).unwrap(), None, "the client moves the list itself");
+    assert_eq!(client.pointer_sent(), 0, "no pointer message either");
+
+    let (_, moved) = text_centre(client.mirror().display(), "Row 0").expect("row 0 is still drawn");
+    assert!((moved - (y - 40.0)).abs() < 1e-3, "the list's content moved up by the turn: {y} -> {moved}");
+    assert_eq!(client.mirror().local_scroll("list"), Some(40.0));
+    assert_eq!(client.mirror().server_scroll("list"), Some(0.0), "the server has not been told the offset yet");
+}
+
+#[test]
+fn a_wheel_turn_over_a_list_with_a_listener_goes_to_the_server_and_the_server_moves_it() {
+    let mut client = connected_in(LIST_CSS, LIST_LISTENER_APP, ract_server::Options::default());
+    wait_for(&mut client, "Row 0");
+    let (x, y) = text_centre(client.mirror().display(), "Row 0").expect("row 0 is drawn");
+    assert!(matches!(client.input(Event::Wheel { x, y, dx: 0.0, dy: -40.0 }), Ok(Some(_))), "the server takes the turn");
+
+    // The server moves the list, and its frame draws the content where it is.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let _ = client.wait_frame(Duration::from_secs(2));
+        if text_centre(client.mirror().display(), "Row 0").is_some_and(|(_, now)| (now - (y - 40.0)).abs() < 1e-3) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the server's frame never moved the list");
+    }
+}
+
+#[test]
+fn a_press_after_a_local_turn_hears_the_offset_first_and_the_button_under_the_list_still_runs() {
+    let mut client = connected_in(LIST_CSS, LIST_APP, ract_server::Options::default());
+    wait_for(&mut client, "Row 0");
+    let (x, y) = text_centre(client.mirror().display(), "Row 0").expect("row 0 is drawn");
+    assert_eq!(client.input(Event::Wheel { x, y, dx: 0.0, dy: -40.0 }).unwrap(), None);
+
+    // The button is below the list, where the list's moved content does not reach. The press and the release go up, and
+    // the offset goes up before the press.
+    let (gx, gy) = text_centre(client.mirror().display(), "Go").expect("the button is drawn");
+    assert!(matches!(client.input(Event::PointerDown { button: Button::Left, x: gx, y: gy }), Ok(Some(_))));
+    assert!(matches!(client.input(Event::PointerUp { button: Button::Left, x: gx, y: gy }), Ok(Some(_))));
+    wait_for(&mut client, "Clicks 1");
+    assert_eq!(client.mirror().server_scroll("list"), Some(40.0), "the server painted the list at the offset the client showed");
 }

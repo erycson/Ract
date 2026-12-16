@@ -118,6 +118,10 @@ pub struct Mirror {
     frame_changed: bool,
     /// The scroll views of the last frame that was drawn, by id: what the server painted each at, and what the client shows.
     scrolls: BTreeMap<String, ScrollState>,
+    /// The scroll views of the last frame the server sent, as it marked them. A wheel turn asks them (see `turn_local`).
+    views: Vec<ScrollMark>,
+    /// Whether the last frame could not be drawn, because it cannot move a view the client has moved (see `rebuild`).
+    held: bool,
 }
 
 impl Mirror {
@@ -152,6 +156,9 @@ impl Mirror {
                 // A frame the client cannot draw as the server painted it (see `rebuild`) keeps the last one on screen.
                 if self.rebuild() {
                     self.frame_changed = true;
+                    self.held = false;
+                } else {
+                    self.held = true;
                 }
                 Ok(())
             }
@@ -196,12 +203,51 @@ impl Mirror {
         let before = std::mem::replace(&mut state.local, offset);
         if self.rebuild() {
             self.frame_changed = true;
+            self.held = false;
             return true;
         }
         if let Some(state) = self.scrolls.get_mut(id) {
             state.local = before;
         }
         false
+    }
+
+    /// Whether the last frame could not be drawn, because it cannot move a view the client has moved. The server has to hear
+    /// the offset of that view (see `take_scroll_syncs`) before the frame can be drawn.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// The offset the client shows the scroll view `id` at, once it has moved it. None for a view the client has not moved.
+    pub fn local_scroll(&self, id: &str) -> Option<f32> {
+        self.scrolls.get(id).map(|state| state.local)
+    }
+
+    /// The scroll views of the last frame the server sent, in paint order, as the server marked them.
+    pub fn scroll_views(&self) -> Vec<ScrollMark> {
+        self.views.clone()
+    }
+
+    /// The offset the server last painted the scroll view `id` at, in the last frame it sent. None when no frame has marked it.
+    pub fn server_scroll(&self, id: &str) -> Option<f32> {
+        self.scrolls.get(id).map(|state| state.seen)
+    }
+
+    /// Takes a wheel turn at (x, y), when the innermost view there is one the client moves itself. That is the view the
+    /// server's wheel would pick, and the turn is the client's whether or not the view moves: at its end the server would
+    /// move nothing either. Returns false, and changes nothing, when the server has to take the turn.
+    fn turn_local(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        let Some(mark) = self.views.iter().filter(|m| m.rect.contains(x, y)).max_by_key(|m| m.order).cloned() else {
+            return false;
+        };
+        if !(mark.local && self.views.iter().filter(|m| m.id == mark.id).count() == 1) {
+            return false;
+        }
+        let local = self.scrolls.get(&mark.id).map_or(mark.offset, |state| state.local);
+        match scroll::wheel_offset(local, dy, scroll::content_height(mark.max_bottom), mark.rect.height) {
+            None => true,
+            Some(next) => self.scroll(&mark.id, next),
+        }
     }
 
     /// The scroll views whose offset the server must hear, as `(id, offset)` to send in `Event::Scroll`. A view is due when
@@ -313,7 +359,11 @@ impl Mirror {
             Event::PointerUp { button, x, y } => {
                 passed(self.popup.press_up(button == Button::Left, x, y), Event::PointerUp { button, x, y })
             }
-            Event::Wheel { x, y, dx, dy } => passed(self.popup.wheel(x, y, dy), Event::Wheel { x, y, dx, dy }),
+            // A turn over a view the client moves itself is taken here, with no message, as the server would take it.
+            Event::Wheel { x, y, dx, dy } => match self.popup.wheel(x, y, dy) {
+                Outcome::Pass if self.turn_local(x, y, dy) => None,
+                outcome => passed(outcome, Event::Wheel { x, y, dx, dy }),
+            },
             Event::Key { virtual_key, down: true } => passed(self.popup.key_down(virtual_key), Event::Key { virtual_key, down: true }),
             Event::Key { virtual_key, down: false } => {
                 passed(self.popup.key_up(virtual_key), Event::Key { virtual_key, down: false })
@@ -405,6 +455,7 @@ impl Mirror {
             })
             .collect();
         self.reconcile(&views);
+        self.views = views.iter().map(|(_, mark)| mark.clone()).collect();
 
         // A view's content is painted at the server's offset, so the client moves it by the difference to its own. The
         // content is the commands `first..end` from the mark, and the thumb is the command after `end`.

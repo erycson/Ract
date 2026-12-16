@@ -272,6 +272,13 @@ impl Client {
         }
         // A press, wheel turn or choice moves the server's pointer to its own position, so the path to that position goes up
         // first, and the event after it. In stream mode every move has gone up already, and the event carries its position.
+        // A press, a choice or a wheel turn that goes up runs against the server's views, so the server first hears the offset of
+        // each view the client has moved, and the event lands where the client showed the content.
+        if matches!(event, Event::PointerDown { .. } | Event::PointerUp { .. } | Event::Choose { .. } | Event::Wheel { .. })
+            && self.pointer_mode == PointerMode::Events
+        {
+            self.sync_scrolls()?;
+        }
         if let (Some(at), PointerMode::Events) = (at, self.pointer_mode) {
             self.reach(at, prev, true)?;
         }
@@ -306,10 +313,23 @@ impl Client {
         if self.pointer_mode == PointerMode::Stream {
             return self.send(event).map(Some);
         }
+        // A wheel turn carries the pointer, so the pointer moves as a move does before the turn is taken or sent.
+        if let Event::Wheel { x, y, .. } = event {
+            self.move_pointer(x, y)?;
+        }
         match self.mirror.route(event) {
             Some(event) => self.send(event).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Sends the server the offset of each view the client has moved, where the server has not heard it. Each goes up as an
+    /// `Event::Scroll`, so the server's views are at those offsets before the event that follows.
+    fn sync_scrolls(&mut self) -> Result<(), String> {
+        for (id, offset) in self.mirror.take_scroll_syncs() {
+            self.send(Event::Scroll { id, offset })?;
+        }
+        Ok(())
     }
 
     /// Moves the pointer to (x, y), in CSS pixels. In events mode the hover states the client can resolve change at once, in
@@ -468,6 +488,10 @@ impl Client {
             // A new frame may have brought a hover state that only the server can paint, which needs the pointer.
             if got.frames > 0 {
                 self.sync_pointer()?;
+                // A frame the client holds waits for the server to hear the offset of the view it moved.
+                if self.mirror.held() {
+                    self.sync_scrolls()?;
+                }
             }
         } else {
             self.start_attempt();

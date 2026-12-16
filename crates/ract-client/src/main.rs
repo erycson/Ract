@@ -18,6 +18,8 @@ Options for --headless:
   --sessions N          sessions open at once, the measured one included (default 1)
   --hold SECONDS        keep the sessions open afterwards, for sampling the server's memory (default 0)
   --click-text TEXT     the text to click (default: the first text on screen)
+  --wheel N             wheel turns over the first scroll view with text in it, after the clicks (default 0)
+  --wheel-via-server    send every wheel turn to the server, as before the client took turns itself
   --width W --height H  window size in device pixels (default 1600 x 1000)
   --scale S             scale factor (default 1.25)
 
@@ -53,6 +55,8 @@ fn run() -> Result<(), String> {
         sessions: 1,
         hold: Duration::ZERO,
         click_text: None,
+        wheel: 0,
+        wheel_via_server: false,
     };
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
@@ -66,6 +70,8 @@ fn run() -> Result<(), String> {
                 opts.hold = Duration::try_from_secs_f64(secs).map_err(|_| "--hold expects seconds".to_string())?;
             }
             "--click-text" => opts.click_text = Some(value("--click-text")?),
+            "--wheel" => opts.wheel = positive(&value("--wheel")?, "--wheel")?,
+            "--wheel-via-server" => opts.wheel_via_server = true,
             "--width" => opts.width = positive(&value("--width")?, "--width")? as u32,
             "--height" => opts.height = positive(&value("--height")?, "--height")? as u32,
             "--scale" => opts.scale = value("--scale")?.parse().map_err(|_| "--scale expects a number".to_string())?,
