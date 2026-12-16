@@ -21,8 +21,10 @@ pub struct Session {
     gate: InputGate,
     images: ImageSender,
     frames: FrameSender,
-    /// The fonts and sans family the client has not been sent yet, in the order they were registered.
+    /// Every font and sans family registered, in order. A resumed connection is sent all of them again.
     fonts: Vec<ServerMsg>,
+    /// How many of `fonts` the current connection has been sent.
+    fonts_sent: usize,
 }
 
 /// The window's text handling, with each font and sans family it takes noted in `fonts`, so that the session can send
@@ -92,7 +94,21 @@ impl Session {
             images: ImageSender::default(),
             frames: FrameSender::default(),
             fonts,
+            fonts_sent: 0,
         })
+    }
+
+    /// The last input number run, 0 if none. A resumed connection tells its client this.
+    pub fn input_seq(&self) -> u64 {
+        self.gate.last()
+    }
+
+    /// Starts the connection again from nothing, as a resumed client needs it: every font is sent again, every image is
+    /// sent again, and the next frame is a full one. The app's state is kept, and so is the input gate.
+    pub fn resync(&mut self) {
+        self.images = ImageSender::default();
+        self.frames = FrameSender::default();
+        self.fonts_sent = 0;
     }
 
     /// Runs one input event, if the gate admits it. Returns whether a frame should follow: the event asked for one, or the
@@ -132,7 +148,7 @@ impl Session {
     }
 
     /// The messages that bring the client up to the app as it is now, in the order to send them: the fonts registered
-    /// since the last call, the images the client has not been sent yet, and the frame. The frame is numbered even when
+    /// since the last call (all of them after `resync`), the images the client has not been sent yet, and the frame. The frame is numbered even when
     /// nothing changed, so the client never sees a gap. Call it only when the messages will be sent: each call moves the
     /// session's record of what the client holds.
     pub fn next_frame(&mut self) -> Vec<ServerMsg> {
@@ -142,7 +158,8 @@ impl Session {
             // Focus moved while painting. The window draws again on its next redraw, so the session does the same.
             commands = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale).0;
         }
-        let mut out = std::mem::take(&mut self.fonts);
+        let mut out: Vec<ServerMsg> = self.fonts[self.fonts_sent..].to_vec();
+        self.fonts_sent = self.fonts.len();
         out.extend(self.images.take_new(&commands).into_iter().map(ServerMsg::Image));
         out.push(ServerMsg::Frame(self.frames.update(&commands)));
         out
@@ -232,5 +249,29 @@ mod tests {
         );
         screen.apply(second).unwrap();
         assert!(texts(screen.commands()).contains(&"Count 1".to_string()));
+    }
+
+    #[test]
+    fn a_resync_sends_the_whole_frame_again_and_keeps_the_input_gate() {
+        let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        let (x, y) = centre_of(&screen, "Click");
+        let click = InputEvent { seq: 1, event: Event::PointerUp { button: Button::Left, x, y } };
+        assert!(session.apply(&click).unwrap());
+        session.pump();
+        assert_eq!(session.input_seq(), 1);
+
+        // A resumed connection starts from nothing: the whole frame comes again, numbered from 1.
+        session.resync();
+        let msgs = session.next_frame();
+        let update = frame_of(&msgs);
+        assert_eq!((update.seq, update.head, update.tail), (1, 0, 0));
+        let mut resumed = Screen::default();
+        resumed.apply(update).unwrap();
+        assert!(texts(resumed.commands()).contains(&"Count 1".to_string()));
+
+        // The click that already ran is a repeat, and the gate does not run it again.
+        assert!(!session.apply(&click).unwrap());
     }
 }

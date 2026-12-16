@@ -56,6 +56,12 @@ pub fn check_resize(width: u32, height: u32, scale: f32) -> Result<(), WireError
 }
 
 impl InputGate {
+    /// The highest number run so far, 0 if none. A resumed session tells its client this, so the client resends only what
+    /// came after it.
+    pub fn last(&self) -> u64 {
+        self.last
+    }
+
     /// `Ok(true)` if the event should run, `Ok(false)` if it is a repeat, and an error if a value is out of range. An
     /// event refused for its value does not count as seen.
     pub fn admit(&mut self, input: &InputEvent) -> Result<bool, WireError> {

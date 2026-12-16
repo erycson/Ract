@@ -10,6 +10,10 @@ backend-win32-gdi = ["aura-core/backend-win32-gdi"]
 
 [dependencies]
 aura-core = { path = "../aura-core", default-features = false }
+getrandom = "0.2"
 ract-dom = { path = "../ract-dom" }
 ract-net = { path = "../ract-net" }
 ract-remote = { path = "../ract-remote" }
+
+[dev-dependencies]
+aura-render = { path = "../aura-render", default-features = false }

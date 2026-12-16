@@ -1,17 +1,88 @@
-//! The client of remote rendering (step 3 of `core/docs/REMOTE.md`). It connects to a `ract-server`, keeps the display list
-//! the server sends, and sends back the input. It has no JS engine.
+//! The client of remote rendering (steps 3 and 4 of `core/docs/REMOTE.md`). It connects to a `ract-server`, keeps the display
+//! list the server sends, and sends back the input. It has no JS engine.
+//!
+//! A connection can drop. The client notices (a closed socket at once, a silent one once the heartbeat's silence is over),
+//! and reconnects with a backoff, presenting the session's token so that the server resumes the session. Until the connection
+//! is up again, what the window shows is the overlay: by default a banner over the last frame, and `set_overlay` replaces it.
+//! Input sent while the client is not connected is discarded, unless `ClientOptions::queue_limit` keeps it to send after the
+//! resume. Input is numbered, so the server never runs an event twice even when the client sends it again.
 //!
 //! `Client` is the connection without a window: the tests and the measurements use it. The binary adds a window (Windows),
 //! which draws the list with `aura-render`.
 
+mod banner;
 pub mod measure;
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use aura_render::DisplayCommand;
-use ract_net::Link;
-use ract_remote::{decode, encode, ClientMsg, Event, InputEvent, Mirror, ServerMsg};
+use ract_net::{Heartbeat, Link, NetError};
+pub use ract_remote::Resume;
+use ract_remote::{decode, encode, ClientMsg, Event, InputEvent, Mirror, ServerMsg, Token};
+
+pub use banner::banner;
+
+/// How long `Client::connect` waits for the first connection.
+const CONNECT_WAIT: Duration = Duration::from_secs(10);
+
+/// What the client knows about its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnState {
+    /// The first connection is being made.
+    Connecting,
+    /// Connected, with the session running.
+    Online,
+    /// The connection dropped, and the client is trying to resume the session.
+    Reconnecting,
+    /// Connecting has failed for longer than `ClientOptions::offline_after`. The client keeps trying.
+    Offline,
+    /// The server no longer had the session, so it started a new one. Shown until the new session's first frame.
+    Expired,
+}
+
+/// What became of an input event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Sent to the server, with this number.
+    Sent(u64),
+    /// Kept to send once the connection is back, with this number.
+    Queued(u64),
+    /// Dropped: the client is not connected, and it does not queue input.
+    Discarded,
+}
+
+/// The connection's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientOptions {
+    /// How often the client pings, and how long a silent server is waited for before the connection counts as dropped.
+    pub heartbeat: Heartbeat,
+    /// How long one attempt may take, from the start of the connection to the server's welcome.
+    pub attempt_timeout: Duration,
+    /// The first wait between two attempts. It doubles after each failure, up to `backoff_max`.
+    pub backoff: Duration,
+    pub backoff_max: Duration,
+    /// How long the client may fail to connect before it says `Offline`.
+    pub offline_after: Duration,
+    /// How many input events are kept to send in order after a resume. 0 discards input while not connected.
+    pub queue_limit: usize,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            heartbeat: Heartbeat::default(),
+            attempt_timeout: Duration::from_secs(5),
+            backoff: Duration::from_millis(250),
+            backoff_max: Duration::from_secs(5),
+            offline_after: Duration::from_secs(10),
+            queue_limit: 0,
+        }
+    }
+}
 
 /// What a poll took in: the bytes of each kind of message, and how many frames.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -32,47 +103,142 @@ impl Received {
     }
 }
 
-/// A connection to a server, with the client's copy of what it sends.
+/// What the window draws over the last frame for a state. The width and height are the window's in CSS pixels, the units of
+/// the display list. Empty when there is nothing to say.
+pub type Overlay = Box<dyn Fn(ConnState, f32, f32) -> Vec<DisplayCommand>>;
+
+/// A connection to a server, with the client's copy of what it sends and the state of the connection.
 pub struct Client {
-    link: Link,
+    addr: SocketAddr,
+    options: ClientOptions,
+    /// The window's size and scale as the last resize sent them. A new connection's hello carries them.
+    size: (u32, u32, f32),
+    state: ConnState,
+    /// When the current outage began, or the start.
+    since: Instant,
+    state_changed: bool,
+    /// Whether a session has started, so that a drop is the loss of a session and not a failed first attempt.
+    had_session: bool,
+    token: Option<Token>,
+    link: Option<Link>,
+    /// The attempt in progress, which runs on its own thread so that `poll` never waits for the network.
+    attempt: Option<Receiver<Result<(Link, ServerMsg), String>>>,
+    next_attempt: Instant,
+    wait: Duration,
     mirror: Mirror,
     seq: u64,
+    /// Input that the session may not have run yet, bounded by `queue_limit`. After a resume the ones the session already ran
+    /// are dropped, and the rest go out again.
+    pending: VecDeque<InputEvent>,
+    overlay: Overlay,
+    on_state: Option<Box<dyn FnMut(ConnState)>>,
 }
 
 impl Client {
-    /// Connects and sends the `Hello` that gives the window's size in device pixels and its scale factor.
+    /// Starts a connection to `addr` for a window of `width` x `height` device pixels at `scale`. Nothing is waited for: the
+    /// connection is made by `poll`, and it is made again by itself after a drop.
+    pub fn start(addr: SocketAddr, width: u32, height: u32, scale: f32, options: ClientOptions) -> Self {
+        let now = Instant::now();
+        Self {
+            addr,
+            options,
+            size: (width, height, scale),
+            state: ConnState::Connecting,
+            since: now,
+            state_changed: false,
+            had_session: false,
+            token: None,
+            link: None,
+            attempt: None,
+            next_attempt: now,
+            wait: options.backoff,
+            mirror: Mirror::default(),
+            seq: 0,
+            pending: VecDeque::new(),
+            overlay: Box::new(banner),
+            on_state: None,
+        }
+    }
+
+    /// Connects, and waits until the first connection is up. Fails after 10 seconds. Used by tests and measurements.
     pub fn connect(addr: SocketAddr, width: u32, height: u32, scale: f32) -> Result<Self, String> {
-        let mut link = Link::connect(addr).map_err(|e| e.to_string())?;
-        link.queue(encode(&ClientMsg::Hello { width, height, scale }).map_err(|e| e.to_string())?);
-        link.service().map_err(|e| e.to_string())?;
-        Ok(Self { link, mirror: Mirror::default(), seq: 0 })
-    }
-
-    /// Sends one input event, with the next sequence number, and returns that number.
-    pub fn send(&mut self, event: Event) -> Result<u64, String> {
-        self.seq += 1;
-        let bytes = encode(&ClientMsg::Input(InputEvent { seq: self.seq, event })).map_err(|e| e.to_string())?;
-        self.link.queue(bytes);
-        self.link.service().map_err(|e| e.to_string())?;
-        Ok(self.seq)
-    }
-
-    /// Writes what is queued and applies every message that has arrived. Never blocks.
-    pub fn poll(&mut self) -> Result<Received, String> {
-        self.link.service().map_err(|e| e.to_string())?;
-        let mut got = Received::default();
-        while let Some(bytes) = self.link.recv().map_err(|e| e.to_string())? {
-            let len = bytes.len();
-            let msg: ServerMsg = decode(&bytes).map_err(|e| e.to_string())?;
-            match msg {
-                ServerMsg::Frame(_) => {
-                    got.frame_bytes += len;
-                    got.frames += 1;
-                }
-                ServerMsg::Image(_) => got.image_bytes += len,
-                ServerMsg::Font { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
+        let mut client = Self::start(addr, width, height, scale, ClientOptions::default());
+        let deadline = Instant::now() + CONNECT_WAIT;
+        while client.state != ConnState::Online {
+            client.poll()?;
+            if Instant::now() >= deadline {
+                return Err(format!("no connection to {addr} within {} s", CONNECT_WAIT.as_secs()));
             }
-            self.mirror.apply(msg).map_err(|e| e.to_string())?;
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(client)
+    }
+
+    /// The connection's state.
+    pub fn state(&self) -> ConnState {
+        self.state
+    }
+
+    /// Calls `f` each time the state changes. The application's own reaction to a drop goes here.
+    pub fn on_state(&mut self, f: impl FnMut(ConnState) + 'static) {
+        self.on_state = Some(Box::new(f));
+    }
+
+    /// Replaces the overlay, which is drawn over the last frame for each state. The default is `banner`.
+    pub fn set_overlay(&mut self, f: impl Fn(ConnState, f32, f32) -> Vec<DisplayCommand> + 'static) {
+        self.overlay = Box::new(f);
+    }
+
+    /// What the overlay draws now, in a window of `width` x `height` CSS pixels.
+    pub fn overlay(&self, width: f32, height: f32) -> Vec<DisplayCommand> {
+        (self.overlay)(self.state, width, height)
+    }
+
+    /// Whether the state changed since the last call. The window draws again when it has.
+    pub fn take_state_changed(&mut self) -> bool {
+        std::mem::take(&mut self.state_changed)
+    }
+
+    /// Sends one input event, with the next sequence number. While the client is not connected the event is queued or
+    /// discarded, as `ClientOptions::queue_limit` says.
+    pub fn send(&mut self, event: Event) -> Result<Delivery, String> {
+        if let Event::Resize { width, height, scale } = event {
+            self.size = (width, height, scale);
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        let online = self.link.is_some();
+        let kept = self.options.queue_limit > 0;
+        if !online && !kept {
+            return Ok(Delivery::Discarded);
+        }
+        let input = InputEvent { seq, event };
+        if online {
+            let bytes = encode(&ClientMsg::Input(input.clone())).map_err(|e| e.to_string())?;
+            if let Some(link) = self.link.as_mut() {
+                link.queue(bytes);
+            }
+        }
+        if kept {
+            self.keep(input);
+        }
+        if online {
+            self.flush();
+            return Ok(Delivery::Sent(seq));
+        }
+        Ok(Delivery::Queued(seq))
+    }
+
+    /// Does what is due on the connection: makes the attempt in progress finish, sends the pings, and applies what the server
+    /// sent. A drop is not an error: the client notices it, shows it, and reconnects. Only a message that breaks the protocol
+    /// is an error.
+    pub fn poll(&mut self) -> Result<Received, String> {
+        let mut got = Received::default();
+        self.collect_attempt();
+        if self.link.is_some() {
+            self.pump(&mut got)?;
+        } else {
+            self.start_attempt();
         }
         Ok(got)
     }
@@ -89,7 +255,7 @@ impl Client {
             if Instant::now() >= deadline {
                 return Err("no frame arrived in time".to_string());
             }
-            std::thread::sleep(Duration::from_micros(500));
+            thread::sleep(Duration::from_micros(500));
         }
     }
 
@@ -100,6 +266,195 @@ impl Client {
 
     pub fn mirror_mut(&mut self) -> &mut Mirror {
         &mut self.mirror
+    }
+
+    /// Applies what the server sent on the connection, and checks it is alive.
+    fn pump(&mut self, got: &mut Received) -> Result<(), String> {
+        let mut dropped = false;
+        let mut first_frame = false;
+        if let Some(link) = self.link.as_mut() {
+            if link.service().is_err() {
+                dropped = true;
+            }
+            while !dropped {
+                match link.recv() {
+                    Ok(Some(bytes)) => {
+                        let len = bytes.len();
+                        let msg: ServerMsg = decode(&bytes).map_err(|e| e.to_string())?;
+                        match &msg {
+                            ServerMsg::Frame(_) => {
+                                got.frame_bytes += len;
+                                got.frames += 1;
+                                first_frame = true;
+                            }
+                            ServerMsg::Image(_) => got.image_bytes += len,
+                            ServerMsg::Font { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
+                            ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
+                        }
+                        self.mirror.apply(msg).map_err(|e| e.to_string())?;
+                    }
+                    Ok(None) => break,
+                    Err(NetError::Protocol(e)) => return Err(e),
+                    Err(_) => dropped = true,
+                }
+            }
+            if !dropped {
+                let silent = link.silent_for() >= self.options.heartbeat.silence;
+                if silent || link.keep_alive(self.options.heartbeat).is_err() {
+                    dropped = true;
+                }
+            }
+        }
+        if dropped {
+            self.lost();
+        } else if first_frame && self.state == ConnState::Expired {
+            self.set_state(ConnState::Online);
+        }
+        Ok(())
+    }
+
+    /// The connection is gone. The client reconnects from the start of its backoff.
+    fn lost(&mut self) {
+        self.link = None;
+        if self.had_session && matches!(self.state, ConnState::Online | ConnState::Expired) {
+            self.since = Instant::now();
+            self.set_state(ConnState::Reconnecting);
+        }
+        self.wait = self.options.backoff;
+        self.next_attempt = Instant::now();
+    }
+
+    /// Writes what is queued. A failed write means the connection is gone.
+    fn flush(&mut self) {
+        let failed = self.link.as_mut().is_some_and(|link| link.service().is_err());
+        if failed {
+            self.lost();
+        }
+    }
+
+    /// Keeps an event that the session may not have run yet, dropping the oldest past the limit.
+    fn keep(&mut self, input: InputEvent) {
+        if self.pending.len() >= self.options.queue_limit {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(input);
+    }
+
+    /// Starts an attempt if one is due and none is in progress.
+    fn start_attempt(&mut self) {
+        if self.attempt.is_some() || Instant::now() < self.next_attempt {
+            return;
+        }
+        let (width, height, scale) = self.size;
+        let Ok(hello) = encode(&ClientMsg::Hello { width, height, scale, resume: self.token.clone() }) else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let addr = self.addr;
+        let timeout = self.options.attempt_timeout;
+        let spawned = thread::Builder::new().name("ract-connect".to_string()).spawn(move || {
+            let _ = tx.send(attempt(addr, hello, timeout));
+        });
+        match spawned {
+            Ok(_) => self.attempt = Some(rx),
+            Err(_) => self.attempt_failed(),
+        }
+    }
+
+    /// Takes the result of the attempt in progress, if it has finished.
+    fn collect_attempt(&mut self) {
+        let Some(rx) = self.attempt.as_ref() else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the connection thread stopped".to_string()),
+        };
+        self.attempt = None;
+        match outcome {
+            Ok((link, welcome)) => self.adopt(link, welcome),
+            Err(_) => self.attempt_failed(),
+        }
+    }
+
+    /// An attempt failed: the next one waits longer, and a long outage is `Offline`.
+    fn attempt_failed(&mut self) {
+        self.next_attempt = Instant::now() + self.wait;
+        self.wait = (self.wait * 2).min(self.options.backoff_max);
+        if matches!(self.state, ConnState::Connecting | ConnState::Reconnecting)
+            && self.since.elapsed() >= self.options.offline_after
+        {
+            self.set_state(ConnState::Offline);
+        }
+    }
+
+    /// A connection is up: the session it names is resumed, or a new one has started. Then the input kept while away goes out.
+    fn adopt(&mut self, link: Link, welcome: ServerMsg) {
+        let ServerMsg::Welcome { token, resume, input_seq } = welcome else {
+            return;
+        };
+        self.token = Some(token);
+        self.had_session = true;
+        self.link = Some(link);
+        self.wait = self.options.backoff;
+        match resume {
+            Resume::New => self.mirror.begin(false),
+            Resume::Resumed => self.mirror.begin(true),
+            Resume::Expired => {
+                self.mirror.begin(false);
+                // Input for the session that is gone has nothing to act on.
+                self.pending.clear();
+            }
+        }
+        self.set_state(if resume == Resume::Expired { ConnState::Expired } else { ConnState::Online });
+
+        // The session ran the input up to `input_seq`, so only what came after goes out, in order.
+        self.pending.retain(|e| e.seq > input_seq);
+        let kept: Vec<Vec<u8>> = self.pending.iter().filter_map(|e| encode(&ClientMsg::Input(e.clone())).ok()).collect();
+        if let Some(link) = self.link.as_mut() {
+            for bytes in kept {
+                link.queue(bytes);
+            }
+        }
+        if resume == Resume::Resumed {
+            // The window may have been resized while the connection was down. The session takes the size now.
+            let (width, height, scale) = self.size;
+            let _ = self.send(Event::Resize { width, height, scale });
+        }
+        self.flush();
+    }
+
+    fn set_state(&mut self, state: ConnState) {
+        if self.state == state {
+            return;
+        }
+        self.state = state;
+        self.state_changed = true;
+        if let Some(on_state) = self.on_state.as_mut() {
+            on_state(state);
+        }
+    }
+}
+
+/// One attempt: the TCP connection, the handshake, the hello, and the welcome. It runs on its own thread.
+fn attempt(addr: SocketAddr, hello: Vec<u8>, timeout: Duration) -> Result<(Link, ServerMsg), String> {
+    let mut link = Link::connect(addr).map_err(|e| e.to_string())?;
+    link.queue(hello);
+    let deadline = Instant::now() + timeout;
+    loop {
+        link.service().map_err(|e| e.to_string())?;
+        if let Some(bytes) = link.recv().map_err(|e| e.to_string())? {
+            let msg: ServerMsg = decode(&bytes).map_err(|e| e.to_string())?;
+            return match msg {
+                ServerMsg::Welcome { .. } => Ok((link, msg)),
+                _ => Err("the server did not start the connection with a welcome".to_string()),
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err("no welcome in time".to_string());
+        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use ract_client::{text_centre, texts, Client};
 use ract_remote::{Button, Event};
-use ract_server::{serve, AppSpec};
+use ract_server::{serve, AppSpec, Options};
 
 const APP: &str = r#"
     function App() {
@@ -28,7 +28,7 @@ fn a_click_through_the_server_changes_the_text_the_client_receives() {
     let addr = listener.local_addr().unwrap();
     let app = AppSpec { css: String::new(), source: APP.to_string(), filename: "App.tsx".to_string() };
     thread::spawn(move || {
-        let _ = serve(listener, app, 4);
+        let _ = serve(listener, app, Options::default());
     });
 
     let mut client = Client::connect(addr, 400, 300, 1.0).expect("connect to the server");

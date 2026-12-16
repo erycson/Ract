@@ -1,5 +1,6 @@
 //! The window of `ract-client`: it draws the display list the server sends, with the `aura-render` renderer, and sends the
-//! window's input back. The window is created as the runner creates its own.
+//! window's input back. The window is created as the runner creates its own. A dropped connection does not close it: the
+//! client reconnects, and the overlay says so over the last frame.
 
 use std::net::SocketAddr;
 
@@ -8,7 +9,7 @@ use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig
 use aura_pal_win32::{paint_rect, run_event_loop};
 use aura_render::damage;
 use aura_render::Renderer;
-use ract_client::Client;
+use ract_client::{Client, ClientOptions};
 use ract_remote::{Button, Event};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -25,9 +26,9 @@ pub fn run(addr: SocketAddr) -> Result<(), String> {
     };
     run_event_loop(config, move |window| {
         let (mut width, mut height) = window.inner_size();
-        let scale = window.scale_factor();
+        let mut scale = window.scale_factor();
         let hwnd = window.inner_hwnd();
-        let mut client = Client::connect(addr, width, height, scale).unwrap_or_else(|e| fatal(&e));
+        let mut client = Client::start(addr, width, height, scale, ClientOptions::default());
         let mut renderer = Renderer::new(window).unwrap_or_else(|e| fatal(&format!("the renderer: {e}")));
 
         Box::new(move |event| match event {
@@ -41,22 +42,34 @@ pub fn run(addr: SocketAddr) -> Result<(), String> {
                 if let Some(family) = mirror.take_sans() {
                     renderer.set_sans_serif_family(&family);
                 }
-                if mirror.take_frame_changed() {
+                let frame_changed = mirror.take_frame_changed();
+                let state_changed = client.take_state_changed();
+                if frame_changed || state_changed {
                     invalidate(hwnd);
                 }
             }
             WindowEvent::RedrawRequested => {
                 let invalid = paint_rect().map(|(left, top, right, bottom)| damage::Rect::new(left, top, right, bottom));
-                renderer.present(client.mirror().display(), Color::WHITE, invalid);
+                // The overlay is in CSS pixels, as the display list is.
+                let overlay = client.overlay(width as f32 / scale, height as f32 / scale);
+                if overlay.is_empty() {
+                    renderer.present(client.mirror().display(), Color::WHITE, invalid);
+                } else {
+                    let mut list = client.mirror().display().to_vec();
+                    list.extend(overlay);
+                    renderer.present(&list, Color::WHITE, invalid);
+                }
             }
             WindowEvent::Resized { width: w, height: h, scale_factor } => {
                 width = w;
                 height = h;
+                scale = scale_factor;
                 renderer.resize(width, height, scale_factor);
                 send(&mut client, Event::Resize { width, height, scale: scale_factor });
                 invalidate(hwnd);
             }
             WindowEvent::DpiChanged { scale_factor } => {
+                scale = scale_factor;
                 send(&mut client, Event::Resize { width, height, scale: scale_factor });
             }
             WindowEvent::CursorMoved { x, y } => send(&mut client, Event::PointerMove { x, y }),
@@ -79,9 +92,10 @@ pub fn run(addr: SocketAddr) -> Result<(), String> {
     })
 }
 
-/// Sends one input event. A failure means the connection is gone, and the window closes with it.
+/// Sends one input event. While the connection is down the client discards it, or queues it, as its options say. Only a
+/// failure to encode the event is fatal.
 fn send(client: &mut Client, event: Event) {
-    client.send(event).unwrap_or_else(|e| fatal(&e));
+    client.send(event).map(|_| ()).unwrap_or_else(|e| fatal(&e));
 }
 
 fn button_of(button: MouseButton) -> Option<Button> {

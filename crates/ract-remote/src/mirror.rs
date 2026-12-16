@@ -12,14 +12,28 @@ pub struct Mirror {
     screen: Screen,
     display: Vec<DisplayCommand>,
     fonts: Vec<Vec<u8>>,
+    /// Font files this client has received and queued for registration, on every connection so far.
+    fonts_total: usize,
+    /// Font files of a resumed session that the client already has, to be skipped as the server replays them.
+    fonts_to_skip: usize,
     sans: Option<String>,
     frame_changed: bool,
 }
 
 impl Mirror {
-    /// Applies one message. A message that is not valid for this connection is an error and changes nothing.
+    /// Starts a connection. A resumed session replays its fonts from the first, so the ones already registered are skipped,
+    /// and its images and frames start again from nothing. The last frame stays on screen until the first new one arrives.
+    pub fn begin(&mut self, resumed: bool) {
+        self.images.clear();
+        self.screen = Screen::default();
+        self.fonts_to_skip = if resumed { self.fonts_total } else { 0 };
+    }
+
+    /// Applies one message. A message that is not valid for this connection is an error and changes nothing. The welcome
+    /// that starts a connection is read by the client, so it does nothing here.
     pub fn apply(&mut self, msg: ServerMsg) -> Result<(), WireError> {
         match msg {
+            ServerMsg::Welcome { .. } => Ok(()),
             ServerMsg::Image(image) => self.images.insert(image),
             ServerMsg::Frame(update) => {
                 let commands = self.screen.apply(&update)?;
@@ -28,7 +42,12 @@ impl Mirror {
                 Ok(())
             }
             ServerMsg::Font { data } => {
-                self.fonts.push(data);
+                if self.fonts_to_skip > 0 {
+                    self.fonts_to_skip -= 1;
+                } else {
+                    self.fonts.push(data);
+                    self.fonts_total += 1;
+                }
                 Ok(())
             }
             ServerMsg::Sans { family } => {
@@ -127,5 +146,32 @@ mod tests {
         assert_eq!(mirror.apply(ServerMsg::Frame(skipped)), Err(WireError::OutOfOrder { expected: 1, got: 2 }));
         assert!(mirror.display().is_empty());
         assert!(!mirror.take_frame_changed());
+    }
+
+    #[test]
+    fn a_resumed_connection_skips_the_fonts_it_already_has() {
+        let mut mirror = Mirror::default();
+        mirror.apply(ServerMsg::Font { data: vec![1] }).unwrap();
+        mirror.apply(ServerMsg::Font { data: vec![2] }).unwrap();
+        assert_eq!(mirror.take_fonts().len(), 2);
+        // The connection drops. The resumed session replays both fonts, then a third one.
+        mirror.begin(true);
+        mirror.apply(ServerMsg::Font { data: vec![1] }).unwrap();
+        mirror.apply(ServerMsg::Font { data: vec![2] }).unwrap();
+        mirror.apply(ServerMsg::Font { data: vec![3] }).unwrap();
+        assert_eq!(mirror.take_fonts(), vec![vec![3]], "only the new font is registered");
+    }
+
+    #[test]
+    fn a_resumed_connection_numbers_its_frames_from_the_start_and_keeps_the_last_one_until_then() {
+        let mut mirror = Mirror::default();
+        let list = [clip(1.0), DisplayCommand::PopClip];
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&list))).unwrap();
+        mirror.begin(true);
+        assert_eq!(mirror.display().len(), 2, "the last frame is still shown while the client reconnects");
+        // The resumed session's first frame is number 1 again, and a frame that is not in order is still refused.
+        assert!(mirror.apply(ServerMsg::Frame(FrameUpdate { seq: 2, head: 0, tail: 0, replace: vec![] })).is_err());
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&list))).unwrap();
+        assert_eq!(mirror.display().len(), 2);
     }
 }

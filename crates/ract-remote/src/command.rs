@@ -238,6 +238,11 @@ impl ImageStore {
         self.images.get(&key)
     }
 
+    /// Forgets every image, as a new connection starts with none.
+    pub fn clear(&mut self) {
+        self.images.clear();
+    }
+
     pub fn len(&self) -> usize {
         self.images.len()
     }

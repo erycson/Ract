@@ -1,19 +1,27 @@
-//! Serves a Ract app to clients over WebSocket (step 3 of `core/docs/REMOTE.md`). The app runs with no window: each
-//! connection gets its own `Session`, on its own thread, and the session's frames go to the client, whose input comes back.
+//! Serves a Ract app to clients over WebSocket (steps 3 and 4 of `core/docs/REMOTE.md`). The app runs with no window: each
+//! connection gets its own `Session`, which stays on the thread that made it (the JS engine is bound to that thread), and the
+//! session's frames go to the client, whose input comes back.
+//!
+//! A session outlives its connection. When the connection drops, the session waits on its thread for `park_for`, and a client
+//! that presents the session's token on a new connection gets it back: its state, and the input it had sent, which does not
+//! run twice. A token resumes one live connection only. At most `max_parked` sessions wait at once, so memory stays bounded.
+//! A token that is unknown, wrong or expired gets a new session, and the client is told so.
 //!
 //! There is no authentication and no TLS yet. `serve` binds the listener it is given; the binary binds 127.0.0.1 unless
 //! told otherwise.
 
+use std::collections::HashMap;
+use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_dom::session::Session;
-use ract_net::Link;
-use ract_remote::{check_resize, decode, encode, ClientMsg};
+use ract_net::{Heartbeat, Link, NetError};
+use ract_remote::{check_resize, decode, encode, ClientMsg, Resume, ServerMsg, Token, TOKEN_BYTES};
 
 /// How often the app's timers and jobs are run, as the runner's window ticks.
 const TICK: Duration = Duration::from_millis(16);
@@ -21,9 +29,40 @@ const TICK: Duration = Duration::from_millis(16);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the loop sleeps when there was nothing to read, run or send.
 const IDLE: Duration = Duration::from_millis(1);
+/// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
+/// recurses deeply when it runs a real app.
+const CONNECTION_STACK: usize = 16 << 20;
 
 /// The clients served at once when no limit is given.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4;
+/// How long a dropped session is kept for its client when no time is given.
+pub const DEFAULT_PARK_FOR: Duration = Duration::from_secs(180);
+/// The dropped sessions kept at once when no limit is given. Each one holds its app's memory, so the limit is kept low.
+pub const DEFAULT_MAX_PARKED: usize = 4;
+
+/// How the server is set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Live connections served at once. A connection over the limit is closed before its handshake.
+    pub max_connections: usize,
+    /// How long a dropped session waits for its client to come back.
+    pub park_for: Duration,
+    /// Dropped sessions waiting at once. 0 turns resuming off: a dropped session ends at once.
+    pub max_parked: usize,
+    /// The ping and silence limits that tell a vanished client from a slow one.
+    pub heartbeat: Heartbeat,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            park_for: DEFAULT_PARK_FOR,
+            max_parked: DEFAULT_MAX_PARKED,
+            heartbeat: Heartbeat::default(),
+        }
+    }
+}
 
 /// An app as the runner loads it: its CSS, its JS, and the file name it is compiled under.
 #[derive(Debug, Clone)]
@@ -57,21 +96,22 @@ fn read(path: &Path) -> Result<String, String> {
 
 /// Accepts connections until the listener fails. Each runs on its own thread. A connection beyond `max_connections` is
 /// closed at once, before its handshake.
-pub fn serve(listener: TcpListener, app: AppSpec, max_connections: usize) -> std::io::Result<()> {
+pub fn serve(listener: TcpListener, app: AppSpec, options: Options) -> io::Result<()> {
     let app = Arc::new(app);
+    let shared = Arc::new(Shared::new(options));
     let active = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, peer) = listener.accept()?;
-        if active.load(Ordering::SeqCst) >= max_connections {
-            eprintln!("ract-server: {peer} refused, {max_connections} connections are open");
+        if active.load(Ordering::SeqCst) >= options.max_connections {
+            eprintln!("ract-server: {peer} refused, {} connections are open", options.max_connections);
             continue;
         }
         active.fetch_add(1, Ordering::SeqCst);
         let slot = Slot(Arc::clone(&active));
         let app = Arc::clone(&app);
+        let shared = Arc::clone(&shared);
         let spawned = thread::Builder::new().stack_size(CONNECTION_STACK).spawn(move || {
-            let _slot = slot;
-            if let Err(e) = run_connection(stream, &app) {
+            if let Err(e) = run_connection(stream, &app, &shared, slot) {
                 eprintln!("ract-server: {peer}: {e}");
             }
         });
@@ -81,11 +121,7 @@ pub fn serve(listener: TcpListener, app: AppSpec, max_connections: usize) -> std
     }
 }
 
-/// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
-/// recurses deeply when it runs a real app.
-const CONNECTION_STACK: usize = 16 << 20;
-
-/// Holds one of the connection slots, given back when the connection ends.
+/// Holds one of the connection slots, given back when the connection ends or the session parks.
 struct Slot(Arc<AtomicUsize>);
 
 impl Drop for Slot {
@@ -94,16 +130,201 @@ impl Drop for Slot {
     }
 }
 
-/// Runs one connection: the handshake, the client's `Hello`, then frames out and input in until either side stops.
-pub fn run_connection(stream: TcpStream, app: &AppSpec) -> Result<(), String> {
+/// A connection handed to the parked session it resumes: the link, and the slot it holds.
+type Handoff = (Link, Slot);
+
+/// What a session's token is in the table.
+enum Entry {
+    /// A session with a connection.
+    Live,
+    /// A session waiting for its client. The thread that owns the session receives the client's connection on the other
+    /// end of this channel.
+    Parked(mpsc::Sender<Handoff>),
+}
+
+/// What a token presented on a new connection found, when it did not resume.
+enum Found {
+    /// No session has this token: it never existed, it is wrong, or it expired.
+    Unknown,
+    /// The session has a connection already, so the token cannot resume a second one.
+    Live,
+}
+
+#[derive(Default)]
+struct Table {
+    sessions: HashMap<Vec<u8>, Entry>,
+    /// How many entries are `Parked`.
+    parked: usize,
+}
+
+/// The sessions of the server, shared by every connection.
+struct Shared {
+    table: Mutex<Table>,
+    options: Options,
+}
+
+impl Shared {
+    fn new(options: Options) -> Self {
+        Self { table: Mutex::new(Table::default()), options }
+    }
+
+    fn table(&self) -> MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a new session, which has a connection.
+    fn insert_live(&self, token: &[u8]) {
+        self.table().sessions.insert(token.to_vec(), Entry::Live);
+    }
+
+    /// Gives a connection to the parked session with `token`. Otherwise the handoff comes back with why.
+    fn resume(&self, token: &[u8], handoff: Handoff) -> Result<(), (Handoff, Found)> {
+        let mut table = self.table();
+        let Table { sessions, parked } = &mut *table;
+        let Some(entry) = sessions.get_mut(token) else {
+            return Err((handoff, Found::Unknown));
+        };
+        let tx = match entry {
+            Entry::Live => return Err((handoff, Found::Live)),
+            Entry::Parked(tx) => tx.clone(),
+        };
+        match tx.send(handoff) {
+            Ok(()) => {
+                *entry = Entry::Live;
+                *parked -= 1;
+                Ok(())
+            }
+            // The owner is gone, so the session is gone too.
+            Err(mpsc::SendError(handoff)) => Err((handoff, Found::Unknown)),
+        }
+    }
+
+    /// Makes a session wait for its client, which the owner receives on the returned channel. None if the waiting places are
+    /// full or resuming is off: the session is then forgotten.
+    fn park(&self, token: &[u8]) -> Option<mpsc::Receiver<Handoff>> {
+        let mut table = self.table();
+        if table.parked >= self.options.max_parked {
+            table.sessions.remove(token);
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        table.sessions.insert(token.to_vec(), Entry::Parked(tx));
+        table.parked += 1;
+        Some(rx)
+    }
+
+    /// Called when a parked session's wait is over. True if a client came back just in time, so its connection is in the
+    /// channel. Otherwise the session is forgotten and its owner ends.
+    fn expired(&self, token: &[u8]) -> bool {
+        let mut table = self.table();
+        let state = match table.sessions.get(token) {
+            Some(Entry::Live) => Some(true),
+            Some(Entry::Parked(_)) => Some(false),
+            None => None,
+        };
+        match state {
+            Some(true) => true,
+            Some(false) => {
+                table.sessions.remove(token);
+                table.parked -= 1;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Forgets a session that ended while it had a connection.
+    fn forget(&self, token: &[u8]) {
+        self.table().sessions.remove(token);
+    }
+}
+
+/// Why a connection stopped being served.
+enum Stop {
+    /// The connection dropped, so the session may wait for its client.
+    Dropped,
+    /// The client broke the protocol, so the session ends.
+    Failed(String),
+}
+
+/// Runs one connection: the handshake, the client's `Hello`, then either a new session or the parked one the token names.
+fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot) -> Result<(), String> {
     let mut link = Link::accept(stream).map_err(|e| e.to_string())?;
-    let (width, height, scale) = match first_message(&mut link)? {
-        ClientMsg::Hello { width, height, scale } => (width, height, scale),
+    let (width, height, scale, resume) = match first_message(&mut link)? {
+        ClientMsg::Hello { width, height, scale, resume } => (width, height, scale, resume),
         ClientMsg::Input(_) => return Err("input before the Hello".to_string()),
     };
     check_resize(width, height, scale).map_err(|e| e.to_string())?;
-    let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
-    serve_session(&mut link, &mut session)
+
+    let mut slot = slot;
+    let mut kind = Resume::New;
+    if let Some(Token(token)) = resume {
+        // A token that does not resume is an expired session, which the client is told of and gets a new one for.
+        kind = Resume::Expired;
+        if token.len() == TOKEN_BYTES {
+            match shared.resume(&token, (link, slot)) {
+                Ok(()) => return Ok(()),
+                // The connection is dropped here, which closes it: the client tries again after a while.
+                Err((_, Found::Live)) => return Err("the session is in use by another connection".to_string()),
+                Err(((back_link, back_slot), Found::Unknown)) => {
+                    link = back_link;
+                    slot = back_slot;
+                }
+            }
+        }
+    }
+
+    let token = new_token()?;
+    let session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
+    shared.insert_live(&token);
+    own(link, Some(slot), session, token, kind, shared)
+}
+
+/// Runs a session on this thread for as long as it has a connection or a client that may come back. `link` is its first
+/// connection. Returns when the session ends for good.
+fn own(
+    mut link: Link,
+    mut slot: Option<Slot>,
+    mut session: Session,
+    token: Vec<u8>,
+    mut kind: Resume,
+    shared: &Shared,
+) -> Result<(), String> {
+    loop {
+        let welcome = ServerMsg::Welcome { token: Token(token.clone()), resume: kind, input_seq: session.input_seq() };
+        link.queue(encode(&welcome).map_err(|e| e.to_string())?);
+        if kind == Resume::Resumed {
+            session.resync();
+        }
+        if let Stop::Failed(e) = serve_session(&mut link, &mut session, shared.options.heartbeat) {
+            shared.forget(&token);
+            return Err(e);
+        }
+        // The connection is gone: its socket closes now, and it no longer counts against the connection limit while the
+        // session waits.
+        drop(link);
+        drop(slot.take());
+        let Some(waiting) = shared.park(&token) else {
+            return Ok(());
+        };
+        let handoff = match waiting.recv_timeout(shared.options.park_for) {
+            Ok(handoff) => handoff,
+            Err(mpsc::RecvTimeoutError::Timeout) if shared.expired(&token) => match waiting.recv() {
+                Ok(handoff) => handoff,
+                Err(_) => return Ok(()),
+            },
+            Err(_) => return Ok(()),
+        };
+        link = handoff.0;
+        slot = Some(handoff.1);
+        kind = Resume::Resumed;
+    }
+}
+
+fn new_token() -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0u8; TOKEN_BYTES];
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("no random source for a session token: {e}"))?;
+    Ok(bytes)
 }
 
 fn first_message(link: &mut Link) -> Result<ClientMsg, String> {
@@ -119,24 +340,35 @@ fn first_message(link: &mut Link) -> Result<ClientMsg, String> {
     }
 }
 
-/// The session loop. Input is always read and run, whatever the client's backlog. Timers run every `TICK`. A frame is made
-/// only when one is due and the last frame has gone out, so a client that lags receives the newest state and never a
-/// queue of stale frames, and an idle app sends nothing.
-fn serve_session(link: &mut Link, session: &mut Session) -> Result<(), String> {
+/// The session loop, on one connection. Input is always read and run, whatever the client's backlog. Timers run every
+/// `TICK`. A frame is made only when one is due and the last frame has gone out, so a client that lags receives the newest
+/// state and never a queue of stale frames, and an idle app sends nothing. The heartbeat pings the client, and a client that
+/// stays silent for `silence` counts as dropped.
+fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -> Stop {
     let mut due = true;
     let mut last_tick = Instant::now();
     loop {
         let mut busy = false;
-        while let Some(bytes) = link.recv().map_err(|e| e.to_string())? {
+        loop {
+            let bytes = match link.recv() {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(NetError::Protocol(e)) => return Stop::Failed(e),
+                Err(_) => return Stop::Dropped,
+            };
             busy = true;
-            match decode::<ClientMsg>(&bytes).map_err(|e| e.to_string())? {
-                ClientMsg::Input(input) => {
-                    if session.apply(&input).map_err(|e| e.to_string())? {
-                        due = true;
-                    }
-                }
-                ClientMsg::Hello { .. } => return Err("a second Hello".to_string()),
+            match decode::<ClientMsg>(&bytes) {
+                Ok(ClientMsg::Input(input)) => match session.apply(&input) {
+                    Ok(true) => due = true,
+                    Ok(false) => {}
+                    Err(e) => return Stop::Failed(e.to_string()),
+                },
+                Ok(ClientMsg::Hello { .. }) => return Stop::Failed("a second Hello".to_string()),
+                Err(e) => return Stop::Failed(e.to_string()),
             }
+        }
+        if link.silent_for() >= heartbeat.silence || link.keep_alive(heartbeat).is_err() {
+            return Stop::Dropped;
         }
         if last_tick.elapsed() >= TICK {
             last_tick = Instant::now();
@@ -146,12 +378,17 @@ fn serve_session(link: &mut Link, session: &mut Session) -> Result<(), String> {
         }
         if due && link.is_idle() {
             for msg in session.next_frame() {
-                link.queue(encode(&msg).map_err(|e| e.to_string())?);
+                match encode(&msg) {
+                    Ok(bytes) => link.queue(bytes),
+                    Err(e) => return Stop::Failed(e.to_string()),
+                }
             }
             due = false;
             busy = true;
         }
-        link.service().map_err(|e| e.to_string())?;
+        if link.service().is_err() {
+            return Stop::Dropped;
+        }
         if !busy {
             thread::sleep(IDLE);
         }

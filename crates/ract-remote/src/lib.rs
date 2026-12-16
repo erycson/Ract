@@ -21,14 +21,42 @@ pub use frame::{FrameSender, FrameUpdate, Screen};
 pub use input::{check_resize, Button, Event, InputEvent, InputGate};
 pub use mirror::Mirror;
 
+use std::fmt;
+
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// The largest encoded message `encode` produces and `decode` reads, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
+/// The length of a session token, in bytes: 256 random bits.
+pub const TOKEN_BYTES: usize = 32;
+
+/// The secret that lets a client resume its session after its connection drops. It is never printed: `Debug` hides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Token(pub Vec<u8>);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Token(redacted, {} bytes)", self.0.len())
+    }
+}
+
+/// How a connection's session began. `Resumed` means the session the client had is back, with its state, and the input
+/// before `input_seq` has run. `New` is a first session. `Expired` is a new session because the old one was not there any
+/// more: it was dropped for too long, or the token was never valid. The client has to start again from the new frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resume {
+    New,
+    Resumed,
+    Expired,
+}
+
 /// A message from the server to the client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ServerMsg {
+    /// The first message of every connection: the session's token, how the session began, and the last input number the
+    /// session has run (0 for a new one).
+    Welcome { token: Token, resume: Resume, input_seq: u64 },
     Image(ImageMsg),
     Frame(FrameUpdate),
     /// Font file bytes, as the app's `@font-face` gave them (WOFF and WOFF2 included), in the order the server registered
@@ -41,8 +69,8 @@ pub enum ServerMsg {
 /// A message from the client to the server. The first one must be `Hello`, which gives the window the session lays out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
-    /// The window's size in device pixels and its scale factor.
-    Hello { width: u32, height: u32, scale: f32 },
+    /// The window's size in device pixels, its scale factor, and the token of the session to resume, if the client has one.
+    Hello { width: u32, height: u32, scale: f32, resume: Option<Token> },
     Input(InputEvent),
 }
 
@@ -155,12 +183,23 @@ mod tests {
         let msgs = [
             ServerMsg::Font { data: vec![0, 1, 2, 255] },
             ServerMsg::Sans { family: "Inter, Arial".to_string() },
+            ServerMsg::Welcome { token: Token(vec![7; TOKEN_BYTES]), resume: Resume::Resumed, input_seq: 9 },
         ];
         for msg in msgs {
             assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
         }
-        let hello = ClientMsg::Hello { width: 1600, height: 1000, scale: 1.25 };
-        assert_eq!(decode::<ClientMsg>(&encode(&hello).unwrap()).unwrap(), hello);
+        for resume in [None, Some(Token(vec![1; TOKEN_BYTES]))] {
+            let hello = ClientMsg::Hello { width: 1600, height: 1000, scale: 1.25, resume };
+            assert_eq!(decode::<ClientMsg>(&encode(&hello).unwrap()).unwrap(), hello);
+        }
+    }
+
+    #[test]
+    fn a_token_is_not_printed() {
+        let token = Token(vec![0xAB; TOKEN_BYTES]);
+        let shown = format!("{token:?} {:?}", ServerMsg::Welcome { token: token.clone(), resume: Resume::New, input_seq: 0 });
+        assert!(!shown.contains("ab") && !shown.contains("AB") && !shown.contains("171"), "{shown}");
+        assert!(shown.contains("redacted"));
     }
 
     #[test]

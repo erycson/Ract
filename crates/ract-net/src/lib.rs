@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ract_remote::MAX_MESSAGE_BYTES;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -20,6 +20,21 @@ use tungstenite::{Message, WebSocket};
 
 /// How long a handshake may take before it is abandoned.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often each side pings the other, and how long a silent peer is waited for before the connection counts as dropped.
+/// A dropped TCP connection is seen at once; this catches a peer that vanished without closing, such as a cable pulled or a
+/// network that stops passing packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub every: Duration,
+    pub silence: Duration,
+}
+
+impl Default for Heartbeat {
+    fn default() -> Self {
+        Self { every: Duration::from_secs(1), silence: Duration::from_secs(5) }
+    }
+}
 
 /// The limits of every connection: a message is at most `MAX_MESSAGE_BYTES`, and a write buffer holds one message and
 /// its frame header, since a message is written only once the one before it has been flushed.
@@ -81,6 +96,10 @@ pub struct Link {
     outbox: VecDeque<Vec<u8>>,
     /// Whether the library holds bytes of the last message written that the socket has not taken yet.
     in_flight: bool,
+    /// When anything last arrived from the peer: a message, a ping or a pong.
+    heard: Instant,
+    /// When this side last sent a ping.
+    pinged: Instant,
 }
 
 impl Link {
@@ -115,7 +134,34 @@ impl Link {
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
         stream.set_nonblocking(true)?;
-        Ok(Self { ws, outbox: VecDeque::new(), in_flight: false })
+        let now = Instant::now();
+        Ok(Self { ws, outbox: VecDeque::new(), in_flight: false, heard: now, pinged: now })
+    }
+
+    /// How long the peer has been silent: since its last message, ping or pong.
+    pub fn silent_for(&self) -> Duration {
+        self.heard.elapsed()
+    }
+
+    /// Sends a ping if one is due under `heartbeat`. The peer's library answers it with a pong, which counts as the peer being
+    /// heard. A ping that does not fit the library's write buffer is skipped: the next one will do.
+    pub fn keep_alive(&mut self, heartbeat: Heartbeat) -> Result<(), NetError> {
+        if self.pinged.elapsed() < heartbeat.every {
+            return Ok(());
+        }
+        self.pinged = Instant::now();
+        match self.ws.write(Message::Ping(Vec::new().into())) {
+            Ok(()) => {}
+            Err(tungstenite::Error::WriteBufferFull(_)) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        // `write` only buffers the frame. Flushing sends it now, rather than at the next `service`; a full socket keeps it for
+        // the next flush.
+        match self.ws.flush() {
+            Ok(()) => Ok(()),
+            Err(e) if is_would_block(&e) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Queues one binary message. It goes out on the next `service` calls, one message at a time.
@@ -155,10 +201,17 @@ impl Link {
     pub fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
         loop {
             match self.ws.read() {
-                Ok(Message::Binary(bytes)) => return Ok(Some(bytes.into())),
+                Ok(Message::Binary(bytes)) => {
+                    self.heard = Instant::now();
+                    return Ok(Some(bytes.into()));
+                }
                 Ok(Message::Text(_)) => return Err(NetError::Protocol("a text message".to_string())),
                 Ok(Message::Close(_)) => return Err(NetError::Closed),
-                Ok(_) => continue,
+                Ok(_) => {
+                    // A ping, or a pong answering ours: the peer is there.
+                    self.heard = Instant::now();
+                    continue;
+                }
                 Err(e) if is_would_block(&e) => return Ok(None),
                 Err(e) => return Err(e.into()),
             }
@@ -269,5 +322,37 @@ mod tests {
         let (stream, _) = listener.accept().unwrap();
         assert!(Link::accept(stream).is_ok(), "a handshake without an Origin header was refused");
         assert!(native.join().unwrap(), "the native client was refused");
+    }
+
+    #[test]
+    fn a_ping_is_answered_and_the_peer_counts_as_heard() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || Link::connect(addr).unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Link::accept(stream).unwrap();
+        let mut client = client.join().unwrap();
+
+        thread::sleep(Duration::from_millis(100));
+        assert!(server.silent_for() >= Duration::from_millis(100), "a silent peer is not silent");
+        client.keep_alive(Heartbeat { every: Duration::ZERO, silence: Duration::from_secs(5) }).unwrap();
+        for _ in 0..5000 {
+            server.recv().unwrap();
+            if server.silent_for() < Duration::from_millis(50) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(server.silent_for() < Duration::from_millis(50), "the ping was not heard");
+        // The library's pong goes out on the next write.
+        server.service().unwrap();
+        for _ in 0..5000 {
+            client.recv().unwrap();
+            if client.silent_for() < Duration::from_millis(50) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(client.silent_for() < Duration::from_millis(50), "the pong was not heard");
     }
 }

@@ -1,12 +1,13 @@
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
+use std::time::Duration;
 
-use ract_server::{load_app, serve, DEFAULT_MAX_CONNECTIONS};
+use ract_server::{load_app, serve, Options, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED, DEFAULT_PARK_FOR};
 
 const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
-Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N]
+Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N]
 
 The folder holds bundle.css and bundle.js, as ract-runner loads them. index.html styles and the file named by RACT_PRELOAD
 are read as the runner reads them.
@@ -15,6 +16,8 @@ Options:
   --addr ADDR           address to listen on (default 127.0.0.1:7878). Any other address makes the app reachable from
                         the network.
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.
+  --park-secs S         seconds a dropped client's session is kept for it to come back (default 180).
+  --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
   -h, --help            show this help
 
 Security: there is no authentication and no TLS yet. Anyone who can reach the address can run the app and send it input.
@@ -38,7 +41,12 @@ fn run() -> Result<(), String> {
 
     let mut folder: Option<PathBuf> = None;
     let mut addr: SocketAddr = "127.0.0.1:7878".parse().expect("a valid default address");
-    let mut max_connections = DEFAULT_MAX_CONNECTIONS;
+    let mut options = Options {
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+        park_for: DEFAULT_PARK_FOR,
+        max_parked: DEFAULT_MAX_PARKED,
+        ..Options::default()
+    };
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -48,11 +56,20 @@ fn run() -> Result<(), String> {
             }
             "--max-connections" => {
                 let value = rest.next().ok_or("--max-connections needs a number")?;
-                max_connections = value
+                options.max_connections = value
                     .parse()
                     .ok()
                     .filter(|n| *n >= 1)
                     .ok_or(format!("--max-connections {value}: expected a number of at least 1"))?;
+            }
+            "--park-secs" => {
+                let value = rest.next().ok_or("--park-secs needs a number of seconds")?;
+                let secs: u64 = value.parse().map_err(|_| format!("--park-secs {value}: expected a whole number"))?;
+                options.park_for = Duration::from_secs(secs);
+            }
+            "--max-parked" => {
+                let value = rest.next().ok_or("--max-parked needs a number")?;
+                options.max_parked = value.parse().map_err(|_| format!("--max-parked {value}: expected a number"))?;
             }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             path => {
@@ -75,6 +92,12 @@ fn run() -> Result<(), String> {
         eprintln!("ract-server: warning: listening on {addr}, which is not loopback; there is no authentication or TLS");
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;
-    eprintln!("ract-server: serving {} on {addr}, up to {max_connections} clients", folder.display());
-    serve(listener, app, max_connections).map_err(|e| e.to_string())
+    eprintln!(
+        "ract-server: serving {} on {addr}, up to {} clients; a dropped session waits {} s, {} at most",
+        folder.display(),
+        options.max_connections,
+        options.park_for.as_secs(),
+        options.max_parked,
+    );
+    serve(listener, app, options).map_err(|e| e.to_string())
 }
