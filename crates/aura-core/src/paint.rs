@@ -100,6 +100,7 @@ fn paint_over(ctx: &mut CollectCtx<'_>) {
 
 /// Paints the root of a tree and the contexts that sit over the whole page.
 pub(crate) fn paint_root(ctx: &mut CollectCtx<'_>, root: &BuiltNode) {
+    ctx.interaction.begin_pointer_pass();
     collect_commands(ctx, root, 0.0, 0.0, false);
     paint_over(ctx);
 }
@@ -148,6 +149,9 @@ pub(crate) fn collect_commands(
             border: [layout.border.top, layout.border.right, layout.border.bottom, layout.border.left],
         });
     }
+    // A pointer box is the parent of what paint draws inside it, until the scope drops at the end of this box.
+    let interaction = ctx.interaction;
+    let _pointer = interaction.enter_pointer(node.on_pointer.as_ref(), rect);
 
     match &node.kind {
         BuiltKind::Quad {

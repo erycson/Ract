@@ -406,6 +406,52 @@ mod tests {
         assert_eq!(quad_under(&screen, "Card"), Some(aura_core::Color::rgba(255, 0, 0, 1.0)));
     }
 
+    /// A box that reports its enter and leave to the app, and a line above it that shows the last one.
+    const POINTER_APP: &str = r#"
+        function App() {
+            const [state, setState] = React.useState("idle");
+            return (
+                <div>
+                    <span>State {state}</span>
+                    <div onMouseEnter={() => setState("in")} onMouseLeave={() => setState("out")}>Box</div>
+                </div>
+            );
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    #[test]
+    fn a_pointer_move_runs_the_react_enter_and_leave_and_the_app_draws_the_new_state() {
+        let mut session = Session::new("", POINTER_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        let (x, y) = centre_of(&screen, "Box");
+
+        // Entering the box changes the app's state, so the move asks for a frame.
+        let enter = InputEvent { seq: 1, event: Event::PointerMove { x, y } };
+        assert!(session.apply(&enter).unwrap(), "enter changed the app's state, so a frame follows");
+        session.pump();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert!(texts(screen.commands()).contains(&"State in".to_string()), "{:?}", texts(screen.commands()));
+
+        // Moving off the box leaves it, and the app shows that too.
+        let leave = InputEvent { seq: 2, event: Event::PointerMove { x: 390.0, y: 290.0 } };
+        assert!(session.apply(&leave).unwrap());
+        session.pump();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert!(texts(screen.commands()).contains(&"State out".to_string()), "{:?}", texts(screen.commands()));
+    }
+
+    #[test]
+    fn a_pointer_move_over_a_box_without_pointer_handlers_asks_for_no_frame() {
+        let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        let (x, y) = centre_of(&screen, "Count 0");
+        let moved = InputEvent { seq: 1, event: Event::PointerMove { x, y } };
+        assert!(!session.apply(&moved).unwrap(), "no pointer handler and no hover change: no frame");
+    }
+
     /// A select of three options, with its choice shown above it. Its `onChange` is an ordinary handler.
     const SELECT_APP: &str = r#"
         function App() {

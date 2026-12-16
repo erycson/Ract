@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use aura_core::{
-    ClickHandler, Color, Edges, Element, InlineRun, OverflowMode, ScrollViewProps, Style,
+    ClickHandler, Color, Edges, Element, InlineRun, OverflowMode, PointerHandler, PointerSpec, ScrollViewProps, Style,
     TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
@@ -367,7 +367,7 @@ impl RenderState {
             element = Element::Background(Box::new(element), background);
         }
         let on_layout = props.as_ref().and_then(|props| get_num(props, "__onLayoutId"));
-        if let Some(id) = on_layout {
+        let mut element = if let Some(id) = on_layout {
             let engine = self.engine.clone();
             let sink = Rc::clone(&self.bounds_sink);
             Element::Measured(Box::new(element), Rc::new(move |layout| {
@@ -383,7 +383,27 @@ impl RenderState {
             }))
         } else {
             element
+        };
+        // A host with a pointer callback hears the pointer. Its key is stable across frames; `kinds` is the mask of kinds the
+        // render asked for. The callback runs without a redraw flag, so the handler reports only a state change it made.
+        let pointer = props.as_ref().and_then(|props| {
+            let id = get_num(props, "__onPointerId")?;
+            let key = get_num(props, "__pointerKey")?;
+            let kinds = get_num(props, "__pointerKinds")? as u8;
+            Some((id, key, kinds))
+        });
+        if let Some((id, key, kinds)) = pointer.filter(|(_, _, kinds)| *kinds != 0) {
+            let engine = self.engine.clone();
+            let handler: PointerHandler = Rc::new(move |kind, x, y, target| {
+                let Some(eng) = engine.upgrade() else { return false };
+                let nums = [f64::from(kind as u8), f64::from(x), f64::from(y), target as f64];
+                let mut eng = eng.borrow_mut();
+                eng.dispatch_callback_f64_slice(id as usize, &nums, false);
+                eng.is_dirty()
+            });
+            element = Element::Pointer(Box::new(element), PointerSpec { key: key as u64, kinds, handler });
         }
+        element
     }
 
     fn resolve_node_style<'js>(
@@ -684,7 +704,7 @@ fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>>
 fn has_block_child(children: &[Element]) -> bool {
     children.iter().any(|child| match child {
         Element::Fragment(items) => has_block_child(items),
-        Element::Measured(inner, _) | Element::Background(inner, _) => has_block_child(std::slice::from_ref(&**inner)),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => has_block_child(std::slice::from_ref(&**inner)),
         Element::Div { style, .. } => !style.inline,
         Element::Paragraph { .. } => true,
         Element::Span { style, .. } => matches!(style.display, aura_layout::DisplayMode::Block),
@@ -736,7 +756,7 @@ fn inline_leaves(children: &[Element]) -> Vec<&Element> {
     for child in children {
         match child {
             Element::Fragment(items) => out.extend(inline_leaves(items)),
-            Element::Measured(inner, _) => out.extend(inline_leaves(std::slice::from_ref(&**inner))),
+            Element::Measured(inner, _) | Element::Pointer(inner, _) => out.extend(inline_leaves(std::slice::from_ref(&**inner))),
             Element::Div { style, children: inner, .. } if style.inline => out.extend(inline_leaves(inner)),
             other => out.push(other),
         }
@@ -776,7 +796,7 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
         // runs; its layout callback has no box to read here.
         // shortcut: a link inside a paragraph is not measured, so its onLayout callback never fires, upgrade when runs carry a box.
         Element::Fragment(items) => items.iter().all(|item| collect_runs(item, ctx, runs)),
-        Element::Measured(inner, _) => collect_runs(inner, ctx, runs),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) => collect_runs(inner, ctx, runs),
         _ => false,
     }
 }
@@ -885,7 +905,7 @@ fn is_inline_element(element: &Element) -> bool {
                     aura_layout::DisplayMode::Block | aura_layout::DisplayMode::None
                 )
         }
-        Element::Measured(inner, _) | Element::Background(inner, _) => is_inline_element(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => is_inline_element(inner),
         _ => false,
     }
 }

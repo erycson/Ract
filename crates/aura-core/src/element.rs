@@ -18,6 +18,36 @@ pub struct LayoutBox {
     pub border: [f32; 4],
 }
 
+/// What a pointer handler hears. The discriminant is the kind's bit index in a `PointerSpec::kinds` mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerKind {
+    Enter = 0,
+    Leave = 1,
+    Over = 2,
+    Out = 3,
+    Move = 4,
+}
+
+impl PointerKind {
+    /// This kind's bit in a `PointerSpec::kinds` mask.
+    pub const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+/// Called with the kind, the pointer's window position in CSS pixels, and the key of the innermost box under the pointer
+/// (the box itself for enter and leave). Returns whether the handler changed state, so the frame has to be drawn again.
+pub type PointerHandler = Rc<dyn Fn(PointerKind, f32, f32, u64) -> bool>;
+
+/// A box that hears the pointer: its key, which is stable across frames, the kinds it wants as a mask of `PointerKind::bit`,
+/// and the handler. A box that wants no kind is not a pointer box at all.
+#[derive(Clone)]
+pub struct PointerSpec {
+    pub key: u64,
+    pub kinds: u8,
+    pub handler: PointerHandler,
+}
+
 /// What a `<select>` needs to open in a remote client: its options as (value, label), the selected one, and the handler a
 /// choice calls. A select with no handler does not carry one.
 #[derive(Clone)]
@@ -108,6 +138,8 @@ pub enum Element {
     Fragment(Vec<Element>),
     Measured(Box<Element>, LayoutHandler),
     Background(Box<Element>, ImageProps),
+    /// The element's box hears the pointer: its enter, leave, over, out and move, as its spec asks.
+    Pointer(Box<Element>, PointerSpec),
 }
 
 impl Element {

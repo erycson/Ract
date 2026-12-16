@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 #[test]
 fn application_callbacks_keep_their_lexical_receiver() {
@@ -737,7 +737,7 @@ fn canvas_2d_renders_pixels_and_exports_png_data_url() {
 /// comes back wrapped in `Element::Measured`.
 fn unwrap_measured(el: &Element) -> &Element {
     match el {
-        Element::Measured(inner, _) => inner.as_ref(),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) => inner.as_ref(),
         other => other,
     }
 }
@@ -926,6 +926,114 @@ fn clicks_without_imperative_listeners_inject_no_native_handler() {
         panic!("Expected div")
     };
     assert!(on_click.is_none(), "pages without imperative listeners must not gain click handlers");
+}
+
+/// The element under every wrapper the bridge puts around it (measured, pointer, background).
+fn unwrap_wrappers(el: &Element) -> &Element {
+    match el {
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => unwrap_wrappers(inner),
+        other => other,
+    }
+}
+
+/// The pointer callback of an element, if the element has one.
+fn pointer_of(el: &Element) -> Option<&aura_core::PointerSpec> {
+    match el {
+        Element::Pointer(_, spec) => Some(spec),
+        Element::Measured(inner, _) | Element::Background(inner, _) => pointer_of(inner),
+        _ => None,
+    }
+}
+
+/// Calls a box's pointer callback for one kind, as native does, and returns whether the app's state changed.
+fn fire(spec: &aura_core::PointerSpec, kind: aura_core::PointerKind, x: f32, y: f32, target: u64) -> bool {
+    (spec.handler)(kind, x, y, target)
+}
+
+#[test]
+fn pointer_handlers_inject_no_native_callback_without_react_props_or_listeners() {
+    let engine = create_react_engine("", r#"
+        ReactDOM.createRoot(document.getElementById("root")).render(
+            React.createElement("div", null, React.createElement("span", null, "x")));
+    "#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    assert!(pointer_of(&el).is_none(), "pages without pointer handlers must not gain pointer callbacks");
+    let Element::Div { children, .. } = unwrap_measured(&el) else { panic!("Expected div") };
+    assert!(children.iter().all(|child| pointer_of(child).is_none()));
+}
+
+#[test]
+fn react_mouse_enter_and_leave_get_a_callback_for_just_those_kinds() {
+    let engine = create_react_engine("", r#"
+        const log = [];
+        function App() {
+            return React.createElement("div", {
+                onMouseEnter: e => log.push("enter:" + e.clientX + "," + e.clientY + ":" + e.bubbles),
+                onMouseLeave: () => log.push("leave"),
+            }, "box");
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let spec = pointer_of(&el).expect("onMouseEnter must give the box a pointer callback");
+    assert_eq!(
+        spec.kinds,
+        aura_core::PointerKind::Enter.bit() | aura_core::PointerKind::Leave.bit(),
+        "a box that handles enter and leave asks native for those kinds only"
+    );
+    assert!(!fire(spec, aura_core::PointerKind::Enter, 12.0, 34.0, spec.key), "no state changed, so no redraw");
+    fire(spec, aura_core::PointerKind::Leave, 0.0, 0.0, spec.key);
+    engine.borrow_mut().eval_script(r#"
+        if (log.join("|") !== "enter:12,34:false|leave") throw Error("Unexpected pointer events: " + log.join("|"));
+    "#).unwrap();
+}
+
+#[test]
+fn pointer_listeners_bubble_like_the_browser_except_enter_and_leave() {
+    let js = r#"
+        const log = [];
+        const panel = React.createRef();
+        const box = React.createRef();
+        function App() {
+            React.useLayoutEffect(() => {
+                panel.current.addEventListener("mouseenter", e => {
+                    log.push("panel-enter:" + (e.target === box.current ? "box" : "panel") + ":" + e.bubbles);
+                });
+                panel.current.addEventListener("mouseover", e => {
+                    log.push("panel-over:" + (e.target === box.current ? "box" : "panel") + ":" + e.bubbles);
+                });
+                box.current.addEventListener("mouseenter", e => log.push("box-enter:" + e.clientY));
+                box.current.addEventListener("mousemove", () => log.push("box-move"));
+            }, []);
+            return React.createElement("div", { ref: panel },
+                React.createElement("div", { ref: box }, "x"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine("", js).unwrap();
+    let _ = engine.borrow_mut().render_element(&engine).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let panel = pointer_of(&el).expect("a panel with listeners must get a pointer callback");
+    let Element::Div { children, .. } = unwrap_wrappers(&el) else { panic!("Expected panel") };
+    let boxed = pointer_of(&children[0]).expect("a box with listeners must get a pointer callback");
+    assert_eq!(
+        panel.kinds,
+        aura_core::PointerKind::Enter.bit() | aura_core::PointerKind::Over.bit(),
+        "the panel asks for the kinds its listeners take, not every one"
+    );
+
+    // The pointer goes from outside into the box: native enters the panel, then the box, then over the box and up to the panel.
+    let (x, y, target) = (5.0, 6.0, boxed.key);
+    fire(panel, aura_core::PointerKind::Enter, x, y, panel.key);
+    fire(boxed, aura_core::PointerKind::Enter, x, y, target);
+    fire(boxed, aura_core::PointerKind::Over, x, y, target);
+    fire(panel, aura_core::PointerKind::Over, x, y, target);
+    fire(boxed, aura_core::PointerKind::Move, x, y, target);
+    engine.borrow_mut().eval_script(r#"
+        const want = ["panel-enter:panel:false", "box-enter:6", "panel-over:box:true", "box-move"];
+        if (log.join("|") !== want.join("|")) throw Error("Unexpected pointer events: " + log.join("|"));
+    "#).unwrap();
 }
 
 #[test]
@@ -1288,7 +1396,7 @@ fn contains_button(el: &Element) -> bool {
         Element::Div { children, .. } | Element::Fragment(children) => {
             children.iter().any(contains_button)
         }
-        Element::Measured(inner, _) => contains_button(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) => contains_button(inner),
         _ => false,
     }
 }
@@ -1299,7 +1407,7 @@ fn element_text(el: &Element) -> String {
         Element::Span { text, .. } => text.clone(),
         Element::Paragraph { runs, .. } => runs.iter().map(|run| run.text.as_str()).collect(),
         Element::Div { children, .. } | Element::Fragment(children) => children.iter().map(element_text).collect(),
-        Element::Measured(inner, _) => element_text(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) => element_text(inner),
         _ => String::new(),
     }
 }
@@ -2440,7 +2548,7 @@ fn probe_color(engine: &Rc<RefCell<JsEngine>>) -> aura_core::Color {
         match el {
             Element::Div { style, .. } => Some(style.color),
             Element::Fragment(children) => children.iter().find_map(first_div_color),
-            Element::Measured(inner, _) => first_div_color(inner),
+            Element::Measured(inner, _) | Element::Pointer(inner, _) => first_div_color(inner),
             _ => None,
         }
     }
@@ -2607,7 +2715,7 @@ fn find_box_style<'a>(el: &'a Element, matches: &dyn Fn(&aura_core::Style) -> bo
             }
             children.iter().find_map(|child| find_box_style(child, matches))
         }
-        Element::Measured(inner, _) | Element::Background(inner, _) => find_box_style(inner, matches),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => find_box_style(inner, matches),
         Element::Fragment(items) => items.iter().find_map(|item| find_box_style(item, matches)),
         _ => None,
     }
@@ -2695,7 +2803,7 @@ fn find_paragraph(el: &Element) -> Option<&Element> {
     match el {
         Element::Paragraph { .. } => Some(el),
         Element::Div { children, .. } | Element::Button { children, .. } => children.iter().find_map(find_paragraph),
-        Element::Measured(inner, _) | Element::Background(inner, _) => find_paragraph(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => find_paragraph(inner),
         Element::Fragment(items) => items.iter().find_map(find_paragraph),
         _ => None,
     }
@@ -2936,7 +3044,7 @@ fn first_click(el: &Element) -> Option<aura_core::ClickHandler> {
         Element::Div { on_click: Some(handler), .. } => Some(handler.clone()),
         Element::Div { children, .. } => children.iter().find_map(first_click),
         Element::Fragment(items) => items.iter().find_map(first_click),
-        Element::Measured(inner, _) | Element::Background(inner, _) => first_click(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => first_click(inner),
         _ => None,
     }
 }
@@ -3004,7 +3112,7 @@ fn find_span_style<'a>(el: &'a Element, text: &str) -> Option<&'a aura_core::Sty
     match el {
         Element::Span { style, text: span_text } if span_text == text => Some(style),
         Element::Div { children, .. } | Element::Button { children, .. } => children.iter().find_map(|child| find_span_style(child, text)),
-        Element::Measured(inner, _) | Element::Background(inner, _) => find_span_style(inner, text),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => find_span_style(inner, text),
         Element::Fragment(items) => items.iter().find_map(|item| find_span_style(item, text)),
         _ => None,
     }

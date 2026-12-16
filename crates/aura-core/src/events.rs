@@ -9,7 +9,7 @@ use aura_render::hover::hovered_ids;
 use aura_render::select::SelectSlot;
 use aura_render::DisplayCommand;
 
-use crate::element::{ClickHandler, TextChangeHandler};
+use crate::element::{ClickHandler, PointerHandler, PointerKind, PointerSpec, TextChangeHandler};
 
 /// Scroll offsets by ScrollView id. The window's frame and a synchronous layout share one map.
 pub type ScrollOffsets = Rc<RefCell<HashMap<String, f32>>>;
@@ -95,6 +95,51 @@ pub struct InteractionState {
     /// The area the last hover or scroll changed, in CSS pixels, for the runner to repaint alone. None when no narrower
     /// area is known. Taken after each interaction.
     repaint_hint: Option<ComputedRect>,
+    /// The boxes with pointer handlers the last paint found, in paint order.
+    pointer_regions: RefCell<Vec<PointerRegion>>,
+    /// The keys of the pointer boxes paint is inside of, innermost last. Only paint moves it.
+    pointer_stack: RefCell<Vec<u64>>,
+    /// The keys of the boxes the pointer is over, innermost first, as the last move left them.
+    pointer_chain: Vec<u64>,
+    /// Where the pointer was last, in CSS pixels, or None once it has left the window.
+    pointer_pos: Option<(f32, f32)>,
+}
+
+/// A box with pointer handlers as paint placed it. `parent` is the key of the nearest pointer box around it.
+pub(crate) struct PointerRegion {
+    key: u64,
+    parent: Option<u64>,
+    rect: ComputedRect,
+    kinds: u8,
+    handler: PointerHandler,
+}
+
+/// Paint holds one of these while it is inside a pointer box. Dropping it leaves the box.
+pub(crate) struct PointerScope<'a> {
+    state: Option<&'a InteractionState>,
+}
+
+impl Drop for PointerScope<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state {
+            state.pointer_stack.borrow_mut().pop();
+        }
+    }
+}
+
+/// The keys of the innermost region under (x, y) and then its parents, innermost first. The last region in paint order
+/// that holds the point is the innermost one.
+fn pointer_chain_at(regions: &[PointerRegion], x: f32, y: f32) -> Vec<u64> {
+    let Some(mut at) = regions.iter().rev().find(|r| r.rect.contains(x, y)) else { return Vec::new() };
+    let mut chain = vec![at.key];
+    // A parent is painted before the box inside it, so the walk ends within as many steps as there are regions.
+    for _ in 0..regions.len() {
+        let Some(parent) = at.parent else { break };
+        let Some(next) = regions.iter().rev().find(|r| r.key == parent) else { break };
+        chain.push(parent);
+        at = next;
+    }
+    chain
 }
 
 /// The smallest box holding `a` and `b`, with `a` optional.
@@ -162,6 +207,94 @@ impl InteractionState {
 
     pub fn is_hovered(&self, index: usize) -> bool {
         self.hovered.contains(&index)
+    }
+
+    /// Paint calls this as a pass starts, so pointer boxes never outlive their frame.
+    pub(crate) fn begin_pointer_pass(&self) {
+        self.pointer_regions.borrow_mut().clear();
+        self.pointer_stack.borrow_mut().clear();
+    }
+
+    /// Paint enters a box at `rect`. A box with no pointer spec, or one that wants no kind, is no region and changes
+    /// nothing. The region stays the parent of what paint draws inside it until the returned scope drops.
+    pub(crate) fn enter_pointer(&self, spec: Option<&PointerSpec>, rect: ComputedRect) -> PointerScope<'_> {
+        let Some(spec) = spec.filter(|spec| spec.kinds != 0) else { return PointerScope { state: None } };
+        let parent = self.pointer_stack.borrow().last().copied();
+        self.pointer_regions.borrow_mut().push(PointerRegion {
+            key: spec.key,
+            parent,
+            rect,
+            kinds: spec.kinds,
+            handler: Rc::clone(&spec.handler),
+        });
+        self.pointer_stack.borrow_mut().push(spec.key);
+        PointerScope { state: Some(self) }
+    }
+
+    /// Moves the pointer to (x, y) and fires what it crossed, against the last paint's boxes. Hosts the pointer left get
+    /// out (the one left, then its parents, innermost first) and leave. Hosts it reached get enter (outermost first), then
+    /// over (innermost first) when the innermost host changed. Then move, if the pointer moved, to every host it is over.
+    /// A host that a later paint dropped gets nothing. Returns whether a handler changed state, so the frame is drawn again.
+    pub fn update_pointer(&mut self, x: f32, y: f32) -> bool {
+        let moved = self.pointer_pos != Some((x, y));
+        self.pointer_pos = Some((x, y));
+        let chain = pointer_chain_at(&self.pointer_regions.borrow(), x, y);
+        self.run_pointer(chain, moved, x, y)
+    }
+
+    /// The pointer left the window. Every host it was over gets out and leave, as a move away from all of them would send.
+    pub fn leave_pointer(&mut self) -> bool {
+        let (x, y) = self.pointer_pos.take().unwrap_or((0.0, 0.0));
+        self.run_pointer(Vec::new(), false, x, y)
+    }
+
+    /// Sends the calls that moving to `chain` makes, then keeps `chain` as the hosts the pointer is over.
+    fn run_pointer(&mut self, chain: Vec<u64>, moved: bool, x: f32, y: f32) -> bool {
+        let calls = self.pointer_calls(&chain, moved);
+        self.pointer_chain = chain;
+        let mut redraw = false;
+        for (handler, kind, target) in calls {
+            redraw |= handler(kind, x, y, target);
+        }
+        redraw
+    }
+
+    /// The handlers to call for a move to `chain`, in order, with the key of each one's target. A kind is sent only to a
+    /// region that asked for it. Out and over name the innermost host as their target, and enter and leave name the box.
+    fn pointer_calls(&self, chain: &[u64], moved: bool) -> Vec<(PointerHandler, PointerKind, u64)> {
+        let regions = self.pointer_regions.borrow();
+        let old = &self.pointer_chain;
+        let changed = old.first() != chain.first();
+        let mut wanted: Vec<(u64, PointerKind, u64)> = Vec::new();
+        if let (true, Some(&from)) = (changed, old.first()) {
+            for &key in old {
+                wanted.push((key, PointerKind::Out, from));
+            }
+        }
+        for &key in old.iter().filter(|&&key| !chain.contains(&key)) {
+            wanted.push((key, PointerKind::Leave, key));
+        }
+        for &key in chain.iter().rev().filter(|&&key| !old.contains(&key)) {
+            wanted.push((key, PointerKind::Enter, key));
+        }
+        if let (true, Some(&to)) = (changed, chain.first()) {
+            for &key in chain {
+                wanted.push((key, PointerKind::Over, to));
+            }
+        }
+        if let (true, Some(&to)) = (moved, chain.first()) {
+            for &key in chain {
+                wanted.push((key, PointerKind::Move, to));
+            }
+        }
+        wanted
+            .into_iter()
+            .filter_map(|(key, kind, target)| {
+                // A host the later paint dropped has no region, so no call reaches a stale callback.
+                let region = regions.iter().rev().find(|r| r.key == key)?;
+                (region.kinds & kind.bit() != 0).then(|| (Rc::clone(&region.handler), kind, target))
+            })
+            .collect()
     }
 
     /// Paint calls this when the first quad of a pass starts, so regions never outlive their frame.
@@ -439,5 +572,163 @@ mod tests {
         assert!(!state.update_hover(25.0, 25.0, &hits), "an unchanged cursor reports no change");
         assert!(state.update_hover(500.0, 500.0, &hits));
         assert!(!state.is_hovered(0));
+    }
+
+    /// Every call a pointer handler heard, as (box key, kind, target key).
+    type Calls = Rc<RefCell<Vec<(u64, PointerKind, u64)>>>;
+
+    /// A spec whose handler logs its calls to `calls` and answers `redraw`.
+    fn logging(calls: &Calls, key: u64, kinds: u8, redraw: bool) -> PointerSpec {
+        let calls = Rc::clone(calls);
+        let handler: PointerHandler = Rc::new(move |kind, _x, _y, target| {
+            calls.borrow_mut().push((key, kind, target));
+            redraw
+        });
+        PointerSpec { key, kinds, handler }
+    }
+
+    const EVERY_KIND: u8 = 0b1_1111;
+
+    fn square(x: f32, y: f32, size: f32) -> ComputedRect {
+        ComputedRect { x, y, width: size, height: size }
+    }
+
+    /// Paints an outer box (key 1) that holds an inner box (key 2) at (50, 50), as paint would: each scope ends with its box.
+    fn paint_nested(state: &InteractionState, calls: &Calls, redraw: bool) {
+        state.begin_pointer_pass();
+        let outer = logging(calls, 1, EVERY_KIND, redraw);
+        let inner = logging(calls, 2, EVERY_KIND, redraw);
+        let _outer = state.enter_pointer(Some(&outer), square(0.0, 0.0, 200.0));
+        let _inner = state.enter_pointer(Some(&inner), square(50.0, 50.0, 50.0));
+    }
+
+    #[test]
+    fn pointer_enters_outermost_first_then_overs_and_moves_innermost_first() {
+        let calls = Calls::default();
+        let mut state = InteractionState::default();
+        paint_nested(&state, &calls, false);
+        assert!(!state.update_pointer(60.0, 60.0));
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                (1, PointerKind::Enter, 1),
+                (2, PointerKind::Enter, 2),
+                (2, PointerKind::Over, 2),
+                (1, PointerKind::Over, 2),
+                (2, PointerKind::Move, 2),
+                (1, PointerKind::Move, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_move_within_the_same_host_sends_only_move_and_an_unmoved_pointer_nothing() {
+        let calls = Calls::default();
+        let mut state = InteractionState::default();
+        paint_nested(&state, &calls, false);
+        state.update_pointer(60.0, 60.0);
+        calls.borrow_mut().clear();
+        state.update_pointer(61.0, 60.0);
+        assert_eq!(*calls.borrow(), vec![(2, PointerKind::Move, 2), (1, PointerKind::Move, 2)]);
+        calls.borrow_mut().clear();
+        state.update_pointer(61.0, 60.0);
+        assert!(calls.borrow().is_empty(), "a pointer that did not move sends no move");
+    }
+
+    #[test]
+    fn leaving_the_inner_box_outs_and_leaves_it_and_only_overs_the_parent_again() {
+        let calls = Calls::default();
+        let mut state = InteractionState::default();
+        paint_nested(&state, &calls, false);
+        state.update_pointer(60.0, 60.0);
+        calls.borrow_mut().clear();
+        state.update_pointer(10.0, 10.0);
+        // Out bubbles from the box left to its parent. Leave goes to the box only. The parent is still under the pointer.
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                (2, PointerKind::Out, 2),
+                (1, PointerKind::Out, 2),
+                (2, PointerKind::Leave, 2),
+                (1, PointerKind::Over, 1),
+                (1, PointerKind::Move, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn leaving_the_window_outs_and_leaves_every_host_the_pointer_was_over() {
+        let calls = Calls::default();
+        let mut state = InteractionState::default();
+        paint_nested(&state, &calls, false);
+        state.update_pointer(60.0, 60.0);
+        calls.borrow_mut().clear();
+        assert!(!state.leave_pointer());
+        assert_eq!(
+            *calls.borrow(),
+            vec![(2, PointerKind::Out, 2), (1, PointerKind::Out, 2), (2, PointerKind::Leave, 2), (1, PointerKind::Leave, 1)]
+        );
+        calls.borrow_mut().clear();
+        state.update_pointer(60.0, 60.0);
+        assert_eq!(calls.borrow().first(), Some(&(1, PointerKind::Enter, 1)), "coming back enters again");
+    }
+
+    #[test]
+    fn a_kind_goes_only_to_the_boxes_that_asked_for_it() {
+        let calls = Calls::default();
+        let mut state = InteractionState::default();
+        {
+            state.begin_pointer_pass();
+            let outer = logging(&calls, 1, PointerKind::Enter.bit(), false);
+            let inner = logging(&calls, 2, PointerKind::Move.bit(), false);
+            let _outer = state.enter_pointer(Some(&outer), square(0.0, 0.0, 200.0));
+            let _inner = state.enter_pointer(Some(&inner), square(50.0, 50.0, 50.0));
+        }
+        state.update_pointer(60.0, 60.0);
+        assert_eq!(*calls.borrow(), vec![(1, PointerKind::Enter, 1), (2, PointerKind::Move, 2)]);
+    }
+
+    #[test]
+    fn a_box_that_asks_for_no_kind_is_no_region() {
+        let calls = Calls::default();
+        let mut state = InteractionState::default();
+        state.begin_pointer_pass();
+        {
+            let none = logging(&calls, 1, 0, false);
+            let _scope = state.enter_pointer(Some(&none), square(0.0, 0.0, 100.0));
+        }
+        assert!(state.pointer_regions.borrow().is_empty());
+        assert!(!state.update_pointer(10.0, 10.0));
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_handler_that_changed_state_asks_for_a_redraw() {
+        let calls = Calls::default();
+        let mut state = InteractionState::default();
+        paint_nested(&state, &calls, true);
+        assert!(state.update_pointer(60.0, 60.0), "enter changed state, so the frame is drawn again");
+        let quiet = Calls::default();
+        let mut quiet_state = InteractionState::default();
+        paint_nested(&quiet_state, &quiet, false);
+        assert!(!quiet_state.update_pointer(60.0, 60.0), "handlers that changed nothing draw nothing");
+        assert!(!quiet_state.update_pointer(61.0, 60.0));
+    }
+
+    #[test]
+    fn a_host_a_later_paint_dropped_hears_nothing_more() {
+        let calls = Calls::default();
+        let mut state = InteractionState::default();
+        paint_nested(&state, &calls, false);
+        state.update_pointer(60.0, 60.0);
+        calls.borrow_mut().clear();
+        // The next paint has the outer box only, so the inner one, which the pointer was over, is gone.
+        state.begin_pointer_pass();
+        {
+            let outer = logging(&calls, 1, EVERY_KIND, false);
+            let _outer = state.enter_pointer(Some(&outer), square(0.0, 0.0, 200.0));
+        }
+        state.update_pointer(10.0, 10.0);
+        assert_eq!(*calls.borrow(), vec![(1, PointerKind::Out, 2), (1, PointerKind::Over, 1), (1, PointerKind::Move, 1)]);
     }
 }

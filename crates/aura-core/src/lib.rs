@@ -15,6 +15,9 @@ pub use aura_layout::{
 };
 pub use aura_pal::{Backdrop, ElementState, MouseButton, WindowConfig, WindowEvent};
 pub use aura_render::{decode_image_bytes, perf, rasterize_svg, rasterize_svg_intrinsic, TextFonts, TextMeasurer};
-pub use element::{ClickHandler, Element, ImageProps, InlineRun, ScrollViewProps, SelectInfo, TextChangeHandler, TextInputProps};
+pub use element::{
+    ClickHandler, Element, ImageProps, InlineRun, PointerHandler, PointerKind, PointerSpec, ScrollViewProps, SelectInfo,
+    TextChangeHandler, TextInputProps,
+};
 pub use hooks::{use_effect, use_memo, use_ref, use_state, HookContext, StateSetter};
 pub use runner::{run_app, run_app_with_tick};

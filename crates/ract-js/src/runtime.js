@@ -918,6 +918,18 @@
   const eventListeners = new WeakMap();
   let clickListeners = 0;
   const isClickType = type => type === "click" || type === "press";
+  // Pointer kinds in the order native sends them (PointerKind in aura-core): the mouse and pointer event type, the React
+  // prop of each, and whether the event bubbles. Enter and leave do not bubble; native walks the ancestors for the rest.
+  const POINTER_KINDS = [
+    { type: "mouseenter", pointer: "pointerenter", react: "onMouseEnter", reactPointer: "onPointerEnter", bubbles: false },
+    { type: "mouseleave", pointer: "pointerleave", react: "onMouseLeave", reactPointer: "onPointerLeave", bubbles: false },
+    { type: "mouseover", pointer: "pointerover", react: "onMouseOver", reactPointer: "onPointerOver", bubbles: true },
+    { type: "mouseout", pointer: "pointerout", react: "onMouseOut", reactPointer: "onPointerOut", bubbles: true },
+    { type: "mousemove", pointer: "pointermove", react: "onMouseMove", reactPointer: "onPointerMove", bubbles: true },
+  ];
+  const POINTER_TYPES = new Set(POINTER_KINDS.flatMap(kind => [kind.type, kind.pointer]));
+  // The hosts the last commit gave a pointer callback, by record id, so a callback can name its innermost target.
+  let pointerRecords = new Map();
 
   function listenersFor(target, type, create) {
     let byType = eventListeners.get(target);
@@ -938,14 +950,29 @@
     return options === true || (options !== null && typeof options === "object" && !!options.capture);
   }
 
+  // The pointer listeners a host has, of any pointer type. A host's first and last one mark the frame, so commit gives the
+  // host (or takes away) the callback that native needs to hear the pointer for it.
+  function pointerListenerCount(target) {
+    const byType = eventListeners.get(target);
+    if (!byType) return 0;
+    let count = 0;
+    for (const type of POINTER_TYPES) {
+      const sets = byType.get(type);
+      if (sets) count += sets.capture.size + sets.bubble.size;
+    }
+    return count;
+  }
+
   function addListener(target, type, listener, options) {
     if (!listener) return;
     type = String(type);
+    const pointerBefore = POINTER_TYPES.has(type) ? pointerListenerCount(target) : -1;
     const sets = listenersFor(target, type, true);
     const set = isCapture(options) ? sets.capture : sets.bubble;
     if (set.has(listener)) return;
     set.add(listener);
     if (isClickType(type) && ++clickListeners === 1) global.__ract_dirty = true;
+    if (pointerBefore === 0) global.__ract_dirty = true;
   }
 
   function removeListener(target, type, listener, options) {
@@ -953,7 +980,9 @@
     const sets = listenersFor(target, type, false);
     if (!sets) return;
     const set = isCapture(options) ? sets.capture : sets.bubble;
-    if (set.delete(listener) && isClickType(type) && --clickListeners === 0) global.__ract_dirty = true;
+    if (!set.delete(listener)) return;
+    if (isClickType(type) && --clickListeners === 0) global.__ract_dirty = true;
+    if (POINTER_TYPES.has(type) && pointerListenerCount(target) === 0) global.__ract_dirty = true;
   }
 
   // A discarded host cannot be reached by events again, so its click listeners stop counting.
@@ -976,8 +1005,8 @@
     target.dispatchEvent = event => dispatchThrough(target, event);
   }
 
-  function makeMouseEvent(type, target) {
-    const event = new global.Event(type, { bubbles: true, cancelable: true });
+  function makeMouseEvent(type, target, bubbles = true) {
+    const event = new global.Event(type, { bubbles, cancelable: true });
     Object.assign(event, {
       target, currentTarget: target, button: 0, detail: 0, pointerType: "",
       ctrlKey: false, altKey: false, shiftKey: false, metaKey: false,
@@ -1645,7 +1674,7 @@
       classBase: undefined, styleOverride: undefined, styleBase: null, classList: null, style: null, dataset: null,
       imp: NO_ITEMS, clickFn: null, wantsBounds: false, readers: null, unownedRead: false,
       inputKey: null, uncontrolled: false,
-      sheet: undefined, sheetCss: "",
+      sheet: undefined, sheetCss: "", pointerFn: null,
     };
   }
 
@@ -2064,6 +2093,61 @@
     return record.clickFn;
   }
 
+  // The kinds a host's pointer callback serves, as a mask in POINTER_KINDS order: each kind a React prop or a listener asks for.
+  function pointerKindsOf(record, props) {
+    let kinds = 0;
+    const host = record.host;
+    // A host that never had a listener costs one WeakMap probe here, not one per kind.
+    const listening = eventListeners.has(host);
+    for (let k = 0; k < POINTER_KINDS.length; k++) {
+      const kind = POINTER_KINDS[k];
+      const asked = typeof props[kind.react] === "function" || typeof props[kind.reactPointer] === "function" ||
+        (listening && (hasListeners(host, kind.type) || hasListeners(host, kind.pointer)));
+      if (asked) kinds |= 1 << k;
+    }
+    return kinds;
+  }
+
+  function hasListeners(target, type) {
+    const sets = eventListeners.get(target)?.get(type);
+    return !!sets && sets.capture.size + sets.bubble.size > 0;
+  }
+
+  // One kind at one host: its listeners (at target, so no bubbling here) and its React handler, each with a fresh event.
+  // A stopPropagation in a listener also keeps the React handler from running, as it keeps React's root from hearing it.
+  function firePointer(record, kind, x, y, target) {
+    const host = record.host;
+    const props = record.props;
+    for (const [type, reactName] of [[kind.type, kind.react], [kind.pointer, kind.reactPointer]]) {
+      const handler = typeof props[reactName] === "function" ? props[reactName] : null;
+      const listening = hasListeners(host, type);
+      if (!handler && !listening) continue;
+      const event = makeMouseEvent(type, target.host, kind.bubbles);
+      event.clientX = x;
+      event.clientY = y;
+      if (type !== kind.type) event.pointerType = "mouse";
+      const stops = trackStopPropagation(event);
+      if (listening) fireAt(host, event, "target", stops);
+      if (handler && !stops.stop) {
+        event.currentTarget = host;
+        handler(event);
+      }
+    }
+  }
+
+  // The callback native calls for this host: [kind, x, y, target id]. The target is the innermost host under the pointer.
+  function pointerFnOf(record) {
+    if (!record.pointerFn) {
+      record.pointerFn = function (nums) {
+        const kind = POINTER_KINDS[nums[0]];
+        if (!kind) return;
+        const target = pointerRecords.get(nums[3]) ?? record;
+        firePointer(record, kind, nums[1], nums[2], target);
+      };
+    }
+    return record.pointerFn;
+  }
+
   // Reading geometry asks the next commit to measure this host; hosts never read stay unmeasured.
   function requestBounds(record) {
     if (record.wantsBounds) return;
@@ -2454,6 +2538,7 @@
     const imageOps = [];
     const seq = ++commitSeq;
     const inject = clickListeners > 0;
+    const pointerNext = new Map();
     let order = 0;
     function visit(node, parent, portal) {
       if (!node || node.type === "__text__") return;
@@ -2487,6 +2572,16 @@
           if (node.clickId !== undefined) committedProps = { ...committedProps, __onClickId: node.clickId };
         }
         if (node.layoutId !== undefined) committedProps = { ...committedProps, __onLayoutId: node.layoutId };
+        // A host that a React pointer prop or a pointer listener serves gets a pointer callback, on the node as click's is. A
+        // host with neither gets nothing, so native makes no box for it.
+        const pointerKinds = pointerKindsOf(record, props);
+        if (pointerKinds !== 0) {
+          if (node.pointerId === undefined) node.pointerId = registerCallback(pointerFnOf(record));
+          committedProps = {
+            ...committedProps, __onPointerId: node.pointerId, __pointerKinds: pointerKinds, __pointerKey: record.id,
+          };
+          pointerNext.set(record.id, record);
+        }
         node.props = committedProps;
         if (committedProps.__onClickId != null) {
           const onClick = callbacks[committedProps.__onClickId];
@@ -2547,6 +2642,7 @@
       node.props = { ...node.props, __onLayoutId: node.layoutId };
     }
     visit(tree, null);
+    pointerRecords = pointerNext;
     // Records not visited this commit are gone. A host that another record now owns is skipped.
     for (const record of hostNodes.values()) {
       if (record.seq === seq) continue;

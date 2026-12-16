@@ -616,7 +616,7 @@ fn dump_element_tree(el: &Element, depth: usize, out: &mut String) {
                 dump_element_tree(child, depth + 1, out);
             }
         }
-        Element::Measured(inner, _) => {
+        Element::Measured(inner, _) | Element::Pointer(inner, _) => {
             out.push_str(&format!("{pad}Measured\n"));
             dump_element_tree(inner, depth + 1, out);
         }

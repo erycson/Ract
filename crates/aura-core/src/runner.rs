@@ -287,8 +287,13 @@ impl FrameState {
     pub fn input(&mut self, event: &WindowEvent) -> (bool, Option<ComputedRect>) {
         match *event {
             WindowEvent::CursorMoved { x, y } => {
+                // Pointer handlers run first. One that changed state needs a frame, and then no narrower repaint applies.
+                let pointer_redraw = self.interaction.update_pointer(x, y);
                 if self.interaction.update_hover(x, y, &self.hits) {
-                    return (true, self.interaction.take_repaint_hint());
+                    return (true, if pointer_redraw { None } else { self.interaction.take_repaint_hint() });
+                }
+                if pointer_redraw {
+                    return (true, None);
                 }
             }
             WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Released, x, y } => {
@@ -487,6 +492,7 @@ pub(crate) fn layout_frame(
         Some(BuiltNode {
             taffy_id,
             on_layout: None,
+            on_pointer: None,
             background: None,
             kind: BuiltKind::Quad {
                 style: root_style,
