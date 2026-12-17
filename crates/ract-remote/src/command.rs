@@ -11,7 +11,7 @@ use aura_render::select::{Look, SelectSlot};
 use aura_render::DisplayCommand;
 use serde::{Deserialize, Serialize};
 
-use crate::WireError;
+use crate::{AssetPolicy, ServerMsg, WireError};
 
 /// A rectangle, compared bit for bit so that a diff can use `==`. Its wire form is that of `ComputedRect`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -206,15 +206,28 @@ pub struct ImageSender {
 }
 
 impl ImageSender {
-    /// The images in `list` that this connection has not had yet. They are marked as sent, so the messages must go out
-    /// before the frame that uses them.
-    pub fn take_new(&mut self, list: &[DisplayCommand]) -> Vec<ImageMsg> {
+    /// The messages for the images in `list` that this connection has not had yet. They are marked as sent, so the messages
+    /// must go out before the frame that uses them. An image whose file the policy places on the client is a reference
+    /// (`ImageRef`); any other image, or one with no file in the app's folder, carries its pixels (`Image`).
+    pub fn take_new(&mut self, list: &[DisplayCommand], assets: &AssetPolicy) -> Vec<ServerMsg> {
         let mut out = Vec::new();
         for cmd in list {
-            if let DisplayCommand::Image { key, width, height, rgba, .. } = cmd {
-                if self.sent.insert(*key) {
-                    out.push(ImageMsg { key: *key, width: *width, height: *height, rgba: rgba.to_vec() });
+            if let DisplayCommand::Image { key, width, height, rgba, file, .. } = cmd {
+                if !self.sent.insert(*key) {
+                    continue;
                 }
+                let reference = file.as_deref().and_then(|file| assets.via(&file.path).map(|via| (file, via)));
+                out.push(match reference {
+                    Some((file, via)) => ServerMsg::ImageRef {
+                        key: *key,
+                        width: *width,
+                        height: *height,
+                        path: file.path.clone(),
+                        digest: file.digest,
+                        via,
+                    },
+                    None => ServerMsg::Image(ImageMsg { key: *key, width: *width, height: *height, rgba: rgba.to_vec() }),
+                });
             }
         }
         out
@@ -364,6 +377,7 @@ mod tests {
     use std::sync::Arc;
 
     use aura_layout::{DisplayMode, Edges, FloatSide, FlexDir, Justify, OverflowMode, TableRole, Val};
+    use aura_render::AssetFile;
 
     use super::*;
     use crate::{decode, encode, FrameSender, ServerMsg};
@@ -481,11 +495,13 @@ mod tests {
     #[test]
     fn an_image_is_sent_once_per_connection_and_never_in_a_frame() {
         let list = [image(7, 64)];
+        let policy = AssetPolicy::default();
         let mut images = ImageSender::default();
-        let first = images.take_new(&list);
+        let first = images.take_new(&list, &policy);
+        let [ServerMsg::Image(pixels)] = &first[..] else { panic!("the pixels of the image: {first:?}") };
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].rgba.len(), 64 * 64 * 4);
-        assert!(images.take_new(&list).is_empty(), "the second frame must not send the pixels again");
+        assert_eq!(pixels.rgba.len(), 64 * 64 * 4);
+        assert!(images.take_new(&list, &policy).is_empty(), "the second frame must not send the pixels again");
 
         // A frame that uses the image carries the key, not the 16 KiB of pixels.
         let update = FrameSender::default().update(&list);
@@ -493,16 +509,52 @@ mod tests {
         assert!(frame.len() < 1024, "a frame with an image is {} bytes", frame.len());
 
         // A new connection has not been sent the image yet.
-        assert_eq!(ImageSender::default().take_new(&list).len(), 1);
+        assert_eq!(ImageSender::default().take_new(&list, &policy).len(), 1);
+    }
+
+    /// An image whose file is `img/a.png` in the app's folder.
+    fn file_image(key: u64, side: u32) -> DisplayCommand {
+        DisplayCommand::Image {
+            rect: rect(0.0),
+            key,
+            rgba: Arc::new(vec![9u8; (side * side * 4) as usize]),
+            width: side,
+            height: side,
+            border_radius: 0.0,
+            opacity: 1.0,
+            file: Some(Arc::new(AssetFile { path: "img/a.png".to_string(), digest: [3; 32] })),
+        }
+    }
+
+    #[test]
+    fn an_image_the_policy_places_on_the_client_is_sent_as_a_reference() {
+        let local = AssetPolicy::default().with_rule("img", crate::Source::Local).unwrap();
+        let sent = ImageSender::default().take_new(&[file_image(5, 2)], &local);
+        assert_eq!(
+            sent,
+            vec![ServerMsg::ImageRef {
+                key: 5,
+                width: 2,
+                height: 2,
+                path: "img/a.png".to_string(),
+                digest: [3; 32],
+                via: crate::Via::Local,
+            }]
+        );
+        // Under the default policy the server sends the pixels, and so does an image with no file (an SVG rasterized).
+        let server = ImageSender::default().take_new(&[file_image(5, 2)], &AssetPolicy::default());
+        assert!(matches!(server.as_slice(), [ServerMsg::Image(_)]));
+        let svg = ImageSender::default().take_new(&[image(6, 2)], &local);
+        assert!(matches!(svg.as_slice(), [ServerMsg::Image(_)]));
     }
 
     #[test]
     fn the_client_stores_an_image_once_and_checks_its_size() {
         let mut images = ImageSender::default();
-        let msg = images.take_new(&[image(7, 2)]).remove(0);
+        let msg = images.take_new(&[image(7, 2)], &AssetPolicy::default()).remove(0);
         let mut store = ImageStore::default();
         // The message goes through the wire format and comes back as the same pixels.
-        let msg: ImageMsg = match decode::<ServerMsg>(&encode(&ServerMsg::Image(msg)).unwrap()).unwrap() {
+        let msg: ImageMsg = match decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap() {
             ServerMsg::Image(msg) => msg,
             other => panic!("expected an image: {other:?}"),
         };
@@ -521,7 +573,9 @@ mod tests {
     #[test]
     fn a_wire_command_converts_back_and_an_image_without_pixels_is_left_out() {
         let mut store = ImageStore::default();
-        let msg = ImageSender::default().take_new(&[image(7, 2)]).remove(0);
+        let ServerMsg::Image(msg) = ImageSender::default().take_new(&[image(7, 2)], &AssetPolicy::default()).remove(0) else {
+            panic!("the pixels of the image");
+        };
         store.insert(msg).unwrap();
 
         let drawn = Cmd::Image { rect: rect(0.0).into(), key: 7, width: 2, height: 2, border_radius: 1.0, opacity: 0.5 };

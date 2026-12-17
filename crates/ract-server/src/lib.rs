@@ -21,7 +21,10 @@ use std::time::{Duration, Instant};
 
 use ract_dom::session::Session;
 use ract_net::{Heartbeat, Link, NetError};
-use ract_remote::{check_resize, decode, encode, ClientMsg, Event, PointerMode, Resume, ServerMsg, Token, TOKEN_BYTES};
+use ract_remote::{
+    check_resize, decode, encode, AssetPolicy, ClientMsg, Event, PointerMode, Resume, ServerMsg, Token, MAX_MESSAGE_BYTES,
+    TOKEN_BYTES,
+};
 
 /// How often the app's timers and jobs are run, as the runner's window ticks.
 const TICK: Duration = Duration::from_millis(16);
@@ -29,6 +32,8 @@ const TICK: Duration = Duration::from_millis(16);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the loop sleeps when there was nothing to read, run or send.
 const IDLE: Duration = Duration::from_millis(1);
+/// The bytes a message takes beyond the file itself: its tag, digest and length.
+const ASSET_MESSAGE_OVERHEAD: usize = 64;
 /// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
 /// recurses deeply when it runs a real app.
 const CONNECTION_STACK: usize = 16 << 20;
@@ -41,7 +46,7 @@ pub const DEFAULT_PARK_FOR: Duration = Duration::from_secs(180);
 pub const DEFAULT_MAX_PARKED: usize = 4;
 
 /// How the server is set up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// Live connections served at once. A connection over the limit is closed before its handshake.
     pub max_connections: usize,
@@ -53,6 +58,8 @@ pub struct Options {
     pub heartbeat: Heartbeat,
     /// How the input reaches the server: `Events` (the default) or `Stream`. Told to each client in its Welcome.
     pub pointer: PointerMode,
+    /// Where each client gets the files of the app: the server (the default), its own folder, or a URL (see `AssetPolicy`).
+    pub assets: AssetPolicy,
 }
 
 impl Default for Options {
@@ -63,6 +70,7 @@ impl Default for Options {
             max_parked: DEFAULT_MAX_PARKED,
             heartbeat: Heartbeat::default(),
             pointer: PointerMode::default(),
+            assets: AssetPolicy::default(),
         }
     }
 }
@@ -101,12 +109,13 @@ fn read(path: &Path) -> Result<String, String> {
 /// closed at once, before its handshake.
 pub fn serve(listener: TcpListener, app: AppSpec, options: Options) -> io::Result<()> {
     let app = Arc::new(app);
+    let limit = options.max_connections;
     let shared = Arc::new(Shared::new(options));
     let active = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, peer) = listener.accept()?;
-        if active.load(Ordering::SeqCst) >= options.max_connections {
-            eprintln!("ract-server: {peer} refused, {} connections are open", options.max_connections);
+        if active.load(Ordering::SeqCst) >= limit {
+            eprintln!("ract-server: {peer} refused, {limit} connections are open");
             continue;
         }
         active.fetch_add(1, Ordering::SeqCst);
@@ -256,6 +265,7 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
     let (width, height, scale, resume) = match first_message(&mut link)? {
         ClientMsg::Hello { width, height, scale, resume } => (width, height, scale, resume),
         ClientMsg::Input(_) => return Err("input before the Hello".to_string()),
+        ClientMsg::Want { .. } => return Err("an asset request before the Hello".to_string()),
     };
     check_resize(width, height, scale).map_err(|e| e.to_string())?;
 
@@ -280,6 +290,7 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
     let token = new_token()?;
     let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
     session.set_pointer_mode(shared.options.pointer);
+    session.set_assets(shared.options.assets.clone());
     shared.insert_live(&token);
     own(link, Some(slot), session, token, kind, shared)
 }
@@ -381,6 +392,15 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
                     match applied {
                         Ok(true) => due = true,
                         Ok(false) => {}
+                        Err(e) => return Stop::Failed(e.to_string()),
+                    }
+                }
+                // The bytes of a file the client could not get from its own folder or a URL. A file too large for one message
+                // is not sent, and the client keeps waiting for it, as it would for a file that is gone.
+                Ok(ClientMsg::Want { digest }) => {
+                    let data = session.asset(&digest).filter(|bytes| bytes.len() + ASSET_MESSAGE_OVERHEAD <= MAX_MESSAGE_BYTES);
+                    match encode(&ServerMsg::AssetBytes { digest, data }) {
+                        Ok(bytes) => link.queue(bytes),
                         Err(e) => return Stop::Failed(e.to_string()),
                     }
                 }

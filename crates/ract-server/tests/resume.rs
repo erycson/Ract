@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link};
-use ract_remote::{decode, encode, Button, ClientMsg, Event, InputEvent, Mirror, PointerMode, Resume, ServerMsg, Token};
+use ract_remote::{
+    decode, encode, AssetPolicy, Button, ClientMsg, Event, InputEvent, Mirror, PointerMode, Resume, ServerMsg, Token,
+};
 use ract_server::{serve, AppSpec, Options};
 
 const APP: &str = r#"
@@ -42,6 +44,7 @@ fn options() -> Options {
         max_parked: 4,
         heartbeat: Heartbeat::default(),
         pointer: PointerMode::Events,
+        assets: AssetPolicy::default(),
     }
 }
 

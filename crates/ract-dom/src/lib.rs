@@ -306,6 +306,20 @@ fn load_font_face_bytes(src: &str) -> Option<FontFile> {
         return Some(FontFile { file: None, data });
     }
     let rel = root_relative_path(src)?;
+    for root in asset_roots() {
+        let p = root.join(&rel);
+        if let Ok(bytes) = std::fs::read(&p) {
+            // The path is the one under the served root, which `root_relative_path` keeps inside it.
+            let file = aura_core::AssetFile::of(rel.clone(), &bytes);
+            return Some(FontFile { file: Some(file), data: bytes });
+        }
+    }
+    None
+}
+
+/// The folders an app's own files are read from, in the order they are tried: the bundle's public folders, then the
+/// parents of the first two program arguments.
+fn asset_roots() -> Vec<std::path::PathBuf> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(base) = std::env::var("RACT_PUBLIC_DIR") {
         let bp = std::path::PathBuf::from(base);
@@ -326,15 +340,20 @@ fn load_font_face_bytes(src: &str) -> Option<FontFile> {
             }
         }
     }
-    for root in roots {
-        let p = root.join(&rel);
-        if let Ok(bytes) = std::fs::read(&p) {
-            // The path is the one under the served root, which `root_relative_path` keeps inside it.
-            let file = aura_core::AssetFile::of(rel.clone(), &bytes);
-            return Some(FontFile { file: Some(file), data: bytes });
-        }
+    roots
+}
+
+/// The bytes of the file at `path` under the app's folders, if they hash to `digest`. A path that leaves those folders is
+/// no file of the app, and a file that differs from the digest the client was given is not the one it asked for, so
+/// nothing is returned for either.
+pub fn read_asset(path: &str, digest: &[u8; 32]) -> Option<Vec<u8>> {
+    if !ract_remote::is_safe_path(path) {
+        return None;
     }
-    None
+    asset_roots().into_iter().find_map(|root| {
+        let bytes = std::fs::read(root.join(path)).ok()?;
+        (aura_core::AssetFile::of(path.to_string(), &bytes).digest == *digest).then_some(bytes)
+    })
 }
 
 /// The text of each `<style>` block in `html`, in document order. The page's own styles come before the bundle's

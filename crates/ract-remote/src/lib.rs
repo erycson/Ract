@@ -7,19 +7,25 @@
 //! (`FrameSender`), which refers to images by key and carries no pixels. The client sends `ClientMsg`s: a `Hello` with its
 //! window size first, then `InputEvent`s, which the server runs through an `InputGate`.
 //!
+//! An asset file the developer keeps on the client, or at a URL, goes as a reference instead: `FontRef` and `ImageRef`
+//! name the file's path and digest and where to get it (`asset`). The client takes the bytes from there, checks the
+//! digest, and asks the server with `ClientMsg::Want` only if it cannot; the server answers with `AssetBytes`.
+//!
 //! Messages are encoded with postcard, the format `ract-css` already uses. `encode` and `decode` refuse anything over
 //! `MAX_MESSAGE_BYTES`, and a decoded message is checked again by the receiver (`Screen::apply`, `ImageStore::insert`,
 //! `InputGate::admit`, `check_resize`), since the peer is untrusted.
 
+mod asset;
 mod command;
 mod frame;
 mod input;
 mod mirror;
 
+pub use asset::{asset_url, is_safe_path, parse_rule, parse_source, AssetPolicy, Digest, Source, Via};
 pub use command::{Cmd, ImageMsg, ImageSender, ImageStore, Rect, StoredImage};
 pub use frame::{FrameSender, FrameUpdate, Screen};
 pub use input::{check_resize, Button, Event, InputEvent, InputGate};
-pub use mirror::Mirror;
+pub use mirror::{Mirror, Need};
 
 use std::fmt;
 
@@ -77,6 +83,14 @@ pub enum ServerMsg {
     /// The server has run the pointer input numbered `seq`. A client sends one pointer move at a time and waits for this
     /// before it sends the next. Last in the enum, so the earlier messages keep their numbers on the wire.
     Ack { seq: u64 },
+    /// A font file the client takes from `via`, in place of `Font`. `path` names it in the app's folder and `digest` is its
+    /// SHA-256. It keeps its place in the order of the fonts. Appended after `Ack`, so the earlier numbers do not change.
+    FontRef { path: String, digest: Digest, via: Via },
+    /// An image whose pixels the client takes from `via`, in place of `Image`: the file at `path`, which decodes to the
+    /// pixels of `key` at `width` x `height`. Appended after `FontRef`.
+    ImageRef { key: u64, width: u32, height: u32, path: String, digest: Digest, via: Via },
+    /// The bytes of a file the client asked for with `ClientMsg::Want`, or None when the server cannot read that file.
+    AssetBytes { digest: Digest, data: Option<Vec<u8>> },
 }
 
 /// A message from the client to the server. The first one must be `Hello`, which gives the window the session lays out.
@@ -85,6 +99,9 @@ pub enum ClientMsg {
     /// The window's size in device pixels, its scale factor, and the token of the session to resume, if the client has one.
     Hello { width: u32, height: u32, scale: f32, resume: Option<Token> },
     Input(InputEvent),
+    /// The client could not get the file with this digest from its own source, so the server sends its bytes. Appended
+    /// after `Input`.
+    Want { digest: Digest },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +120,8 @@ pub enum WireError {
     ImageAlreadySent { key: u64 },
     /// A resize with a width, height or scale outside the accepted range.
     BadResize { width: u32, height: u32, scale: f32 },
+    /// The bytes of an asset do not hash to the digest they came with.
+    DigestMismatch { digest: Digest },
 }
 
 impl std::fmt::Display for WireError {
@@ -119,6 +138,7 @@ impl std::fmt::Display for WireError {
             WireError::BadResize { width, height, scale } => {
                 write!(f, "resize to {width}x{height} at scale {scale} is out of range")
             }
+            WireError::DigestMismatch { .. } => write!(f, "the bytes of an asset do not match its digest"),
         }
     }
 }
@@ -217,6 +237,29 @@ mod tests {
             let hello = ClientMsg::Hello { width: 1600, height: 1000, scale: 1.25, resume };
             assert_eq!(decode::<ClientMsg>(&encode(&hello).unwrap()).unwrap(), hello);
         }
+    }
+
+    #[test]
+    fn asset_references_and_bytes_round_trip() {
+        let digest = [9u8; 32];
+        let msgs = [
+            ServerMsg::FontRef { path: "fonts/a.woff2".to_string(), digest, via: Via::Local },
+            ServerMsg::ImageRef {
+                key: 4,
+                width: 2,
+                height: 3,
+                path: "img/a.png".to_string(),
+                digest,
+                via: Via::Url("https://cdn.example.com/app".to_string()),
+            },
+            ServerMsg::AssetBytes { digest, data: Some(vec![1, 2, 3]) },
+            ServerMsg::AssetBytes { digest, data: None },
+        ];
+        for msg in msgs {
+            assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
+        }
+        let want = ClientMsg::Want { digest };
+        assert_eq!(decode::<ClientMsg>(&encode(&want).unwrap()).unwrap(), want);
     }
 
     #[test]

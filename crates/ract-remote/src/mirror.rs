@@ -1,14 +1,39 @@
 //! The client's copy of what the server sends: fonts to register, the images, and the display list to draw.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use aura_render::hover::{clip_region, hover_variant, hovered_ids, HoverSlot};
 use aura_render::scroll::{self, ScrollMark};
 use aura_render::select::{self, Outcome, PopupState, SelectPopup, SelectSlot};
 use aura_layout::ComputedRect;
-use aura_render::DisplayCommand;
+use aura_render::{content_digest, decode_image_bytes, DisplayCommand};
 
-use crate::{Button, Event, ImageStore, Screen, ServerMsg, WireError};
+use crate::{Button, Digest, Event, ImageMsg, ImageStore, Screen, ServerMsg, Via, WireError};
+
+/// Where the client gets an asset it does not have yet: the reference the server sent for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    pub path: String,
+    pub digest: Digest,
+    pub via: Via,
+}
+
+/// A font file in the order the server sent it: its bytes, or the reference of a file the client has not got yet.
+#[derive(Debug)]
+enum Font {
+    Ready(Vec<u8>),
+    Wait(Need),
+}
+
+/// An image that waits for its file: the key and size the server gave it, and where the file comes from.
+#[derive(Debug)]
+struct ImageWait {
+    key: u64,
+    width: u32,
+    height: u32,
+    need: Need,
+}
 
 /// What a popup's outcome sends on: the input itself, nothing, or the choice as `Event::Choose`.
 fn passed(outcome: Outcome, event: Event) -> Option<Event> {
@@ -132,12 +157,18 @@ pub struct Mirror {
     /// Where the pointer is, in the frame's coordinates, as the last `pointer` call put it. A view the client moves brings
     /// its regions under a pointer that did not move, so the hover state is taken again from here.
     pointer_at: Option<(f32, f32)>,
-    fonts: Vec<Vec<u8>>,
+    /// The font files in the order the server sent them, until the renderer takes the ready ones (`take_fonts`).
+    fonts: Vec<Font>,
     /// Font files this client has received and queued for registration, on every connection so far.
     fonts_total: usize,
     /// Font files of a resumed session that the client already has, to be skipped as the server replays them.
     fonts_to_skip: usize,
     sans: Option<String>,
+    /// The images whose file the client has not got yet. A resumed connection sends them again.
+    image_waits: Vec<ImageWait>,
+    /// The bytes of every asset the client has, by digest, so a file it has once is not fetched again. Each one was checked
+    /// against its digest before it was kept.
+    cache: HashMap<Digest, Arc<Vec<u8>>>,
     frame_changed: bool,
     /// The scroll views of the last frame that was drawn, by id: what the server painted each at, and what the client shows.
     scrolls: BTreeMap<String, ScrollState>,
@@ -152,6 +183,8 @@ impl Mirror {
     /// and its images and frames start again from nothing. The last frame stays on screen until the first new one arrives.
     pub fn begin(&mut self, resumed: bool) {
         self.images.clear();
+        // The server sends the references of the images again, so the ones waiting now are sent again with them.
+        self.image_waits.clear();
         self.screen = Screen::default();
         self.fonts_to_skip = if resumed { self.fonts_total } else { 0 };
         // A press or a key from the old connection has no release or key up to pair with on this one.
@@ -186,14 +219,37 @@ impl Mirror {
                 Ok(())
             }
             ServerMsg::Font { data } => {
-                if self.fonts_to_skip > 0 {
-                    self.fonts_to_skip -= 1;
-                } else {
-                    self.fonts.push(data);
-                    self.fonts_total += 1;
+                if !self.skip_font() {
+                    self.fonts.push(Font::Ready(data));
                 }
                 Ok(())
             }
+            ServerMsg::FontRef { path, digest, via } => {
+                if !self.skip_font() {
+                    let font = match self.cache.get(&digest) {
+                        Some(bytes) => Font::Ready((**bytes).clone()),
+                        None => Font::Wait(Need { path, digest, via }),
+                    };
+                    self.fonts.push(font);
+                }
+                Ok(())
+            }
+            ServerMsg::ImageRef { key, width, height, path, digest, via } => {
+                let wait = ImageWait { key, width, height, need: Need { path, digest, via } };
+                match self.cache.get(&digest).cloned() {
+                    Some(bytes) => {
+                        if self.add_image(&wait, bytes.as_slice())? && self.rebuild() {
+                            self.frame_changed = true;
+                        }
+                    }
+                    None => self.image_waits.push(wait),
+                }
+                Ok(())
+            }
+            ServerMsg::AssetBytes { digest, data } => match data {
+                Some(bytes) => self.provide(digest, bytes),
+                None => Ok(()),
+            },
             ServerMsg::Sans { family } => {
                 self.sans = Some(family);
                 Ok(())
@@ -201,9 +257,86 @@ impl Mirror {
         }
     }
 
-    /// The font files received since the last call, in the order the server sent them.
+    /// Whether the font the server just sent is one a resumed connection already has, as the replay sends them. A font that
+    /// is not skipped counts towards `fonts_total`, so that every font the client has queued is counted once.
+    fn skip_font(&mut self) -> bool {
+        if self.fonts_to_skip > 0 {
+            self.fonts_to_skip -= 1;
+            return true;
+        }
+        self.fonts_total += 1;
+        false
+    }
+
+    /// The font files received since the last call, in the order the server sent them. A font that waits for its file holds
+    /// back the ones after it, so the order holds.
     pub fn take_fonts(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.fonts)
+        let ready = self.fonts.iter().take_while(|font| matches!(font, Font::Ready(_))).count();
+        self.fonts
+            .drain(..ready)
+            .filter_map(|font| match font {
+                Font::Ready(data) => Some(data),
+                Font::Wait(_) => None,
+            })
+            .collect()
+    }
+
+    /// What the client must get before it can draw what the server has sent: the file of each font and image that waits, once
+    /// per digest, in the order they came. Each one goes to `provide`.
+    pub fn needs(&self) -> Vec<Need> {
+        let fonts = self.fonts.iter().filter_map(|font| match font {
+            Font::Wait(need) => Some(need),
+            Font::Ready(_) => None,
+        });
+        let images = self.image_waits.iter().map(|wait| &wait.need);
+        let mut out: Vec<Need> = Vec::new();
+        for need in fonts.chain(images) {
+            if !out.iter().any(|known| known.digest == need.digest) {
+                out.push(need.clone());
+            }
+        }
+        out
+    }
+
+    /// Takes the bytes of the asset with `digest`, read from the client's folder, fetched from a URL, or sent by the server.
+    /// They must hash to `digest`: otherwise they are refused, and nothing changes. The bytes are kept, and every font and
+    /// image that waits for them gets them.
+    pub fn provide(&mut self, digest: Digest, bytes: Vec<u8>) -> Result<(), WireError> {
+        if content_digest(&bytes) != digest {
+            return Err(WireError::DigestMismatch { digest });
+        }
+        for font in &mut self.fonts {
+            if matches!(font, Font::Wait(need) if need.digest == digest) {
+                *font = Font::Ready(bytes.clone());
+                self.frame_changed = true;
+            }
+        }
+        let (waiting_now, still_waiting): (Vec<ImageWait>, Vec<ImageWait>) =
+            std::mem::take(&mut self.image_waits).into_iter().partition(|wait| wait.need.digest == digest);
+        self.image_waits = still_waiting;
+        let bytes = Arc::new(bytes);
+        let mut drew = false;
+        for wait in &waiting_now {
+            drew |= self.add_image(wait, bytes.as_slice())?;
+        }
+        self.cache.insert(digest, bytes);
+        if drew && self.rebuild() {
+            self.frame_changed = true;
+        }
+        Ok(())
+    }
+
+    /// Stores the image `wait` describes, decoded from `bytes`. Returns false, and leaves the image out, when the file is not
+    /// an image of the size the server gave.
+    fn add_image(&mut self, wait: &ImageWait, bytes: &[u8]) -> Result<bool, WireError> {
+        let Some((width, height, rgba)) = decode_image_bytes(bytes) else {
+            return Ok(false);
+        };
+        if (width, height) != (wait.width, wait.height) {
+            return Ok(false);
+        }
+        self.images.insert(ImageMsg { key: wait.key, width, height, rgba })?;
+        Ok(true)
     }
 
     /// The sans family received since the last call, if it changed.
@@ -562,7 +695,36 @@ mod tests {
     use aura_layout::ComputedRect;
 
     use super::*;
-    use crate::{Cmd, FrameSender, FrameUpdate, ImageSender};
+    use crate::{AssetPolicy, Cmd, FrameSender, FrameUpdate, ImageSender};
+
+    /// A 2x2 PNG, as a file in the app's folder holds it.
+    const PNG: [u8; 134] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xB6, 0x0D, 0x24, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47,
+        0x42, 0x00, 0xAE, 0xCE, 0x1C, 0xE9, 0x00, 0x00, 0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC,
+        0x61, 0x05, 0x00, 0x00, 0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x0E, 0xC3, 0x00, 0x00, 0x0E, 0xC3, 0x01, 0xC7,
+        0x6F, 0xA8, 0x64, 0x00, 0x00, 0x00, 0x1B, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x63, 0x38, 0x21, 0x27, 0xF7, 0x5F, 0xEE,
+        0x84, 0xDC, 0x7F, 0x06, 0x39, 0xB9, 0x13, 0xFF, 0x19, 0x18, 0x18, 0xFE, 0x03, 0x00, 0x41, 0x80, 0x07, 0x09, 0xCD, 0x84,
+        0xC7, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    /// The command of a 2x2 image with `key`, as a frame draws it.
+    fn png_image(key: u64) -> DisplayCommand {
+        DisplayCommand::Image {
+            rect: ComputedRect { x: 0.0, y: 0.0, width: 2.0, height: 2.0 },
+            key,
+            rgba: std::sync::Arc::new(vec![3u8; 16]),
+            width: 2,
+            height: 2,
+            border_radius: 0.0,
+            opacity: 1.0,
+            file: None,
+        }
+    }
+
+    fn font_ref(digest: Digest) -> ServerMsg {
+        ServerMsg::FontRef { path: "fonts/a.woff2".to_string(), digest, via: Via::Local }
+    }
 
     fn clip(x: f32) -> DisplayCommand {
         DisplayCommand::PushClip(ComputedRect { x, y: 0.0, width: 1.0, height: 1.0 })
@@ -665,7 +827,7 @@ mod tests {
             file: None,
         };
         let list = [image];
-        let pixels = ImageSender::default().take_new(&list).remove(0);
+        let pixels = ImageSender::default().take_new(&list, &AssetPolicy::default()).remove(0);
         let update = FrameSender::default().update(&list);
 
         // A frame before the pixels is drawn without the image, and does not panic.
@@ -675,9 +837,97 @@ mod tests {
 
         // The pixels arrive, and the next frame draws the image.
         let mut mirror = Mirror::default();
-        mirror.apply(ServerMsg::Image(pixels)).unwrap();
+        mirror.apply(pixels).unwrap();
         mirror.apply(ServerMsg::Frame(update)).unwrap();
         assert_eq!(mirror.display().len(), 1);
+    }
+
+    #[test]
+    fn a_font_waits_for_its_file_and_holds_back_the_fonts_after_it() {
+        let bytes = b"font a".to_vec();
+        let digest = content_digest(&bytes);
+        let mut mirror = Mirror::default();
+        mirror.apply(font_ref(digest)).unwrap();
+        mirror.apply(ServerMsg::Font { data: vec![2] }).unwrap();
+        assert!(mirror.take_fonts().is_empty(), "the font after a waiting one waits too");
+        assert_eq!(mirror.needs(), vec![Need { path: "fonts/a.woff2".to_string(), digest, via: Via::Local }]);
+
+        // Bytes that do not hash to the digest change nothing.
+        assert_eq!(mirror.provide(digest, b"font b".to_vec()), Err(WireError::DigestMismatch { digest }));
+        assert!(mirror.take_fonts().is_empty());
+        assert_eq!(mirror.needs().len(), 1);
+
+        mirror.provide(digest, bytes.clone()).unwrap();
+        assert_eq!(mirror.take_fonts(), vec![bytes, vec![2]]);
+        assert!(mirror.needs().is_empty());
+    }
+
+    #[test]
+    fn a_font_the_client_has_already_is_registered_at_once() {
+        let bytes = b"font a".to_vec();
+        let digest = content_digest(&bytes);
+        let mut mirror = Mirror::default();
+        mirror.provide(digest, bytes.clone()).unwrap();
+        mirror.apply(font_ref(digest)).unwrap();
+        assert_eq!(mirror.take_fonts(), vec![bytes]);
+        assert!(mirror.needs().is_empty());
+    }
+
+    #[test]
+    fn an_image_ref_is_drawn_once_its_file_is_provided() {
+        let digest = content_digest(&PNG);
+        let list = [png_image(7)];
+        let mut mirror = Mirror::default();
+        let reference = ServerMsg::ImageRef { key: 7, width: 2, height: 2, path: "img/a.png".to_string(), digest, via: Via::Local };
+        mirror.apply(reference).unwrap();
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&list))).unwrap();
+        assert!(mirror.display().is_empty(), "the image waits for its file");
+        assert_eq!(mirror.needs().len(), 1);
+
+        mirror.provide(digest, PNG.to_vec()).unwrap();
+        assert_eq!(mirror.display().len(), 1);
+        assert!(mirror.needs().is_empty());
+        assert!(mirror.take_frame_changed(), "the window is told to draw the image");
+    }
+
+    #[test]
+    fn an_image_file_of_another_size_than_the_server_gave_is_left_out() {
+        let digest = content_digest(&PNG);
+        let mut mirror = Mirror::default();
+        let reference = ServerMsg::ImageRef { key: 7, width: 3, height: 3, path: "img/a.png".to_string(), digest, via: Via::Local };
+        mirror.apply(reference).unwrap();
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&[png_image(7)]))).unwrap();
+        mirror.provide(digest, PNG.to_vec()).unwrap();
+        assert!(mirror.display().is_empty(), "the file is 2x2, and the server said 3x3");
+    }
+
+    #[test]
+    fn a_new_connection_forgets_the_images_it_waited_for_and_the_server_sends_them_again() {
+        let digest = content_digest(&PNG);
+        let reference = ServerMsg::ImageRef { key: 7, width: 2, height: 2, path: "img/a.png".to_string(), digest, via: Via::Local };
+        let mut mirror = Mirror::default();
+        mirror.apply(reference.clone()).unwrap();
+        assert_eq!(mirror.needs().len(), 1);
+        mirror.begin(true);
+        assert!(mirror.needs().is_empty());
+        mirror.apply(reference).unwrap();
+        mirror.provide(digest, PNG.to_vec()).unwrap();
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&[png_image(7)]))).unwrap();
+        assert_eq!(mirror.display().len(), 1);
+    }
+
+    #[test]
+    fn bytes_the_server_sends_for_a_want_are_checked_like_any_others() {
+        let bytes = b"font a".to_vec();
+        let digest = content_digest(&bytes);
+        let mut mirror = Mirror::default();
+        mirror.apply(font_ref(digest)).unwrap();
+        let wrong = ServerMsg::AssetBytes { digest, data: Some(b"bad".to_vec()) };
+        assert_eq!(mirror.apply(wrong), Err(WireError::DigestMismatch { digest }));
+        mirror.apply(ServerMsg::AssetBytes { digest, data: None }).unwrap();
+        assert!(mirror.take_fonts().is_empty(), "nothing that came matched, so the font still waits");
+        mirror.apply(ServerMsg::AssetBytes { digest, data: Some(bytes.clone()) }).unwrap();
+        assert_eq!(mirror.take_fonts(), vec![bytes]);
     }
 
     fn quad_colour(mirror: &Mirror) -> Option<aura_layout::Color> {

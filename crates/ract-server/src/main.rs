@@ -2,13 +2,14 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ract_remote::PointerMode;
+use ract_remote::{parse_rule, parse_source, AssetPolicy, PointerMode, Source};
 use ract_server::{load_app, serve, Options, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED, DEFAULT_PARK_FOR};
 
 const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream]
+                   [--assets SOURCE] [--asset PREFIX=SOURCE]...
 
 The folder holds bundle.css and bundle.js, as ract-runner loads them. index.html styles and the file named by RACT_PRELOAD
 are read as the runner reads them.
@@ -22,6 +23,10 @@ Options:
   --pointer MODE        how the input reaches the server: events (default) or stream. Events: the client resolves the hover
                         states and selects it can, and sends the pointer only where a box takes it. Stream: every input is
                         sent as it happens, and the server paints every state.
+  --assets SOURCE       where each client gets the app's fonts and images (default server). server: sent as bytes by this
+                        server. local: read from the client's own program folder, checked by digest, server as fallback.
+                        url:BASE: downloaded from BASE/path by the client, checked by digest, server as fallback.
+  --asset PREFIX=SOURCE the same, for the files under PREFIX (the longest prefix that names a file decides). Repeatable.
   -h, --help            show this help
 
 Security: there is no authentication and no TLS yet. Anyone who can reach the address can run the app and send it input.
@@ -51,6 +56,8 @@ fn run() -> Result<(), String> {
         max_parked: DEFAULT_MAX_PARKED,
         ..Options::default()
     };
+    let mut assets_default = Source::Server;
+    let mut asset_rules: Vec<(String, Source)> = Vec::new();
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -83,6 +90,14 @@ fn run() -> Result<(), String> {
                     _ => return Err(format!("--pointer {value}: expected events or stream")),
                 };
             }
+            "--assets" => {
+                let value = rest.next().ok_or("--assets needs server, local or url:BASE")?;
+                assets_default = parse_source(&value).map_err(|e| format!("--assets {value}: {e}"))?;
+            }
+            "--asset" => {
+                let value = rest.next().ok_or("--asset needs PREFIX=SOURCE")?;
+                asset_rules.push(parse_rule(&value).map_err(|e| format!("--asset {value}: {e}"))?);
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             path => {
                 if folder.replace(PathBuf::from(path)).is_some() {
@@ -93,6 +108,11 @@ fn run() -> Result<(), String> {
     }
     let folder = folder.ok_or("no app folder given")?;
     let folder = std::fs::canonicalize(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let mut assets = AssetPolicy::new(assets_default);
+    for (prefix, source) in asset_rules {
+        assets = assets.with_rule(&prefix, source)?;
+    }
+    options.assets = assets;
 
     // The runner points font lookups at the bundle's folder unless told otherwise; the server does the same.
     if std::env::var_os("RACT_PUBLIC_DIR").is_none() {

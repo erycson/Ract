@@ -10,20 +10,24 @@
 //! `Client` is the connection without a window: the tests and the measurements use it. The binary adds a window (Windows),
 //! which draws the list with `aura-render`.
 
+mod assets;
 mod banner;
 pub mod measure;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link, NetError};
 pub use ract_remote::{PointerMode, Resume};
-use ract_remote::{decode, encode, ClientMsg, Event, InputEvent, Mirror, ServerMsg, Token};
+use ract_remote::{asset_url, decode, encode, ClientMsg, Digest, Event, InputEvent, Mirror, ServerMsg, Token, Via};
 
+pub use assets::Assets;
+use assets::{parse_hosts, read_local, Fetcher};
 pub use banner::banner;
 
 /// How long `Client::connect` waits for the first connection.
@@ -94,6 +98,8 @@ pub struct Received {
     pub image_bytes: usize,
     /// Font files and the sans family.
     pub font_bytes: usize,
+    /// Bytes of files the client asked the server for, because it could not get them from its folder or a URL.
+    pub asset_bytes: usize,
 }
 
 impl Received {
@@ -102,6 +108,7 @@ impl Received {
         self.frames += other.frames;
         self.image_bytes += other.image_bytes;
         self.font_bytes += other.font_bytes;
+        self.asset_bytes += other.asset_bytes;
     }
 }
 
@@ -128,6 +135,16 @@ pub struct Client {
     next_attempt: Instant,
     wait: Duration,
     mirror: Mirror,
+    /// Where the app's files come from (see `Assets`), and the fetcher that reads the URL ones from the listed hosts.
+    assets: Assets,
+    fetcher: Arc<Fetcher>,
+    /// The digests of the files being fetched, one thread each, and the results as they come in.
+    fetching: HashSet<Digest>,
+    fetched_tx: Sender<(Digest, Result<Vec<u8>, String>)>,
+    fetched_rx: Receiver<(Digest, Result<Vec<u8>, String>)>,
+    /// The digests the client has asked of the server, or failed to get, on this connection. They are not tried again until the
+    /// next connection, so a file that cannot be had is not read or fetched over and over.
+    settled: HashSet<Digest>,
     seq: u64,
     /// Input that the session may not have run yet, bounded by `queue_limit`. After a resume the ones the session already ran
     /// are dropped, and the rest go out again.
@@ -174,6 +191,7 @@ impl Client {
     /// connection is made by `poll`, and it is made again by itself after a drop.
     pub fn start(addr: SocketAddr, width: u32, height: u32, scale: f32, options: ClientOptions) -> Self {
         let now = Instant::now();
+        let (fetched_tx, fetched_rx) = mpsc::channel();
         Self {
             addr,
             options,
@@ -188,6 +206,12 @@ impl Client {
             next_attempt: now,
             wait: options.backoff,
             mirror: Mirror::default(),
+            assets: Assets::default(),
+            fetcher: Arc::new(Fetcher::new(Vec::new())),
+            fetching: HashSet::new(),
+            fetched_tx,
+            fetched_rx,
+            settled: HashSet::new(),
             seq: 0,
             pending: VecDeque::new(),
             pointer: None,
@@ -203,9 +227,23 @@ impl Client {
         }
     }
 
+    /// Sets where the app's files come from: the folder that files from the server's `Via::Local` are read from, and the hosts
+    /// that `Via::Url` files may be fetched from. Call it before the first poll. A host that cannot be read is an error.
+    pub fn set_assets(&mut self, assets: Assets) -> Result<(), String> {
+        self.fetcher = Arc::new(Fetcher::new(parse_hosts(&assets.hosts)?));
+        self.assets = assets;
+        Ok(())
+    }
+
     /// Connects, and waits until the first connection is up. Fails after 10 seconds. Used by tests and measurements.
     pub fn connect(addr: SocketAddr, width: u32, height: u32, scale: f32) -> Result<Self, String> {
+        Self::connect_with(addr, width, height, scale, Assets::default())
+    }
+
+    /// `connect`, with the app's files taken from `assets`.
+    pub fn connect_with(addr: SocketAddr, width: u32, height: u32, scale: f32, assets: Assets) -> Result<Self, String> {
         let mut client = Self::start(addr, width, height, scale, ClientOptions::default());
+        client.set_assets(assets)?;
         let deadline = Instant::now() + CONNECT_WAIT;
         while client.state != ConnState::Online {
             let got = client.poll()?;
@@ -484,6 +522,7 @@ impl Client {
     pub fn poll(&mut self) -> Result<Received, String> {
         let mut got = Received::default();
         self.collect_attempt();
+        self.collect_fetches();
         if self.link.is_some() {
             self.pump(&mut got)?;
             // A new frame may have brought a hover state that only the server can paint, which needs the pointer.
@@ -497,7 +536,73 @@ impl Client {
         } else {
             self.start_attempt();
         }
+        self.resolve_assets();
         Ok(got)
+    }
+
+    /// Takes in the files that the fetches brought. A file that does not hash to its digest, or that could not be fetched, is
+    /// asked of the server instead.
+    fn collect_fetches(&mut self) {
+        while let Ok((digest, result)) = self.fetched_rx.try_recv() {
+            self.fetching.remove(&digest);
+            let bytes = match result {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    eprintln!("ract-client: {e}; the server sends that file");
+                    self.want(digest);
+                    continue;
+                }
+            };
+            if self.mirror.provide(digest, bytes).is_err() {
+                eprintln!("ract-client: a fetched file does not match its digest; the server sends it");
+                self.want(digest);
+            }
+        }
+    }
+
+    /// Gets each file that the mirror still waits for from the place the server named it: the program's folder, or a listed
+    /// URL. The file the server sends is asked for only when neither has it (see `want`).
+    fn resolve_assets(&mut self) {
+        for need in self.mirror.needs() {
+            if self.settled.contains(&need.digest) || self.fetching.contains(&need.digest) {
+                continue;
+            }
+            match need.via {
+                Via::Local => {
+                    let bytes = self.assets.dir.as_deref().and_then(|dir| read_local(dir, &need.path));
+                    if !bytes.is_some_and(|bytes| self.mirror.provide(need.digest, bytes).is_ok()) {
+                        self.want(need.digest);
+                    }
+                }
+                Via::Url(base) => {
+                    let url = asset_url(&base, &need.path);
+                    if !self.fetcher.allows(&url) {
+                        eprintln!("ract-client: {url} is not on a listed host; the server sends that file");
+                        self.want(need.digest);
+                        continue;
+                    }
+                    self.fetching.insert(need.digest);
+                    let fetcher = Arc::clone(&self.fetcher);
+                    let fetched = self.fetched_tx.clone();
+                    let digest = need.digest;
+                    thread::spawn(move || {
+                        let _ = fetched.send((digest, fetcher.get(&url)));
+                    });
+                }
+            }
+        }
+    }
+
+    /// Asks the server for the bytes of a file the client could not get itself. The request goes out with the connection, once
+    /// per connection, and a connection that is not up yet sends it when it comes.
+    fn want(&mut self, digest: Digest) {
+        self.settled.insert(digest);
+        if let Some(link) = self.link.as_mut() {
+            if let Ok(bytes) = encode(&ClientMsg::Want { digest }) {
+                link.queue(bytes);
+            }
+        }
+        self.flush();
     }
 
     /// Polls until a frame has arrived, and returns what the polls took in on the way. A frame that `connect` took in is
@@ -547,8 +652,9 @@ impl Client {
                                 got.frames += 1;
                                 first_frame = true;
                             }
-                            ServerMsg::Image(_) => got.image_bytes += len,
-                            ServerMsg::Font { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
+                            ServerMsg::Image(_) | ServerMsg::ImageRef { .. } => got.image_bytes += len,
+                            ServerMsg::Font { .. } | ServerMsg::FontRef { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
+                            ServerMsg::AssetBytes { .. } => got.asset_bytes += len,
                             ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
                             ServerMsg::Ack { seq } => acks.push(*seq),
                         }
@@ -666,6 +772,8 @@ impl Client {
         self.pointer_in_flight = None;
         self.pointer_wait.clear();
         self.pointer_end = None;
+        // A new connection may name the files again, and the server may have them now.
+        self.settled.clear();
         self.wait = self.options.backoff;
         match resume {
             Resume::New => self.mirror.begin(false),

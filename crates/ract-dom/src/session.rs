@@ -2,13 +2,22 @@
 //! `FrameUpdate` with the images the client has not been sent yet. Layout and paint are the window's own, through
 //! `FrameState`, and text is measured with the window's font handling, through `TextFonts`.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::{ElementState, HookContext, MouseButton, Element, TextFonts, WindowEvent};
-use ract_remote::{Button, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError};
+use ract_remote::{
+    AssetPolicy, Button, Digest, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError,
+};
 
-use crate::{engine_root, startup_fonts, tick_app, AppHost, AppSource, JsEngine};
+use crate::{engine_root, read_asset, startup_fonts, tick_app, AppHost, AppSource, JsEngine};
+
+/// One font or sans family registered on the session. It is sent to a client as the message `font_message` makes of it.
+enum FontItem {
+    Face(FontFile),
+    Sans(String),
+}
 
 /// One app running with no window. See the module docs.
 pub struct Session {
@@ -22,9 +31,14 @@ pub struct Session {
     images: ImageSender,
     frames: FrameSender,
     /// Every font and sans family registered, in order. A resumed connection is sent all of them again.
-    fonts: Vec<ServerMsg>,
+    fonts: Vec<FontItem>,
     /// How many of `fonts` the current connection has been sent.
     fonts_sent: usize,
+    /// Where the client gets each file of the app, as the server set it (see `set_assets`).
+    assets: AssetPolicy,
+    /// The path of each file the client was sent a reference to, by digest. The client's request for a file's bytes is
+    /// answered only from these, so a client reads no file the session has not named to it.
+    referenced: HashMap<Digest, String>,
     /// Whether the session is in `PointerMode::Stream`: every input that runs gets a frame, whether or not the app changed.
     stream: bool,
     /// Whether the client has moved a view since the last draw. The hit targets are the last draw's, so until a draw they
@@ -36,17 +50,17 @@ pub struct Session {
 /// them on to the client.
 struct Recording<'a> {
     text: &'a mut TextFonts,
-    fonts: &'a mut Vec<ServerMsg>,
+    fonts: &'a mut Vec<FontItem>,
 }
 
 impl FrameText for Recording<'_> {
     fn load_font(&mut self, font: FontFile) {
-        self.fonts.push(ServerMsg::Font { data: font.data.clone() });
+        self.fonts.push(FontItem::Face(font.clone()));
         self.text.load_font(font);
     }
 
     fn use_sans_family(&mut self, family: &str) {
-        self.fonts.push(ServerMsg::Sans { family: family.to_string() });
+        self.fonts.push(FontItem::Sans(family.to_string()));
         self.text.use_sans_family(family);
     }
 
@@ -79,12 +93,12 @@ impl Session {
         let (faces, sans_family) = startup_fonts(&host);
         let mut fonts = Vec::new();
         for font in faces {
-            fonts.push(ServerMsg::Font { data: font.data.clone() });
+            fonts.push(FontItem::Face(font.clone()));
             text.register_font_bytes(font.data);
         }
         if let Some(family) = sans_family {
             text.set_sans_serif_family(&family);
-            fonts.push(ServerMsg::Sans { family });
+            fonts.push(FontItem::Sans(family));
         }
         let mut frame = FrameState::new();
         // The client resolves the hover states that need no server, from the slots of each frame (see `Mirror::pointer`).
@@ -108,9 +122,23 @@ impl Session {
             frames: FrameSender::default(),
             fonts,
             fonts_sent: 0,
+            assets: AssetPolicy::default(),
+            referenced: HashMap::new(),
             stream: false,
             scrolled: false,
         })
+    }
+
+    /// Sets where the client gets each file of the app: from the server, from its own folder, or from a URL (see
+    /// `AssetPolicy`). The default is the server for every file.
+    pub fn set_assets(&mut self, policy: AssetPolicy) {
+        self.assets = policy;
+    }
+
+    /// The bytes of an asset the client asked for by its digest, if this session has named that file to the client and the
+    /// file still has those bytes. Nothing else is read for a client.
+    pub fn asset(&self, digest: &Digest) -> Option<Vec<u8>> {
+        read_asset(self.referenced.get(digest)?, digest)
     }
 
     /// Sets how the input reaches this session. `Events` is the default: the frame marks the hover states, the selects and the
@@ -242,9 +270,18 @@ impl Session {
             commands = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale).0;
         }
         self.scrolled = false;
-        let mut out: Vec<ServerMsg> = self.fonts[self.fonts_sent..].to_vec();
+        let mut out: Vec<ServerMsg> = Vec::new();
+        for item in &self.fonts[self.fonts_sent..] {
+            out.push(font_message(&self.assets, &mut self.referenced, item));
+        }
         self.fonts_sent = self.fonts.len();
-        out.extend(self.images.take_new(&commands).into_iter().map(ServerMsg::Image));
+        let images = self.images.take_new(&commands, &self.assets);
+        for image in &images {
+            if let ServerMsg::ImageRef { path, digest, .. } = image {
+                self.referenced.insert(*digest, path.clone());
+            }
+        }
+        out.extend(images);
         out.push(ServerMsg::Frame(self.frames.update(&commands)));
         out
     }
@@ -281,6 +318,23 @@ fn mouse_button(button: Button) -> MouseButton {
         Button::Left => MouseButton::Left,
         Button::Right => MouseButton::Right,
         Button::Middle => MouseButton::Middle,
+    }
+}
+
+/// The message that brings a client one font or sans family. A font file the policy places on the client goes as a reference,
+/// and its digest is noted, so the client's request for the bytes can be answered. Any other font goes as its bytes.
+fn font_message(assets: &AssetPolicy, referenced: &mut HashMap<Digest, String>, item: &FontItem) -> ServerMsg {
+    match item {
+        FontItem::Sans(family) => ServerMsg::Sans { family: family.clone() },
+        FontItem::Face(font) => {
+            if let Some(file) = &font.file {
+                if let Some(via) = assets.via(&file.path) {
+                    referenced.insert(file.digest, file.path.clone());
+                    return ServerMsg::FontRef { path: file.path.clone(), digest: file.digest, via };
+                }
+            }
+            ServerMsg::Font { data: font.data.clone() }
+        }
     }
 }
 

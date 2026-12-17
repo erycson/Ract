@@ -9,13 +9,13 @@ use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig
 use aura_pal_win32::{paint_rect, run_event_loop};
 use aura_render::damage;
 use aura_render::Renderer;
-use ract_client::{Client, ClientOptions};
+use ract_client::{Assets, Client, ClientOptions};
 use ract_remote::{Button, Event};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 
-/// Opens the window and runs it until it is closed.
-pub fn run(addr: SocketAddr) -> Result<(), String> {
+/// Opens the window and runs it until it is closed. The app's files come from `assets` (see `Assets`).
+pub fn run(addr: SocketAddr, assets: Assets) -> Result<(), String> {
     let config = WindowConfig {
         title: "Ract Remote".to_string(),
         width: 1280,
@@ -29,6 +29,7 @@ pub fn run(addr: SocketAddr) -> Result<(), String> {
         let mut scale = window.scale_factor();
         let hwnd = window.inner_hwnd();
         let mut client = Client::start(addr, width, height, scale, ClientOptions::default());
+        client.set_assets(assets).unwrap_or_else(|e| fatal(&e));
         let mut renderer = Renderer::new(window).unwrap_or_else(|e| fatal(&format!("the renderer: {e}")));
 
         Box::new(move |event| match event {

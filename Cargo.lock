@@ -3064,6 +3064,8 @@ dependencies = [
  "ract-net",
  "ract-remote",
  "ract-server",
+ "rustls",
+ "ureq",
  "windows 0.58.0",
 ]
 

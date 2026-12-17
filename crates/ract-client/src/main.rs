@@ -2,16 +2,18 @@
 mod window;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use ract_client::measure::{self, Options};
+use ract_client::Assets;
 
 const HELP: &str = "\
 ract-client: shows an app that a ract-server runs, in a window, or measures it with no window.
 
 Usage:
-  ract-client <ws-address>                          open a window (Windows only)
-  ract-client <ws-address> --headless [options]     print the measurements, with no window
+  ract-client <ws-address> [asset options]                  open a window (Windows only)
+  ract-client <ws-address> --headless [options] [asset options]   print the measurements, with no window
 
 Options for --headless:
   --samples N           events of each kind to measure (default 9)
@@ -22,6 +24,10 @@ Options for --headless:
   --wheel-via-server    send every wheel turn to the server, as before the client took turns itself
   --width W --height H  window size in device pixels (default 1600 x 1000)
   --scale S             scale factor (default 1.25)
+
+Asset options, for fonts and images that the server names as local or as a URL (see ract-server --assets):
+  --asset-dir DIR       the folder that local files are read from (default: the folder of this program)
+  --asset-host HOST[:PORT]  a host that URL files may be fetched from. Repeatable; none by default.
 
 The server has no authentication and no TLS yet: connect only to a server on this machine.
 ";
@@ -43,7 +49,7 @@ fn run() -> Result<(), String> {
     let addr: SocketAddr = args[0].parse().map_err(|e| format!("{}: {e}", args[0]))?;
 
     if !args.iter().any(|a| a == "--headless") {
-        return open_window(addr);
+        return open_window(addr, asset_options(&args)?);
     }
 
     let mut opts = Options {
@@ -57,6 +63,7 @@ fn run() -> Result<(), String> {
         click_text: None,
         wheel: 0,
         wheel_via_server: false,
+        assets: asset_options(&args)?,
     };
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
@@ -75,6 +82,10 @@ fn run() -> Result<(), String> {
             "--width" => opts.width = positive(&value("--width")?, "--width")? as u32,
             "--height" => opts.height = positive(&value("--height")?, "--height")? as u32,
             "--scale" => opts.scale = value("--scale")?.parse().map_err(|_| "--scale expects a number".to_string())?,
+            // Read by `asset_options`, with the rest of the arguments that name where the app's files come from.
+            "--asset-dir" | "--asset-host" => {
+                value(arg.as_str())?;
+            }
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -85,12 +96,29 @@ fn positive(text: &str, name: &str) -> Result<usize, String> {
     text.parse::<usize>().ok().filter(|n| *n >= 1).ok_or(format!("{name} expects a number of at least 1"))
 }
 
+/// The asset options among the arguments: `--asset-dir DIR` and each `--asset-host HOST[:PORT]`.
+fn asset_options(args: &[String]) -> Result<Assets, String> {
+    let mut assets = Assets::default();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--asset-dir" => {
+                let dir = rest.next().ok_or("--asset-dir needs a folder")?;
+                assets.dir = Some(PathBuf::from(dir));
+            }
+            "--asset-host" => assets.hosts.push(rest.next().ok_or("--asset-host needs a host")?.clone()),
+            _ => {}
+        }
+    }
+    Ok(assets)
+}
+
 #[cfg(windows)]
-fn open_window(addr: SocketAddr) -> Result<(), String> {
-    window::run(addr)
+fn open_window(addr: SocketAddr, assets: Assets) -> Result<(), String> {
+    window::run(addr, assets)
 }
 
 #[cfg(not(windows))]
-fn open_window(_addr: SocketAddr) -> Result<(), String> {
+fn open_window(_addr: SocketAddr, _assets: Assets) -> Result<(), String> {
     Err("the window needs Windows; use --headless to measure without one".to_string())
 }

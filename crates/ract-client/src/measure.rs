@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use aura_render::{scroll, DisplayCommand};
 use ract_remote::{Button, Event};
 
-use crate::{Client, Received};
+use crate::{Assets, Client, Received};
 
 /// How long the first frame may take, including the server's JS start-up.
 const FIRST_FRAME: Duration = Duration::from_secs(60);
@@ -32,6 +32,8 @@ pub struct Options {
     pub hold: Duration,
     /// The text to click. Without it the first text on screen is clicked.
     pub click_text: Option<String>,
+    /// Where the app's files come from, as the client reads them (see `Assets`).
+    pub assets: Assets,
     /// Wheel turns over the first scroll view with text in it, after the clicks. Zero for none.
     pub wheel: usize,
     /// Send every wheel turn to the server, as before the client took turns itself. For comparing the two.
@@ -126,7 +128,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
 }
 
 fn connect(opts: &Options) -> Result<Client, String> {
-    Client::connect(opts.addr, opts.width, opts.height, opts.scale)
+    Client::connect_with(opts.addr, opts.width, opts.height, opts.scale, opts.assets.clone())
 }
 
 /// The two points the pointer moves between, and the point clicked. They are the first two texts on screen, and the

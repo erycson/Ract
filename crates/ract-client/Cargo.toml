@@ -14,6 +14,9 @@ aura-pal = { path = "../aura-pal" }
 aura-render = { path = "../aura-render", default-features = false }
 ract-net = { path = "../ract-net" }
 ract-remote = { path = "../ract-remote" }
+# Fetches the files the server names by URL (see `assets.rs`). The same ring-only TLS setup as ract-js.
+ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
 aura-pal-win32 = { path = "../aura-pal-win32" }
