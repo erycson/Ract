@@ -24,7 +24,7 @@ mod tls;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -235,7 +235,7 @@ impl Link {
             }
             None => Stream::Plain(stream),
         };
-        let started = tungstenite::client::client_with_config(format!("{endpoint}/"), stream, Some(config()));
+        let started = tungstenite::client::client_with_config(endpoint.request_url(), stream, Some(config()));
         let (ws, _response) = poll_handshake(started, deadline)?;
         Ok(Self::start(ws))
     }
@@ -412,7 +412,7 @@ impl Link {
 
 /// Opens the TCP connection to the first address of the host that takes it.
 fn open(endpoint: &Endpoint) -> Result<TcpStream, NetError> {
-    let addresses: Vec<SocketAddr> = (endpoint.host(), endpoint.port()).to_socket_addrs()?.collect();
+    let addresses = endpoint.addresses()?;
     let opened = connect_any(&addresses, HANDSHAKE_TIMEOUT, TcpStream::connect_timeout)?;
     opened.ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{}: no address", endpoint.host())).into())
 }

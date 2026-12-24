@@ -1,7 +1,8 @@
 //! Where a client connects to, as a person writes it.
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs};
 use std::str::FromStr;
 
 use rustls::pki_types::ServerName;
@@ -9,14 +10,17 @@ use rustls::pki_types::ServerName;
 use crate::NetError;
 
 /// A server's host and port, and whether it is spoken to over TLS. It is read from `wss://host:port`, `ws://host:port`, or
-/// `host:port`, which is the same as `ws://`. An IPv6 address goes in brackets. With a scheme the port may be left out, and is
-/// then the scheme's own (443 or 80).
+/// `host:port`, which is the same as `ws://`. An IPv6 address goes in brackets, with its zone after a `%` if it has one, as
+/// a link-local address does: `[fe80::1%3]:7878`, or the name of the interface where the system knows it. With a scheme the
+/// port may be left out, and is then the scheme's own (443 or 80).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    /// With no brackets around an IPv6 address.
+    /// With no brackets around an IPv6 address, and with its zone.
     host: String,
     port: u16,
     secure: bool,
+    /// The address itself, if `host` is one and not a name: what a `SocketAddr` holds is not all in its text.
+    addr: Option<SocketAddr>,
 }
 
 impl Endpoint {
@@ -33,16 +37,56 @@ impl Endpoint {
         self.secure
     }
 
+    /// Where to connect to: the address that was given, or those of the host name.
+    pub(crate) fn addresses(&self) -> io::Result<Vec<SocketAddr>> {
+        match self.addr {
+            Some(addr) => Ok(vec![addr]),
+            None => Ok((self.host.as_str(), self.port).to_socket_addrs()?.collect()),
+        }
+    }
+
+    /// What the WebSocket handshake asks for.
+    pub(crate) fn request_url(&self) -> String {
+        let host = self.host_without_zone().to_string();
+        format!("{}/", Self { host, ..self.clone() })
+    }
+
+    /// The host as others know it: a zone names an interface of this machine.
+    fn host_without_zone(&self) -> &str {
+        match self.host.split_once('%') {
+            Some((ip, zone)) if ip.parse::<Ipv6Addr>().is_ok() && is_zone(zone) => ip,
+            _ => &self.host,
+        }
+    }
+
     /// The name that the server's certificate has to be for.
     pub(crate) fn server_name(&self) -> Result<ServerName<'static>, NetError> {
-        ServerName::try_from(self.host.clone())
+        ServerName::try_from(self.host_without_zone().to_string())
             .map_err(|_| NetError::Address(format!("{}: neither a host name nor an address", self.host)))
     }
 }
 
+/// Whether `zone` may be what follows the `%` of an IPv6 address: the number of an interface, or its name.
+fn is_zone(zone: &str) -> bool {
+    !zone.is_empty() && zone.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// The address that `host` is, if it is one whose zone, if any, is a number.
+fn literal(host: &str, port: u16) -> Option<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    let (ip, zone) = host.split_once('%')?;
+    Some(SocketAddrV6::new(ip.parse().ok()?, port, 0, zone.parse().ok()?).into())
+}
+
 impl From<SocketAddr> for Endpoint {
     fn from(addr: SocketAddr) -> Self {
-        Self { host: addr.ip().to_string(), port: addr.port(), secure: false }
+        let host = match addr {
+            SocketAddr::V6(v6) if v6.scope_id() != 0 => format!("{}%{}", v6.ip(), v6.scope_id()),
+            _ => addr.ip().to_string(),
+        };
+        Self { host, port: addr.port(), secure: false, addr: Some(addr) }
     }
 }
 
@@ -87,7 +131,7 @@ impl FromStr for Endpoint {
             Some(port) => port.parse().map_err(|_| wrong("the port is not a number from 0 to 65535"))?,
             None => default_port.ok_or_else(|| wrong("no port"))?,
         };
-        let endpoint = Self { host: host.to_string(), port, secure };
+        let endpoint = Self { host: host.to_string(), port, secure, addr: literal(host, port) };
         endpoint.server_name().map_err(|_| wrong("neither a host name nor an address"))?;
         Ok(endpoint)
     }
@@ -112,6 +156,26 @@ mod tests {
             assert_eq!((endpoint.host(), endpoint.port(), endpoint.is_secure()), (host, port, secure), "{text}");
             assert_eq!(endpoint.to_string(), written);
         }
+    }
+
+    #[test]
+    fn a_link_local_address_keeps_its_zone() {
+        let addr: SocketAddr = "[fe80::1%3]:7878".parse().unwrap();
+        let given = Endpoint::from(addr);
+        assert_eq!(given.addresses().unwrap(), [addr]);
+        assert_eq!((given.host(), given.to_string().as_str()), ("fe80::1%3", "ws://[fe80::1%3]:7878"));
+        for text in ["[fe80::1%3]:7878", "ws://[fe80::1%3]:7878/"] {
+            let read: Endpoint = text.parse().unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(read, given, "{text}");
+            assert_eq!(read.addresses().unwrap(), [addr]);
+        }
+        // A zone may be the name of an interface, which the system knows.
+        let named: Endpoint = "wss://[fe80::1%eth0]:1".parse().unwrap();
+        assert_eq!(named.host(), "fe80::1%eth0");
+        // The certificate is for the address: the zone means something only on this machine. So does the request.
+        assert_eq!(named.server_name().unwrap(), ServerName::try_from("fe80::1").unwrap());
+        assert_eq!(named.request_url(), "wss://[fe80::1]:1/");
+        assert_eq!(given.request_url(), "ws://[fe80::1]:7878/");
     }
 
     #[test]
