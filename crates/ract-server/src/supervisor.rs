@@ -265,13 +265,14 @@ fn end(child: &mut Child) {
 pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Result<(), String> {
     let (link, slot, limit) = handoff;
     let token = start.token.clone();
+    // Declared before the worker, so that the slot is given back once its process has ended.
+    let mut slot = Some(slot);
     let mut worker = pool.take().map_err(|e| format!("no session process: {e}"))?;
     let pid = worker.child.id();
     eprintln!("ract-server: a session starts in process {pid}");
     let mut connection = 1;
     let mut opening = ToWorker::Start { connection, limit: limit as u64, start };
     let mut client = Client::new(link, &shared.options);
-    let mut slot = Some(slot);
     let _forget = Forget(shared, token.clone());
     loop {
         worker.send(&opening).map_err(|e| e.to_string())?;
@@ -386,13 +387,13 @@ impl Relay {
     }
 
     /// Hands the client's messages to the worker. Returns whether there was any.
-    fn up(&mut self, client: &mut Client, worker: &Worker) -> Result<bool, Stop> {
+    fn up(&mut self, client: &mut Client, worker: &mut Worker) -> Result<bool, Stop> {
         let mut busy = false;
         loop {
             if worker.untaken.load(Ordering::SeqCst) >= MAX_UNTAKEN {
                 if self.full_since.get_or_insert_with(Instant::now).elapsed() >= HUNG_AFTER {
                     let reason = "the app does not answer";
-                    client.refuse(reason);
+                    turn_away(client, worker, reason);
                     return Err(Stop::Failed(reason.to_string()));
                 }
                 client.keep_alive()?;
@@ -423,7 +424,7 @@ impl Relay {
                 Ok(FromWorker::Attached(connection)) => {
                     // The worker answers each connection once, in order: a lower number is for one that is gone.
                     if connection > self.connection || self.attached {
-                        client.refuse("the app ended unexpectedly");
+                        turn_away(client, worker, "the app ended unexpectedly");
                         return Err(Stop::Failed(unexpected(connection)));
                     }
                     self.attached = connection == self.connection;
@@ -433,7 +434,7 @@ impl Relay {
                 }
                 Ok(FromWorker::End { reason, refusal }) => {
                     if let Some(refusal) = refusal {
-                        client.refuse(&one_line(&refusal));
+                        turn_away(client, worker, &one_line(&refusal));
                     }
                     return Err(Stop::Failed(one_line(&reason)));
                 }
@@ -477,8 +478,14 @@ fn died(client: &mut Client, worker: &mut Worker) -> Stop {
             "the app ended unexpectedly".to_string()
         }
     };
-    client.refuse(&reason);
+    turn_away(client, worker, &reason);
     Stop::Failed(reason)
+}
+
+/// Ends the worker, then tells its client why: a refusal takes a while to be read, and nothing is left running meanwhile.
+fn turn_away(client: &mut Client, worker: &mut Worker, reason: &str) {
+    end(&mut worker.child);
+    client.refuse(reason);
 }
 
 #[cfg(test)]

@@ -215,12 +215,8 @@ fn an_app_that_takes_too_much_memory_is_ended_and_its_client_is_told() {
     greedy.click(1, "Grow");
     let told = refusal(&mut greedy);
     assert!(told.contains("refused") && told.contains("memory limit"), "{told}");
-    let pid = server.sessions(2)[1];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while is_running(pid) {
-        assert!(Instant::now() < deadline, "the process over its limit is still running");
-        thread::sleep(Duration::from_millis(50));
-    }
+    // The process is ended before its client is told.
+    assert!(!is_running(server.sessions(2)[1]), "the process over its limit is still running");
     other.click(1, "Click");
     other.wait_for_text("Count 1");
 }
