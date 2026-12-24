@@ -3095,6 +3095,7 @@ dependencies = [
  "aes",
  "aura-core",
  "aura-layout",
+ "aura-render",
  "cpal",
  "getrandom 0.4.3",
  "ghash",
