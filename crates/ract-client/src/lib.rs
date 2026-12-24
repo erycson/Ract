@@ -39,6 +39,8 @@ const CONNECT_WAIT: Duration = Duration::from_secs(10);
 
 /// The files fetched from URLs at one time, each on its own thread. The others wait for a later poll.
 const MAX_FETCHES: usize = 4;
+/// The files asked of the server and not yet answered, at most. The others wait for their turn.
+const MAX_PENDING_WANTS: usize = 64;
 /// The most points of one pointer path that wait for an ack. Past it the oldest are dropped.
 const MAX_PATH: usize = 32;
 
@@ -165,6 +167,9 @@ pub struct Client {
     /// The digests the client has asked of the server, or failed to get, on this connection. They are not tried again until the
     /// next connection, so a file that cannot be had is not read or fetched over and over.
     settled: HashSet<Digest>,
+    /// The files to ask the server for, and those asked and not yet answered (at most `MAX_PENDING_WANTS`).
+    to_want: VecDeque<Digest>,
+    wanted: HashSet<Digest>,
     seq: u64,
     /// Input that the session may not have run yet, bounded by `queue_limit`. After a resume the ones the session already ran
     /// are dropped, and the rest go out again.
@@ -235,6 +240,8 @@ impl Client {
             fetched_tx,
             fetched_rx,
             settled: HashSet::new(),
+            to_want: VecDeque::new(),
+            wanted: HashSet::new(),
             seq: 0,
             pending: VecDeque::new(),
             pointer: None,
@@ -629,9 +636,22 @@ impl Client {
     /// per connection, and a connection that is not up yet sends it when it comes.
     fn want(&mut self, digest: Digest) {
         self.settled.insert(digest);
-        if let Some(link) = self.link.as_mut() {
+        self.to_want.push_back(digest);
+        self.send_wants();
+    }
+
+    /// Sends the requests that wait, as far as `MAX_PENDING_WANTS` allows. Each answer makes room for the next.
+    fn send_wants(&mut self) {
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        while self.wanted.len() < MAX_PENDING_WANTS {
+            let Some(digest) = self.to_want.pop_front() else {
+                break;
+            };
             if let Ok(bytes) = encode(&ClientMsg::Want { digest }) {
                 link.queue(bytes);
+                self.wanted.insert(digest);
             }
         }
         self.flush();
@@ -702,8 +722,13 @@ impl Client {
                             }
                             ServerMsg::Image(_) | ServerMsg::ImageRef { .. } => got.image_bytes += len,
                             ServerMsg::Font { .. } | ServerMsg::FontRef { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
-                            ServerMsg::AssetBytes { .. } => got.asset_bytes += len,
-                            ServerMsg::AssetUnavailable { .. } => {}
+                            ServerMsg::AssetBytes { digest, .. } => {
+                                got.asset_bytes += len;
+                                self.wanted.remove(digest);
+                            }
+                            ServerMsg::AssetUnavailable { digest, .. } => {
+                                self.wanted.remove(digest);
+                            }
                             // The assembler gives no piece back.
                             ServerMsg::Chunk { .. } => {}
                             ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
@@ -732,6 +757,7 @@ impl Client {
         for seq in acks {
             self.acked(seq)?;
         }
+        self.send_wants();
         if dropped {
             self.lost();
         } else if first_frame && self.state == ConnState::Expired {
@@ -837,6 +863,8 @@ impl Client {
         self.pointer_end = None;
         // A new connection may name the files again, and the server may have them now.
         self.settled.clear();
+        self.to_want.clear();
+        self.wanted.clear();
         self.assembler = Assembler::new(self.options.max_asset_bytes);
         self.chunked = 0;
         self.wait = self.options.backoff;

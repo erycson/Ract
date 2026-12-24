@@ -11,7 +11,7 @@
 //! There is no authentication and no TLS yet. `serve` binds the listener it is given; the binary binds 127.0.0.1 unless
 //! told otherwise.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -38,9 +38,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_millis(1);
 /// How long the accept loop waits after an error from `accept`, before it tries again.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
-/// The files a client may have waiting to be sent at once. A client asks for each file of the app once, so only one that
-/// makes digests up reaches this.
-const MAX_ASSET_REQUESTS: usize = 1024;
+/// The requests for files the session never named that wait for their answer at once. Only a client that makes digests up
+/// sends them, so past this they are dropped with no answer.
+const MAX_UNKNOWN_REQUESTS: usize = 4096;
 
 /// How long a refused client is read after the reason was sent, so that it gets the reason: a socket closed with bytes
 /// still unread is reset, and the reset may overtake it.
@@ -429,6 +429,9 @@ fn own(
     mut kind: Resume,
     shared: &Shared,
 ) -> Result<(), String> {
+    // The files the session has named to its client, which are the only ones it may ask for. It outlives a connection, as the
+    // session does.
+    let mut named = HashSet::new();
     loop {
         let welcome = ServerMsg::Welcome {
             token: Token(token.clone()),
@@ -440,7 +443,7 @@ fn own(
         if kind == Resume::Resumed {
             session.resync();
         }
-        if let Stop::Failed(e) = serve_session(&mut link, &mut session, std::mem::take(&mut first), &shared.options) {
+        if let Stop::Failed(e) = serve_session(&mut link, &mut session, &mut named, std::mem::take(&mut first), &shared.options) {
             shared.forget(&token);
             return Err(e);
         }
@@ -490,11 +493,21 @@ fn first_message(link: &mut Link, deadline: Instant) -> Result<ClientMsg, String
 ///
 /// What is large goes one piece each time the link is free. The messages of a frame go in order; the files the client asked
 /// for go between frames, and each is read only when its turn comes, so at most one is held.
-fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, options: &Options) -> Stop {
+fn serve_session(
+    link: &mut Link,
+    session: &mut Session,
+    named: &mut HashSet<Digest>,
+    first: Vec<ServerMsg>,
+    options: &Options,
+) -> Stop {
     let heartbeat = options.heartbeat;
     let limit = options.max_asset_bytes;
     let mut ordered: VecDeque<Outgoing> = VecDeque::new();
     let mut requested: VecDeque<Digest> = VecDeque::new();
+    // The digests in `requested`, so that a file asked for twice waits once.
+    let mut waiting: HashSet<Digest> = HashSet::new();
+    // The requests for files the session never named, which are only told so.
+    let mut unknown: VecDeque<Digest> = VecDeque::new();
     let mut file: Option<(Digest, Outgoing)> = None;
     // The acknowledgement waiting for the link to be free. Only the latest is kept: a client waits for the ack of the last
     // pointer message it sent, so a client that reads slowly does not make a queue of them.
@@ -502,7 +515,7 @@ fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, 
     let mut allowance = MessageAllowance::new(options.max_message_rate);
     // A new session comes with its first frame drawn.
     let mut due = first.is_empty();
-    if let Err(stop) = queue_messages(link, first, limit, &mut ordered) {
+    if let Err(stop) = queue_messages(link, first, limit, named, &mut ordered) {
         return stop;
     }
     let mut last_tick = Instant::now();
@@ -539,10 +552,11 @@ fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, 
                 // The bytes of a file the client could not get from its own folder or a URL. They go when their turn comes.
                 Ok(ClientMsg::Want { digest }) => {
                     let sending = file.as_ref().is_some_and(|(current, _)| *current == digest);
-                    if !sending && !requested.contains(&digest) {
-                        if requested.len() >= MAX_ASSET_REQUESTS {
-                            return Stop::Failed("too many asset requests".to_string());
+                    if !named.contains(&digest) {
+                        if unknown.len() < MAX_UNKNOWN_REQUESTS {
+                            unknown.push_back(digest);
                         }
+                    } else if !sending && waiting.insert(digest) {
                         requested.push_back(digest);
                     }
                 }
@@ -568,7 +582,7 @@ fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, 
                 busy = true;
             }
             if due && ordered.is_empty() {
-                if let Err(stop) = queue_messages(link, session.next_frame(), limit, &mut ordered) {
+                if let Err(stop) = queue_messages(link, session.next_frame(), limit, named, &mut ordered) {
                     return stop;
                 }
                 due = false;
@@ -588,8 +602,17 @@ fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, 
                 ordered.pop_front();
             }
             if ordered.is_empty() {
+                while let Some(digest) = unknown.pop_front() {
+                    let reason = "the app has not named this file".to_string();
+                    match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
+                        Ok(bytes) => link.queue(bytes),
+                        Err(e) => return Stop::Failed(e.to_string()),
+                    }
+                    busy = true;
+                }
                 if file.is_none() {
                     if let Some(digest) = requested.pop_front() {
+                        waiting.remove(&digest);
                         match asset_of(session, digest, limit) {
                             Ok(out) => file = Some((digest, out)),
                             Err(reason) => match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
@@ -663,14 +686,19 @@ fn refuse_and_drain(link: &mut Link, reason: &str) {
     }
 }
 
-/// Puts the messages of a frame in the order they go out. A frame over `limit` ends the session.
+/// Puts the messages of a frame in the order they go out, and notes the files they name. A frame over `limit` ends the
+/// session.
 fn queue_messages(
     link: &mut Link,
     msgs: Vec<ServerMsg>,
     limit: usize,
+    named: &mut HashSet<Digest>,
     ordered: &mut VecDeque<Outgoing>,
 ) -> Result<(), Stop> {
     for msg in msgs {
+        if let ServerMsg::FontRef { digest, .. } | ServerMsg::ImageRef { digest, .. } = &msg {
+            named.insert(*digest);
+        }
         match encode_within(&msg, limit) {
             Ok(bytes) => ordered.push_back(Outgoing::message(bytes)),
             Err(e) if matches!(msg, ServerMsg::Frame(_)) => {

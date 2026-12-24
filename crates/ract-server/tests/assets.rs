@@ -60,3 +60,20 @@ fn a_file_the_server_cannot_send_is_answered_with_why() {
     assert_eq!(digest, [7; 32]);
     assert!(!reason.is_empty());
 }
+
+#[test]
+fn a_client_that_asks_for_more_files_than_the_app_has_is_answered_and_kept() {
+    let mut link = connect(start(Options::default()));
+    wait_for(&mut link, |msg| matches!(msg, ServerMsg::Welcome { .. }).then_some(()));
+    // Over the 1024 requests that used to end the session. None of them is a file the server named.
+    for n in 0..1500u32 {
+        let mut digest = [0; 32];
+        digest[..4].copy_from_slice(&n.to_le_bytes());
+        link.queue(encode(&ClientMsg::Want { digest }).expect("a request"));
+    }
+    let mut answered = 0;
+    wait_for(&mut link, |msg| {
+        answered += u32::from(matches!(msg, ServerMsg::AssetUnavailable { .. }));
+        (answered == 1500).then_some(())
+    });
+}
