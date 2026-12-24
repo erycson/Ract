@@ -1,6 +1,9 @@
 //! A headless session: an app runs with no window. Input arrives as `ract_remote` events, and each frame leaves as a
 //! `FrameUpdate` with the images the client has not been sent yet. Layout and paint are the window's own, through
 //! `FrameState`, and text is measured with the window's font handling, through `TextFonts`.
+//!
+//! In `PointerMode::Tree` the session sends the tree of each screen instead (`next_tree`), and takes what the user did in it
+//! as `Act`s (`act`). The client lays out, paints and tests the pointer, and the session lays out only what the app measures.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,9 +13,11 @@ use std::rc::Rc;
 use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::{ElementState, HookContext, MouseButton, Element, TextFonts, WindowEvent};
 use ract_remote::{
-    AssetPolicy, Button, Cmd, Digest, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError,
+    tree::{Tree, TreeSender},
+    Act, AssetPolicy, Button, Cmd, Digest, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError,
 };
 
+use crate::screen_tree::{screen_of, Handlers};
 use crate::{engine_root, find_asset, read_asset_at, startup_fonts, tick_app, AppHost, AppSource, JsEngine};
 
 /// One font or sans family registered on the session. It is sent to a client as the message `font_message` makes of it.
@@ -47,6 +52,17 @@ pub struct Session {
     referenced: HashMap<Digest, String>,
     /// Whether the session is in `PointerMode::Stream`: every input that runs gets a frame, whether or not the app changed.
     stream: bool,
+    /// Whether the session is in `PointerMode::Tree`.
+    tree_mode: bool,
+    trees: TreeSender,
+    /// The tree of the last screen rendered. None before the first, and after a `resync`, which has to build it again.
+    tree: Option<Tree>,
+    /// The closures of the last screen, by the target its nodes carry.
+    handlers: Handlers,
+    /// Whether the app reads the box of a node of the last screen, so the session lays it out.
+    measured: bool,
+    /// The highest input number a `TreeUpdate` or an `Ack` has told the client of.
+    acked: u64,
     /// Whether the client has moved a view since the last draw. The hit targets are the last draw's, so until a draw they
     /// are at the old offset, and a pointer input that tests them draws first.
     scrolled: bool,
@@ -137,6 +153,12 @@ impl Session {
             assets: AssetPolicy::default(),
             referenced: HashMap::new(),
             stream: false,
+            tree_mode: false,
+            trees: TreeSender::default(),
+            tree: None,
+            handlers: Handlers::default(),
+            measured: false,
+            acked: 0,
             scrolled: false,
             scroll_limits: HashMap::new(),
             resolved: RefCell::new(HashMap::new()),
@@ -167,13 +189,15 @@ impl Session {
     /// Sets how the input reaches this session. `Events` is the default: the frame marks the hover states, the selects and the
     /// pointer boxes that the client resolves. `Stream` marks none of them, so the client resolves nothing and the server
     /// paints every state, and every input that runs gets a frame. The scroll views are marked in both, so the session knows
-    /// them; a `Stream` frame sends them with no mark.
+    /// them; a `Stream` frame sends them with no mark. `Tree` is for a session driven by `next_tree` and `act`, and is set
+    /// before the first of either.
     pub fn set_pointer_mode(&mut self, mode: PointerMode) {
         let events = mode == PointerMode::Events;
         self.frame.interaction.hover_slots = events;
         self.frame.interaction.select_slots = events;
         self.frame.interaction.pointer_slots = events;
-        self.stream = !events;
+        self.stream = mode == PointerMode::Stream;
+        self.tree_mode = mode == PointerMode::Tree;
     }
 
     /// The last input number run, 0 if none. A resumed connection tells its client this.
@@ -187,6 +211,10 @@ impl Session {
         self.images = ImageSender::default();
         self.frames = FrameSender::default();
         self.fonts_sent = 0;
+        self.trees.reset();
+        self.tree = None;
+        // The welcome of the connection carries the number.
+        self.acked = self.gate.last();
     }
 
     /// Runs one input event, if the gate admits it. Returns whether a frame should follow: the event asked for one, or the
@@ -195,9 +223,30 @@ impl Session {
         if !self.gate.admit(input)? {
             return Ok(false);
         }
+        // The client of a tree tests the pointer and the keys itself, and says what came of them with `Act`s.
+        if self.tree_mode && !matches!(input.event, Event::Resize { .. } | Event::Scroll { .. }) {
+            return Ok(false);
+        }
         let redraw = self.run(input)?;
         // In stream mode every input that runs is painted, whether or not it changed the app.
         Ok(redraw || self.stream)
+    }
+
+    /// Runs the closure an act names, in `PointerMode::Tree`. Returns whether `next_tree` should follow: false for a repeat,
+    /// and true for any other, since `next_tree` also answers an act that changed nothing.
+    ///
+    /// The closure is that of the last screen rendered, whatever `Act::frame` says, as an older one cannot run (see
+    /// `Handlers`). A target keeps its node across renders, so an act on an older screen still finds its node. One whose
+    /// node is gone runs nothing.
+    pub fn act(&mut self, act: &Act) -> Result<bool, WireError> {
+        if !self.tree_mode {
+            return Err(WireError::BadTree("an act on a session that sends no tree"));
+        }
+        if !self.gate.admit_act(act) {
+            return Ok(false);
+        }
+        self.handlers.run(act.target, &act.kind);
+        Ok(true)
     }
 
     /// Runs an input event the gate admitted. Returns whether the event asked for a frame, or the app's state changed while
@@ -299,20 +348,87 @@ impl Session {
         }
         self.scrolled = false;
         self.note_views(&mut commands, Cmd::from_display);
+        let images = self.images.take_new(&commands, &self.assets);
+        let mut out = self.assets_first(images);
+        out.push(ServerMsg::Frame(self.frames.update(&commands)));
+        out
+    }
+
+    /// The fonts the connection has not had, then `images`. The files the images name may be asked for from now on.
+    fn assets_first(&mut self, images: Vec<ServerMsg>) -> Vec<ServerMsg> {
         let mut out: Vec<ServerMsg> = Vec::new();
         for item in &self.fonts[self.fonts_sent..] {
             out.push(font_message(&self.assets, &mut self.referenced, item));
         }
         self.fonts_sent = self.fonts.len();
-        let images = self.images.take_new(&commands, &self.assets);
         for image in &images {
             if let ServerMsg::ImageRef { path, digest, .. } = image {
                 self.referenced.insert(*digest, path.clone());
             }
         }
         out.extend(images);
-        out.push(ServerMsg::Frame(self.frames.update(&commands)));
         out
+    }
+
+    /// `next_frame` for `PointerMode::Tree`: the fonts and images as there, then what the client lacks of the screen's tree.
+    /// A screen that did not change sends no tree, and an `Ack` if an input ran since the last answer, so every input is
+    /// answered by one of the two. Every message must be sent, or `resync` called.
+    ///
+    /// The screen is laid out only if the app measures a node of it, for the boxes the app then reads. The client makes its
+    /// own layout, from the same tree and fonts at the same window size. An error is a screen over the limits of
+    /// `ract_remote::tree`, which no client takes.
+    pub fn next_tree(&mut self) -> Result<Vec<ServerMsg>, WireError> {
+        let mut text = Recording { text: &mut self.text, fonts: &mut self.fonts };
+        let root = self.frame.render(&mut *self.root, &mut text, self.size, self.scale);
+        let mut images = Vec::new();
+        let changed = !self.frame.cx.root_unchanged() || self.tree.is_none();
+        if changed {
+            let screen = screen_of(&root, self.tree.take(), &mut self.images, &self.assets);
+            self.tree = Some(screen.tree);
+            self.handlers = screen.handlers;
+            self.measured = screen.measured;
+            images = screen.images;
+            if !self.measured {
+                // With no layout there is no end to hold a scroll to.
+                self.scroll_limits = screen.views.into_iter().map(|id| (id, f32::INFINITY)).collect();
+                self.frame.interaction.scroll_offsets.borrow_mut().retain(|id, _| self.scroll_limits.contains_key(id));
+            }
+        }
+        if self.measured && (changed || self.scrolled) {
+            // Paint gives each measured node its box. The commands are dropped, and so is the focus: it is the client's.
+            // shortcut: the whole screen is painted for those boxes; upgrade when layout can give them without paint, or when
+            // the client sends them as `ActKind::Layout`.
+            let (mut commands, _) = self.frame.lay_out(&root, &mut text, self.size, self.scale);
+            self.note_views(&mut commands, Cmd::from_display);
+        }
+        self.scrolled = false;
+
+        let mut out = self.assets_first(images);
+        let ran = self.gate.last();
+        let tree = self.tree.as_ref().expect("built above when there was none");
+        match self.trees.update(tree, ran) {
+            Ok(Some(update)) => out.push(ServerMsg::Tree(update)),
+            Ok(None) if ran > self.acked => out.push(ServerMsg::Ack { seq: ran }),
+            Ok(None) => {}
+            Err(e) => {
+                // The images and fonts are not sent either.
+                self.resync();
+                return Err(e);
+            }
+        }
+        self.acked = ran;
+        Ok(out)
+    }
+
+    /// How many times the session has laid its app out for a frame.
+    pub fn layouts(&self) -> u64 {
+        self.frame.layouts()
+    }
+
+    /// Where the scroll view `id` stands, if it was moved.
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self, id: &str) -> Option<f32> {
+        self.frame.interaction.scroll_offsets.borrow().get(id).copied()
     }
 
     /// Draws the frame for its hit targets alone, as `next_frame` draws it. The commands are dropped: the next `next_frame`
@@ -1429,5 +1545,105 @@ mod tests {
         let streamed = full_frame(&mut stream);
         let unmarked: Vec<Cmd> = events.into_iter().filter(|cmd| !matches!(cmd, Cmd::Scroll { .. })).collect();
         assert_eq!(streamed, unmarked);
+    }
+
+    /// The cost and size of the screens of a real app in both modes, over one session. The app is the folder in
+    /// `RACT_PUBLIC_DIR`, with the script `RACT_PRELOAD` first, as `tools/visual/apps.json` lists them. `RACT_LABEL` is a text
+    /// on screen to click.
+    #[test]
+    #[ignore = "a measurement, not a check, and it needs a built app"]
+    fn measure_the_screens_of_a_real_app() {
+        // An app's bundle nests its calls deeper than a test's stack allows.
+        std::thread::Builder::new().stack_size(64 << 20).spawn(measure_screens).unwrap().join().unwrap();
+    }
+
+    fn measure_screens() {
+        use std::time::{Duration, Instant};
+        const RUNS: u32 = 20;
+        let dir = std::path::PathBuf::from(std::env::var_os("RACT_PUBLIC_DIR").expect("RACT_PUBLIC_DIR"));
+        let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        let css = crate::inline_styles(&read(dir.join("index.html"))) + &read(dir.join("bundle.css"));
+        let js = std::env::var("RACT_PRELOAD").map(|path| read(path.into())).unwrap_or_default() + "\n" + &read(dir.join("bundle.js"));
+        let mut session = Session::new(&css, &js, "bundle.js", 1280, 800, 1.0).unwrap();
+        drop((css, js));
+        let mut screen = Screen::default();
+        let settle = |session: &mut Session, screen: &mut Screen, seconds: u64| {
+            let end = Instant::now() + Duration::from_secs(seconds);
+            while Instant::now() < end {
+                session.pump();
+                for msg in session.next_frame() {
+                    if let ServerMsg::Frame(update) = msg {
+                        screen.apply(&update).unwrap();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let median = |mut run: Box<dyn FnMut(u32) -> Duration + '_>| {
+            let mut times: Vec<Duration> = (0..RUNS).map(&mut run).collect();
+            times.sort();
+            times[times.len() / 2]
+        };
+        let bytes = |msg: &ServerMsg| ract_remote::encode(msg).unwrap().len();
+        settle(&mut session, &mut screen, 8);
+        let labels = texts(screen.commands());
+        println!("texts on screen: {:?}", &labels[..labels.len().min(60)]);
+
+        let mut trees = TreeSender::default();
+        let mut frames = FrameSender::default();
+        let mut tree: Option<Tree> = None;
+        for step in ["first", "after a click"] {
+            if step == "after a click" {
+                let Ok(label) = std::env::var("RACT_LABEL") else { return };
+                let (x, y) = centre_of(&screen, &label);
+                let seq = session.input_seq();
+                session.apply(&InputEvent { seq: seq + 1, event: Event::PointerDown { button: Button::Left, x, y } }).unwrap();
+                session.apply(&InputEvent { seq: seq + 2, event: Event::PointerUp { button: Button::Left, x, y } }).unwrap();
+                settle(&mut session, &mut screen, 2);
+            }
+            let (size, scale) = (session.size, session.scale);
+            let mut text = Recording { text: &mut session.text, fonts: &mut session.fonts };
+            let root = session.frame.render(&mut *session.root, &mut text, size, scale);
+            let assets = AssetPolicy::default();
+
+            let mut last = tree.take();
+            let mut images = ImageSender::default();
+            let mut measured = false;
+            let walk = median(Box::new(|_| {
+                let start = Instant::now();
+                let screen = screen_of(&root, last.take(), &mut images, &assets);
+                let time = start.elapsed();
+                measured = screen.measured;
+                last = Some(screen.tree);
+                time
+            }));
+            let screen_tree = last.unwrap();
+            let start = Instant::now();
+            let update = trees.update(&screen_tree, 0).unwrap();
+            let tree_diff = start.elapsed();
+            let nodes = update.as_ref().map_or(0, |update| update.nodes.len());
+            let tree_bytes = update.map_or(0, |update| bytes(&ServerMsg::Tree(update)));
+
+            // Another height each time, as a layout for the same root and size is reused.
+            let mut commands = Vec::new();
+            let lay_out = median(Box::new(|run| {
+                let start = Instant::now();
+                commands = session.frame.lay_out(&root, &mut text, (size.0, size.1 + run % 2), scale).0;
+                start.elapsed()
+            }));
+            commands = session.frame.lay_out(&root, &mut text, size, scale).0;
+            // The first call sends, and the later ones compare the frame with itself.
+            let start = Instant::now();
+            let update = frames.update(&commands);
+            let frame_diff = start.elapsed();
+            let frame_bytes = bytes(&ServerMsg::Frame(update));
+            println!(
+                "{step}: {} nodes, {} commands, measured {measured}\n  tree: walk {walk:?} + diff {tree_diff:?}, {tree_bytes} bytes, {nodes} nodes sent\n  \
+                 frame: layout and paint {lay_out:?} + diff {frame_diff:?}, {frame_bytes} bytes",
+                screen_tree.len(),
+                commands.len(),
+            );
+            tree = Some(screen_tree);
+        }
     }
 }

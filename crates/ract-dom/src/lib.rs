@@ -10,6 +10,7 @@ use aura_core::{
 };
 pub use ract_js::{JsEngine, NativeValue};
 
+mod screen_tree;
 pub mod session;
 
 pub fn create_react_engine(css_source: &str, js_source: &str) -> Result<Rc<RefCell<JsEngine>>, String> {
@@ -723,6 +724,9 @@ mod tests;
 
 #[cfg(test)]
 mod tests_location;
+
+#[cfg(test)]
+mod tests_tree;
 
 #[cfg(test)]
 mod font_path_tests {

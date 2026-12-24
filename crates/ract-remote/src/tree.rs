@@ -397,7 +397,7 @@ pub struct Act {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ActKind {
     /// A click, or a press that a click stands for. The box is the one clicked, in window CSS pixels, which the app reads as
-    /// the bounds of the event's target.
+    /// the bounds of the event's target when the server has not laid the target out.
     Click {
         #[serde(deserialize_with = "finite")]
         x: f32,

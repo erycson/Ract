@@ -8,7 +8,7 @@ use aura_layout::{Align, Color, ComputedRect, Style};
 use aura_render::hover::HoverSlot;
 use aura_render::scroll::ScrollMark;
 use aura_render::select::{Look, SelectSlot};
-use aura_render::DisplayCommand;
+use aura_render::{AssetFile, DisplayCommand};
 use serde::{Deserialize, Serialize};
 
 use crate::{AssetPolicy, ServerMsg, WireError};
@@ -218,24 +218,35 @@ impl ImageSender {
         let mut out = Vec::new();
         for cmd in list {
             if let DisplayCommand::Image { key, width, height, rgba, file, .. } = cmd {
-                if !self.sent.insert(*key) {
-                    continue;
-                }
-                let reference = file.as_deref().map(|file| (file, assets.via(&file.path).unwrap_or(crate::Via::Server)));
-                out.push(match reference {
-                    Some((file, via)) => ServerMsg::ImageRef {
-                        key: *key,
-                        width: *width,
-                        height: *height,
-                        path: file.path.clone(),
-                        digest: file.digest,
-                        via,
-                    },
-                    None => ServerMsg::Image(ImageMsg { key: *key, width: *width, height: *height, rgba: rgba.to_vec() }),
-                });
+                out.extend(self.take(*key, (*width, *height), rgba, file.as_deref(), assets));
             }
         }
         out
+    }
+
+    /// `take_new` for one image: its message, or None if this connection has had it.
+    pub fn take(
+        &mut self,
+        key: u64,
+        (width, height): (u32, u32),
+        rgba: &[u8],
+        file: Option<&AssetFile>,
+        assets: &AssetPolicy,
+    ) -> Option<ServerMsg> {
+        if !self.sent.insert(key) {
+            return None;
+        }
+        Some(match file {
+            Some(file) => ServerMsg::ImageRef {
+                key,
+                width,
+                height,
+                path: file.path.clone(),
+                digest: file.digest,
+                via: assets.via(&file.path).unwrap_or(crate::Via::Server),
+            },
+            None => ServerMsg::Image(ImageMsg { key, width, height, rgba: rgba.to_vec() }),
+        })
     }
 }
 
