@@ -142,7 +142,8 @@ pub struct Options {
     pub max_parked: usize,
     /// The ping and silence limits that tell a vanished client from a slow one.
     pub heartbeat: Heartbeat,
-    /// How the input reaches the server: `Events` (the default) or `Stream`. Told to each client in its Welcome.
+    /// How the input reaches the server, and what the client is sent: `Events` (the default), `Stream` or `Tree`. Told to each
+    /// client in its Welcome.
     pub pointer: PointerMode,
     /// Where each client gets the files of the app: the server (the default), its own folder, or a URL (see `AssetPolicy`).
     pub assets: AssetPolicy,
@@ -461,6 +462,7 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
         }
         ClientMsg::Input(_) => return Err("input before the Hello".to_string()),
         ClientMsg::Want { .. } => return Err("an asset request before the Hello".to_string()),
+        ClientMsg::Act(_) => return Err("an act before the Hello".to_string()),
     };
     check_resize(width, height, scale).map_err(|e| e.to_string())?;
 
@@ -497,7 +499,7 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
         let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
         session.set_pointer_mode(shared.options.pointer);
         session.set_assets(shared.options.assets.clone());
-        let first = session.next_frame();
+        let first = first_screen(&mut session);
         Ok((session, first))
     });
     // A client that left while the app started never got a token, so its session could not be resumed: it ends here.
@@ -617,6 +619,12 @@ fn welcome(
     Ok(())
 }
 
+/// The messages of a new session's first screen, made before the welcome. None when the screen is over a limit: the session loop
+/// then makes it again, and tells the client why it ends.
+fn first_screen(session: &mut Session) -> Vec<ServerMsg> {
+    session.next_screen().unwrap_or_default()
+}
+
 fn new_token() -> Result<Vec<u8>, String> {
     let mut bytes = vec![0u8; TOKEN_BYTES];
     getrandom::getrandom(&mut bytes).map_err(|e| format!("no random source for a session token: {e}"))?;
@@ -724,6 +732,12 @@ impl Transport for Client {
 /// `TICK`. A frame is made only when one is due and the last frame has gone out, so a client that lags receives the newest
 /// state and never a queue of stale frames, and an idle app sends nothing.
 ///
+/// A tree (`PointerMode::Tree`) is held to the same rule for another reason. Each `TreeUpdate` carries only what the ones before
+/// it did not, so one that was made cannot be dropped or replaced by a newer one: the client would lack its nodes for good.
+/// Nothing is made ahead, then: while the last update is still on its way the session only runs what comes in, and the next
+/// update is the whole difference from what the client holds to the screen as it is once the link is free. The one update that
+/// is lost is that of a connection that drops, and `Session::resync` begins the next connection from nothing.
+///
 /// What is large goes one piece each time the link is free. The messages of a frame go in order; the files the client asked
 /// for go between frames, and each is read only when its turn comes, so at most one is held.
 fn serve_session(
@@ -745,6 +759,7 @@ fn serve_session(
     // The acknowledgement waiting for the link to be free. Only the latest is kept: a client waits for the ack of the last
     // pointer message it sent, so a client that reads slowly does not make a queue of them.
     let mut ack = None;
+    let tree = session.sends_trees();
     // A new session comes with its first frame drawn.
     let mut due = first.is_empty();
     if let Err(stop) = queue_messages(client, first, limit, named, &mut ordered) {
@@ -770,7 +785,10 @@ fn serve_session(
                     let applied = session.apply(&input);
                     // A pointer move is acknowledged once it has run, whether or not it changed anything, so that the client
                     // can send the next one. The ack goes out before any frame this input makes, on the same connection.
-                    if pointer {
+                    // With trees `next_screen` answers every input itself, once all that ran before it is on the screen.
+                    if tree {
+                        due = true;
+                    } else if pointer {
                         ack = Some(input.seq);
                     }
                     match applied {
@@ -779,6 +797,10 @@ fn serve_session(
                         Err(e) => return Stop::Failed(e.to_string()),
                     }
                 }
+                Ok(ClientMsg::Act(act)) => match session.act(&act) {
+                    Ok(ran) => due |= ran,
+                    Err(e) => return Stop::Failed(e.to_string()),
+                },
                 // The bytes of a file the client could not get from its own folder or a URL. They go when their turn comes.
                 Ok(ClientMsg::Want { digest }) => {
                     let sending = file.as_ref().is_some_and(|(current, _)| *current == digest);
@@ -819,7 +841,16 @@ fn serve_session(
                 busy = true;
             }
             if due && ordered.is_empty() {
-                if let Err(stop) = queue_messages(client, session.next_frame(), limit, named, &mut ordered) {
+                let msgs = match session.next_screen() {
+                    Ok(msgs) => msgs,
+                    Err(e) => {
+                        // The client cannot go on without the screen, so it is told why, and the session ends.
+                        let reason = format!("a screen cannot be sent: {e}");
+                        client.refuse(&reason);
+                        return Stop::Failed(reason);
+                    }
+                };
+                if let Err(stop) = queue_messages(client, msgs, limit, named, &mut ordered) {
                     return stop;
                 }
                 due = false;
@@ -970,7 +1001,7 @@ fn queue_messages(
         }
         match encode_within(&msg, limit) {
             Ok(bytes) => ordered.push_back(Outgoing::message(bytes)),
-            Err(e) if matches!(msg, ServerMsg::Frame(_)) => {
+            Err(e) if matches!(msg, ServerMsg::Frame(_) | ServerMsg::Tree(_)) => {
                 // The client cannot go on without the frame, so it is told why, and the session ends.
                 let reason = format!("a frame is over the {limit} byte limit");
                 client.refuse(&reason);
@@ -993,6 +1024,9 @@ fn asset_of(session: &Session, digest: Digest, limit: usize) -> Result<Outgoing,
 
 #[cfg(test)]
 mod tests {
+    use ract_remote::tree::{ActKind, Node, TreeStore};
+    use ract_remote::Act;
+
     use super::*;
 
     const APP: &str = r#"
@@ -1051,6 +1085,161 @@ mod tests {
         let stop = serve_session(&mut client, &mut session, &mut HashSet::new(), first, usize::MAX);
         assert!(matches!(stop, Stop::Dropped), "the session was not served");
         assert!(client.taken <= INPUT_BATCH, "{} messages before the session was served", client.taken);
+    }
+
+    /// Each click adds a row, and the rows of the clicks before it stay.
+    const ROWS: &str = r#"
+        function App() {
+            const [rows, setRows] = React.useState([]);
+            return (
+                <div>
+                    <button onClick={() => setRows((r) => [...r, "Row " + r.length])}>Add</button>
+                    {rows.map((row) => <span key={row}>{row}</span>)}
+                </div>
+            );
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    fn tree_session(source: &str) -> Session {
+        let mut session = Session::new("", source, "App.tsx", 400, 300, 1.0).expect("a session");
+        session.set_pointer_mode(PointerMode::Tree);
+        session
+    }
+
+    /// A client of trees whose link takes `HELD` turns of the loop to take what it was given. It clicks on each of `CLICKS`
+    /// turns once the first screen is in, and leaves when a screen answers the last click.
+    #[derive(Default)]
+    struct Slow {
+        store: TreeStore,
+        /// What was queued and has not reached the client.
+        link: Vec<Vec<u8>>,
+        waited: usize,
+        sent: u64,
+        answered: u64,
+        updates: usize,
+        /// The most trees that were on their way at once.
+        most: usize,
+        refused: Option<String>,
+    }
+
+    impl Slow {
+        const HELD: usize = 20;
+        const CLICKS: u64 = 50;
+
+        fn walk(&self) -> Vec<Node> {
+            let mut out = Vec::new();
+            let mut left: Vec<_> = self.store.root().into_iter().collect();
+            while let Some(hash) = left.pop() {
+                let node = self.store.node(&hash).expect("the client holds every node of the screen");
+                left.extend(node.children().iter().rev());
+                out.push(node.clone());
+            }
+            out
+        }
+
+        fn rows(&self) -> Vec<String> {
+            let text = |node: Node| match node {
+                Node::Span { text, .. } if text.starts_with("Row ") => Some(text),
+                _ => None,
+            };
+            self.walk().into_iter().filter_map(text).collect()
+        }
+    }
+
+    impl Transport for Slow {
+        fn recv(&mut self) -> Result<Option<Vec<u8>>, Stop> {
+            let button = self.walk().into_iter().find_map(|node| match node {
+                Node::Button { click, .. } => click,
+                _ => None,
+            });
+            let Some(target) = button.filter(|_| self.sent < Self::CLICKS) else {
+                return Ok(None);
+            };
+            // One click on each turn: every other read finds nothing, which ends the turn's input.
+            if self.waited == 0 {
+                return Ok(None);
+            }
+            self.sent += 1;
+            let kind = ActKind::Click { x: 1.0, y: 1.0, width: 10.0, height: 10.0 };
+            let act = Act { target, frame: self.store.seq(), seq: self.sent, kind };
+            Ok(Some(encode(&ClientMsg::Act(act)).expect("a message")))
+        }
+
+        fn queue(&mut self, bytes: Vec<u8>) {
+            self.link.push(bytes);
+            let trees = self.link.iter().filter(|bytes| matches!(decode(bytes), Ok(ServerMsg::Tree(_)))).count();
+            self.most = self.most.max(trees);
+        }
+
+        fn is_idle(&self) -> bool {
+            self.link.is_empty()
+        }
+
+        fn service(&mut self) -> Result<(), Stop> {
+            self.waited += 1;
+            if self.waited < Self::HELD {
+                return Ok(());
+            }
+            self.waited = 0;
+            for bytes in std::mem::take(&mut self.link) {
+                match decode::<ServerMsg>(&bytes).expect("a message") {
+                    ServerMsg::Tree(update) => {
+                        self.answered = update.acked;
+                        self.updates += 1;
+                        self.store.apply(update).expect("an update on what the client holds");
+                    }
+                    ServerMsg::Ack { seq } => self.answered = seq,
+                    _ => {}
+                }
+            }
+            if self.answered == Self::CLICKS { Err(Stop::Dropped) } else { Ok(()) }
+        }
+
+        fn refuse(&mut self, reason: &str) {
+            self.refused = Some(reason.to_string());
+        }
+    }
+
+    #[test]
+    fn a_slow_client_of_trees_misses_no_update_and_gets_one_for_all_that_ran_meanwhile() {
+        let mut session = tree_session(ROWS);
+        let mut client = Slow::default();
+        let first = first_screen(&mut session);
+        let stop = serve_session(&mut client, &mut session, &mut HashSet::new(), first, usize::MAX);
+        assert!(matches!(stop, Stop::Dropped), "the session ended by itself: {:?}", client.refused);
+        let rows: Vec<String> = (0..Slow::CLICKS).map(|n| format!("Row {n}")).collect();
+        assert_eq!(client.rows(), rows, "the screen after the last click");
+        assert_eq!(client.most, 1, "an update was made while another was on its way");
+        assert!(client.updates < 10, "{} updates for {} clicks: they were not joined", client.updates, Slow::CLICKS);
+    }
+
+    #[test]
+    fn a_tree_over_the_limit_ends_the_session_with_the_reason() {
+        let mut session = tree_session(ROWS);
+        let mut client = Slow::default();
+        let first = first_screen(&mut session);
+        let stop = serve_session(&mut client, &mut session, &mut HashSet::new(), first, 16);
+        assert!(matches!(stop, Stop::Failed(_)));
+        assert_eq!(client.refused.as_deref(), Some("a frame is over the 16 byte limit"));
+    }
+
+    #[test]
+    fn a_screen_no_tree_can_hold_ends_the_session_with_the_reason() {
+        // A style over `MAX_STYLE_BYTES`, which the session finds before the welcome and again in the loop.
+        let mut session = tree_session(
+            r#"
+            const areas = JSON.stringify("a".repeat(5000));
+            const page = <div style={{ display: "grid", gridTemplateAreas: areas }}><span>Areas</span></div>;
+            ReactDOM.createRoot(document.getElementById("root")).render(page);
+        "#,
+        );
+        let mut client = Slow::default();
+        let first = first_screen(&mut session);
+        assert!(first.is_empty());
+        let stop = serve_session(&mut client, &mut session, &mut HashSet::new(), first, usize::MAX);
+        assert!(matches!(stop, Stop::Failed(_)));
+        assert!(client.refused.as_deref().is_some_and(|r| r.starts_with("a screen cannot be sent: ")), "{:?}", client.refused);
     }
 
     /// A worker is started while clients are connected, and must not get their sockets: it would hold them open.

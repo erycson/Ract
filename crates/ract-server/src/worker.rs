@@ -12,7 +12,7 @@ use ract_dom::session::Session;
 use ract_remote::Resume;
 
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, ALIVE_EVERY};
-use crate::{serve_session, welcome, Stop, Transport, CONNECTION_STACK};
+use crate::{first_screen, serve_session, welcome, Stop, Transport, CONNECTION_STACK};
 
 /// The messages of the supervisor read ahead of the session. Past them they wait in the pipe, and then in the supervisor.
 const READ_AHEAD: usize = 64;
@@ -77,7 +77,7 @@ fn own(client: &mut PipeEnd) -> Result<std::convert::Infallible, String> {
     session.set_pointer_mode(pointer);
     session.set_assets(assets);
     // The first frame is drawn before the welcome, as it is in the server's own process.
-    let mut first = session.next_frame();
+    let mut first = first_screen(&mut session);
     // The files the session has named to its client. It outlives a connection, as the session does.
     let mut named = HashSet::new();
     loop {

@@ -434,6 +434,21 @@ impl Session {
         Ok(out)
     }
 
+    /// Whether the session sends its screen as a tree (`PointerMode::Tree`), and not as frames of commands.
+    pub fn sends_trees(&self) -> bool {
+        self.tree_mode
+    }
+
+    /// The messages that bring the client up to the app as it is now, in the session's mode: `next_tree` or `next_frame`. Only a
+    /// tree can fail.
+    pub fn next_screen(&mut self) -> Result<Vec<ServerMsg>, WireError> {
+        if self.tree_mode {
+            self.next_tree()
+        } else {
+            Ok(self.next_frame())
+        }
+    }
+
     /// Draws the app's last render in `window`, as a window of this process does: the same root, with the session's fonts on
     /// the text of the window's own renderer. None when the app has to render again, so that `next_tree` goes first.
     #[doc(hidden)]

@@ -14,7 +14,7 @@ const WORKER: &str = "--worker";
 const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
-Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream]
+Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
                    [--profile-dir DIR]
@@ -30,7 +30,8 @@ Options:
   --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
   --pointer MODE        how the input reaches the server: events (default) or stream. Events: the client resolves the hover
                         states and selects it can, and sends the pointer only where a box takes it. Stream: every input is
-                        sent as it happens, and the server paints every state.
+                        sent as it happens, and the server paints every state. Tree: the client is sent the screen's elements,
+                        and lays them out, paints them and scrolls them itself.
   --assets SOURCE       where each client gets the app's fonts and images (default server). server: sent as bytes by this
                         server. local: read from the client's own program folder, checked by digest, server as fallback.
                         url:BASE: downloaded from BASE/path by the client, checked by digest, server as fallback.
@@ -121,11 +122,12 @@ fn run() -> Result<(), String> {
                 options.max_parked = value.parse().map_err(|_| format!("--max-parked {value}: expected a number"))?;
             }
             "--pointer" => {
-                let value = rest.next().ok_or("--pointer needs events or stream")?;
+                let value = rest.next().ok_or("--pointer needs events, stream or tree")?;
                 options.pointer = match value.as_str() {
                     "events" => PointerMode::Events,
                     "stream" => PointerMode::Stream,
-                    _ => return Err(format!("--pointer {value}: expected events or stream")),
+                    "tree" => PointerMode::Tree,
+                    _ => return Err(format!("--pointer {value}: expected events, stream or tree")),
                 };
             }
             "--assets" => {
