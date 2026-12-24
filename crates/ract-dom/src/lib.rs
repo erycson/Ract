@@ -8,7 +8,7 @@ use aura_core::{
     runner::{run_app_with_viewport, FontFile, FontInbox},
     Element, HookContext, Style, TextMeasurer, WindowConfig,
 };
-pub use ract_js::{Fault, JsEngine, JsLimits, NativeValue};
+pub use ract_js::{on_turn, Fault, JsEngine, JsLimits, NativeValue};
 
 pub mod session;
 

@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ract_dom::session::Session;
 use ract_dom::{Fault, JsLimits};
@@ -17,6 +17,10 @@ use crate::{serve_session, welcome, Stop, Transport, CONNECTION_STACK};
 
 /// The messages of the supervisor read ahead of the session. Past them they wait in the pipe, and then in the supervisor.
 const READ_AHEAD: usize = 64;
+
+/// The least between two messages sent because a turn began or ended. It is part of the margin between the turn limit
+/// and the supervisor's patience, so it is well under `ALIVE_EVERY`.
+const TURN_PULSE_EVERY: Duration = Duration::from_millis(100);
 
 /// Runs a session for the supervisor on the other end of stdin and stdout, until it ends. A program that `WorkerCommand`
 /// names calls this first, before it writes anything to stdout.
@@ -44,6 +48,17 @@ pub fn run_worker() -> Result<(), String> {
     spawned.map_err(|e| format!("no thread for the pipe: {e}"))?;
     let session = thread::Builder::new().name("ract-session".to_string()).stack_size(CONNECTION_STACK);
     let ran = session.spawn(move || {
+        // Each turn of the app's JavaScript is within its limit, which is below the supervisor's patience; several in
+        // one round of the session loop need not be. So the supervisor also hears of the thread between turns.
+        let mut pulse = stdout.try_clone().map_err(|e| e.to_string())?;
+        let mut said = Instant::now();
+        ract_dom::on_turn(move || {
+            if said.elapsed() >= TURN_PULSE_EVERY {
+                said = Instant::now();
+                // A pipe that fails here fails the session's next message.
+                let _ = pipe::write(&mut pulse, &FromWorker::Alive);
+            }
+        });
         let mut client = PipeEnd {
             from: rx,
             to: BufWriter::new(stdout),

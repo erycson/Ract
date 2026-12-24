@@ -515,6 +515,31 @@ fn a_heavy_render_within_the_limits_is_not_interrupted() {
     }
 }
 
+/// Two turns that each stay within the limit but together pass the stall time: a timer that keeps busy, then the render
+/// it asks for.
+const BUSY_TURNS_APP: &str = r#"
+    const busy = () => { const end = Date.now() + 2500; while (Date.now() < end) {} };
+    function App() {
+        const [state, setState] = React.useState("Idle");
+        if (state === "Busy") busy();
+        const onClick = () => setTimeout(() => { busy(); setState("Busy"); }, 0);
+        return React.createElement("div", null,
+            React.createElement("span", null, "State " + state),
+            React.createElement("button", { onClick }, "Click"));
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+"#;
+
+#[test]
+fn turns_within_the_limit_that_add_up_past_the_stall_time_do_not_end_the_session() {
+    let args = ["--app-stall-secs", "4", "--js-turn-secs", "3"];
+    let server = Server::start_app("busy-turns", BUSY_TURNS_APP, &args, &[]);
+    let (mut peer, _) = server.connect();
+    peer.wait_for_text("State Idle");
+    peer.click(1, "Click");
+    peer.wait_for_text("State Busy");
+}
+
 #[test]
 fn a_session_process_is_given_only_the_variables_asked_for() {
     let envs = [("RACT_NODE_COMPAT", "1"), ("RACT_TEST_SHOWN", "ract"), ("ASKED_FOR", "asked"), ("NOT_ASKED_FOR", "kept")];

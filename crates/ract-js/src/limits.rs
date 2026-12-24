@@ -6,6 +6,7 @@
 //! frame), WebAssembly memory, or SharedArrayBuffer memory. Not covered by the turn limit while it lasts: a native call
 //! that does not return (`Atomics.wait` in a worker, a blocking read). One that returns late faults the runtime then.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,6 +54,27 @@ const INTERRUPT_HEADROOM: usize = 256 * 1024;
 
 /// The least memory limit: enough to create a runtime, which QuickJS does not survive failing at every point.
 const MIN_MEMORY: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static TURN_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+/// Calls `hook` as each turn of a runtime on this thread starts and ends, for whoever watches that the thread is not
+/// stuck: a host may run several turns, each within its limit, without returning.
+pub fn on_turn(hook: impl FnMut() + 'static) {
+    TURN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn turn_boundary() {
+    TURN_HOOK.with(|slot| {
+        // A turn started from inside the hook does not call it again.
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            if let Some(hook) = slot.as_mut() {
+                hook();
+            }
+        }
+    });
+}
 
 /// The state of one runtime's limits, shared by its allocator, its interrupt handler and its host.
 pub(crate) struct Watch {
@@ -151,6 +173,7 @@ impl Watch {
             return None;
         }
         if self.depth.fetch_add(1, Ordering::Relaxed) == 0 {
+            turn_boundary();
             let limit = self.limits.turn.as_nanos() as u64;
             if limit != 0 {
                 self.deadline.store(self.now().saturating_add(limit), Ordering::Relaxed);
@@ -225,6 +248,7 @@ impl Drop for Turn {
             if deadline != 0 && watch.now() >= deadline {
                 watch.trip(Fault::Turn);
             }
+            turn_boundary();
         }
     }
 }
@@ -403,6 +427,9 @@ mod tests {
     #[test]
     fn turns_nest_and_only_the_outer_one_ends_the_deadline() {
         let watch = Watch::new(limits(0, 60_000), Default::default());
+        let boundaries = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&boundaries);
+        on_turn(move || seen.set(seen.get() + 1));
         let outer = watch.enter().expect("a turn");
         let deadline = watch.deadline.load(Ordering::Relaxed);
         assert_ne!(deadline, 0);
@@ -411,6 +438,8 @@ mod tests {
         assert_eq!(watch.deadline.load(Ordering::Relaxed), deadline);
         drop(outer);
         assert_eq!(watch.deadline.load(Ordering::Relaxed), 0);
+        assert_eq!(boundaries.get(), 2);
+        on_turn(|| {});
     }
 
     /// Runs `before` with the heap empty, fills the heap until no allocation of any small size fits, and lets the turn
