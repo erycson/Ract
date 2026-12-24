@@ -62,7 +62,7 @@ pub struct TreeScreen {
     images: u64,
     /// Whether the next screen is another session's, so nothing of the interaction with the last one holds for it.
     renew: bool,
-    pub(crate) frame: FrameState,
+    frame: FrameState,
     calls: Calls,
     waiting: VecDeque<Waiting>,
     /// The numbers of the acts the server has not answered, in order.
@@ -153,6 +153,17 @@ impl TreeScreen {
     /// The tree the server sent.
     pub fn store(&self) -> &TreeStore {
         &self.store
+    }
+
+    /// The state of the window's side of the screen, for a test to compare.
+    #[doc(hidden)]
+    pub fn frame(&self) -> &FrameState {
+        &self.frame
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frame_mut(&mut self) -> &mut FrameState {
+        &mut self.frame
     }
 
     /// How many times this screen has been laid out. A draw that changes only the hover, the scrolling or the popup does not.

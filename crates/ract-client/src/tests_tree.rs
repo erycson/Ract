@@ -361,7 +361,7 @@ fn an_edit_too_long_to_send_is_not_made() {
     let id = rig.input_id();
     rig.screen.input(&WindowEvent::CharInput('a'));
     // The next character edits a text that is at the limit already.
-    rig.screen.frame.set_input_value(&id, &"x".repeat(ract_remote::tree::MAX_CHANGE_BYTES));
+    rig.screen.frame_mut().set_input_value(&id, &"x".repeat(ract_remote::tree::MAX_CHANGE_BYTES));
     rig.screen.input(&WindowEvent::CharInput('y'));
     rig.send();
     assert_eq!(rig.acts(), [ActKind::Change("a".into())]);
