@@ -27,3 +27,6 @@ subtle = "2.6"
 wasmtime = { version = "36.0.20", default-features = false, features = ["cranelift", "runtime", "std"] }
 cpal = "0.18.2"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "vorbis", "ogg", "wav", "pcm", "isomp4", "aac"] }
+
+[dev-dependencies]
+aura-render = { path = "../aura-render" }

@@ -25,11 +25,14 @@ jobs:
       - name: Install Linux desktop dev libs
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev
-      - name: Run workspace unit tests (Windows)
+      - name: Run workspace tests (Windows)
         if: runner.os == 'Windows'
         env:
           RUSTFLAGS: "-C link-arg=/STACK:16777216"
-        run: cargo test --workspace --lib
+          RACT_OFFSCREEN: "1"
+        run: |
+          cargo test --workspace --exclude ract-dom
+          cargo test -p ract-dom --lib
       - name: Run workspace unit tests (Linux/macOS)
         if: runner.os != 'Windows'
         run: cargo test --workspace --lib

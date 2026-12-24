@@ -50,7 +50,6 @@ cosmic-text = "0.12"
 
 # Low-RAM data structures
 slotmap = "1.0"
-smallvec = "1.13"
 
 # Proc-macros (compile-time only, zero runtime RAM)
 syn = { version = "2", features = ["full"] }
