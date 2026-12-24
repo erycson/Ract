@@ -270,7 +270,13 @@ fn a_certificate_the_client_cannot_trust_is_refused_with_why() {
         error(server);
     }
     // With no authority of its own, the client has only the system's, which do not know the test's.
-    let (_, client) = meet(Some(&acceptor(&authority.issue(HOST))), "wss", Some(&TlsConnector::new(None).unwrap()));
+    let system = match TlsConnector::new(None) {
+        Ok(system) => system,
+        // A Unix system other than macOS may have no CA file, and then there is no authority to trust at all.
+        Err(NetError::TlsConfig(_)) if cfg!(all(unix, not(target_vendor = "apple"))) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let (_, client) = meet(Some(&acceptor(&authority.issue(HOST))), "wss", Some(&system));
     let refused = error(client);
     assert!(matches!(refused, NetError::Certificate(CertificateFault::UnknownIssuer)), "{refused}");
 }

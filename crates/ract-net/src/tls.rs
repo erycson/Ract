@@ -230,10 +230,12 @@ impl TlsConnector {
     /// Trusts the authorities that the operating system trusts and, if a PEM file is given, those in it too. The server's
     /// certificate has to be for the host that the client connects to.
     ///
-    /// The system's own verifier decides (`rustls-platform-verifier`), not a copy of its list of roots: Windows fetches a root
-    /// only when a certificate first needs it, so the list on disk is not whole, and a copy knows of no revocation or policy. The
-    /// verifier may use the network for that, for at most a few times its limit of 10 seconds, which the deadline of the
-    /// handshake does not count (see `Link::connect_to`).
+    /// What decides depends on the system (`rustls-platform-verifier`). On Windows and macOS it is the system's own verifier,
+    /// not a copy of its list of roots: Windows fetches a root only when a certificate first needs it, so the list on disk is
+    /// not whole, and a copy knows of no revocation or policy. That verifier may use the network, on Windows for at most a few
+    /// times its limit of 10 seconds, which the deadline of the handshake does not count (see `Link::connect_to`). On Linux
+    /// and other Unix systems it is rustls's own verifier (webpki) over the CA files of the system: it checks no revocation,
+    /// and with no CA file installed and none given here this is `NetError::TlsConfig`.
     pub fn new(extra_authorities: Option<&Path>) -> Result<Self, NetError> {
         match extra_authorities {
             None => Self::trusting(Vec::new()),
