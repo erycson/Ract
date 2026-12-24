@@ -1976,6 +1976,8 @@ mod tests {
                 Err(err) if err.contains("PENDING") => last = err,
                 Err(err) => panic!("{err}"),
             }
+            // About the 5 ms of the sleep below, for a test on the manual audio clock.
+            crate::audio::advance_manual_clock_for_test(256);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("audio check timed out; last state: {last}");
@@ -2589,6 +2591,9 @@ mod tests {
 
     #[test]
     fn audio_element_pause_and_resume_keep_the_playhead() {
+        // On the realtime clock the playhead runs on while a loaded machine delays the script, past the
+        // end of the file before the script could pause it.
+        crate::audio::use_manual_clock_for_test();
         let base = start_media_fixture(1, silent_wav(0.6));
         run_media_js(
             &base,
@@ -2607,7 +2612,7 @@ mod tests {
             });
             a.addEventListener("canplaythrough", () => {
                 a.play();
-                // The playhead follows the output clock, which can start late under load, so wait for it to move.
+                // The playhead follows the audio clock, so wait for it to move.
                 const pauseWhenMoving = () => {
                     if (a.currentTime < 0.03) {
                         setTimeout(pauseWhenMoving, 10);

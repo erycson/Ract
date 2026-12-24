@@ -845,6 +845,8 @@ fn native_context_create<'js>(
     let offline = kind == "offline";
     let requested = (sample_rate > 0.0).then_some(sample_rate as u32);
     let config = if offline { None } else { device_config(requested) };
+    #[cfg(test)]
+    let config = config.filter(|_| !MANUAL_CLOCK.get());
     let rate = match (&config, requested) {
         (Some(config), _) => f64::from(config.sample_rate()),
         (None, Some(rate)) => f64::from(rate),
@@ -857,7 +859,11 @@ fn native_context_create<'js>(
     let running = Arc::new(AtomicBool::new(!offline));
     let alive = Arc::new(AtomicBool::new(true));
     let graph = Arc::new(Mutex::new(graph));
-    if !offline {
+    #[cfg(test)]
+    let driven = !offline && !MANUAL_CLOCK.get();
+    #[cfg(not(test))]
+    let driven = !offline;
+    if driven {
         spawn_driver(graph.clone(), running.clone(), alive.clone(), config, wall_clock());
     }
     CONTEXTS.with(|contexts| {
@@ -1300,6 +1306,36 @@ pub(crate) fn device_stream_pulls_for_test(frames_wanted: u64) -> Option<u64> {
     };
     drop(stream);
     Some(frames)
+}
+
+#[cfg(test)]
+thread_local! {
+    static MANUAL_CLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Realtime contexts created on this thread from now on get no device and no driver: their audio
+/// advances only in `advance_manual_clock_for_test`, so a test sees the playhead where it put it,
+/// however late the machine runs the test.
+#[cfg(test)]
+pub(crate) fn use_manual_clock_for_test() {
+    MANUAL_CLOCK.set(true);
+}
+
+/// Renders `frames` on each running realtime context of this thread's manual clock. Does nothing on
+/// a thread that did not ask for the manual clock.
+#[cfg(test)]
+pub(crate) fn advance_manual_clock_for_test(frames: usize) {
+    if !MANUAL_CLOCK.get() {
+        return;
+    }
+    let graphs: Vec<Arc<Mutex<Graph>>> = CONTEXTS.with(|contexts| {
+        let realtime = |c: &&Context| !c.offline && c.running.load(Ordering::Relaxed);
+        contexts.borrow().values().filter(realtime).map(|c| c.graph.clone()).collect()
+    });
+    let mut scratch = vec![0.0f32; frames * 2];
+    for graph in graphs {
+        graph.lock().unwrap_or_else(|e| e.into_inner()).render(&mut scratch);
+    }
 }
 
 /// Realtime contexts registered on this thread, for checking engine teardown.
