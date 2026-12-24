@@ -138,6 +138,7 @@ impl Starter {
             }
         };
         let worker = Worker { child, to, untaken, from, over_memory: false, job, _profile: profile };
+        eprintln!("ract-server: session process {} started", worker.child.id());
         worker.push(self.init.clone());
         Ok(worker)
     }

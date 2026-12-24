@@ -191,6 +191,8 @@ fn run() -> Result<(), String> {
         eprintln!("ract-server: warning: listening on {addr}, which is not loopback; there is no authentication or TLS");
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;
+    // The port the system gave, when the address leaves it to the system.
+    let addr = listener.local_addr().unwrap_or(addr);
     eprintln!(
         "ract-server: serving {} on {addr}, up to {} clients; a dropped session waits {} s, {} at most; pointer {:?}; isolation {:?}",
         folder.display(),
