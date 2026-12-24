@@ -40,7 +40,9 @@ Options:
                         client that stays over it for 10 s is disconnected.
   --isolation MODE      where each session runs: process (default) or thread. process: in a process of its own, so an app that
                         aborts, runs out of memory or loops ends or holds up its own session only, and no two sessions
-                        share localStorage. thread: all in this process, which takes less memory.
+                        share localStorage. thread: all in this process, which takes less memory. process isolates faults
+                        and resources only: it is not a sandbox against compromised native code, since a session's process
+                        has the server's user and integrity level.
   --spare-workers N     session processes started ahead of their clients (default 1).
   --session-memory-mib N  the memory the process of a session may commit, in MiB (default 1024). A session that asks for more
                         is ended. What its app starts is held to as much, and all of it together to twice as much. 0 sets no

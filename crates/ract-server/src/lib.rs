@@ -6,6 +6,11 @@
 //! say to each other). An app that aborts, runs out of memory or loops touches its own session only. With `Thread` the
 //! session runs on its connection's thread in this process, which costs less memory and isolates nothing.
 //!
+//! A process for each session isolates faults and resources, and is not a sandbox. A session's process runs as the server's
+//! user, at its integrity level, with its access to files, the network and other processes, so native code that is
+//! compromised there (in the engine, or in a library it decodes with) can do what the server can. Untrusted apps need a
+//! sandbox around the server, or around `Options::worker`, that this crate does not give.
+//!
 //! A session outlives its connection. When the connection drops, the session waits for `park_for`, and a client
 //! that presents the session's token on a new connection gets it back: its state, and the input it had sent, which does not
 //! run twice. A token resumes one live connection only. At most `max_parked` sessions wait at once, so memory stays bounded:
