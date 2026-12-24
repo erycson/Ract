@@ -111,6 +111,16 @@ fn an_expired_session_is_told_to_its_client_which_gets_a_new_one() {
     again.wait_for_text("Count 0");
 }
 
+fn a_park_time_past_the_end_of_the_clock_keeps_the_session() {
+    let addr = start(Options { park_for: Duration::MAX, ..options() });
+    let (mut first, welcome) = Peer::connect(addr, None).expect("a first session");
+    first.wait_for_text("Count 0");
+    drop(first);
+    thread::sleep(Duration::from_millis(300));
+    let (_again, back) = reconnect(addr, &welcome.token);
+    assert_eq!(back.resume, Resume::Resumed, "the session was lost");
+}
+
 fn a_live_token_is_refused_until_its_connection_drops() {
     let addr = start(options());
     let (mut first, welcome) = Peer::connect(addr, None).expect("a first session");
@@ -175,6 +185,7 @@ in_both_isolations!(
     a_token_that_is_wrong_or_never_issued_gets_a_new_session,
     an_expired_session_is_told_to_its_client_which_gets_a_new_one,
     a_live_token_is_refused_until_its_connection_drops,
+    a_park_time_past_the_end_of_the_clock_keeps_the_session,
     the_parked_sessions_are_capped_and_the_oldest_makes_room_for_the_newest,
     a_silent_client_is_dropped_by_the_heartbeat_and_its_session_waits_for_it,
 );

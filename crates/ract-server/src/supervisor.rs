@@ -379,9 +379,10 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
     let Some(waiting) = shared.park(token) else {
         return Ok(None);
     };
-    let deadline = Instant::now() + shared.options.park_for;
+    // None for a time past what the clock counts to, which does not come.
+    let deadline = Instant::now().checked_add(shared.options.park_for);
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.map_or(PARKED_LOOK, |deadline| deadline.saturating_duration_since(Instant::now()));
         match waiting.recv_timeout(left.min(PARKED_LOOK)) {
             Ok(handoff) => return Ok(Some(handoff)),
             // Forgotten, to make room for another.
@@ -390,7 +391,7 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
         }
         let ended = drain_parked(&worker.from, connection)
             .or_else(|| worker.over_memory().then(|| "over its memory limit".to_string()));
-        if ended.is_none() && Instant::now() < deadline {
+        if ended.is_none() && deadline.map_or(true, |deadline| Instant::now() < deadline) {
             continue;
         }
         // A client that came back at this very moment is in the channel. With a session it gets it, and without one its

@@ -66,6 +66,14 @@ fn main() {
     }
 }
 
+/// The longest time a flag takes: over a century, and still a time a clock can be moved by.
+const MAX_FLAG_SECS: u64 = u32::MAX as u64;
+
+fn seconds(flag: &str, value: &str) -> Result<Duration, String> {
+    let secs = value.parse().ok().filter(|secs| *secs <= MAX_FLAG_SECS);
+    secs.map(Duration::from_secs).ok_or(format!("{flag} {value}: expected a whole number up to {MAX_FLAG_SECS}"))
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -100,8 +108,7 @@ fn run() -> Result<(), String> {
             }
             "--park-secs" => {
                 let value = rest.next().ok_or("--park-secs needs a number of seconds")?;
-                let secs: u64 = value.parse().map_err(|_| format!("--park-secs {value}: expected a whole number"))?;
-                options.park_for = Duration::from_secs(secs);
+                options.park_for = seconds("--park-secs", &value)?;
             }
             "--max-parked" => {
                 let value = rest.next().ok_or("--max-parked needs a number")?;
