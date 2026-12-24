@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{decode_within, encode, Digest, ServerMsg, WireError};
 
 /// The bytes of one piece. Small enough that the pings and the acks between pieces are heard in time on a slow connection.
-pub const CHUNK_BYTES: usize = 256 * 1024;
+pub const CHUNK_BYTES: usize = 64 * 1024;
 
 /// The largest file or message sent or taken in pieces, when no other limit is given.
 pub const DEFAULT_MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
@@ -142,6 +142,18 @@ mod tests {
             assert_eq!(msgs.len(), 3);
             let got: Vec<ServerMsg> = msgs.into_iter().filter_map(|m| assembler.take(m).unwrap()).collect();
             assert_eq!(got, vec![whole]);
+        }
+    }
+
+    #[test]
+    fn a_piece_leaves_the_link_free_soon() {
+        let mut out = Outgoing::asset([1; 32], vec![0; 1 << 20]);
+        loop {
+            let (wire, last) = out.next_wire().unwrap();
+            assert!(wire.len() <= 64 * 1024 + 64, "a piece of {} bytes", wire.len());
+            if last {
+                break;
+            }
         }
     }
 
