@@ -749,25 +749,32 @@ mod tests {
 
         thread::sleep(Duration::from_millis(100));
         assert!(server.silent_for() >= Duration::from_millis(100), "a silent peer is not silent");
+        // Whether `link` has heard its peer since `moment`. In this order, so that a pause between the two cannot pass for it.
+        let heard_since = |link: &Link, moment: Instant| {
+            let since = moment.elapsed();
+            link.silent_for() < since
+        };
+        let pinged = Instant::now();
         client.keep_alive(Heartbeat { every: Duration::ZERO, silence: Duration::from_secs(5) }).unwrap();
         for _ in 0..5000 {
             server.recv().unwrap();
-            if server.silent_for() < Duration::from_millis(50) {
+            if heard_since(&server, pinged) {
                 break;
             }
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(server.silent_for() < Duration::from_millis(50), "the ping was not heard");
+        assert!(heard_since(&server, pinged), "the ping was not heard");
         // The library's pong goes out on the next write.
+        let answered = Instant::now();
         server.service().unwrap();
         for _ in 0..5000 {
             client.recv().unwrap();
-            if client.silent_for() < Duration::from_millis(50) {
+            if heard_since(&client, answered) {
                 break;
             }
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(client.silent_for() < Duration::from_millis(50), "the pong was not heard");
+        assert!(heard_since(&client, answered), "the pong was not heard");
     }
 
     #[test]

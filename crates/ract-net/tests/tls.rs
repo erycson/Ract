@@ -21,6 +21,9 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, Server
 const HOST: &str = "127.0.0.1";
 /// How long a test waits for what should come at once, on a loaded machine.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How long the server of `meet` waits for the handshakes. The system's verifier, which `trusting` asks, may go to the
+/// network for a root that it does not know, and the client does not count that time against its own deadline.
+const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(60);
 /// The stack that the server gives a connection's thread when the session runs in another process.
 const RELAY_STACK: usize = 1 << 20;
 
@@ -49,7 +52,7 @@ fn meet(
         let (stream, _) = listener.accept().unwrap();
         let accepting = thread::Builder::new()
             .stack_size(RELAY_STACK)
-            .spawn_scoped(scope, move || Link::accept_with(stream, server, Instant::now() + PATIENCE))
+            .spawn_scoped(scope, move || Link::accept_with(stream, server, Instant::now() + HANDSHAKE_PATIENCE))
             .unwrap();
         (accepting.join().unwrap(), connecting.join().unwrap())
     })
@@ -63,10 +66,11 @@ fn pair(server: &TlsAcceptor, client: &TlsConnector) -> (Link, Link) {
     (server, client)
 }
 
-/// The two ends of a TLS connection with a certificate of its own.
+/// The two ends of a TLS connection with a certificate of its own. The client pins it: what is tested with these is not the
+/// verification, and the system's verifier may go to the network.
 fn any_pair() -> (Link, Link) {
-    let authority = Authority::new("ract test authority");
-    pair(&acceptor(&authority.issue(HOST)), &trusting(&authority))
+    let server = acceptor(&Authority::new("ract test authority").issue(HOST));
+    pair(&server, &TlsConnector::pinned(server.fingerprint()).unwrap())
 }
 
 fn error(result: Result<Link, NetError>) -> NetError {
@@ -237,10 +241,16 @@ fn a_full_socket_stops_the_writes_and_not_the_reads() {
     for _ in 0..sent {
         assert_eq!(next(&mut server, &mut client).unwrap().len(), MAX_MESSAGE_BYTES / 2);
     }
-    // The ping was in there too, and its pong comes back.
-    let deadline = Instant::now() + PATIENCE;
-    thread::sleep(Duration::from_millis(50));
-    while server.silent_for() >= Duration::from_millis(50) {
+    // The ping was in there too, and its pong comes back. Nothing else is left to come from the client, so the server has
+    // heard it once it has heard anything after this moment.
+    let read_all = Instant::now();
+    let deadline = read_all + PATIENCE;
+    loop {
+        // In this order, so that a pause between the two cannot pass for something heard.
+        let since = read_all.elapsed();
+        if server.silent_for() < since {
+            break;
+        }
         assert!(Instant::now() < deadline, "no pong");
         server.service().unwrap();
         client.recv().unwrap();
@@ -291,7 +301,7 @@ fn a_host_name_is_looked_up_and_verified() {
     let connector = trusting(&authority);
     let client = thread::spawn(move || Link::connect_to(&endpoint, Some(&connector)).map(|_| ()));
     let (stream, _) = listener.accept().unwrap();
-    Link::accept_with(stream, Some(&acceptor), Instant::now() + PATIENCE).unwrap();
+    Link::accept_with(stream, Some(&acceptor), Instant::now() + HANDSHAKE_PATIENCE).unwrap();
     client.join().unwrap().unwrap();
 }
 
@@ -561,7 +571,8 @@ fn a_replaced_certificate_is_used_by_new_connections_and_the_old_ones_go_on() {
     acceptor.reload_pem(second.certificate.as_bytes(), second.key.as_bytes()).unwrap();
     let new_pin = TlsConnector::pinned(acceptor.fingerprint()).unwrap();
     pair(&acceptor, &new_pin);
-    error(meet(Some(&acceptor), "wss", Some(&old_pin)).1);
+    let refused = error(meet(Some(&acceptor), "wss", Some(&old_pin)).1);
+    assert!(matches!(refused, NetError::Certificate(CertificateFault::NotPinned)), "{refused}");
 
     // One that cannot be used changes nothing.
     assert!(acceptor.reload_pem(first.certificate.as_bytes(), second.key.as_bytes()).is_err());
