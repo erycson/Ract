@@ -244,23 +244,30 @@ fn a_live_token_is_refused_until_its_connection_drops() {
 }
 
 #[test]
-fn the_parked_sessions_are_capped_and_the_one_over_the_cap_is_forgotten() {
-    let addr = start(Options { max_parked: 1, ..options() });
+fn the_parked_sessions_are_capped_and_the_oldest_makes_room_for_the_newest() {
+    let addr = start(Options { max_parked: 2, ..options() });
     let (mut a, welcome_a) = Peer::connect(addr, None).expect("session A");
     a.wait_for_text("Count 0");
     let (mut b, welcome_b) = Peer::connect(addr, None).expect("session B");
     b.wait_for_text("Count 0");
+    let (mut c, welcome_c) = Peer::connect(addr, None).expect("session C");
+    c.wait_for_text("Count 0");
 
-    // A is parked and takes the one place. B finds no place when it drops, so it is forgotten.
+    // A parks first, then B: both places are taken. C parks last, and finds the places full: A, which has waited longest, is
+    // forgotten to make room for it. B and C keep their places.
     drop(a);
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(300));
     drop(b);
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(300));
+    drop(c);
+    thread::sleep(Duration::from_millis(300));
 
-    let (_b_again, back_b) = reconnect(addr, &welcome_b.token);
-    assert_eq!(back_b.resume, Resume::Expired, "the session over the cap was kept");
     let (_a_again, back_a) = reconnect(addr, &welcome_a.token);
-    assert_eq!(back_a.resume, Resume::Resumed, "the session that held the place was lost");
+    assert_eq!(back_a.resume, Resume::Expired, "the session that waited longest kept its place");
+    let (_b_again, back_b) = reconnect(addr, &welcome_b.token);
+    assert_eq!(back_b.resume, Resume::Resumed, "a session that kept its place was lost");
+    let (_c_again, back_c) = reconnect(addr, &welcome_c.token);
+    assert_eq!(back_c.resume, Resume::Resumed, "the newest session was not parked");
 }
 
 #[test]

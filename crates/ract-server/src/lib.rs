@@ -4,7 +4,8 @@
 //!
 //! A session outlives its connection. When the connection drops, the session waits on its thread for `park_for`, and a client
 //! that presents the session's token on a new connection gets it back: its state, and the input it had sent, which does not
-//! run twice. A token resumes one live connection only. At most `max_parked` sessions wait at once, so memory stays bounded.
+//! run twice. A token resumes one live connection only. At most `max_parked` sessions wait at once, so memory stays bounded:
+//! when the places are full, the session that has waited longest is forgotten to make room for the one that just dropped.
 //! A token that is unknown, wrong or expired gets a new session, and the client is told so.
 //!
 //! There is no authentication and no TLS yet. `serve` binds the listener it is given; the binary binds 127.0.0.1 unless
@@ -52,7 +53,8 @@ pub struct Options {
     pub max_connections: usize,
     /// How long a dropped session waits for its client to come back.
     pub park_for: Duration,
-    /// Dropped sessions waiting at once. 0 turns resuming off: a dropped session ends at once.
+    /// Dropped sessions waiting at once. 0 turns resuming off: a dropped session ends at once. When the places are full, the
+    /// session that has waited longest is forgotten to make room.
     pub max_parked: usize,
     /// The ping and silence limits that tell a vanished client from a slow one.
     pub heartbeat: Heartbeat,
@@ -150,8 +152,8 @@ enum Entry {
     /// A session with a connection.
     Live,
     /// A session waiting for its client. The thread that owns the session receives the client's connection on the other
-    /// end of this channel.
-    Parked(mpsc::Sender<Handoff>),
+    /// end of this channel. The number is the order in which it parked: the smallest has waited longest.
+    Parked(mpsc::Sender<Handoff>, u64),
 }
 
 /// What a token presented on a new connection found, when it did not resume.
@@ -167,6 +169,26 @@ struct Table {
     sessions: HashMap<Vec<u8>, Entry>,
     /// How many entries are `Parked`.
     parked: usize,
+    /// How many sessions have parked so far, which numbers each parking.
+    parks: u64,
+}
+
+impl Table {
+    /// Forgets the parked session that has waited longest. Its owner sees its channel close, and ends.
+    fn forget_oldest_parked(&mut self) {
+        let oldest = self
+            .sessions
+            .iter()
+            .filter_map(|(token, entry)| match entry {
+                Entry::Parked(_, order) => Some((*order, token.clone())),
+                Entry::Live => None,
+            })
+            .min();
+        if let Some((_, token)) = oldest {
+            self.sessions.remove(&token);
+            self.parked -= 1;
+        }
+    }
 }
 
 /// The sessions of the server, shared by every connection.
@@ -192,13 +214,13 @@ impl Shared {
     /// Gives a connection to the parked session with `token`. Otherwise the handoff comes back with why.
     fn resume(&self, token: &[u8], handoff: Handoff) -> Result<(), (Handoff, Found)> {
         let mut table = self.table();
-        let Table { sessions, parked } = &mut *table;
+        let Table { sessions, parked, .. } = &mut *table;
         let Some(entry) = sessions.get_mut(token) else {
             return Err((handoff, Found::Unknown));
         };
         let tx = match entry {
             Entry::Live => return Err((handoff, Found::Live)),
-            Entry::Parked(tx) => tx.clone(),
+            Entry::Parked(tx, _) => tx.clone(),
         };
         match tx.send(handoff) {
             Ok(()) => {
@@ -211,16 +233,21 @@ impl Shared {
         }
     }
 
-    /// Makes a session wait for its client, which the owner receives on the returned channel. None if the waiting places are
-    /// full or resuming is off: the session is then forgotten.
+    /// Makes a session wait for its client, which the owner receives on the returned channel. When the waiting places are full,
+    /// the session that has waited longest is forgotten to make room. None if resuming is off: the session is then forgotten.
     fn park(&self, token: &[u8]) -> Option<mpsc::Receiver<Handoff>> {
         let mut table = self.table();
-        if table.parked >= self.options.max_parked {
+        if self.options.max_parked == 0 {
             table.sessions.remove(token);
             return None;
         }
+        if table.parked >= self.options.max_parked {
+            table.forget_oldest_parked();
+        }
         let (tx, rx) = mpsc::channel();
-        table.sessions.insert(token.to_vec(), Entry::Parked(tx));
+        table.parks += 1;
+        let order = table.parks;
+        table.sessions.insert(token.to_vec(), Entry::Parked(tx, order));
         table.parked += 1;
         Some(rx)
     }
@@ -231,7 +258,7 @@ impl Shared {
         let mut table = self.table();
         let state = match table.sessions.get(token) {
             Some(Entry::Live) => Some(true),
-            Some(Entry::Parked(_)) => Some(false),
+            Some(Entry::Parked(..)) => Some(false),
             None => None,
         };
         match state {
