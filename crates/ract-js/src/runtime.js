@@ -1681,7 +1681,7 @@
       observers: null, attributes: null, attrBase: null, classOverride: undefined,
       classBase: undefined, styleOverride: undefined, styleBase: null, classList: null, style: null, dataset: null,
       imp: NO_ITEMS, clickFn: null, wantsBounds: false, readers: null, unownedRead: false,
-      scrollKeyed: false, scrollState: null,
+      scrollKeyed: false, scrollNamed: false, scrollState: null,
       inputKey: null, uncontrolled: false,
       sheet: undefined, sheetCss: "", pointerFn: null,
     };
@@ -2186,6 +2186,8 @@
   // clamped to that frame's layout. The key is the record's id, or 0 for the document. Kind 0 is an offset (top, left,
   // NaN for an axis left alone), kind 1 an alignment (block, inline).
   let scrollRequests = [];
+  // The records of the pending requests whose box no commit has named yet.
+  const scrollUnnamed = new Map();
   let scrollWrites = 0;
   const SCROLL_ALIGN = { start: 0, center: 1, end: 2, nearest: 3 };
   const NO_METRICS = [0, 0, 0, 0];
@@ -2193,13 +2195,22 @@
     // The next commit names the element's box, so the host can find it.
     if (record) record.scrollKeyed = true;
     scrollRequests.push([record ? record.id : 0, kind, a, b]);
+    if (record && !record.scrollNamed) scrollUnnamed.set(record.id, record);
     scrollWrites++;
     markFrameDirty();
   }
   global.__ract_peek_scroll_requests = () => scrollRequests;
   global.__ract_take_scroll_requests = () => {
+    // An effect that runs after its frame's commit, as at the mount, asks for a box that frame does not name. Its request
+    // and those after it wait for the next frame, which the request has already asked for.
+    const waits = ([id]) => {
+      const record = scrollUnnamed.get(id);
+      return record !== undefined && !record.scrollNamed && record.host.isConnected === true;
+    };
+    const first = scrollUnnamed.size ? scrollRequests.findIndex(waits) : -1;
     const taken = scrollRequests;
-    scrollRequests = [];
+    scrollRequests = first < 0 ? [] : taken.splice(first);
+    if (first < 0) scrollUnnamed.clear();
     return taken;
   };
 
@@ -2676,7 +2687,10 @@
           if (node.clickId !== undefined) committedProps = { ...committedProps, __onClickId: node.clickId };
         }
         if (node.layoutId !== undefined) committedProps = { ...committedProps, __onLayoutId: node.layoutId };
-        if (record.scrollKeyed) committedProps = { ...committedProps, __scrollKey: record.id };
+        if (record.scrollKeyed) {
+          committedProps = { ...committedProps, __scrollKey: record.id };
+          record.scrollNamed = true;
+        }
         // A host that a React pointer prop or a pointer listener serves gets a pointer callback, on the node as click's is. A
         // host with neither gets nothing, so native makes no box for it.
         const pointerKinds = pointerKindsOf(record, props);

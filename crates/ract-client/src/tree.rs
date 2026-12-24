@@ -10,12 +10,13 @@ use std::rc::Rc;
 
 use aura_core::events::current_click_rect;
 use aura_core::runner::{FontFile, FrameState, FrameText};
+use aura_core::scrolling::{ScrollAction, ScrollAlign};
 use aura_core::{
     ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, LayoutHandler, PointerHandler, PointerKind, PointerSpec,
     ScrollViewProps, SelectInfo, Style, TextChangeHandler, TextInputProps, WindowEvent,
 };
 use aura_render::DisplayCommand;
-use ract_remote::tree::{self, Act, ActKind, Node, NodeHash, StyleId, Target, TreeStore, TreeUpdate};
+use ract_remote::tree::{self, Act, ActKind, Node, NodeHash, Scroll, StyleId, Target, TreeStore, TreeUpdate};
 use ract_remote::{ClientMsg, Event, InputEvent, Mirror, TextEdit, WireError};
 
 /// The acts sent and not yet answered, at most. The others wait for their turn.
@@ -104,6 +105,9 @@ pub struct TreeScreen {
     /// first draw), and the number of a scroll it has not answered.
     told: HashMap<String, (f32, Option<f32>)>,
     scroll_unanswered: Option<u64>,
+    /// The scrolls the app asked for that wait for the layout of the next draw, and the number of the last one taken in.
+    scrolls: Vec<Scroll>,
+    scroll_seq: u64,
 }
 
 impl Default for TreeScreen {
@@ -135,6 +139,8 @@ impl TreeScreen {
             views: None,
             told: HashMap::new(),
             scroll_unanswered: None,
+            scrolls: Vec::new(),
+            scroll_seq: 0,
         }
     }
 
@@ -157,6 +163,8 @@ impl TreeScreen {
             self.edits.clear();
             self.waiting.clear();
             self.unheard.clear();
+            self.scrolls.clear();
+            self.scroll_seq = 0;
             self.renew = true;
         }
     }
@@ -164,7 +172,13 @@ impl TreeScreen {
     /// Takes one update. An update that breaks a rule of the tree is an error and changes nothing.
     pub fn apply(&mut self, update: TreeUpdate) -> Result<(), WireError> {
         let acked = update.acked;
+        let scrolls = update.scrolls.clone();
         self.store.apply(update)?;
+        // Only the last ones are kept for a window that does not draw.
+        self.scrolls.extend(scrolls.into_iter().filter(|scroll| scroll.seq > self.scroll_seq));
+        self.scroll_seq = self.scrolls.last().map_or(self.scroll_seq, |scroll| scroll.seq);
+        let over = self.scrolls.len().saturating_sub(tree::MAX_UPDATE_SCROLLS);
+        self.scrolls.drain(..over);
         // The server forgets where a view stood once a screen lacks it. The client keeps the place, so it tells it again if
         // the view comes back.
         self.views = None;
@@ -496,15 +510,39 @@ impl TreeScreen {
 
     fn lay_out<T: FrameText>(&mut self, text: &mut T, size: (u32, u32), scale: f32) -> (Vec<DisplayCommand>, bool) {
         let fresh = std::mem::take(&mut self.fresh);
-        // The root is built above, so the render only says whether it is the last one, and registers the fonts.
+        let scrolls = std::mem::take(&mut self.scrolls);
+        // The root is built above, so the render only says whether it is the last one, asks for the app's scrolls, as the app's
+        // root does in a local window, and registers the fonts.
         let mut root = |cx: &mut aura_core::HookContext, _: f64, _: f64, _: f64| {
+            scrolls.iter().for_each(|scroll| cx.request_scroll(scroll.key, action_of(scroll)));
             if !fresh {
                 cx.mark_root_unchanged();
             }
             Element::Fragment(Vec::new())
         };
         self.frame.render(&mut root, text, size, scale);
-        self.frame.lay_out(&self.root, text, size, scale)
+        let drawn = self.frame.lay_out(&self.root, text, size, scale);
+        if !scrolls.is_empty() {
+            // The server may have made the scrolls on a layout of its own, so it hears where each view stands here, moved or not.
+            let views = views_of(&mut self.views, &self.store);
+            for id in self.frame.interaction.scroll_offsets.borrow().keys().filter(|id| views.contains(*id)) {
+                self.told.insert(id.clone(), (f32::NAN, None));
+            }
+        }
+        drawn
+    }
+}
+
+fn action_of(scroll: &Scroll) -> ScrollAction {
+    let align = |align| match align {
+        tree::ScrollAlign::Start => ScrollAlign::Start,
+        tree::ScrollAlign::Center => ScrollAlign::Center,
+        tree::ScrollAlign::End => ScrollAlign::End,
+        tree::ScrollAlign::Nearest => ScrollAlign::Nearest,
+    };
+    match scroll.action {
+        tree::ScrollAction::To { top, left } => ScrollAction::To { top, left },
+        tree::ScrollAction::IntoView { block, inline } => ScrollAction::IntoView { block: align(block), inline: align(inline) },
     }
 }
 

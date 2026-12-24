@@ -3610,6 +3610,9 @@ fn a_chat_that_grows_and_scrolls_in_one_commit_reaches_the_new_end() {
         "#
         .replace("SCROLL", scroll);
         let mut page = Page::new(SCROLL_CSS, &app);
+        // The effect of the mount runs before any frame has named the boxes, and its scroll is made all the same.
+        page.settle();
+        assert_eq!(page.offset("list"), 5.0 * 30.0 + 12.0 - 100.0, "{scroll} at the mount");
         for rows in [8.0, 11.0] {
             page.run("add();");
             page.settle();

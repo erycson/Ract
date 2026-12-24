@@ -21,7 +21,7 @@ use ract_server::{serve, AppSpec, Options};
 
 const CSS: &str = "
     .list { height: 60px; overflow-y: auto; }
-    .row { height: 30px; }
+    .row { height: 30px; flex-shrink: 0; }
     input { width: 200px; height: 24px; }
 ";
 
@@ -221,16 +221,91 @@ fn a_scroll_moves_the_client_at_once_and_the_app_measures_it_there() {
     assert_eq!(window.centre("Row 1"), place, "the answer leaves the list where the user put it");
 }
 
-fn a_scroll_the_app_writes_does_nothing_as_in_a_local_window() {
+fn a_scroll_of_the_app_moves_the_client_which_tells_the_app_where_it_stands() {
     let mut window = Window::open(start(APP, common::options()));
     window.until_shown("Top ?");
-    wheel(&mut window);
     let place = window.centre("Row 1");
+    // The app writes 45 twice and then shows the first row, so the list ends at its top wherever the user had it.
+    wheel(&mut window);
     window.click("Jump");
-    window.until_shown("Top jumped");
-    assert_eq!(window.centre("Row 1"), place, "the engine has no scrolling by the app, here or in a local window");
+    window.until("the scroll", |w| w.shows("Top jumped") && w.centre("Row 1") == place);
+    // The app reads the place the user leaves it at after that, and no scroll of its own comes back.
+    let moved = wheel(&mut window);
+    window.click("Measure");
+    window.until_shown(&format!("Top {}", -moved.round()));
+    window.poll_for(Duration::from_millis(200));
+    assert_eq!(window.centre("Row 1").1, place.1 - moved);
 }
 
+/// A chat: each message is added at the end and scrolled to, as such apps do.
+const CHAT: &str = r#"
+    function App() {
+        const [messages, setMessages] = React.useState(Array.from({ length: 10 }, (_, i) => i + 1));
+        const [shown, setShown] = React.useState(true);
+        const [heard, setHeard] = React.useState(-1);
+        const list = React.useRef(null);
+        const third = React.useRef(null);
+        React.useEffect(() => { if (list.current) list.current.scrollTop = list.current.scrollHeight; }, [messages]);
+        const late = () => {
+            setShown(false);
+            // The list has no box yet when it is scrolled, and the same commit gives it one.
+            setTimeout(() => { setShown(true); setMessages((all) => [...all, all.length + 1]); }, 50);
+        };
+        return (
+            <div>
+                <button onClick={() => setMessages([...messages, messages.length + 1])}>Add</button>
+                <button onClick={() => third.current.scrollIntoView({ block: "start" })}>Third</button>
+                <button onClick={late}>Late</button>
+                <span>{`Heard ${heard}`}</span>
+                {shown && <div className="list" ref={list} onScroll={(e) => setHeard(Math.round(e.currentTarget.scrollTop))}>
+                    {messages.map((n) => <div className="row" key={n} ref={n === 3 ? third : null}>{`Message ${n}`}</div>)}
+                </div>}
+            </div>
+        );
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+/// How far down the row `label` is, if it is on the screen or clipped off it.
+fn row_at(window: &mut Window, label: &str) -> Option<f32> {
+    let commands = window.draw();
+    text_centre(&commands, label).map(|(_, y)| y)
+}
+
+fn a_chat_stays_at_its_end_and_leaves_the_user_where_they_scroll() {
+    let proxy = Proxy::start(start(CHAT, Options { park_for: Duration::from_secs(30), ..common::options() }));
+    let mut window = Window::open(proxy.addr);
+    // Ten rows of 30 and the tail of 12, in a view of 60.
+    window.until_shown("Heard 252");
+    let end = row_at(&mut window, "Message 10").unwrap();
+    window.click("Add");
+    window.until("the new message at the end", |w| w.shows("Heard 282") && row_at(w, "Message 11") == Some(end));
+
+    window.click("Third");
+    window.until_shown("Heard 60");
+    let top = row_at(&mut window, "Message 3").unwrap();
+    assert!(top < end);
+
+    // What the user does after a scroll of the app stays.
+    let (x, y) = window.centre("Message 3");
+    window.client.send(Event::Wheel { x, y, dx: 0.0, dy: -7.0 }).expect("a wheel turn");
+    window.until("the user's scroll", |w| row_at(w, "Message 3").is_some_and(|at| at < top) && !w.shows("Heard 60"));
+    let place = row_at(&mut window, "Message 3");
+    window.poll_for(Duration::from_millis(200));
+    assert_eq!(row_at(&mut window, "Message 3"), place);
+
+    // Nor does a resume make an old scroll again.
+    drop_connection(&proxy, &mut window);
+    proxy.set(Mode::Forward);
+    window.until("the resume", |w| w.client.state() == ConnState::Online);
+    window.poll_for(Duration::from_millis(200));
+    assert_eq!(row_at(&mut window, "Message 3"), place);
+
+    // A scroll in the commit that brings its view back finds the view there.
+    window.click("Late");
+    window.until("the list to go", |w| row_at(w, "Message 3").is_none());
+    window.until("the list at its end again", |w| row_at(w, "Message 12") == Some(end));
+}
 /// A 2x2 PNG.
 const PNG: [u8; 134] = [
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02,
@@ -515,7 +590,8 @@ in_both_isolations!(
     typing_shows_at_once_while_the_answers_are_held_and_the_app_gets_all_of_it,
     a_choice_in_a_select_opened_by_the_client_reaches_the_app,
     a_scroll_moves_the_client_at_once_and_the_app_measures_it_there,
-    a_scroll_the_app_writes_does_nothing_as_in_a_local_window,
+    a_scroll_of_the_app_moves_the_client_which_tells_the_app_where_it_stands,
+    a_chat_stays_at_its_end_and_leaves_the_user_where_they_scroll,
     an_image_the_client_has_no_file_of_is_asked_for_and_drawn,
     a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once,
     acts_that_arrive_together_each_see_what_the_one_before_them_did,

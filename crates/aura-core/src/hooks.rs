@@ -58,7 +58,8 @@ impl HookContext {
         self.scroll_requests.push(ScrollRequest { seq: self.scroll_seq, key, action });
     }
 
-    pub(crate) fn take_scroll_requests(&mut self) -> Vec<ScrollRequest> {
+    /// The scrolls no frame has applied yet. A host that lays nothing out takes them, to have them applied elsewhere.
+    pub fn take_scroll_requests(&mut self) -> Vec<ScrollRequest> {
         std::mem::take(&mut self.scroll_requests)
     }
 
