@@ -3145,6 +3145,7 @@ version = "0.2.2"
 dependencies = [
  "aura-layout",
  "aura-render",
+ "image",
  "postcard",
  "serde",
 ]

@@ -11,6 +11,15 @@ use aura_render::{content_digest, decode_image_bytes, DisplayCommand};
 
 use crate::{Button, Digest, Event, ImageMsg, ImageStore, Screen, ServerMsg, Via, WireError};
 
+/// The most pixels of a picture the client decodes from a file: a file of a few kilobytes can name billions of them, and
+/// each takes 4 bytes once decoded. 8K video is 33 million.
+const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+
+/// The size a picture's header declares, read without decoding it.
+fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
+}
+
 /// Where the client gets an asset it does not have yet: the reference the server sent for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Need {
@@ -346,16 +355,25 @@ impl Mirror {
     }
 
     /// Stores the image `wait` describes, decoded from `bytes`. Returns false, and leaves the image out, when the file is not
-    /// an image of the size the server gave.
+    /// an image of the size the server gave, or has too many pixels. Both are checked on the header, before any pixel is decoded.
     fn add_image(&mut self, wait: &ImageWait, bytes: &[u8]) -> Result<bool, WireError> {
+        let path = &wait.need.path;
+        let Some((width, height)) = header_size(bytes) else {
+            eprintln!("ract-client: {path} is not an image; drawing without it");
+            return Ok(false);
+        };
+        if (width, height) != (wait.width, wait.height) {
+            eprintln!("ract-client: {path} is {width}x{height}, not the size the server gave; drawing without it");
+            return Ok(false);
+        }
+        if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+            eprintln!("ract-client: {path} is {width}x{height}, over {MAX_IMAGE_PIXELS} pixels; drawing without it");
+            return Ok(false);
+        }
         let Some((width, height, rgba)) = decode_image_bytes(bytes) else {
             eprintln!("ract-client: {} is not an image; drawing without it", wait.need.path);
             return Ok(false);
         };
-        if (width, height) != (wait.width, wait.height) {
-            eprintln!("ract-client: {} is {width}x{height}, not the size the server gave; drawing without it", wait.need.path);
-            return Ok(false);
-        }
         self.images.insert(ImageMsg { key: wait.key, width, height, rgba })?;
         Ok(true)
     }
@@ -749,6 +767,21 @@ mod tests {
 
     fn clip(x: f32) -> DisplayCommand {
         DisplayCommand::PushClip(ComputedRect { x, y: 0.0, width: 1.0, height: 1.0 })
+    }
+
+    #[test]
+    fn a_picture_over_the_pixel_ceiling_is_left_out() {
+        let side = 6400;
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(side, side).write_to(&mut file, image::ImageFormat::Png).unwrap();
+        let file = file.into_inner();
+        let digest = content_digest(&file);
+        let mut mirror = Mirror::default();
+        let path = "big.png".to_string();
+        let reference = ServerMsg::ImageRef { key: 1, width: side, height: side, path, digest, via: Via::Local };
+        mirror.apply(reference).unwrap();
+        mirror.provide(digest, file).unwrap();
+        assert!(mirror.images.get(1).is_none(), "a picture of {side}x{side} was decoded");
     }
 
     #[test]
