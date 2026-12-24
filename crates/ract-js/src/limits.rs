@@ -6,7 +6,7 @@
 //! frame), WebAssembly memory, or SharedArrayBuffer memory. Not covered by the turn limit while it lasts: a native call
 //! that does not return (`Atomics.wait` in a worker, a blocking read). One that returns late faults the runtime then.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -69,11 +69,15 @@ pub(crate) struct Watch {
     heap: AtomicUsize,
     /// What may be held whatever the limit says, set by an interrupt.
     headroom: AtomicUsize,
+    /// Bytes held past which the next new object starts a collection.
+    collect_at: AtomicUsize,
+    /// The runtime, once a context exists. Only its GC threshold is written through this.
+    rt: AtomicPtr<qjs::JSRuntime>,
 }
 
 impl Watch {
     pub(crate) fn new(limits: JsLimits, cancelled: Arc<AtomicBool>) -> Arc<Self> {
-        let watch = Self {
+        let mut watch = Self {
             limits,
             start: Instant::now(),
             deadline: AtomicU64::new(0),
@@ -82,7 +86,10 @@ impl Watch {
             depth: AtomicU32::new(0),
             heap: AtomicUsize::new(0),
             headroom: AtomicUsize::new(0),
+            collect_at: AtomicUsize::new(0),
+            rt: AtomicPtr::new(std::ptr::null_mut()),
         };
+        watch.collect_at = AtomicUsize::new(watch.soft_limit());
         Arc::new(watch)
     }
 
@@ -174,6 +181,37 @@ impl Watch {
         fits
     }
 
+    // QuickJS collects cycles when the heap passes 1.5 times what the last collection left, which is past the limit
+    // once that is over two thirds of it: the runtime would fail holding garbage. So near the limit a collection is
+    // also asked for each time the heap has grown by half of what was left. It cannot run from inside an allocation;
+    // lowering the threshold makes QuickJS run it at its next new object.
+    fn soft_limit(&self) -> usize {
+        self.memory_limit() / 4 * 3
+    }
+
+    fn next_collection(&self, held: usize) -> usize {
+        let limit = self.memory_limit();
+        held.saturating_add((limit.saturating_sub(held) / 2).max(limit / 32)).max(self.soft_limit())
+    }
+
+    fn grew(&self) {
+        let held = self.held();
+        if held <= self.collect_at.load(Ordering::Relaxed) {
+            return;
+        }
+        let rt = self.rt.load(Ordering::Relaxed);
+        if !rt.is_null() {
+            // SAFETY: the runtime is the one that is allocating, on this thread, and this only writes its threshold.
+            unsafe { qjs::JS_SetGCThreshold(rt, 0) };
+            self.collect_at.store(self.next_collection(held), Ordering::Relaxed);
+        }
+    }
+
+    fn shrank(&self) {
+        let next = self.next_collection(self.held());
+        self.collect_at.fetch_min(next, Ordering::Relaxed);
+    }
+
 }
 
 pub(crate) struct Turn(Arc<Watch>);
@@ -199,6 +237,7 @@ impl Capped {
         if !ptr.is_null() {
             // SAFETY: `ptr` came from `RustAllocator`.
             self.0.heap.fetch_add(unsafe { RustAllocator::usable_size(ptr) }, Ordering::Relaxed);
+            self.0.grew();
         }
         ptr
     }
@@ -228,6 +267,7 @@ unsafe impl Allocator for Capped {
             self.0.heap.fetch_sub(RustAllocator::usable_size(ptr), Ordering::Relaxed);
             RustAllocator.dealloc(ptr);
         }
+        self.0.shrank();
     }
 
     unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
@@ -278,6 +318,8 @@ unsafe impl<'js> JsLifetime<'js> for WatchHandle {
 
 /// Keeps the watch in its context, for the native functions that need it.
 pub(crate) fn store(ctx: &Ctx<'_>, watch: &Arc<Watch>) -> Result<(), String> {
+    // SAFETY: a live context has a runtime.
+    watch.rt.store(unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) }, Ordering::Relaxed);
     ctx.store_userdata(WatchHandle(Arc::clone(watch)))
         .map(|_| ())
         .map_err(|_| "runtime limits could not be stored".to_string())
@@ -436,6 +478,22 @@ mod tests {
         let _ = run(&ctx, script);
         drop(turn);
         assert_eq!(watch.fault(), Some(Fault::Memory));
+    }
+
+    #[test]
+    fn cyclic_garbage_near_the_limit_is_collected_before_an_allocation_is_refused() {
+        let watch = Watch::new(limits(64, 0), Default::default());
+        let (rt, ctx) = scripted(&watch);
+        rt.set_gc_threshold(8 * MIB);
+        // Live data up to 70% of the limit, then several times the limit in cycles.
+        run(
+            &ctx,
+            "globalThis.head = null;
+             while (used() < 0.7 * 64 * 1048576) head = { next: head };
+             for (let i = 0; i < 3000000; i++) { const a = {}, b = { a }; a.b = b; }",
+        )
+        .expect("garbage is collected");
+        assert_eq!(watch.fault(), None);
     }
 
     fn engine(limits: JsLimits) -> JsEngine {
