@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use ract_dom::session::Session;
 use ract_net::{Heartbeat, Link, NetError};
 use ract_remote::{
-    check_resize, decode, encode, AssetPolicy, ClientMsg, Event, PointerMode, Resume, ServerMsg, Token, MAX_MESSAGE_BYTES,
-    TOKEN_BYTES,
+    check_resize, decode, encode, version_refusal, AssetPolicy, ClientMsg, Event, PointerMode, Resume, ServerMsg, Token,
+    MAX_MESSAGE_BYTES, PROTOCOL_VERSION, TOKEN_BYTES,
 };
 
 /// How often the app's timers and jobs are run, as the runner's window ticks.
@@ -263,7 +263,14 @@ enum Stop {
 fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot) -> Result<(), String> {
     let mut link = Link::accept(stream).map_err(|e| e.to_string())?;
     let (width, height, scale, resume) = match first_message(&mut link)? {
-        ClientMsg::Hello { width, height, scale, resume } => (width, height, scale, resume),
+        ClientMsg::Hello { version, width, height, scale, resume } => {
+            if version != PROTOCOL_VERSION {
+                // The client is told this server's version, so it can say which two versions met. Then the connection ends.
+                let _ = link.refuse(&version_refusal(PROTOCOL_VERSION));
+                return Err(format!("protocol version {version}, this server speaks {PROTOCOL_VERSION}"));
+            }
+            (width, height, scale, resume)
+        }
         ClientMsg::Input(_) => return Err("input before the Hello".to_string()),
         ClientMsg::Want { .. } => return Err("an asset request before the Hello".to_string()),
     };

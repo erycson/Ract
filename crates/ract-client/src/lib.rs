@@ -2,7 +2,8 @@
 //! list the server sends, and sends back the input. It has no JS engine.
 //!
 //! A connection can drop. The client notices (a closed socket at once, a silent one once the heartbeat's silence is over),
-//! and reconnects with a backoff, presenting the session's token so that the server resumes the session. Until the connection
+//! and reconnects with a backoff, presenting the session's token so that the server resumes the session. A server that runs
+//! another protocol version refuses the client for good: `poll` fails with the two versions, and nothing is retried. Until the connection
 //! is up again, what the window shows is the overlay: by default a banner over the last frame, and `set_overlay` replaces it.
 //! Input sent while the client is not connected is discarded, unless `ClientOptions::queue_limit` keeps it to send after the
 //! resume. Input is numbered, so the server never runs an event twice even when the client sends it again.
@@ -24,7 +25,10 @@ use std::time::{Duration, Instant};
 use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link, NetError};
 pub use ract_remote::{PointerMode, Resume};
-use ract_remote::{asset_url, decode, encode, ClientMsg, Digest, Event, InputEvent, Mirror, ServerMsg, Token, Via};
+use ract_remote::{
+    asset_url, decode, encode, refused_version, ClientMsg, Digest, Event, InputEvent, Mirror, ServerMsg, Token, Via,
+    PROTOCOL_VERSION,
+};
 
 pub use assets::Assets;
 use assets::{parse_hosts, read_local, Fetcher};
@@ -131,7 +135,10 @@ pub struct Client {
     token: Option<Token>,
     link: Option<Link>,
     /// The attempt in progress, which runs on its own thread so that `poll` never waits for the network.
-    attempt: Option<Receiver<Result<(Link, ServerMsg), String>>>,
+    attempt: Option<Receiver<Result<(Link, ServerMsg), Failed>>>,
+    /// The message of the server's refusal, once it has refused the client. A refused client is finished: every poll fails
+    /// with the message.
+    refused: Option<String>,
     next_attempt: Instant,
     wait: Duration,
     mirror: Mirror,
@@ -203,6 +210,7 @@ impl Client {
             token: None,
             link: None,
             attempt: None,
+            refused: None,
             next_attempt: now,
             wait: options.backoff,
             mirror: Mirror::default(),
@@ -520,8 +528,11 @@ impl Client {
     /// sent. A drop is not an error: the client notices it, shows it, and reconnects. Only a message that breaks the protocol
     /// is an error.
     pub fn poll(&mut self) -> Result<Received, String> {
+        if let Some(message) = &self.refused {
+            return Err(message.clone());
+        }
         let mut got = Received::default();
-        self.collect_attempt();
+        self.collect_attempt()?;
         self.collect_fetches();
         if self.link.is_some() {
             self.pump(&mut got)?;
@@ -716,7 +727,8 @@ impl Client {
             return;
         }
         let (width, height, scale) = self.size;
-        let Ok(hello) = encode(&ClientMsg::Hello { width, height, scale, resume: self.token.clone() }) else {
+        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width, height, scale, resume: self.token.clone() };
+        let Ok(hello) = encode(&hello) else {
             return;
         };
         let (tx, rx) = mpsc::channel();
@@ -731,21 +743,26 @@ impl Client {
         }
     }
 
-    /// Takes the result of the attempt in progress, if it has finished.
-    fn collect_attempt(&mut self) {
+    /// Takes the result of the attempt in progress, if it has finished. A refusal is returned as the error of the poll.
+    fn collect_attempt(&mut self) -> Result<(), String> {
         let Some(rx) = self.attempt.as_ref() else {
-            return;
+            return Ok(());
         };
         let outcome = match rx.try_recv() {
             Ok(outcome) => outcome,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("the connection thread stopped".to_string()),
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => Err(Failed::Retry),
         };
         self.attempt = None;
         match outcome {
             Ok((link, welcome)) => self.adopt(link, welcome),
-            Err(_) => self.attempt_failed(),
+            Err(Failed::Retry) => self.attempt_failed(),
+            Err(Failed::Refused(message)) => {
+                self.refused = Some(message.clone());
+                return Err(message);
+            }
         }
+        Ok(())
     }
 
     /// An attempt failed: the next one waits longer, and a long outage is `Offline`.
@@ -817,22 +834,42 @@ impl Client {
     }
 }
 
+/// Why an attempt failed. A refusal is final: the server runs another protocol version, so the next attempt would be refused
+/// too. Any other failure is tried again after the backoff.
+enum Failed {
+    Retry,
+    Refused(String),
+}
+
+/// The message the client shows for a server's refusal. The server's version is named, when the refusal names it.
+fn refusal_message(reason: &str) -> String {
+    match refused_version(reason) {
+        Some(server) => format!("versão incompatível: cliente {PROTOCOL_VERSION}, servidor {server}"),
+        None => format!("recusado pelo servidor: {reason}"),
+    }
+}
+
 /// One attempt: the TCP connection, the handshake, the hello, and the welcome. It runs on its own thread.
-fn attempt(addr: SocketAddr, hello: Vec<u8>, timeout: Duration) -> Result<(Link, ServerMsg), String> {
-    let mut link = Link::connect(addr).map_err(|e| e.to_string())?;
+fn attempt(addr: SocketAddr, hello: Vec<u8>, timeout: Duration) -> Result<(Link, ServerMsg), Failed> {
+    let mut link = Link::connect(addr).map_err(|_| Failed::Retry)?;
     link.queue(hello);
     let deadline = Instant::now() + timeout;
     loop {
-        link.service().map_err(|e| e.to_string())?;
-        if let Some(bytes) = link.recv().map_err(|e| e.to_string())? {
-            let msg: ServerMsg = decode(&bytes).map_err(|e| e.to_string())?;
-            return match msg {
-                ServerMsg::Welcome { .. } => Ok((link, msg)),
-                _ => Err("the server did not start the connection with a welcome".to_string()),
-            };
+        link.service().map_err(|_| Failed::Retry)?;
+        match link.recv() {
+            Ok(Some(bytes)) => {
+                let msg: ServerMsg = decode(&bytes).map_err(|_| Failed::Retry)?;
+                return match msg {
+                    ServerMsg::Welcome { .. } => Ok((link, msg)),
+                    _ => Err(Failed::Retry),
+                };
+            }
+            Ok(None) => {}
+            Err(NetError::Refused(reason)) => return Err(Failed::Refused(refusal_message(&reason))),
+            Err(_) => return Err(Failed::Retry),
         }
         if Instant::now() >= deadline {
-            return Err("no welcome in time".to_string());
+            return Err(Failed::Retry);
         }
         thread::sleep(Duration::from_millis(1));
     }

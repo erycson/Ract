@@ -9,13 +9,15 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpStream};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_remote::MAX_MESSAGE_BYTES;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::http::header::ORIGIN;
 use tungstenite::http::StatusCode;
-use tungstenite::protocol::WebSocketConfig;
+use tungstenite::protocol::frame::coding::CloseCode;
+use tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
 /// How long a handshake may take before it is abandoned.
@@ -54,6 +56,8 @@ pub enum NetError {
     Closed,
     /// The peer sent something other than a binary message.
     Protocol(String),
+    /// The peer refused the connection, and gave its reason (see `Link::refuse`).
+    Refused(String),
 }
 
 impl fmt::Display for NetError {
@@ -64,6 +68,7 @@ impl fmt::Display for NetError {
             NetError::Handshake(e) => write!(f, "handshake: {e}"),
             NetError::Closed => write!(f, "the connection is closed"),
             NetError::Protocol(e) => write!(f, "protocol: {e}"),
+            NetError::Refused(reason) => write!(f, "refused: {reason}"),
         }
     }
 }
@@ -196,8 +201,28 @@ impl Link {
         }
     }
 
+    /// Refuses the connection: a close frame with `reason` goes out, and the call waits for the socket to take it, for at most
+    /// `HANDSHAKE_TIMEOUT`. The peer's `recv` reports the reason as `NetError::Refused`.
+    pub fn refuse(&mut self, reason: &str) -> Result<(), NetError> {
+        let frame = CloseFrame { code: CloseCode::Policy, reason: reason.into() };
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let mut sent = self.ws.close(Some(frame));
+        loop {
+            match sent {
+                Ok(()) => return Ok(()),
+                Err(e) if is_would_block(&e) && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(1));
+                    sent = self.ws.flush();
+                }
+                // The peer is too slow to take the frame: the connection is dropped anyway, so this is as far as it goes.
+                Err(e) if is_would_block(&e) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     /// The next binary message, or `None` if none has arrived yet. Pings are answered by the library. A close from the peer
-    /// is `NetError::Closed`, and any text message is a protocol error.
+    /// is `NetError::Closed`, a close with a refusal's reason is `NetError::Refused`, and any text message is a protocol error.
     pub fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
         loop {
             match self.ws.read() {
@@ -206,6 +231,9 @@ impl Link {
                     return Ok(Some(bytes.into()));
                 }
                 Ok(Message::Text(_)) => return Err(NetError::Protocol("a text message".to_string())),
+                Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => {
+                    return Err(NetError::Refused(frame.reason.to_string()));
+                }
                 Ok(Message::Close(_)) => return Err(NetError::Closed),
                 Ok(_) => {
                     // A ping, or a pong answering ours: the peer is there.
@@ -354,5 +382,29 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(client.silent_for() < Duration::from_millis(50), "the pong was not heard");
+    }
+
+    #[test]
+    fn a_refusal_reaches_the_peer_with_its_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || Link::connect(addr).unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Link::accept(stream).unwrap();
+        let mut client = client.join().unwrap();
+
+        server.refuse("protocol version 7").unwrap();
+        let mut result = Ok(None);
+        for _ in 0..5000 {
+            result = client.recv();
+            if !matches!(result, Ok(None)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        match result {
+            Err(NetError::Refused(reason)) => assert_eq!(reason, "protocol version 7"),
+            other => panic!("the refusal did not arrive: {other:?}"),
+        }
     }
 }

@@ -4,8 +4,9 @@
 //!
 //! The server sends `ServerMsg`s. The fonts the app loads and its sans family go first, as `Font` and `Sans`. Each image's
 //! pixels go once per connection as an `ImageMsg` (`ImageSender`). Then comes one `FrameUpdate` per display list
-//! (`FrameSender`), which refers to images by key and carries no pixels. The client sends `ClientMsg`s: a `Hello` with its
-//! window size first, then `InputEvent`s, which the server runs through an `InputGate`.
+//! (`FrameSender`), which refers to images by key and carries no pixels. The client sends `ClientMsg`s: a `Hello` first, with
+//! the protocol version it speaks (`PROTOCOL_VERSION`) and its window size, then `InputEvent`s, which the server runs through
+//! an `InputGate`. A server of another version refuses the connection with a close frame (`version_refusal`).
 //!
 //! An asset file the developer keeps on the client, or at a URL, goes as a reference instead: `FontRef` and `ImageRef`
 //! name the file's path and digest and where to get it (`asset`). The client takes the bytes from there, checks the
@@ -36,6 +37,10 @@ pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// The length of a session token, in bytes: 256 random bits.
 pub const TOKEN_BYTES: usize = 32;
+
+/// The version of this wire protocol, which the client sends in its `Hello`. It changes whenever a message's encoding or
+/// meaning changes. A server with another version refuses the connection (see `version_refusal`).
+pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The secret that lets a client resume its session after its connection drops. It is never printed: `Debug` hides it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,8 +101,9 @@ pub enum ServerMsg {
 /// A message from the client to the server. The first one must be `Hello`, which gives the window the session lays out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
-    /// The window's size in device pixels, its scale factor, and the token of the session to resume, if the client has one.
-    Hello { width: u32, height: u32, scale: f32, resume: Option<Token> },
+    /// The protocol version the client speaks, the window's size in device pixels, its scale factor, and the token of the
+    /// session to resume, if the client has one.
+    Hello { version: u32, width: u32, height: u32, scale: f32, resume: Option<Token> },
     Input(InputEvent),
     /// The client could not get the file with this digest from its own source, so the server sends its bytes. Appended
     /// after `Input`.
@@ -167,6 +173,17 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WireError> {
     Ok(msg)
 }
 
+/// The close reason a server gives a client whose `Hello` has another `PROTOCOL_VERSION`. It names the server's version, so
+/// the client can say which two versions met (see `refused_version`).
+pub fn version_refusal(server: u32) -> String {
+    format!("protocol version {server}")
+}
+
+/// The server's protocol version, if `reason` is the close reason of a `version_refusal`.
+pub fn refused_version(reason: &str) -> Option<u32> {
+    reason.strip_prefix("protocol version ")?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use aura_layout::{Align, Color};
@@ -234,9 +251,16 @@ mod tests {
             assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
         }
         for resume in [None, Some(Token(vec![1; TOKEN_BYTES]))] {
-            let hello = ClientMsg::Hello { width: 1600, height: 1000, scale: 1.25, resume };
+            let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 1600, height: 1000, scale: 1.25, resume };
             assert_eq!(decode::<ClientMsg>(&encode(&hello).unwrap()).unwrap(), hello);
         }
+    }
+
+    #[test]
+    fn a_version_refusal_names_the_server_version() {
+        assert_eq!(refused_version(&version_refusal(7)), Some(7));
+        assert_eq!(refused_version("the connection is closed"), None);
+        assert_eq!(refused_version("protocol version x"), None);
     }
 
     #[test]
