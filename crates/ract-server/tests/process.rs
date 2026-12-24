@@ -1,0 +1,350 @@
+//! What a session in a process of its own is for, seen on the program itself: it starts `ract-server` on an app folder,
+//! connects to it, and ends the processes it names in its log.
+#![cfg(windows)]
+
+mod peer;
+
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use peer::{reconnect, Peer};
+use ract_remote::Resume;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// `Spin` keeps the JS busy for longer than a silent peer is waited for. `Grow` takes 1 GiB and keeps it. `Loop` never
+/// returns.
+const APP: &str = r#"
+    const visits = Number(localStorage.getItem("visits") || 0) + 1;
+    localStorage.setItem("visits", String(visits));
+    const kept = [];
+    function App() {
+        const [count, setCount] = React.useState(0);
+        const [said, say] = React.useState("Idle");
+        const spin = () => {
+            const started = Date.now();
+            while (Date.now() - started < 7000) {}
+            say("Spun");
+        };
+        const grow = () => {
+            for (let i = 0; i < 1024; i++) kept.push(new Uint8Array(1 << 20).fill(1));
+            say("Grown");
+        };
+        const loop = () => {
+            while (true) {}
+        };
+        const e = React.createElement;
+        return e("div", null,
+            e("span", null, "Visits " + visits),
+            e("span", null, "Count " + count),
+            e("span", null, said),
+            e("button", { onClick: () => setCount(count + 1) }, "Click"),
+            e("button", { onClick: spin }, "Spin"),
+            e("button", { onClick: grow }, "Grow"),
+            e("button", { onClick: loop }, "Loop"));
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+"#;
+
+/// A running `ract-server`, and the lines of its log so far. Ended when dropped.
+struct Server {
+    process: Child,
+    log: Arc<Mutex<Vec<String>>>,
+    addr: SocketAddr,
+    profiles: PathBuf,
+}
+
+impl Server {
+    fn start(name: &str, args: &[&str]) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("process-{name}"));
+        std::fs::create_dir_all(&dir).expect("the app's folder");
+        std::fs::write(dir.join("bundle.css"), "").expect("the app's CSS");
+        std::fs::write(dir.join("bundle.js"), APP).expect("the app's JS");
+        let profiles = dir.join("profiles");
+        let mut process = Command::new(env!("CARGO_BIN_EXE_ract-server"))
+            .arg(&dir)
+            .args(["--addr", "127.0.0.1:0", "--profile-dir"])
+            .arg(&profiles)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("the server");
+        let stderr = process.stderr.take().expect("the server's log");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let lines = Arc::clone(&log);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                lines.lock().expect("the log").push(line);
+            }
+        });
+        let mut server = Self { process, log, addr: ([127, 0, 0, 1], 0).into(), profiles };
+        let serving = server.wait_log(1, "ract-server: serving ").remove(0);
+        let addr = serving.split(" on ").last().and_then(|rest| rest.split(", ").next());
+        server.addr = addr.and_then(|addr| addr.parse().ok()).expect("the address in the log");
+        server
+    }
+
+    /// What follows `prefix` in each line of the log that has it, once there are `count`.
+    fn wait_log(&self, count: usize, prefix: &str) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let lines = self.log.lock().expect("the log").clone();
+            let found: Vec<String> = lines.iter().filter_map(|line| line.strip_prefix(prefix)).map(str::to_string).collect();
+            if found.len() >= count {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "{count} lines {prefix:?} are not in the log: {lines:#?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The process of each session so far, in the order they began, once there are `count`.
+    fn sessions(&self, count: usize) -> Vec<u32> {
+        let pids = self.wait_log(count, "ract-server: a session starts in process ");
+        pids.iter().map(|pid| pid.parse().expect("a process id")).collect()
+    }
+
+    fn connect(&self) -> (Peer, peer::Welcome) {
+        Peer::connect(self.addr, None).expect("a session")
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn output(program: &str, args: &[&str]) -> String {
+    let run = Command::new(program).args(args).creation_flags(CREATE_NO_WINDOW).output().expect(program);
+    String::from_utf8_lossy(&run.stdout).into_owned()
+}
+
+fn is_running(pid: u32) -> bool {
+    output("tasklist", &["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")]).contains(&format!("\"{pid}\""))
+}
+
+/// What the server says when it closes the connection.
+fn refusal(peer: &mut Peer) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match peer.next(deadline) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the connection is still open"),
+            Err(e) => return e,
+        }
+    }
+}
+
+#[test]
+fn a_session_whose_process_dies_ends_alone_and_its_client_is_told() {
+    let server = Server::start("dies", &[]);
+    let (mut lost, welcome) = server.connect();
+    lost.wait_for_text("Count 0");
+    let (mut other, _) = server.connect();
+    other.wait_for_text("Count 0");
+    let pids = server.sessions(2);
+    assert_ne!(pids[0], pids[1], "two sessions share a process");
+    assert!(!pids.contains(&server.process.id()), "a session runs in the server");
+
+    output("taskkill", &["/F", "/PID", &pids[0].to_string()]);
+    let told = refusal(&mut lost);
+    assert!(told.contains("refused") && told.contains("ended unexpectedly"), "{told}");
+
+    other.click(1, "Click");
+    other.wait_for_text("Count 1");
+    let (mut next, back) = reconnect(server.addr, &welcome.token);
+    assert_eq!(back.resume, Resume::Expired);
+    next.wait_for_text("Count 0");
+}
+
+#[test]
+fn a_program_started_as_a_session_process_that_serves_instead_is_told_so() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("process-recursion");
+    std::fs::create_dir_all(&dir).expect("the app's folder");
+    std::fs::write(dir.join("bundle.css"), "").expect("the app's CSS");
+    std::fs::write(dir.join("bundle.js"), APP).expect("the app's JS");
+    // What a worker's environment has, as a program that takes no `--worker` would find it.
+    let mut server = Command::new(env!("CARGO_BIN_EXE_ract-server"))
+        .arg(&dir)
+        .args(["--addr", "127.0.0.1:0"])
+        .env("RACT_SESSION_WORKER", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("the server");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.try_wait().expect("the server's state").is_none() {
+        if Instant::now() >= deadline {
+            let _ = server.kill();
+            panic!("a server started as a session process went on serving");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ended = server.wait_with_output().expect("the server's log");
+    let log = String::from_utf8_lossy(&ended.stderr);
+    assert!(!ended.status.success() && log.contains("started as a session process"), "{log}");
+}
+
+#[test]
+fn a_session_resumes_in_the_process_it_ran_in() {
+    let server = Server::start("resumes", &[]);
+    let (mut first, welcome) = server.connect();
+    first.wait_for_text("Count 0");
+    first.click(1, "Click");
+    first.wait_for_text("Count 1");
+    drop(first);
+
+    let (mut again, back) = reconnect(server.addr, &welcome.token);
+    assert_eq!(back.resume, Resume::Resumed);
+    assert_eq!(back.input_seq, 2);
+    again.wait_for_text("Count 1");
+    let pids = server.sessions(1);
+    assert_eq!(pids.len(), 1, "the session was started again: {pids:?}");
+    assert!(is_running(pids[0]));
+}
+
+#[test]
+fn no_session_process_outlives_the_server() {
+    let mut server = Server::start("outlives", &[]);
+    // One parked, one that runs JS and reads nothing, and the spare.
+    let (mut parked, _) = server.connect();
+    parked.wait_for_text("Count 0");
+    drop(parked);
+    let (mut busy, _) = server.connect();
+    busy.wait_for_text("Count 0");
+    busy.click(1, "Spin");
+    busy.read_for(Duration::from_millis(500));
+    let started = server.wait_log(3, "ract-server: session process ");
+    let pids: Vec<u32> = started.iter().filter_map(|line| line.strip_suffix(" started")?.parse().ok()).collect();
+    assert_eq!(pids.len(), 3, "{started:?}");
+    assert!(pids.iter().all(|pid| is_running(*pid)), "{pids:?}");
+
+    server.process.kill().expect("the server ends");
+    server.process.wait().expect("the server's end");
+    pids.into_iter().for_each(wait_for_the_end);
+}
+
+#[test]
+fn an_app_that_takes_too_much_memory_is_ended_and_its_client_is_told() {
+    let server = Server::start("memory", &["--session-memory-mib", "512"]);
+    let (mut other, _) = server.connect();
+    other.wait_for_text("Count 0");
+    let (mut greedy, _) = server.connect();
+    greedy.wait_for_text("Count 0");
+    greedy.click(1, "Grow");
+    let told = refusal(&mut greedy);
+    assert!(told.contains("refused") && told.contains("memory limit"), "{told}");
+    // The process is ended before its client is told.
+    assert!(!is_running(server.sessions(2)[1]), "the process over its limit is still running");
+    other.click(1, "Click");
+    other.wait_for_text("Count 1");
+}
+
+#[test]
+fn the_client_hears_from_the_server_while_the_app_is_busy() {
+    let server = Server::start("busy", &[]);
+    let (mut peer, _) = server.connect();
+    peer.wait_for_text("Count 0");
+    peer.click(1, "Spin");
+    let started = Instant::now();
+    let mut longest = Duration::ZERO;
+    while !peer::has_text(peer.mirror.display(), "Spun") {
+        assert!(started.elapsed() < Duration::from_secs(30), "the app is still busy");
+        if let Some(msg) = peer.next(Instant::now() + Duration::from_millis(50)).expect("the connection stays open") {
+            peer.mirror.apply(msg).expect("a message the mirror takes");
+        }
+        longest = longest.max(peer.link.silent_for());
+    }
+    assert!(started.elapsed() >= Duration::from_secs(6), "the app was not busy");
+    assert!(longest < Duration::from_millis(2500), "the server was silent for {longest:?}");
+}
+
+#[test]
+fn sessions_do_not_share_local_storage_and_it_is_deleted_with_them() {
+    let server = Server::start("storage", &["--park-secs", "0", "--spare-workers", "0"]);
+    let (mut first, _) = server.connect();
+    first.wait_for_text("Visits 1");
+    let (mut second, _) = server.connect();
+    second.read_for(Duration::from_millis(500));
+    second.wait_for_text("Count 0");
+    assert!(peer::has_text(second.mirror.display(), "Visits 1"), "the second session found what the first one kept");
+
+    let folders = || -> usize {
+        let servers = std::fs::read_dir(&server.profiles).expect("the profiles").flatten();
+        let sessions = servers.flat_map(|dir| std::fs::read_dir(dir.path()).into_iter().flatten().flatten());
+        sessions.filter(|entry| entry.path().is_dir()).count()
+    };
+    assert_eq!(folders(), 2);
+    drop((first, second));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while folders() > 0 {
+        assert!(Instant::now() < deadline, "the profile of a session is still there");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until the process is gone.
+fn wait_for_the_end(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while is_running(pid) {
+        assert!(Instant::now() < deadline, "process {pid} is still running");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn an_app_that_never_returns_is_ended_with_its_client_connected_or_not() {
+    let server = Server::start("loops", &["--app-stall-secs", "3"]);
+    // Another session, idle all along: its client goes away, as one that reads nothing does, and comes back at the end.
+    let (mut other, welcome) = server.connect();
+    other.wait_for_text("Count 0");
+    drop(other);
+
+    let (mut looping, _) = server.connect();
+    looping.wait_for_text("Count 0");
+    looping.click(1, "Loop");
+    let told = refusal(&mut looping);
+    assert!(told.contains("refused") && told.contains("stopped responding"), "{told}");
+    assert!(!is_running(server.sessions(2)[1]), "the looping process is still running");
+
+    let (mut left, _) = server.connect();
+    left.wait_for_text("Count 0");
+    left.click(1, "Loop");
+    left.read_for(Duration::from_millis(500));
+    drop(left);
+    wait_for_the_end(server.sessions(3)[2]);
+
+    let (mut other, back) = reconnect(server.addr, &welcome.token);
+    assert_eq!(back.resume, Resume::Resumed);
+    other.wait_for_text("Count 0");
+    other.click(1, "Click");
+    other.wait_for_text("Count 1");
+}
+
+#[test]
+fn an_app_that_is_only_idle_outlasts_the_stall_time_with_its_client_and_without_it() {
+    let server = Server::start("idle", &["--app-stall-secs", "3"]);
+    let (mut peer, welcome) = server.connect();
+    peer.wait_for_text("Count 0");
+    peer.read_for(Duration::from_secs(5));
+    peer.click(1, "Click");
+    peer.wait_for_text("Count 1");
+    drop(peer);
+    thread::sleep(Duration::from_secs(5));
+    let (mut again, back) = reconnect(server.addr, &welcome.token);
+    assert_eq!(back.resume, Resume::Resumed);
+    again.wait_for_text("Count 1");
+}

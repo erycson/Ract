@@ -20,7 +20,7 @@ pub enum Via {
 }
 
 /// Where the developer says an asset comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     /// The server sends the bytes.
     Server,
@@ -32,7 +32,7 @@ pub enum Source {
 
 /// Which source each asset uses: the source of its longest matching path prefix, or the default when no prefix matches.
 /// The default is `Server`, so a server with no rules sends what it always has.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetPolicy {
     default: Source,
     /// The prefixes, written without slashes at either end, with the source each one names.

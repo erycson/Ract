@@ -1,6 +1,8 @@
 //! A client that connects and does not finish in time. The handshake and the Hello share one deadline, which is total: a client
 //! that sends nothing is dropped at it, and so is one that trickles its bytes. The connection slot is given back then.
 
+mod common;
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread;
@@ -71,9 +73,8 @@ fn welcome(addr: SocketAddr) -> Result<ServerMsg, String> {
     }
 }
 
-#[test]
 fn a_silent_connection_is_dropped_at_the_deadline_and_its_slot_is_given_back() {
-    let addr = start(Options { max_connections: 1, ..Options::default() });
+    let addr = start(Options { max_connections: 1, ..common::options() });
     let silent = TcpStream::connect(addr).expect("a connection");
     // The silent connection holds the only slot, so a client that comes now is refused.
     assert!(Link::connect(addr).is_err(), "a second connection was served while the only slot was taken");
@@ -98,9 +99,8 @@ fn a_silent_connection_is_dropped_at_the_deadline_and_its_slot_is_given_back() {
     }
 }
 
-#[test]
 fn a_client_that_trickles_its_handshake_is_dropped_at_the_deadline() {
-    let addr = start(Options::default());
+    let addr = start(common::options());
     // One byte of a request a second. Each byte comes within any per-read limit, so only a total deadline cuts it off: this
     // request would take thirty seconds to arrive whole.
     let request = b"GET / HTTP/1.1\r\nHost: server\r\n\r\n";
@@ -108,3 +108,8 @@ fn a_client_that_trickles_its_handshake_is_dropped_at_the_deadline() {
     let kept = kept_open(stream, request, Duration::from_secs(1), Duration::from_secs(25));
     assert!(kept < Duration::from_secs(20), "a client that trickled its handshake was kept for {kept:?}");
 }
+
+in_both_isolations!(
+    a_silent_connection_is_dropped_at_the_deadline_and_its_slot_is_given_back,
+    a_client_that_trickles_its_handshake_is_dropped_at_the_deadline,
+);

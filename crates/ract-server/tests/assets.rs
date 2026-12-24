@@ -1,5 +1,7 @@
 //! What the server answers when a client asks for the bytes of a file.
 
+mod common;
+
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::thread;
@@ -48,9 +50,8 @@ fn wait_for<T>(link: &mut Link, mut wanted: impl FnMut(ServerMsg) -> Option<T>) 
     }
 }
 
-#[test]
 fn a_file_the_server_cannot_send_is_answered_with_why() {
-    let mut link = connect(start(Options::default()));
+    let mut link = connect(start(common::options()));
     // A client says nothing before the welcome.
     wait_for(&mut link, |msg| matches!(msg, ServerMsg::Welcome { .. }).then_some(()));
     link.queue(encode(&ClientMsg::Want { digest: [7; 32] }).expect("a request"));
@@ -62,9 +63,8 @@ fn a_file_the_server_cannot_send_is_answered_with_why() {
     assert!(!reason.is_empty());
 }
 
-#[test]
 fn a_client_that_asks_for_more_files_than_the_app_has_is_answered_and_kept() {
-    let mut link = connect(start(Options::default()));
+    let mut link = connect(start(common::options()));
     wait_for(&mut link, |msg| matches!(msg, ServerMsg::Welcome { .. }).then_some(()));
     // Over the 1024 requests that used to end the session. None of them is a file the server named.
     for n in 0..1500u32 {
@@ -82,6 +82,8 @@ fn a_client_that_asks_for_more_files_than_the_app_has_is_answered_and_kept() {
 /// Starts an app with one font file of `len` bytes, which the client is told of by reference. Returns the connection and the
 /// file's digest and path.
 fn with_font(name: &str, len: usize, max_asset_bytes: usize) -> (Link, Digest, PathBuf) {
+    // A test deletes its file, so the same test in the other isolation has another.
+    let name = format!("{name}-{:?}", common::options().isolation);
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("server-assets-public");
     std::fs::create_dir_all(dir.join("fonts")).expect("the public folder");
     let file = dir.join(format!("fonts/{name}.woff2"));
@@ -93,7 +95,7 @@ fn with_font(name: &str, len: usize, max_asset_bytes: usize) -> (Link, Digest, P
     let addr = listener.local_addr().expect("the listener's address");
     let css = format!(r#"@font-face {{ font-family: "Ract Test"; src: url("/fonts/{name}.woff2"); }}"#);
     let app = AppSpec { css, source: APP.to_string(), filename: "App.tsx".to_string() };
-    let options = Options { assets: AssetPolicy::new(Source::Local), max_asset_bytes, ..Options::default() };
+    let options = Options { assets: AssetPolicy::new(Source::Local), max_asset_bytes, ..common::options() };
     thread::spawn(move || {
         let _ = serve(listener, app, options);
     });
@@ -127,14 +129,12 @@ fn want(link: &mut Link, digest: Digest) -> Vec<ServerMsg> {
     answers(link)
 }
 
-#[test]
 fn a_file_is_sent_once_on_a_connection() {
     let (mut link, digest, _) = with_font("once", 1000, 1 << 20);
     assert_eq!(want(&mut link, digest).len(), 1, "the file was not sent");
     assert_eq!(want(&mut link, digest), Vec::new(), "the file was read and sent again");
 }
 
-#[test]
 fn a_file_that_cannot_be_sent_is_not_read_again() {
     let (mut link, digest, file) = with_font("large", 2000, 1000);
     let first = want(&mut link, digest);
@@ -146,7 +146,6 @@ fn a_file_that_cannot_be_sent_is_not_read_again() {
 
 /// A backslash separates folders on Windows only, so the file is found there and nowhere else.
 #[cfg(windows)]
-#[test]
 fn a_picture_named_with_a_backslash_reaches_the_client() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("server-assets-public");
     std::fs::create_dir_all(dir.join("pics")).expect("the public folder");
@@ -162,7 +161,7 @@ fn a_picture_named_with_a_backslash_reaches_the_client() {
         ReactDOM.createRoot(document.getElementById("root")).render(<App />);
     "#;
     let app = AppSpec { css: String::new(), source: source.to_string(), filename: "App.tsx".to_string() };
-    let options = Options { assets: AssetPolicy::new(Source::Local), ..Options::default() };
+    let options = Options { assets: AssetPolicy::new(Source::Local), ..common::options() };
     thread::spawn(move || {
         let _ = serve(listener, app, options);
     });
@@ -175,3 +174,11 @@ fn a_picture_named_with_a_backslash_reaches_the_client() {
     // A client refuses a path it could not read from its own folder, so such a picture has to go as its pixels.
     assert!(named.as_deref().is_none_or(ract_remote::is_safe_path), "{named:?}");
 }
+
+in_both_isolations!(
+    a_file_the_server_cannot_send_is_answered_with_why,
+    a_client_that_asks_for_more_files_than_the_app_has_is_answered_and_kept,
+    a_file_is_sent_once_on_a_connection,
+    a_file_that_cannot_be_sent_is_not_read_again,
+    #[cfg(windows)] a_picture_named_with_a_backslash_reaches_the_client,
+);

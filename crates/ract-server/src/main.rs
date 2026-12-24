@@ -1,15 +1,23 @@
+use std::ffi::OsString;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use ract_remote::{parse_rule, parse_source, AssetPolicy, PointerMode, Source};
-use ract_server::{load_app, serve, Options, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED, DEFAULT_PARK_FOR};
+use ract_server::{
+    load_app, run_worker, serve, Isolation, Options, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED, DEFAULT_PARK_FOR,
+};
+
+/// The first argument of the process of a session, which this program starts itself. It is not in the help.
+const WORKER: &str = "--worker";
 
 const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
+                   [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
+                   [--profile-dir DIR]
 
 The folder holds bundle.css and bundle.js, as ract-runner loads them. index.html styles and the file named by RACT_PRELOAD
 are read as the runner reads them.
@@ -30,6 +38,19 @@ Options:
   --max-asset-mib N     the largest font, image or frame sent to a client, in MiB (default 64).
   --max-message-rate N  the messages a second read from a client (default 2000). More than that waits, and a
                         client that stays over it for 10 s is disconnected.
+  --isolation MODE      where each session runs: process (default) or thread. process: in a process of its own, so an app that
+                        aborts, runs out of memory or loops ends or holds up its own session only, and no two sessions
+                        share localStorage. thread: all in this process, which takes less memory. process isolates faults
+                        and resources only: it is not a sandbox against compromised native code, since a session's process
+                        has the server's user and integrity level.
+  --spare-workers N     session processes started ahead of their clients (default 1).
+  --session-memory-mib N  the memory the process of a session may commit, in MiB (default 1024). A session that asks for more
+                        is ended. What its app starts is held to as much, and all of it together to twice as much. 0 sets no
+                        limit. Windows only.
+  --app-stall-secs S    seconds the app of a session may run without returning, as in a loop that does not end, before the
+                        session is ended (default 30, at least 3; 2 minutes at least while it starts). 0 sets no limit.
+  --profile-dir DIR     holds the profile of each session, deleted with it (default RACT_PROFILE_DIR, or a folder in the
+                        temporary one).
   -h, --help            show this help
 
 Security: there is no authentication and no TLS yet. Anyone who can reach the address can run the app and send it input.
@@ -37,11 +58,26 @@ Keep the default loopback address until both exist.
 ";
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == WORKER) {
+        if let Err(message) = run_worker() {
+            eprintln!("ract-server: session process: {message}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(message) = run() {
         eprintln!("ract-server: {message}");
         eprintln!("Run `ract-server --help` for usage.");
         std::process::exit(2);
     }
+}
+
+/// The longest time a flag takes: over a century, and still a time a clock can be moved by.
+const MAX_FLAG_SECS: u64 = u32::MAX as u64;
+
+fn seconds(flag: &str, value: &str) -> Result<Duration, String> {
+    let secs = value.parse().ok().filter(|secs| *secs <= MAX_FLAG_SECS);
+    secs.map(Duration::from_secs).ok_or(format!("{flag} {value}: expected a whole number up to {MAX_FLAG_SECS}"))
 }
 
 fn run() -> Result<(), String> {
@@ -78,8 +114,7 @@ fn run() -> Result<(), String> {
             }
             "--park-secs" => {
                 let value = rest.next().ok_or("--park-secs needs a number of seconds")?;
-                let secs: u64 = value.parse().map_err(|_| format!("--park-secs {value}: expected a whole number"))?;
-                options.park_for = Duration::from_secs(secs);
+                options.park_for = seconds("--park-secs", &value)?;
             }
             "--max-parked" => {
                 let value = rest.next().ok_or("--max-parked needs a number")?;
@@ -118,6 +153,33 @@ fn run() -> Result<(), String> {
                     .filter(|n| *n >= 1)
                     .ok_or(format!("--max-message-rate {value}: expected a number of at least 1"))?;
             }
+            "--isolation" => {
+                let value = rest.next().ok_or("--isolation needs process or thread")?;
+                options.isolation = match value.as_str() {
+                    "process" => Isolation::Process,
+                    "thread" => Isolation::Thread,
+                    _ => return Err(format!("--isolation {value}: expected process or thread")),
+                };
+            }
+            "--spare-workers" => {
+                let value = rest.next().ok_or("--spare-workers needs a number")?;
+                options.spare_workers = value.parse().map_err(|_| format!("--spare-workers {value}: expected a number"))?;
+            }
+            "--session-memory-mib" => {
+                let value = rest.next().ok_or("--session-memory-mib needs a number")?;
+                options.session_memory_bytes = value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(1 << 20))
+                    .ok_or(format!("--session-memory-mib {value}: expected a number"))?;
+            }
+            "--app-stall-secs" => {
+                let value = rest.next().ok_or("--app-stall-secs needs a number of seconds")?;
+                options.app_stall = seconds("--app-stall-secs", &value)?;
+            }
+            "--profile-dir" => {
+                options.profile_root = PathBuf::from(rest.next().ok_or("--profile-dir needs a folder")?);
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             path => {
                 if folder.replace(PathBuf::from(path)).is_some() {
@@ -133,6 +195,8 @@ fn run() -> Result<(), String> {
         assets = assets.with_rule(&prefix, source)?;
     }
     options.assets = assets;
+    // The app's files are also looked for beside the folder the first arguments name (see `ract_dom::find_asset`).
+    options.worker.args = vec![OsString::from(WORKER), folder.clone().into_os_string()];
 
     // The runner points font lookups at the bundle's folder unless told otherwise; the server does the same.
     if std::env::var_os("RACT_PUBLIC_DIR").is_none() {
@@ -144,13 +208,16 @@ fn run() -> Result<(), String> {
         eprintln!("ract-server: warning: listening on {addr}, which is not loopback; there is no authentication or TLS");
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;
+    // The port the system gave, when the address leaves it to the system.
+    let addr = listener.local_addr().unwrap_or(addr);
     eprintln!(
-        "ract-server: serving {} on {addr}, up to {} clients; a dropped session waits {} s, {} at most; pointer {:?}",
+        "ract-server: serving {} on {addr}, up to {} clients; a dropped session waits {} s, {} at most; pointer {:?}; isolation {:?}",
         folder.display(),
         options.max_connections,
         options.park_for.as_secs(),
         options.max_parked,
         options.pointer,
+        options.isolation,
     );
     serve(listener, app, options).map_err(|e| e.to_string())
 }

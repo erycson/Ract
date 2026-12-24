@@ -1,8 +1,13 @@
 {
-  "Cinny": 0.42,
   "ElementWeb": 0.43,
   "Actual": 0.69,
-  "Notely": 0.0,
   "Bruno": 0.0,
-  "Heroic": 0.0
+  "Heroic": 0.0,
+  "Cinny": 0.42,
+  "_changed": {
+    "Heroic": 0,
+    "Notely": 0,
+    "Bruno": 0
+  },
+  "Notely": 0.0
 }

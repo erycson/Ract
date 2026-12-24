@@ -1,5 +1,8 @@
 //! Files and frames larger than one message. The server listens on 127.0.0.1 only.
 
+#[path = "../../ract-server/tests/common/mod.rs"]
+mod common;
+
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Once;
@@ -59,23 +62,20 @@ fn first_font(client: &mut Client) -> Vec<u8> {
     }
 }
 
-#[test]
 fn a_font_larger_than_one_message_arrives_whole() {
-    let mut client = connect(start(FONT_CSS, FONT_APP, Options::default()));
+    let mut client = connect(start(FONT_CSS, FONT_APP, common::options()));
     assert!(first_font(&mut client) == big_font(), "the font is not the file");
 }
 
-#[test]
 fn a_requested_file_larger_than_one_message_arrives_whole() {
-    let options = Options { assets: AssetPolicy::new(Source::Local), ..Options::default() };
+    let options = Options { assets: AssetPolicy::new(Source::Local), ..common::options() };
     // The client has no folder, so it asks the server for the file.
     let mut client = connect(start(FONT_CSS, FONT_APP, options));
     assert!(first_font(&mut client) == big_font(), "the font is not the file");
 }
 
-#[test]
 fn a_requested_file_over_the_limit_is_given_up_and_the_session_goes_on() {
-    let options = Options { assets: AssetPolicy::new(Source::Local), max_asset_bytes: 1 << 20, ..Options::default() };
+    let options = Options { assets: AssetPolicy::new(Source::Local), max_asset_bytes: 1 << 20, ..common::options() };
     let mut client = connect(start(FONT_CSS, FONT_APP, options));
     client.wait_frame(Duration::from_secs(30)).expect("the first frame");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -86,9 +86,8 @@ fn a_requested_file_over_the_limit_is_given_up_and_the_session_goes_on() {
     }
 }
 
-#[test]
 fn a_file_over_the_clients_limit_is_unavailable_and_the_session_goes_on() {
-    let options = Options { assets: AssetPolicy::new(Source::Local), ..Options::default() };
+    let options = Options { assets: AssetPolicy::new(Source::Local), ..common::options() };
     let addr = start(FONT_CSS, FONT_APP, options);
     // The client takes less than the server sends by default.
     let limit = ClientOptions { max_asset_bytes: 1 << 20, ..ClientOptions::default() };
@@ -102,11 +101,18 @@ fn a_file_over_the_clients_limit_is_unavailable_and_the_session_goes_on() {
     }
 }
 
-#[test]
 fn a_frame_over_the_limit_ends_the_session_with_the_reason() {
     // A limit no frame fits in: a really large frame takes a debug build too long to lay out.
-    let addr = start("", FONT_APP, Options { max_asset_bytes: 64, ..Options::default() });
+    let addr = start("", FONT_APP, Options { max_asset_bytes: 64, ..common::options() });
     // The first frame is drawn before the welcome, so the refusal comes in place of it.
     let error = Client::connect(addr, 400, 300, 1.0).err().expect("a refusal");
     assert!(error.contains("frame"), "{error}");
 }
+
+in_both_isolations!(
+    a_font_larger_than_one_message_arrives_whole,
+    a_requested_file_larger_than_one_message_arrives_whole,
+    a_requested_file_over_the_limit_is_given_up_and_the_session_goes_on,
+    a_file_over_the_clients_limit_is_unavailable_and_the_session_goes_on,
+    a_frame_over_the_limit_ends_the_session_with_the_reason,
+);

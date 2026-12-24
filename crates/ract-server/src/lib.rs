@@ -1,8 +1,17 @@
 //! Serves a Ract app to clients over WebSocket (steps 3 and 4 of `core/docs/REMOTE.md`). The app runs with no window: each
-//! connection gets its own `Session`, which stays on the thread that made it (the JS engine is bound to that thread), and the
-//! session's frames go to the client, whose input comes back.
+//! connection gets its own `Session`, whose frames go to the client and whose input comes back.
 //!
-//! A session outlives its connection. When the connection drops, the session waits on its thread for `park_for`, and a client
+//! Where a session runs is `Options::isolation`. With `Process`, the default, each one has a process of its own (`worker`),
+//! and this process runs no JS: it holds the connections and relays the messages (`supervisor`, and `pipe` for what the two
+//! say to each other). An app that aborts, runs out of memory or loops touches its own session only. With `Thread` the
+//! session runs on its connection's thread in this process, which costs less memory and isolates nothing.
+//!
+//! A process for each session isolates faults and resources, and is not a sandbox. A session's process runs as the server's
+//! user, at its integrity level, with its access to files, the network and other processes, so native code that is
+//! compromised there (in the engine, or in a library it decodes with) can do what the server can. Untrusted apps need a
+//! sandbox around the server, or around `Options::worker`, that this crate does not give.
+//!
+//! A session outlives its connection. When the connection drops, the session waits for `park_for`, and a client
 //! that presents the session's token on a new connection gets it back: its state, and the input it had sent, which does not
 //! run twice. A token resumes one live connection only. At most `max_parked` sessions wait at once, so memory stays bounded:
 //! when the places are full, the session that has waited longest is forgotten to make room for the one that just dropped.
@@ -12,22 +21,32 @@
 //! told otherwise.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pipe::Start;
 use ract_dom::session::Session;
 use ract_net::{Heartbeat, Link, NetError};
 use ract_remote::{
     check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
     PointerMode, Resume, ServerMsg, Token, MAX_FRAME_COMMANDS, PROTOCOL_VERSION, TOKEN_BYTES,
 };
+use supervisor::Pool;
+
+mod job;
+mod pipe;
+mod profile;
+mod supervisor;
+mod worker;
 
 pub use ract_remote::DEFAULT_MAX_ASSET_BYTES;
+pub use worker::run_worker;
 
 /// How often the app's timers and jobs are run, as the runner's window ticks.
 const TICK: Duration = Duration::from_millis(16);
@@ -41,10 +60,15 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// The refusals of requests that wait to go out at once. Only a client that makes digests up, or repeats itself, sends such
 /// requests, so past this they are dropped with no answer.
 const MAX_REFUSALS: usize = 4096;
+/// The messages of a client run before the session loop does the rest of its turn. It also does after `TICK` of running
+/// them, so a client that sends them faster than the app runs them does not keep the timers, the acks and the frames waiting.
+const INPUT_BATCH: usize = 64;
 
 /// How long a refused client is read after the reason was sent, so that it gets the reason: a socket closed with bytes
 /// still unread is reset, and the reset may overtake it.
 const REFUSAL_DRAIN: Duration = Duration::from_millis(500);
+/// The most bytes of a reason that a close frame holds: a control frame has 125, and the code takes two.
+const MAX_REFUSAL_BYTES: usize = 123;
 
 /// The messages a client may send per second, when no other limit is given. A person at the keyboard and mouse stays far
 /// below it.
@@ -56,6 +80,8 @@ const FLOOD_OVER_AFTER: Duration = Duration::from_secs(1);
 /// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
 /// recurses deeply when it runs a real app.
 const CONNECTION_STACK: usize = 16 << 20;
+/// The stack of a connection's thread when the session is in another process, and no JS runs here.
+const RELAY_STACK: usize = 1 << 20;
 
 /// The clients served at once when no limit is given.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4;
@@ -63,6 +89,46 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 4;
 pub const DEFAULT_PARK_FOR: Duration = Duration::from_secs(180);
 /// The dropped sessions kept at once when no limit is given. Each one holds its app's memory, so the limit is kept low.
 pub const DEFAULT_MAX_PARKED: usize = 4;
+
+/// The session processes kept ready when no number is given.
+pub const DEFAULT_SPARE_WORKERS: usize = 1;
+/// The memory a session's process may commit when no limit is given: over ten times what a real app takes, so that only
+/// one that runs away meets it.
+pub const DEFAULT_SESSION_MEMORY_BYTES: usize = 1 << 30;
+/// How long the app of a session's process may keep its thread before the session ends, when no time is given.
+pub const DEFAULT_APP_STALL: Duration = Duration::from_secs(30);
+
+/// Where the sessions run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Isolation {
+    /// Each in a process of its own, which `Options::worker` starts.
+    #[default]
+    Process,
+    /// Each on its connection's thread, in the server's process. An app that aborts ends the server, and the sessions
+    /// share the process's profile.
+    Thread,
+}
+
+/// The program that runs one session: it has to call `run_worker` at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+impl Default for WorkerCommand {
+    /// This same program with `--worker`, as `ract-server` takes it. A program that embeds the server has to call
+    /// `run_worker` when it gets that argument, or name another program: `serve` fails in a process that was started as a
+    /// worker, so that one that does neither does not start itself without end.
+    ///
+    /// The program does not get the whole environment of the server: every `RACT_*` variable, and what the system and the
+    /// engine need (`PATH`, the temporary and user folders and the like).
+    fn default() -> Self {
+        // With no path to itself the program is looked up by name, and a failure is reported when a worker starts.
+        let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ract-server"));
+        Self { program, args: vec![OsString::from("--worker")] }
+    }
+}
 
 /// How the server is set up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +154,22 @@ pub struct Options {
     pub max_message_rate: u32,
     /// How long a client may keep its allowance used up before it is disconnected with that reason.
     pub flood_patience: Duration,
+    /// Where the sessions run. The options below are for `Isolation::Process` only.
+    pub isolation: Isolation,
+    /// The program of a session's process.
+    pub worker: WorkerCommand,
+    /// Processes started ahead of the clients that will need them, so that a client does not wait for one to start.
+    pub spare_workers: usize,
+    /// The memory a session's process may commit, in bytes. The session of one that asks for more ends, and its client is
+    /// told. What its app starts is held to the same, and all of it together to twice as much. 0 sets no limit. Enforced on
+    /// Windows only.
+    pub session_memory_bytes: usize,
+    /// How long the app of a session's process may run without returning, as in a loop that does not end, before the session
+    /// ends and its client is told. It counts while the session waits for its client too. Under 3 s is taken as 3 s, and
+    /// an app that is starting has at least 2 minutes, as long as `ract-client` waits for it. 0 sets no limit.
+    pub app_stall: Duration,
+    /// The folder that holds the profile of each session (its `localStorage` and IndexedDB), which is deleted with it.
+    pub profile_root: PathBuf,
 }
 
 impl Default for Options {
@@ -102,6 +184,12 @@ impl Default for Options {
             max_asset_bytes: DEFAULT_MAX_ASSET_BYTES,
             max_message_rate: DEFAULT_MAX_MESSAGE_RATE,
             flood_patience: DEFAULT_FLOOD_PATIENCE,
+            isolation: Isolation::default(),
+            worker: WorkerCommand::default(),
+            spare_workers: DEFAULT_SPARE_WORKERS,
+            session_memory_bytes: DEFAULT_SESSION_MEMORY_BYTES,
+            app_stall: DEFAULT_APP_STALL,
+            profile_root: profile::default_root(),
         }
     }
 }
@@ -136,6 +224,12 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// What runs the sessions of new connections.
+enum Runner {
+    Process(Pool),
+    Thread(AppSpec),
+}
+
 /// Accepts connections for as long as the server runs. Each runs on its own thread. A connection beyond `max_connections` is
 /// closed at once, before its handshake. An error from `accept` is logged, and the loop goes on after a short pause, so a
 /// listener that fails for a moment does not end the server.
@@ -149,8 +243,15 @@ fn serve_from(
     app: AppSpec,
     options: Options,
 ) -> io::Result<()> {
-    let app = Arc::new(app);
     let limit = options.max_connections;
+    let stack = match options.isolation {
+        Isolation::Process => RELAY_STACK,
+        Isolation::Thread => CONNECTION_STACK,
+    };
+    let runner = Arc::new(match options.isolation {
+        Isolation::Process => Runner::Process(Pool::start(&app, &options)?),
+        Isolation::Thread => Runner::Thread(app),
+    });
     let shared = Arc::new(Shared::new(options));
     let active = Arc::new(AtomicUsize::new(0));
     loop {
@@ -168,10 +269,10 @@ fn serve_from(
         }
         active.fetch_add(1, Ordering::SeqCst);
         let slot = Slot(Arc::clone(&active));
-        let app = Arc::clone(&app);
+        let runner = Arc::clone(&runner);
         let shared = Arc::clone(&shared);
-        let spawned = thread::Builder::new().stack_size(CONNECTION_STACK).spawn(move || {
-            if let Err(e) = run_connection(stream, &app, &shared, slot) {
+        let spawned = thread::Builder::new().stack_size(stack).spawn(move || {
+            if let Err(e) = run_connection(stream, &runner, &shared, slot) {
                 eprintln!("ract-server: {peer}: {e}");
             }
         });
@@ -319,9 +420,18 @@ impl Shared {
         }
     }
 
-    /// Forgets a session that ended while it had a connection.
+    /// Forgets a session that ended.
     fn forget(&self, token: &[u8]) {
         self.table().sessions.remove(token);
+    }
+}
+
+/// Forgets a session when dropped. Its owner holds one, so that no way out of the owner leaves the token in the table.
+struct Forget<'a>(&'a Shared, Vec<u8>);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.0.forget(&self.1);
     }
 }
 
@@ -334,7 +444,7 @@ enum Stop {
 }
 
 /// Runs one connection: the handshake, the client's `Hello`, then either a new session or the parked one the token names.
-fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot) -> Result<(), String> {
+fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slot) -> Result<(), String> {
     // The handshake and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
     let deadline = Instant::now() + HELLO_TIMEOUT;
     let mut link = Link::accept_by(stream, deadline).map_err(|e| e.to_string())?;
@@ -373,6 +483,15 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
     }
 
     let token = new_token()?;
+    let app = match runner {
+        Runner::Process(pool) => {
+            let start = Start { token: token.clone(), resume: kind, width, height, scale };
+            return supervisor::own((link, slot, limit), pool, start, shared);
+        }
+        Runner::Thread(app) => app,
+    };
+    // Said as the supervisor says it, so that the log tells where each session runs.
+    eprintln!("ract-server: a session starts in process {}", std::process::id());
     // The app starts and draws its first frame before the welcome, which may take long.
     let started = while_starting(&mut link, shared.options.heartbeat, thread::Builder::new(), || -> Result<_, String> {
         let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
@@ -448,29 +567,21 @@ fn own(
     mut kind: Resume,
     shared: &Shared,
 ) -> Result<(), String> {
-    let (mut link, slot, mut limit) = connection;
+    let (link, slot, mut limit) = connection;
+    let mut client = Client::new(link, &shared.options);
     let mut slot = Some(slot);
     // The files the session has named to its client, which are the only ones it may ask for. It outlives a connection, as the
     // session does.
     let mut named = HashSet::new();
+    let _forget = Forget(shared, token.clone());
     loop {
-        let welcome = ServerMsg::Welcome {
-            token: Token(token.clone()),
-            resume: kind,
-            input_seq: session.input_seq(),
-            pointer: shared.options.pointer,
-        };
-        link.queue(encode(&welcome).map_err(|e| e.to_string())?);
-        if kind == Resume::Resumed {
-            session.resync();
-        }
-        if let Stop::Failed(e) = serve_session(&mut link, &mut session, &mut named, std::mem::take(&mut first), limit, &shared.options) {
-            shared.forget(&token);
+        welcome(&mut client, &mut session, &token, kind, shared.options.pointer)?;
+        if let Stop::Failed(e) = serve_session(&mut client, &mut session, &mut named, std::mem::take(&mut first), limit) {
             return Err(e);
         }
         // The connection is gone: its socket closes now, and it no longer counts against the connection limit while the
         // session waits.
-        drop(link);
+        drop(client);
         drop(slot.take());
         let Some(waiting) = shared.park(&token) else {
             return Ok(());
@@ -483,11 +594,27 @@ fn own(
             },
             Err(_) => return Ok(()),
         };
-        link = handoff.0;
+        client = Client::new(handoff.0, &shared.options);
         slot = Some(handoff.1);
         limit = handoff.2;
         kind = Resume::Resumed;
     }
+}
+
+/// Queues the first message of a connection, and makes a session that comes back start its connection again from nothing.
+fn welcome(
+    client: &mut impl Transport,
+    session: &mut Session,
+    token: &[u8],
+    resume: Resume,
+    pointer: PointerMode,
+) -> Result<(), String> {
+    let welcome = ServerMsg::Welcome { token: Token(token.to_vec()), resume, input_seq: session.input_seq(), pointer };
+    client.queue(encode(&welcome).map_err(|e| e.to_string())?);
+    if resume == Resume::Resumed {
+        session.resync();
+    }
+    Ok(())
 }
 
 fn new_token() -> Result<Vec<u8>, String> {
@@ -508,22 +635,104 @@ fn first_message(link: &mut Link, deadline: Instant) -> Result<ClientMsg, String
     }
 }
 
+/// A session's connection to its client, as the session loop uses it: the socket itself (`Client`), or the pipe to the process
+/// that holds the socket (`worker::PipeEnd`).
+trait Transport {
+    /// The client's next message, or None when there is none to run now. An error is the end of the connection.
+    fn recv(&mut self) -> Result<Option<Vec<u8>>, Stop>;
+    /// Queues one message, which goes out on the next `service`.
+    fn queue(&mut self, bytes: Vec<u8>);
+    /// Whether the client's socket has taken everything queued.
+    fn is_idle(&self) -> bool;
+    fn service(&mut self) -> Result<(), Stop>;
+    /// Called on each turn of the session loop, for whoever watches that the app returns.
+    fn alive(&mut self) -> Result<(), Stop> {
+        Ok(())
+    }
+    /// Closes the connection with a reason the client is told. What was queued and not yet sent does not go out.
+    fn refuse(&mut self, reason: &str);
+}
+
+/// A client's socket, with what keeps a client in its bounds: the heartbeat that finds it gone, and the message rate.
+struct Client {
+    link: Link,
+    heartbeat: Heartbeat,
+    allowance: MessageAllowance,
+    patience: Duration,
+}
+
+impl Client {
+    fn new(link: Link, options: &Options) -> Self {
+        Self {
+            link,
+            heartbeat: options.heartbeat,
+            allowance: MessageAllowance::new(options.max_message_rate),
+            patience: options.flood_patience,
+        }
+    }
+
+    /// Pings the client when a ping is due. This is all that is done for a client whose messages are left unread, which is
+    /// not silent: what it sent is still to be read.
+    fn keep_alive(&mut self) -> Result<(), Stop> {
+        self.link.keep_alive(self.heartbeat).map_err(|_| Stop::Dropped)
+    }
+}
+
+impl Transport for Client {
+    /// A client over its rate is not read, which slows it down, and is refused when it stays there. One that stays silent
+    /// counts as dropped.
+    fn recv(&mut self) -> Result<Option<Vec<u8>>, Stop> {
+        if let Some(over_for) = self.allowance.over() {
+            if over_for >= self.patience {
+                let reason = format!("too many messages, over {} a second", self.allowance.rate);
+                self.refuse(&reason);
+                return Err(Stop::Failed(reason));
+            }
+            self.keep_alive()?;
+            return Ok(None);
+        }
+        match self.link.recv() {
+            Ok(Some(bytes)) => {
+                self.allowance.take();
+                Ok(Some(bytes))
+            }
+            Ok(None) if self.link.silent_for() >= self.heartbeat.silence => Err(Stop::Dropped),
+            Ok(None) => self.keep_alive().map(|()| None),
+            Err(NetError::Protocol(e)) => Err(Stop::Failed(e)),
+            Err(_) => Err(Stop::Dropped),
+        }
+    }
+
+    fn queue(&mut self, bytes: Vec<u8>) {
+        self.link.queue(bytes);
+    }
+
+    fn is_idle(&self) -> bool {
+        self.link.is_idle()
+    }
+
+    fn service(&mut self) -> Result<(), Stop> {
+        self.link.service().map_err(|_| Stop::Dropped)
+    }
+
+    fn refuse(&mut self, reason: &str) {
+        refuse_and_drain(&mut self.link, reason);
+    }
+}
+
 /// The session loop, on one connection. Input is always read and run, whatever the client's backlog. Timers run every
 /// `TICK`. A frame is made only when one is due and the last frame has gone out, so a client that lags receives the newest
-/// state and never a queue of stale frames, and an idle app sends nothing. The heartbeat pings the client, and a client that
-/// stays silent for `silence` counts as dropped.
+/// state and never a queue of stale frames, and an idle app sends nothing.
 ///
 /// What is large goes one piece each time the link is free. The messages of a frame go in order; the files the client asked
 /// for go between frames, and each is read only when its turn comes, so at most one is held.
 fn serve_session(
-    link: &mut Link,
+    client: &mut impl Transport,
     session: &mut Session,
     named: &mut HashSet<Digest>,
     first: Vec<ServerMsg>,
     limit: usize,
-    options: &Options,
 ) -> Stop {
-    let heartbeat = options.heartbeat;
     let mut ordered: VecDeque<Outgoing> = VecDeque::new();
     let mut requested: VecDeque<Digest> = VecDeque::new();
     // The digests in `requested`, so that a file asked for twice waits once.
@@ -536,35 +745,25 @@ fn serve_session(
     // The acknowledgement waiting for the link to be free. Only the latest is kept: a client waits for the ack of the last
     // pointer message it sent, so a client that reads slowly does not make a queue of them.
     let mut ack = None;
-    let mut allowance = MessageAllowance::new(options.max_message_rate);
     // A new session comes with its first frame drawn.
     let mut due = first.is_empty();
-    if let Err(stop) = queue_messages(link, first, limit, named, &mut ordered) {
+    if let Err(stop) = queue_messages(client, first, limit, named, &mut ordered) {
         return stop;
     }
     let mut last_tick = Instant::now();
     loop {
+        if let Err(stop) = client.alive() {
+            return stop;
+        }
         let mut busy = false;
-        // Whether the client is over its rate, so that what it sent is left unread.
-        let mut held = false;
-        loop {
-            if let Some(over_for) = allowance.over() {
-                if over_for >= options.flood_patience {
-                    let reason = format!("too many messages, over {} a second", options.max_message_rate);
-                    refuse_and_drain(link, &reason);
-                    return Stop::Failed(reason);
-                }
-                held = true;
-                break;
-            }
-            let bytes = match link.recv() {
+        let turn = Instant::now();
+        for _ in 0..INPUT_BATCH {
+            let bytes = match client.recv() {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
-                Err(NetError::Protocol(e)) => return Stop::Failed(e),
-                Err(_) => return Stop::Dropped,
+                Err(stop) => return stop,
             };
             busy = true;
-            allowance.take();
             match decode::<ClientMsg>(&bytes) {
                 Ok(ClientMsg::Input(input)) => {
                     let pointer = matches!(input.event, Event::PointerMove { .. } | Event::PointerPath { .. });
@@ -601,10 +800,9 @@ fn serve_session(
                 Ok(ClientMsg::Hello { .. }) => return Stop::Failed("a second Hello".to_string()),
                 Err(e) => return Stop::Failed(e.to_string()),
             }
-        }
-        // A client held back is not silent: what it sent is still to be read.
-        if (!held && link.silent_for() >= heartbeat.silence) || link.keep_alive(heartbeat).is_err() {
-            return Stop::Dropped;
+            if turn.elapsed() >= TICK {
+                break;
+            }
         }
         if last_tick.elapsed() >= TICK {
             last_tick = Instant::now();
@@ -612,16 +810,16 @@ fn serve_session(
                 due = true;
             }
         }
-        if link.is_idle() {
+        if client.is_idle() {
             if let Some(seq) = ack.take() {
                 match encode(&ServerMsg::Ack { seq }) {
-                    Ok(bytes) => link.queue(bytes),
+                    Ok(bytes) => client.queue(bytes),
                     Err(e) => return Stop::Failed(e.to_string()),
                 }
                 busy = true;
             }
             if due && ordered.is_empty() {
-                if let Err(stop) = queue_messages(link, session.next_frame(), limit, named, &mut ordered) {
+                if let Err(stop) = queue_messages(client, session.next_frame(), limit, named, &mut ordered) {
                     return stop;
                 }
                 due = false;
@@ -633,7 +831,7 @@ fn serve_session(
                     Ok(next) => next,
                     Err(e) => return Stop::Failed(e.to_string()),
                 };
-                link.queue(bytes);
+                client.queue(bytes);
                 busy = true;
                 if !last {
                     break;
@@ -643,7 +841,7 @@ fn serve_session(
             if ordered.is_empty() {
                 while let Some((digest, reason)) = refusals.pop_front() {
                     match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
-                        Ok(bytes) => link.queue(bytes),
+                        Ok(bytes) => client.queue(bytes),
                         Err(e) => return Stop::Failed(e.to_string()),
                     }
                     busy = true;
@@ -659,7 +857,7 @@ fn serve_session(
                             Err(reason) => {
                                 answered.insert(digest, Some(reason.clone()));
                                 match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
-                                    Ok(bytes) => link.queue(bytes),
+                                    Ok(bytes) => client.queue(bytes),
                                     Err(e) => return Stop::Failed(e.to_string()),
                                 }
                             }
@@ -670,7 +868,7 @@ fn serve_session(
                 if let Some((_, out)) = file.as_mut() {
                     match out.next_wire() {
                         Ok((bytes, last)) => {
-                            link.queue(bytes);
+                            client.queue(bytes);
                             if last {
                                 file = None;
                             }
@@ -681,8 +879,8 @@ fn serve_session(
                 }
             }
         }
-        if link.service().is_err() {
-            return Stop::Dropped;
+        if let Err(stop) = client.service() {
+            return stop;
         }
         if !busy {
             thread::sleep(IDLE);
@@ -729,7 +927,7 @@ impl MessageAllowance {
 
 /// Refuses the client with `reason`, then reads what it still sends for a moment (see `REFUSAL_DRAIN`).
 fn refuse_and_drain(link: &mut Link, reason: &str) {
-    if link.refuse(reason).is_err() {
+    if link.refuse(clip(reason, MAX_REFUSAL_BYTES)).is_err() {
         return;
     }
     let deadline = Instant::now() + REFUSAL_DRAIN;
@@ -742,10 +940,19 @@ fn refuse_and_drain(link: &mut Link, reason: &str) {
     }
 }
 
+/// The start of `text`, at most `max` bytes of it, cut between two characters.
+fn clip(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Puts the messages of a frame in the order they go out, and notes the files they name. A frame over `limit` ends the
 /// session.
 fn queue_messages(
-    link: &mut Link,
+    client: &mut impl Transport,
     msgs: Vec<ServerMsg>,
     limit: usize,
     named: &mut HashSet<Digest>,
@@ -755,7 +962,7 @@ fn queue_messages(
         if matches!(&msg, ServerMsg::Frame(update) if update.commands_after() > MAX_FRAME_COMMANDS) {
             // The client would not read it.
             let reason = format!("a frame has over {MAX_FRAME_COMMANDS} commands");
-            refuse_and_drain(link, &reason);
+            client.refuse(&reason);
             return Err(Stop::Failed(reason));
         }
         if let ServerMsg::FontRef { digest, .. } | ServerMsg::ImageRef { digest, .. } = &msg {
@@ -766,7 +973,7 @@ fn queue_messages(
             Err(e) if matches!(msg, ServerMsg::Frame(_)) => {
                 // The client cannot go on without the frame, so it is told why, and the session ends.
                 let reason = format!("a frame is over the {limit} byte limit");
-                refuse_and_drain(link, &reason);
+                client.refuse(&reason);
                 return Err(Stop::Failed(format!("{reason} ({e:?})")));
             }
             Err(e) => eprintln!("ract-server: a font or image is not sent, over the {limit} byte limit ({e:?})"),
@@ -809,6 +1016,61 @@ mod tests {
         drop(client.join());
     }
 
+    /// A client that always has one more message, and counts those taken from it before the session first serves it.
+    struct Endless {
+        taken: usize,
+    }
+
+    impl Transport for Endless {
+        fn recv(&mut self) -> Result<Option<Vec<u8>>, Stop> {
+            self.taken += 1;
+            if self.taken > 100 * INPUT_BATCH {
+                return Err(Stop::Failed("the session loop never left its input".to_string()));
+            }
+            Ok(Some(encode(&ClientMsg::Want { digest: [0; 32] }).expect("a message")))
+        }
+
+        fn queue(&mut self, _bytes: Vec<u8>) {}
+
+        fn is_idle(&self) -> bool {
+            true
+        }
+
+        fn service(&mut self) -> Result<(), Stop> {
+            Err(Stop::Dropped)
+        }
+
+        fn refuse(&mut self, _reason: &str) {}
+    }
+
+    #[test]
+    fn a_client_that_never_stops_sending_does_not_keep_the_session_from_its_turn() {
+        let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).expect("a session");
+        let mut client = Endless { taken: 0 };
+        let first = session.next_frame();
+        let stop = serve_session(&mut client, &mut session, &mut HashSet::new(), first, usize::MAX);
+        assert!(matches!(stop, Stop::Dropped), "the session was not served");
+        assert!(client.taken <= INPUT_BATCH, "{} messages before the session was served", client.taken);
+    }
+
+    /// A worker is started while clients are connected, and must not get their sockets: it would hold them open.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_started_by_the_server_does_not_inherit_a_clients_socket() {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        for socket in [accepted.as_raw_socket(), listener.as_raw_socket()] {
+            let mut flags = 0;
+            // SAFETY: the socket is open, and the call writes the one number.
+            unsafe { GetHandleInformation(HANDLE(socket as usize as *mut _), &mut flags) }.expect("the socket's flags");
+            assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0, "the socket is inherited");
+        }
+    }
+
     #[test]
     fn an_accept_error_is_logged_and_the_server_goes_on_accepting() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -822,8 +1084,10 @@ mod tests {
             listener.accept()
         };
         let app = AppSpec { css: String::new(), source: APP.to_string(), filename: "App.tsx".to_string() };
+        // The test's own program starts no worker.
+        let options = Options { isolation: Isolation::Thread, ..Options::default() };
         thread::spawn(move || {
-            let _ = serve_from(accept, app, Options::default());
+            let _ = serve_from(accept, app, options);
         });
 
         let mut link = Link::connect(addr).expect("the handshake after the failed accept");

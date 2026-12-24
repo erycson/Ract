@@ -2,6 +2,9 @@
 //! silent), `Refuse` closes each new connection at once, and `cut` closes the live ones. The server and the client are the
 //! real ones, with no window.
 
+#[path = "../../ract-server/tests/common/mod.rs"]
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -108,7 +111,7 @@ fn pump(mut from: TcpStream, mut to: TcpStream, mode: Arc<Mutex<Mode>>) {
 
 /// Starts a server that keeps a dropped session for `park_for`, and returns its address.
 fn start_server(park_for: Duration) -> SocketAddr {
-    start_app(APP, Options { park_for, ..Options::default() })
+    start_app(APP, Options { park_for, ..common::options() })
 }
 
 /// Starts a server running `source` with `options`, and returns its address.
@@ -181,7 +184,6 @@ fn record_states(client: &mut Client) -> Arc<Mutex<Vec<ConnState>>> {
     states
 }
 
-#[test]
 fn a_cut_connection_resumes_and_a_queued_click_runs_once() {
     let proxy = Proxy::start(start_server(Duration::from_secs(30)));
     let mut client = Client::start(proxy.addr, 400, 300, 1.0, options(16));
@@ -204,7 +206,6 @@ fn a_cut_connection_resumes_and_a_queued_click_runs_once() {
     assert!(!on_screen(&client, "Count 2"), "the queued click ran twice");
 }
 
-#[test]
 fn input_while_the_connection_is_down_is_discarded_by_default() {
     let proxy = Proxy::start(start_server(Duration::from_secs(30)));
     let mut client = Client::start(proxy.addr, 400, 300, 1.0, options(0));
@@ -224,7 +225,6 @@ fn input_while_the_connection_is_down_is_discarded_by_default() {
     assert!(!on_screen(&client, "Count 1"), "discarded input ran");
 }
 
-#[test]
 fn a_session_that_expired_while_the_client_was_away_is_replaced_and_the_client_says_so() {
     let proxy = Proxy::start(start_server(Duration::from_millis(300)));
     let mut client = Client::start(proxy.addr, 400, 300, 1.0, options(0));
@@ -247,7 +247,6 @@ fn a_session_that_expired_while_the_client_was_away_is_replaced_and_the_client_s
     );
 }
 
-#[test]
 fn a_silent_connection_is_noticed_by_the_client_which_reconnects_and_resumes() {
     let proxy = Proxy::start(start_server(Duration::from_secs(30)));
     let heartbeat = Heartbeat { every: Duration::from_millis(100), silence: Duration::from_millis(500) };
@@ -287,9 +286,8 @@ const HOVER_APP: &str = r#"
     ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 "#;
 
-#[test]
 fn a_stream_client_gives_the_server_its_pointer_once_a_session_resumes() {
-    let server = Options { park_for: Duration::from_secs(30), pointer: PointerMode::Stream, ..Options::default() };
+    let server = Options { park_for: Duration::from_secs(30), pointer: PointerMode::Stream, ..common::options() };
     let proxy = Proxy::start(start_app(HOVER_APP, server));
     let mut client = Client::start(proxy.addr, 400, 300, 1.0, options(16));
     drive_until(&mut client, "the first frame", |c| c.state() == ConnState::Online && on_screen(c, "Enters 0"));
@@ -307,7 +305,6 @@ fn a_stream_client_gives_the_server_its_pointer_once_a_session_resumes() {
     drive_until(&mut client, "the resume", |c| c.state() == ConnState::Online && on_screen(c, "Enters 1"));
 }
 
-#[test]
 fn a_client_that_cannot_connect_says_offline_and_connects_when_the_server_is_back() {
     let proxy = Proxy::start(start_server(Duration::from_secs(30)));
     proxy.set(Mode::Refuse);
@@ -318,3 +315,12 @@ fn a_client_that_cannot_connect_says_offline_and_connects_when_the_server_is_bac
     proxy.set(Mode::Forward);
     drive_until(&mut client, "online", |c| c.state() == ConnState::Online && on_screen(c, "Count 0"));
 }
+
+in_both_isolations!(
+    a_cut_connection_resumes_and_a_queued_click_runs_once,
+    input_while_the_connection_is_down_is_discarded_by_default,
+    a_session_that_expired_while_the_client_was_away_is_replaced_and_the_client_says_so,
+    a_silent_connection_is_noticed_by_the_client_which_reconnects_and_resumes,
+    a_stream_client_gives_the_server_its_pointer_once_a_session_resumes,
+    a_client_that_cannot_connect_says_offline_and_connects_when_the_server_is_back,
+);
