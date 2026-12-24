@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-  Visual check: runs each app in apps.json off-screen, compares it pixel by pixel with its reference in refs/, and
-  prints how much each one differs and how that moved since the recorded score. See README.md.
+  Visual check: runs each app in apps.json off-screen, compares its client area pixel by pixel with its reference in
+  refs/, and prints how much each one differs and how that moved since the recorded score. See README.md.
 .EXAMPLE
   ./tools/visual/check.ps1                      # every app, with core/target/release/ract-runner.exe
   ./tools/visual/check.ps1 -Apps ElementWeb,Cinny
-  ./tools/visual/check.ps1 -Accept              # record the new scores and refresh the baseline references
+  ./tools/visual/check.ps1 -Accept              # record the new scores; a baseline is made from its capture
 #>
 param(
   [string]$Exe,
@@ -16,6 +16,7 @@ param(
   [double]$Tolerance = 0.10
 )
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
 $here = $PSScriptRoot
 $core = Resolve-Path "$here\..\.."
 if (-not $Exe) { $Exe = "$core\target\release\ract-runner.exe" }
@@ -36,17 +37,28 @@ foreach ($app in $config.apps) {
   Remove-Item Env:RACT_PRELOAD, Env:RACT_ELECTRON_COMPAT -ErrorAction SilentlyContinue
   if ($app.preload) { $env:RACT_PRELOAD = Join-Path $here $app.preload; $env:RACT_ELECTRON_COMPAT = '1' }
   $shot = "$Out\$($app.name).png"
-  # A capture taken before the window settled at its size is retaken once.
-  for ($try = 0; $try -lt 2; $try++) {
-    $saved = & "$here\shot.ps1" -Exe $Exe -Css "$dir\bundle.css" -Js "$dir\bundle.js" -Title $app.name -Out $shot -Log "$Out\$($app.name).log"
-    if ($saved -eq 'saved 1618 x 1047') { break }
-  }
+  $saved = & "$here\shot.ps1" -Exe $Exe -Css "$dir\bundle.css" -Js "$dir\bundle.js" -Title $app.name -Out $shot -Log "$Out\$($app.name).log"
+  if (-not $saved) { throw "no capture for $($app.name)" }
+  $capSize = $saved -replace '^saved ', ''
   $ref = Join-Path "$here\refs" $app.ref
-  if (-not (Test-Path $ref)) {
-    $rows += [pscustomobject]@{ App = $app.name; Kind = $app.kind; Mismatch = 'no ref'; Recorded = ''; Delta = ''; Status = 'NEW' }
+  $refSize = $null
+  if (Test-Path $ref) { $img = [System.Drawing.Image]::FromFile($ref); $refSize = "$($img.Width) x $($img.Height)"; $img.Dispose() }
+  if ($refSize -ne $capSize) {
+    # Nothing to compare with: no reference yet, or one of another size. A baseline is made from its capture when
+    # accepting. A browser reference is made with ref-shot.py, so a size it does not match fails the check.
+    if ($app.kind -eq 'baseline' -and $Accept) {
+      Copy-Item $shot $ref -Force
+      $scores[$app.name] = 0.0
+      $rows += [pscustomobject]@{ App = $app.name; Kind = $app.kind; Mismatch = "made $capSize"; Recorded = ''; Delta = ''; Status = 'ACCEPTED' }
+      continue
+    }
+    $status = if ($null -eq $refSize) { 'NEW' } else { 'SIZE' }
+    if ($status -eq 'SIZE') { $failed = $true }
+    $rows += [pscustomobject]@{ App = $app.name; Kind = $app.kind; Mismatch = "capture $capSize, ref $refSize"; Recorded = ''; Delta = ''; Status = $status }
     continue
   }
   $line = python "$here\pixdiff.py" $shot $ref "$Out\$($app.name)"
+  if ($LASTEXITCODE -ne 0) { throw "pixdiff failed for $($app.name): $line" }
   $now = [double]([regex]::Match($line, 'mismatch=([\d.]+)%').Groups[1].Value)
   $was = $scores[$app.name]
   $delta = if ($null -ne $was) { $now - $was } else { $null }
@@ -60,7 +72,7 @@ foreach ($app in $config.apps) {
   }
   if ($Accept) {
     # A baseline is the Ract capture itself, so accepting makes this capture the reference.
-    if ($app.kind -eq 'baseline') { Copy-Item "$Out\$($app.name)-client.png" $ref -Force; $now = 0.0 }
+    if ($app.kind -eq 'baseline') { Copy-Item $shot $ref -Force; $now = 0.0 }
     $scores[$app.name] = $now
   }
 }
@@ -71,6 +83,6 @@ if ($Accept) {
   $scores | ConvertTo-Json | Set-Content $scoresPath
   Write-Host "Scores recorded in $scoresPath"
 } elseif ($failed) {
-  Write-Host "WORSE: a page moved away from its reference by more than $Tolerance points. Look at the diff, fix it, or run with -Accept if the change is intended."
+  Write-Host "WORSE: a page moved away from its reference by more than $Tolerance points. Look at the diff, fix it, or run with -Accept if the change is intended. SIZE: the capture is not the reference's size (browser references: ref-shot.py; baselines: -Accept)."
   exit 1
 }

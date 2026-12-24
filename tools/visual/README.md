@@ -13,23 +13,33 @@ $env:RUSTFLAGS='-C link-arg=/STACK:16777216'; cargo build --manifest-path ../app
 
 ```
 App        Kind     Mismatch Recorded Delta Status
-ElementWeb browser  0.47%    0.47%    0.00  OK
-Cinny      browser  1.04%    1.04%    0.00  OK
+ElementWeb browser  6.01%    6.01%    0.00  OK
+Cinny      browser  0.42%    0.42%    0.00  OK
+Actual     browser  0.69%    0.69%    0.00  OK
 ...
 ```
 
 - **Mismatch**: the share of pixels that differ from the reference by more than 24 of 255 on a channel.
 - **Recorded**: the score last accepted, in `refs/scores.json`. **Delta** is the change since.
-- **Status**: `WORSE` when the score grew by more than `-Tolerance` points (0.10 by default): the script exits 1.
-  `BETTER` when it fell by as much. `OK` otherwise.
-- `target/visual/<App>-diff.png` is the reference with each differing pixel painted red. `<App>-client.png` is the
-  Ract capture aligned to it. Look at the diff of any app that is not `OK`.
+- **Status**:
+  - `WORSE` when the score grew by more than `-Tolerance` points (0.10 by default): the script exits 1.
+  - `BETTER` when it fell by as much. `OK` otherwise.
+  - `NEW`: the app has no recorded score yet.
+  - `SIZE`: the capture is not the size of its reference, so nothing is compared and the script exits 1. A browser
+    reference is regenerated with `ref-shot.py`; a baseline is recreated with `-Accept`.
+  - `ACCEPTED` (only with `-Accept`): a baseline had no reference, or one of another size, so its capture became the
+    reference.
+- `target/visual/<App>.png` is the app's client area (the Ract window without its frame): 1280x800 at 100% scale,
+  1600x1000 on a display at 125%. `target/visual/<App>-diff.png` is the reference with each differing pixel painted
+  red. Look at the diff of any app that is not `OK`.
 
 Options: `-Apps ElementWeb,Cinny` runs some apps only, `-Exe <runner.exe>` tests another build (a worktree's),
-`-Out <dir>` moves the outputs.
+`-Out <dir>` moves the outputs. Each app is run and captured once.
 
-Windows run off-screen (`RACT_OFFSCREEN=1` opens them far off the desktop, unactivated and out of the taskbar) and are captured with `PrintWindow`, so the desktop stays usable and
-nothing else on screen is captured. Each run kills only the process it started.
+Windows run off-screen (`RACT_OFFSCREEN=1` opens them far off the desktop, unactivated and out of the taskbar). They are
+captured with `PrintWindow` on the client area only, so the desktop stays usable and nothing else on screen is captured.
+Each app gets 15 seconds to load before its capture (`-Seconds` of `shot.ps1`). Each run kills only the process it
+started.
 
 ## When the change is intended
 
@@ -39,18 +49,22 @@ A change that is meant to move pixels (a fix that brings a page closer to the br
 ./tools/visual/check.ps1 -Accept
 ```
 
-This records the new scores. For `baseline` apps it also makes the new capture the reference. Commit `refs/` with the
-change, and say in the commit which apps moved and why.
+This records the new scores. For `baseline` apps it also makes the capture the reference, and it does so when the
+reference is missing or of another size. Commit `refs/` with the change, and say in the commit which apps moved and why.
 
 ## References
 
 `apps.json` lists the apps, where their bundle is, and their reference:
 
 - **browser**: captured from the app's real web build in Edge, at the Ract window's geometry (1280x800 CSS px at
-  125% = 1600x1000 device px), with `ref-shot.py`. This is the truth: the score is how far Ract is from the browser.
+  100% = 1280x800 device px, the default `--scale 1.0` of `ref-shot.py`; `--scale 1.25` gives 1600x1000 for a display
+  at 125%), with `ref-shot.py`. This is the truth: the score is how far Ract is from the browser.
   `refShot` in `apps.json` says how each one was made. Regenerate one only when the app itself changes.
 - **baseline**: a Ract capture accepted as correct, for apps with no web build (Heroic and Bruno need Electron; Notely
-  has none). Its score is 0 when accepted, so any number later is what a change moved.
+  has none). Its score is 0 when accepted, so any number later is what a change moved. Heroic and Notely are captured
+  on their first-run screens (consent dialog, onboarding tour).
+  Bruno is not accepted: its capture stays on "Loading..." even after 90 seconds on this runner. Its reference is the
+  committed one, the 125% capture (1600x1000), so the check reports `SIZE` for it until Bruno gets past loading.
 
 Adding an app: add it to `apps.json`, make its reference (browser if it has a web build), run `-Accept`.
 
@@ -59,9 +73,9 @@ Adding an app: add it to `apps.json`, make its reference (browser if it has a we
 | File | Does |
 |---|---|
 | `check.ps1` | Runs every app, diffs it, prints the table, records scores with `-Accept`. |
-| `shot.ps1` | Runs one app off-screen and saves a PNG of its window: `-Exe -Css -Js -Title -Out [-Log] [-Seconds]`. |
-| `pixdiff.py` | `python pixdiff.py <window.png> <reference.png> <prefix>`: aligns, writes the diff, prints the score. |
-| `ref-shot.py` | `python ref-shot.py <url> <out.png> [settle_ms] [text to click]`: a browser reference. |
+| `shot.ps1` | Runs one app off-screen and saves a PNG of its client area: `-Exe -Css -Js -Title -Out [-Log] [-Seconds]`. |
+| `pixdiff.py` | `python pixdiff.py <client.png> <reference.png> <prefix>`: no alignment, the sizes must match; writes `<prefix>-diff.png` and prints `mismatch=`. |
+| `ref-shot.py` | `python ref-shot.py <url> <out.png> [settle_ms] [text to click] [--scale f]`: a browser reference (`--scale` defaults to 1.0; 1.25 for a 125% display). |
 | `coi-server.py` | `python coi-server.py <port> <dir>`: a static server with the cross-origin isolation headers Actual needs. |
 | `preloads/` | Host-side stubs that Electron apps need to boot (passed as `RACT_PRELOAD`). |
 
