@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use aura_layout::Style;
+use aura_layout::{Style, Val};
 use aura_render::content_digest;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -36,6 +36,11 @@ pub const MAX_UPDATE_STYLES: usize = 65_536;
 /// The largest encoding of a style without its image URLs, and the most `before_style` levels of one.
 pub const MAX_STYLE_BYTES: usize = 4096;
 pub const MAX_STYLE_LEVELS: usize = 64;
+/// The most styles a builder keeps for the next tree. An animation makes a new style each frame, so the table is emptied
+/// once it has this many.
+const MAX_KEPT_STYLES: usize = 4096;
+/// The most styles of one quick key that `TreeBuilder::style` compares before it encodes.
+const MAX_SAME_KEY: usize = 8;
 
 /// The address of a node: the first 128 bits of the SHA-256 of its content. SHA-256 is the digest this crate already uses
 /// (`Digest`), it gives the same value in every process and on every machine, and the CPU computes it where it can.
@@ -238,7 +243,7 @@ struct TreeStyle {
 pub struct Tree {
     root: NodeHash,
     nodes: HashMap<NodeHash, Node>,
-    styles: Vec<TreeStyle>,
+    styles: StyleTable,
 }
 
 impl Tree {
@@ -260,8 +265,46 @@ impl Tree {
     }
 
     pub fn style(&self, id: StyleId) -> Option<&Style> {
-        self.styles.get(id.0 as usize).map(|s| &s.style)
+        self.styles.list.get(id.0 as usize).map(|s| &s.style)
     }
+}
+
+/// The distinct styles of a tree, with the ways to find one. `TreeBuilder::after` carries it to the next tree.
+#[derive(Debug, Clone, Default)]
+struct StyleTable {
+    list: Vec<TreeStyle>,
+    /// The id of each style by its encoding, so that a style is hashed once however many nodes use it.
+    ids: HashMap<Vec<u8>, StyleId>,
+    /// The ids of the styles of each `quick_key`, so that most styles are found with a comparison and no encoding.
+    quick: HashMap<u64, Vec<StyleId>>,
+}
+
+/// A number that equal styles share and that most different ones do not, from the fields an app varies the most.
+fn quick_key(style: &Style) -> u64 {
+    let val = |v: Val| match v {
+        Val::Auto => -1.5,
+        Val::Px(v) => v,
+        Val::Percent(v) => v + 0.25,
+        Val::Calc(a, b) => a + b,
+        Val::Viewport { vw, vh, px } => vw + vh + px,
+    };
+    let fields = [
+        [val(style.width), val(style.height)],
+        [val(style.padding.left), val(style.padding.top)],
+        [val(style.margin.left), val(style.margin.top)],
+        [val(style.inset.left), val(style.inset.top)],
+        [style.color.r, style.color.a],
+        [style.background_color.b, style.background_color.a],
+        [style.font_size, f32::from(style.font_weight)],
+        [style.gap, style.border_radius],
+        [style.translate_x, style.translate_y],
+        [style.opacity, style.rotate_deg],
+    ];
+    // Adding zero gives -0.0 the bits of 0.0, which it is equal to.
+    let bits = |v: f32| u64::from((v + 0.0).to_bits());
+    fields.iter().fold(0, |key: u64, [a, b]| {
+        (key.rotate_left(5) ^ (bits(*a) << 32 | bits(*b))).wrapping_mul(0x517c_c1b7_2722_0a95)
+    })
 }
 
 /// Builds a `Tree` from the leaves up: `style` gives the id of a style, and `node` the hash of a node, which its parent
@@ -269,9 +312,7 @@ impl Tree {
 #[derive(Debug, Default)]
 pub struct TreeBuilder {
     nodes: HashMap<NodeHash, Node>,
-    styles: Vec<TreeStyle>,
-    /// The id of each style by its encoding, so that a style is hashed once however many nodes use it.
-    ids: HashMap<Vec<u8>, StyleId>,
+    styles: StyleTable,
     scratch: Vec<u8>,
     used: Vec<StyleId>,
 }
@@ -281,16 +322,31 @@ impl TreeBuilder {
         Self::default()
     }
 
+    /// A builder for the screen after `tree`. It keeps the styles of that tree, which most of the next one's are, so they
+    /// are not encoded and hashed again. It gives the same hashes as a new builder.
+    pub fn after(tree: Tree) -> Self {
+        let mut nodes = tree.nodes;
+        nodes.clear();
+        let styles = if tree.styles.list.len() < MAX_KEPT_STYLES { tree.styles } else { StyleTable::default() };
+        Self { nodes, styles, ..Self::default() }
+    }
+
     /// The id of `style` in this tree: the same one for equal styles.
     pub fn style(&mut self, style: &Style) -> StyleId {
-        self.scratch.clear();
-        encode_into(style, &mut self.scratch);
-        if let Some(id) = self.ids.get(self.scratch.as_slice()) {
+        let StyleTable { list, ids, quick } = &mut self.styles;
+        let same_key = quick.entry(quick_key(style)).or_default();
+        if let Some(id) = same_key.iter().take(MAX_SAME_KEY).find(|id| list[id.0 as usize].style == *style) {
             return *id;
         }
-        let id = StyleId(u32::try_from(self.styles.len()).expect("a tree has at most u32::MAX styles"));
-        self.styles.push(TreeStyle { hash: NodeHash::of(&self.scratch), style: style.clone() });
-        self.ids.insert(self.scratch.clone(), id);
+        self.scratch.clear();
+        encode_into(style, &mut self.scratch);
+        if let Some(id) = ids.get(self.scratch.as_slice()) {
+            return *id;
+        }
+        let id = StyleId(u32::try_from(list.len()).expect("a tree has at most u32::MAX styles"));
+        list.push(TreeStyle { hash: NodeHash::of(&self.scratch), style: style.clone() });
+        ids.insert(self.scratch.clone(), id);
+        same_key.push(id);
         id
     }
 
@@ -307,7 +363,7 @@ impl TreeBuilder {
         self.scratch.clear();
         encode_into(&node, &mut self.scratch);
         for id in used.iter() {
-            self.scratch.extend_from_slice(&self.styles[id.0 as usize].hash.0);
+            self.scratch.extend_from_slice(&self.styles.list[id.0 as usize].hash.0);
         }
         let hash = NodeHash::of(&self.scratch);
         let mut ids = used.iter();
@@ -743,7 +799,7 @@ impl TreeSender {
             return Ok(None);
         }
         // A tree adds at most as many styles as it has: ids that would run out start again.
-        if u64::from(self.next_style) + tree.styles.len() as u64 >= u64::from(u32::MAX) {
+        if u64::from(self.next_style) + tree.styles.list.len() as u64 >= u64::from(u32::MAX) {
             self.reset();
         }
         let mut next_style = self.next_style;
@@ -772,7 +828,7 @@ impl TreeSender {
             let mut styles = Vec::new();
             let mut too_big = false;
             node.for_each_style_mut(|id| {
-                let style = &tree.styles[id.0 as usize];
+                let style = &tree.styles.list[id.0 as usize];
                 let held = self.ids.get(&style.hash).or_else(|| new_ids.get(&style.hash));
                 *id = match held {
                     Some(held) => *held,
@@ -977,6 +1033,35 @@ mod tests {
             let tree = builder.finish(hash);
             assert_eq!(tree.node(&hash), Some(&moved), "the builder keeps the ids it was given");
         }
+    }
+
+    #[test]
+    fn a_builder_after_a_tree_gives_the_same_hashes_and_ids() {
+        let styles = [Style::default(), red(), Style { translate_x: 3.0, ..red() }, Style { list_inside: true, ..red() }];
+        let mut first = TreeBuilder::new();
+        let ids: Vec<_> = styles.iter().map(|s| first.style(s)).collect();
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 4, "styles that differ in any field are apart");
+        let hashes: Vec<_> = ids.iter().map(|id| first.node(Node::Span { style: *id, text: "a".into() })).collect();
+        let mut next = TreeBuilder::after(first.finish(hashes[0]));
+        assert!(next.nodes.is_empty(), "the nodes are of the tree before");
+        for ((style, id), hash) in styles.iter().zip(&ids).zip(&hashes).rev() {
+            assert_eq!(next.style(style), *id);
+            assert_eq!(next.node(Node::Span { style: *id, text: "a".into() }), *hash);
+        }
+    }
+
+    #[test]
+    fn a_builder_does_not_keep_styles_without_end() {
+        let mut builder = TreeBuilder::new();
+        for i in 0..MAX_KEPT_STYLES {
+            builder.style(&Style { gap: i as f32, ..Style::default() });
+        }
+        assert!(TreeBuilder::after(builder.finish(H)).styles.list.is_empty());
+        // A style that is not equal to itself is found by its encoding, and does not add one each time.
+        let mut builder = TreeBuilder::new();
+        let odd = Style { gap: f32::NAN, ..Style::default() };
+        assert_eq!(builder.style(&odd), builder.style(&odd));
+        assert_eq!(builder.styles.list.len(), 1);
     }
 
     #[test]
@@ -1584,7 +1669,7 @@ mod tests {
                 next_len = encode(&next).unwrap().len();
                 assert_eq!(next.nodes.len(), 3);
             }
-            // The share of the build that is finding each node's styles.
+            // The share of the build that is finding each node's styles, most of them seen before.
             let uses = rows * 8 + 1;
             let mut b = TreeBuilder::new();
             let start = Instant::now();
