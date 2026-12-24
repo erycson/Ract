@@ -630,9 +630,14 @@ impl Client {
                     let fetcher = Arc::clone(&self.fetcher);
                     let fetched = self.fetched_tx.clone();
                     let digest = need.digest;
-                    thread::spawn(move || {
+                    let spawned = thread::Builder::new().name("ract-fetch".to_string()).spawn(move || {
                         let _ = fetched.send((digest, fetcher.get(&url)));
                     });
+                    if let Err(e) = spawned {
+                        eprintln!("ract-client: no thread to fetch a file ({e}); the server sends it");
+                        self.fetching.remove(&digest);
+                        self.want(digest);
+                    }
                 }
             }
         }

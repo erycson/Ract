@@ -374,7 +374,7 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
 
     let token = new_token()?;
     // The app starts and draws its first frame before the welcome, which may take long.
-    let started = while_starting(&mut link, shared.options.heartbeat, || -> Result<_, String> {
+    let started = while_starting(&mut link, shared.options.heartbeat, thread::Builder::new(), || -> Result<_, String> {
         let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
         session.set_pointer_mode(shared.options.pointer);
         session.set_assets(shared.options.assets.clone());
@@ -393,7 +393,12 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
 /// Runs `start` on this thread, which a session is pinned to, while another tends the connection: it pings, so that the
 /// client knows the server is alive, and it notices a client that gives up. Returns why it did, if it did. A client says
 /// nothing between its Hello and the welcome.
-fn while_starting<T>(link: &mut Link, heartbeat: Heartbeat, start: impl FnOnce() -> T) -> (T, Option<String>) {
+fn while_starting<T>(
+    link: &mut Link,
+    heartbeat: Heartbeat,
+    keeper: thread::Builder,
+    start: impl FnOnce() -> T,
+) -> (T, Option<String>) {
     /// Ends the keeper however `start` ends, a panic included.
     struct Done<'a>(&'a AtomicBool);
     impl Drop for Done<'_> {
@@ -404,7 +409,7 @@ fn while_starting<T>(link: &mut Link, heartbeat: Heartbeat, start: impl FnOnce()
 
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
-        let keeper = scope.spawn(|| {
+        let keeper = keeper.spawn_scoped(scope, || {
             while !done.load(Ordering::SeqCst) {
                 match link.recv() {
                     Ok(Some(_)) => return Some("a message before the welcome".to_string()),
@@ -424,7 +429,12 @@ fn while_starting<T>(link: &mut Link, heartbeat: Heartbeat, start: impl FnOnce()
         let finish = Done(&done);
         let value = start();
         drop(finish);
-        (value, keeper.join().unwrap_or_else(|_| Some("the connection's keeper failed".to_string())))
+        let left = match keeper {
+            Ok(keeper) => keeper.join().unwrap_or_else(|_| Some("the connection's keeper failed".to_string())),
+            // With nothing tending it, the connection is not kept.
+            Err(e) => Some(format!("no thread to tend the connection: {e}")),
+        };
+        (value, left)
     })
 }
 
@@ -784,6 +794,20 @@ mod tests {
         }
         ReactDOM.createRoot(document.getElementById("root")).render(<App />);
     "#;
+
+    #[test]
+    fn a_thread_the_system_will_not_start_ends_the_connection_and_no_panic() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || Link::connect(addr).unwrap());
+        let mut link = Link::accept(listener.accept().unwrap().0).unwrap();
+        // No system reserves a stack of this size.
+        let builder = thread::Builder::new().stack_size(usize::MAX / 4);
+        let (value, left) = while_starting(&mut link, Heartbeat::default(), builder, || 7);
+        assert_eq!(value, 7);
+        assert!(left.as_deref().is_some_and(|reason| reason.starts_with("no thread")), "{left:?}");
+        drop(client.join());
+    }
 
     #[test]
     fn an_accept_error_is_logged_and_the_server_goes_on_accepting() {
