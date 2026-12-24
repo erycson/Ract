@@ -66,7 +66,7 @@ impl Pool {
         let (refill, asked) = mpsc::channel();
         let keeper = Arc::clone(&starter);
         thread::Builder::new().name("ract-spares".to_string()).spawn(move || loop {
-            // A worker that does not start is not tried again until the next client, which is told of it in its turn.
+            // A worker that does not start is not tried again until the next client asks for one.
             while keeper.spares().len() < keeper.options.spare_workers {
                 match keeper.start_worker() {
                     Ok(worker) => keeper.spares().push(worker),
@@ -85,19 +85,25 @@ impl Pool {
 
     /// A worker for a new session: a spare one, or one started now.
     fn take(&self) -> io::Result<Worker> {
-        loop {
+        let spare = loop {
             // The lock is given back before a dead spare is dropped, which waits for its process.
             let spare = self.starter.spares().pop();
-            let Some(mut worker) = spare else {
-                break;
-            };
-            // The thread ends only with the server.
-            let _ = self.refill.send(());
-            if matches!(worker.child.try_wait(), Ok(None)) {
-                return Ok(worker);
+            match spare {
+                Some(mut worker) => {
+                    if matches!(worker.child.try_wait(), Ok(None)) {
+                        break Some(worker);
+                    }
+                }
+                None => break None,
             }
+        };
+        // Asked every time, with a spare or without one: a spare that did not start is tried again. The thread ends only
+        // with the server.
+        let _ = self.refill.send(());
+        match spare {
+            Some(worker) => Ok(worker),
+            None => self.starter.start_worker(),
         }
-        self.starter.start_worker()
     }
 }
 
@@ -582,5 +588,29 @@ mod tests {
         let burst = 2 * OUTPUT_LINES_PER_SECOND as usize;
         assert_eq!(said.len(), burst + 1);
         assert_eq!(said[burst], format!("({} lines dropped)", 1004 - burst));
+    }
+
+    #[test]
+    fn a_spare_that_did_not_start_is_tried_again_for_the_next_session() {
+        let dir = std::env::temp_dir().join(format!("ract-spares-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join(format!("worker{}", std::env::consts::EXE_SUFFIX));
+        let app = AppSpec { css: String::new(), source: String::new(), filename: "app.js".to_string() };
+        // This test program, told to list its tests, is a process that starts and ends and does nothing else.
+        let worker = crate::WorkerCommand { program: program.clone(), args: vec!["--list".into()] };
+        let pool = Pool::start(&app, &Options { worker, profile_root: dir.join("profiles"), ..Options::default() }).unwrap();
+        assert!(pool.take().is_err(), "a program that is not there started");
+        thread::sleep(Duration::from_millis(500));
+        assert!(pool.starter.spares().is_empty());
+
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let taken = pool.take().expect("a process started now");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pool.starter.spares().is_empty() {
+            assert!(Instant::now() < deadline, "no spare since the one that did not start");
+            thread::sleep(IDLE);
+        }
+        drop((taken, pool));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
