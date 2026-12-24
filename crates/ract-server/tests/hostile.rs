@@ -1,0 +1,108 @@
+//! What the server holds to when a session process is not to be trusted: each test runs a server whose workers misbehave (see
+//! `examples/hostile-worker.rs`), as a client and the server's log see it.
+#![cfg(windows)]
+
+#[allow(dead_code)]
+mod common;
+mod peer;
+
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use peer::{reconnect, Peer};
+use ract_remote::Resume;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A server with hostile workers, and the lines of its log so far. Ended when dropped.
+struct Server {
+    process: Child,
+    log: Arc<Mutex<Vec<String>>>,
+    addr: SocketAddr,
+}
+
+impl Server {
+    fn start(mode: &str, settings: &[&str]) -> Self {
+        Self::start_with(mode, settings, &[])
+    }
+
+    fn start_with(mode: &str, settings: &[&str], env: &[(&str, &str)]) -> Self {
+        let mut process = Command::new(common::example("hostile-worker"))
+            .args(["serve", mode])
+            .args(settings)
+            .env("RACT_PROFILE_DIR", std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("hostile-profiles"))
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("the server");
+        let stderr = process.stderr.take().expect("the server's log");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let lines = Arc::clone(&log);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                lines.lock().expect("the log").push(String::from_utf8_lossy(&line).into_owned());
+            }
+        });
+        let mut server = Self { process, log, addr: ([127, 0, 0, 1], 0).into() };
+        let listening = server.wait_log("hostile-worker: listening on ");
+        server.addr = listening.parse().expect("the address in the log");
+        server
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.log.lock().expect("the log").clone()
+    }
+
+    /// What follows `part` in the first line of the log that has it, once there is one.
+    fn wait_log(&self, part: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let lines = self.lines();
+            if let Some(found) = lines.iter().find_map(|line| line.split_once(part)) {
+                return found.1.to_string();
+            }
+            assert!(Instant::now() < deadline, "no line with {part:?} in the log: {lines:#?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// How the server closed the connection, which it must do before `within` has passed.
+fn closed(peer: &mut Peer, within: Duration) -> String {
+    let deadline = Instant::now() + within;
+    loop {
+        match peer.next(deadline) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the connection is still open"),
+            Err(e) => return e,
+        }
+    }
+}
+
+#[test]
+fn a_worker_that_says_it_is_attached_to_another_connection_ends_its_session() {
+    let server = Server::start("wrong-attached", &[]);
+    let (mut peer, welcome) = Peer::connect(server.addr, None).expect("a session");
+    let told = closed(&mut peer, Duration::from_secs(10));
+    assert!(told.contains("refused"), "{told}");
+    // The token is forgotten with the session, so it is not taken for one that has a connection.
+    drop(peer);
+    // The session's end may still be on its way; a token that was kept would be refused for as long as this waits.
+    let (_again, back) = reconnect(server.addr, &welcome.token);
+    assert_eq!(back.resume, Resume::Expired);
+}

@@ -398,9 +398,18 @@ impl Shared {
         }
     }
 
-    /// Forgets a session that ended while it had a connection.
+    /// Forgets a session that ended.
     fn forget(&self, token: &[u8]) {
         self.table().sessions.remove(token);
+    }
+}
+
+/// Forgets a session when dropped. Its owner holds one, so that no way out of the owner leaves the token in the table.
+struct Forget<'a>(&'a Shared, Vec<u8>);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.0.forget(&self.1);
     }
 }
 
@@ -540,10 +549,10 @@ fn own(
     // The files the session has named to its client, which are the only ones it may ask for. It outlives a connection, as the
     // session does.
     let mut named = HashSet::new();
+    let _forget = Forget(shared, token.clone());
     loop {
         welcome(&mut client, &mut session, &token, kind, shared.options.pointer)?;
         if let Stop::Failed(e) = serve_session(&mut client, &mut session, &mut named, std::mem::take(&mut first), limit) {
-            shared.forget(&token);
             return Err(e);
         }
         // The connection is gone: its socket closes now, and it no longer counts against the connection limit while the

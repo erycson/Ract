@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::job::Job;
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, MAX_FROM_WORKER};
 use crate::profile::{Profile, Profiles};
-use crate::{AppSpec, Client, Handoff, Options, Shared, Stop, Transport, IDLE, TICK};
+use crate::{AppSpec, Client, Forget, Handoff, Options, Shared, Stop, Transport, IDLE, TICK};
 
 /// The messages of a worker read ahead of the client that takes them. A worker sends no more until these are gone.
 const READ_AHEAD: usize = 4;
@@ -254,12 +254,12 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
     let mut opening = ToWorker::Start { connection, limit: limit as u64, start };
     let mut client = Client::new(link, &shared.options);
     let mut slot = Some(slot);
+    let _forget = Forget(shared, token.clone());
     loop {
         worker.send(&opening).map_err(|e| e.to_string())?;
         let mut relay = Relay { connection, attached: false, relayed: 0, reported: 0, full_since: None };
         match relay.run(&mut client, &mut worker, &token, shared) {
             Stop::Failed(e) => {
-                shared.forget(&token);
                 return Err(format!("the session of process {pid}: {e}"));
             }
             // A client that left while the app started never got a token, so its session could not be resumed: it ends here.
@@ -272,7 +272,7 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
         // The socket closes now, and it no longer counts against the connection limit while the session waits.
         drop(client);
         drop(slot.take());
-        let Some((link, new_slot, limit)) = wait_parked(&mut worker, &token, shared)? else {
+        let Some((link, new_slot, limit)) = wait_parked(&mut worker, connection, &token, shared)? else {
             return Ok(());
         };
         client = Client::new(link, &shared.options);
@@ -283,7 +283,7 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
 }
 
 /// Keeps a worker for its client, and returns the connection it comes back on, or None when it does not.
-fn wait_parked(worker: &mut Worker, token: &[u8], shared: &Shared) -> Result<Option<Handoff>, String> {
+fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shared) -> Result<Option<Handoff>, String> {
     let Some(waiting) = shared.park(token) else {
         return Ok(None);
     };
@@ -301,6 +301,8 @@ fn wait_parked(worker: &mut Worker, token: &[u8], shared: &Shared) -> Result<Opt
         let ended = loop {
             match worker.from.try_recv() {
                 Ok(FromWorker::End { reason, .. }) => break Some(reason),
+                // One of an earlier connection may still be on its way; no other has been opened.
+                Ok(FromWorker::Attached(number)) if number > connection => break Some(unexpected(number)),
                 Ok(_) => {}
                 Err(TryRecvError::Empty) => break worker.over_memory().then(|| "over its memory limit".to_string()),
                 Err(TryRecvError::Disconnected) => break Some("its process ended".to_string()),
@@ -314,7 +316,6 @@ fn wait_parked(worker: &mut Worker, token: &[u8], shared: &Shared) -> Result<Opt
         let back = if shared.expired(token) { waiting.recv().ok() } else { None };
         return match ended {
             Some(reason) => {
-                shared.forget(token);
                 Err(format!("a session without a client ended: {reason}"))
             }
             None => Ok(back),
@@ -395,6 +396,11 @@ impl Relay {
             }
             match worker.from.try_recv() {
                 Ok(FromWorker::Attached(connection)) => {
+                    // The worker answers each connection once, in order: a lower number is for one that is gone.
+                    if connection > self.connection || self.attached {
+                        client.refuse("the app ended unexpectedly");
+                        return Err(Stop::Failed(unexpected(connection)));
+                    }
                     self.attached = connection == self.connection;
                     if self.attached && connection == 1 {
                         shared.insert_live(token);
@@ -426,6 +432,10 @@ impl Relay {
         }
         Ok(busy)
     }
+}
+
+fn unexpected(connection: u64) -> String {
+    format!("its process said it was attached to connection {connection}, which it was not asked to be")
 }
 
 /// The end of a session whose worker is gone, or has to go. The client is told.
