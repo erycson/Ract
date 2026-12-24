@@ -8,7 +8,7 @@ use std::rc::Rc;
 use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::{ElementState, HookContext, MouseButton, Element, TextFonts, WindowEvent};
 use ract_remote::{
-    AssetPolicy, Button, Digest, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError,
+    AssetPolicy, Button, Cmd, Digest, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError,
 };
 
 use crate::{engine_root, read_asset, startup_fonts, tick_app, AppHost, AppSource, JsEngine};
@@ -18,6 +18,10 @@ enum FontItem {
     Face(FontFile),
     Sans(String),
 }
+
+/// The space after a scroll view's content, in CSS px, as `aura_render::scroll` adds it to the content's bottom. A session
+/// cannot name that module, so the value is kept here, and a test holds it to the wheel's own range.
+const SCROLL_TAIL: f32 = 12.0;
 
 /// One app running with no window. See the module docs.
 pub struct Session {
@@ -44,6 +48,9 @@ pub struct Session {
     /// Whether the client has moved a view since the last draw. The hit targets are the last draw's, so until a draw they
     /// are at the old offset, and a pointer input that tests them draws first.
     scrolled: bool,
+    /// The scroll views of the last frame drawn, by id, with the furthest each can be moved: its content less its height.
+    /// A client's scroll is taken only for these, and held to that range.
+    scroll_limits: HashMap<String, f32>,
 }
 
 /// The window's text handling, with each font and sans family it takes noted in `fonts`, so that the session can send
@@ -126,6 +133,7 @@ impl Session {
             referenced: HashMap::new(),
             stream: false,
             scrolled: false,
+            scroll_limits: HashMap::new(),
         })
     }
 
@@ -143,13 +151,13 @@ impl Session {
 
     /// Sets how the input reaches this session. `Events` is the default: the frame marks the hover states, the selects and the
     /// pointer boxes that the client resolves. `Stream` marks none of them, so the client resolves nothing and the server
-    /// paints every state, and every input that runs gets a frame.
+    /// paints every state, and every input that runs gets a frame. The scroll views are marked in both, so the session knows
+    /// them; a `Stream` frame sends them with no mark.
     pub fn set_pointer_mode(&mut self, mode: PointerMode) {
         let events = mode == PointerMode::Events;
         self.frame.interaction.hover_slots = events;
         self.frame.interaction.select_slots = events;
         self.frame.interaction.pointer_slots = events;
-        self.frame.interaction.scroll_regions = events;
         self.stream = !events;
     }
 
@@ -236,11 +244,16 @@ impl Session {
                 return Ok(true);
             }
             // The client moved this view's content itself, and says where to. The frame that follows is the server's view at
-            // that offset, which the client checks its own against. A value that is not a number is no scroll.
+            // that offset, which the client checks its own against. Only a view the last frame drawn has is moved, and no
+            // further than its content goes. A value that is not a number is no scroll.
             Event::Scroll { ref id, offset } => {
+                let Some(&furthest) = self.scroll_limits.get(id) else {
+                    return Ok(false);
+                };
                 if !offset.is_finite() {
                     return Ok(false);
                 }
+                let offset = offset.clamp(0.0, furthest);
                 self.frame.interaction.scroll_offsets.borrow_mut().insert(id.clone(), offset);
                 self.scrolled = true;
                 return Ok(true);
@@ -270,6 +283,7 @@ impl Session {
             commands = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale).0;
         }
         self.scrolled = false;
+        self.note_views(&mut commands, Cmd::from_display);
         let mut out: Vec<ServerMsg> = Vec::new();
         for item in &self.fonts[self.fonts_sent..] {
             out.push(font_message(&self.assets, &mut self.referenced, item));
@@ -290,12 +304,30 @@ impl Session {
     /// sends the frame, and the fonts the draw loaded are sent then with it.
     fn draw_targets(&mut self) {
         let mut text = Recording { text: &mut self.text, fonts: &mut self.fonts };
-        let (_, refocus) = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale);
+        let (mut commands, refocus) = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale);
         let rehover = self.scrolled && self.frame.interaction.rehover();
         if refocus || rehover {
-            let _ = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale);
+            commands = self.frame.draw(&mut *self.root, &mut text, self.size, self.scale).0;
         }
         self.scrolled = false;
+        self.note_views(&mut commands, Cmd::from_display);
+    }
+
+    /// Notes the scroll views of the frame just drawn, as `wire` reads its commands. The offsets of views the frame no longer
+    /// has are dropped, and the furthest each view can move is kept for `Event::Scroll`, as a wheel turn would hold it. A
+    /// stream session sends no view marks, so they are taken out of the frame here.
+    fn note_views<T>(&mut self, commands: &mut Vec<T>, wire: fn(&T) -> Cmd) {
+        let mut limits = HashMap::new();
+        for cmd in commands.iter() {
+            if let Cmd::Scroll { id, rect, max_bottom, .. } = wire(cmd) {
+                limits.insert(id, ((max_bottom + SCROLL_TAIL) - rect.0.height).max(0.0));
+            }
+        }
+        self.frame.interaction.scroll_offsets.borrow_mut().retain(|id, _| limits.contains_key(id));
+        self.scroll_limits = limits;
+        if self.stream {
+            commands.retain(|cmd| !matches!(wire(cmd), Cmd::Scroll { .. }));
+        }
     }
 }
 
@@ -1228,5 +1260,115 @@ mod tests {
         session.pump();
         deliver(session.next_frame(), &mut mirror, &mut screen);
         assert!(texts(screen.commands()).contains(&"Picked 5".to_string()), "the row under the pointer ran: {:?}", texts(screen.commands()));
+    }
+
+    /// A list, and a button above it that hides the list.
+    const TOGGLE_APP: &str = r#"
+        function App() {
+            const [shown, setShown] = React.useState(true);
+            const rows = [];
+            for (let i = 0; i < 12; i++) rows.push(<div className="row" key={i}>{`Row ${i}`}</div>);
+            return (
+                <div>
+                    <button onClick={() => setShown(!shown)}>Toggle</button>
+                    {shown ? <div className="list">{rows}</div> : null}
+                </div>
+            );
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    /// The centre of the first scroll view the frame marks, where a pointer lands on it.
+    fn view_centre(commands: &[Cmd]) -> (f32, f32) {
+        commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                Cmd::Scroll { rect, .. } => Some((rect.0.x + rect.0.width / 2.0, rect.0.y + rect.0.height / 2.0)),
+                _ => None,
+            })
+            .expect("a scroll view on the screen")
+    }
+
+    #[test]
+    fn a_scroll_of_a_view_the_last_frame_does_not_have_is_refused() {
+        let scroll = |seq: u64, id: &str| InputEvent { seq, event: Event::Scroll { id: id.into(), offset: 40.0 } };
+        let mut early = Session::new(LIST_CSS, LIST_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        assert!(!early.apply(&scroll(1, "list")).unwrap(), "no frame is drawn yet, so no view is known");
+
+        let mut session = Session::new(LIST_CSS, LIST_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert!(!session.apply(&scroll(2, "ghost")).unwrap(), "a view the frame does not have is not moved");
+        assert!(session.frame.interaction.scroll_offsets.borrow().is_empty(), "and no offset is kept for it");
+        assert!(session.apply(&scroll(3, "list")).unwrap(), "the view the frame has is moved");
+    }
+
+    #[test]
+    fn a_client_scroll_is_held_to_the_range_a_wheel_turn_holds_the_view_to() {
+        let mut session = Session::new(LIST_CSS, LIST_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        // A wheel turn far past the end leaves the view at the end the window allows.
+        let (x, y) = view_centre(screen.commands());
+        session.apply(&InputEvent { seq: 1, event: Event::PointerMove { x, y } }).unwrap();
+        session.apply(&InputEvent { seq: 2, event: Event::Wheel { x, y, dx: 0.0, dy: -1.0e6 } }).unwrap();
+        session.pump();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        let end = views(screen.commands())[0].2;
+        assert!(end > 0.0, "the list scrolls, to {end}");
+
+        // A client's scroll past the end lands at that same end, and one above the top lands at the top.
+        session.apply(&InputEvent { seq: 3, event: Event::Scroll { id: "list".into(), offset: 1.0e6 } }).unwrap();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert_eq!(views(screen.commands())[0].2, end, "held to the end");
+        session.apply(&InputEvent { seq: 4, event: Event::Scroll { id: "list".into(), offset: -40.0 } }).unwrap();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert_eq!(views(screen.commands())[0].2, 0.0, "held to the top");
+    }
+
+    #[test]
+    fn a_view_that_leaves_the_frame_takes_its_offset_with_it() {
+        let mut session = Session::new(LIST_CSS, TOGGLE_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert!(session.apply(&InputEvent { seq: 1, event: Event::Scroll { id: "list".into(), offset: 40.0 } }).unwrap());
+        assert!(session.frame.interaction.scroll_offsets.borrow().contains_key("list"));
+
+        // The button hides the list. The frame that follows has no view of that id, so its offset is not kept.
+        let (x, y) = centre_of(&screen, "Toggle");
+        session.apply(&InputEvent { seq: 2, event: Event::PointerUp { button: Button::Left, x, y } }).unwrap();
+        session.pump();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert!(views(screen.commands()).is_empty(), "the list is hidden");
+        assert!(!session.frame.interaction.scroll_offsets.borrow().contains_key("list"), "its offset is not kept");
+        let late = InputEvent { seq: 3, event: Event::Scroll { id: "list".into(), offset: 40.0 } };
+        assert!(!session.apply(&late).unwrap(), "and a scroll of it is refused");
+    }
+
+    #[test]
+    fn a_stream_session_still_scrolls_a_view_on_the_server_and_sends_no_view_marks() {
+        let mut session = Session::new(HOVER_LIST_CSS, HOVER_LIST_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        session.set_pointer_mode(PointerMode::Stream);
+        let mut screen = Screen::default();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        assert!(views(screen.commands()).is_empty(), "a stream frame marks no view");
+
+        let (x, y) = centre_of(&screen, "Row 0");
+        session.apply(&InputEvent { seq: 1, event: Event::PointerMove { x, y } }).unwrap();
+        session.apply(&InputEvent { seq: 2, event: Event::Wheel { x, y, dx: 0.0, dy: -45.0 } }).unwrap();
+        session.pump();
+        screen.apply(frame_of(&session.next_frame())).unwrap();
+        // The wheel moved the view on the server, and the frame drawn after it kept the offset.
+        assert_eq!(session.frame.interaction.scroll_offsets.borrow().get("list").copied(), Some(45.0));
+    }
+
+    #[test]
+    fn a_stream_frame_draws_what_an_events_frame_draws_apart_from_the_view_marks() {
+        let events = full_frame(&mut Session::new(LIST_CSS, LIST_APP, "App.tsx", 400, 300, 1.0).unwrap());
+        let mut stream = Session::new(LIST_CSS, LIST_APP, "App.tsx", 400, 300, 1.0).unwrap();
+        stream.set_pointer_mode(PointerMode::Stream);
+        let streamed = full_frame(&mut stream);
+        let unmarked: Vec<Cmd> = events.into_iter().filter(|cmd| !matches!(cmd, Cmd::Scroll { .. })).collect();
+        assert_eq!(streamed, unmarked);
     }
 }
