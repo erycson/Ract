@@ -216,121 +216,98 @@ pub(crate) fn resize_rgba_lanczos3(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u3
     src.to_vec()
 }
 
-/// The Hamming-windowed sinc that browsers resample photos with (PIL's HAMMING filter). Its support is one source pixel.
+/// The mip level a bitmap of `w`x`h` pixels is drawn from when it covers `dest_w`x`dest_h` device pixels: the smallest
+/// level that is still at least as large as that on both axes. Chromium picks the level this way and then samples it
+/// bilinearly at the exact destination geometry, so a photo is filtered once and not resampled a second time.
 #[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
-fn hamming_kernel(x: f32) -> f32 {
-    let x = x.abs();
-    if x >= 1.0 {
-        0.0
-    } else if x < 1e-6 {
-        1.0
-    } else {
-        let px = std::f32::consts::PI * x;
-        px.sin() / px * (0.54 + 0.46 * px.cos())
+pub(crate) fn mip_level(w: u32, h: u32, dest_w: f32, dest_h: f32) -> u32 {
+    // The slack keeps a size that float arithmetic left a hair above a whole pixel on that pixel.
+    let need = |d: f32| (d - 0.01).ceil().max(1.0) as u32;
+    let (need_w, need_h) = (need(dest_w), need(dest_h));
+    let mut level = 0;
+    while level < 31 && w >> (level + 1) >= need_w && h >> (level + 1) >= need_h {
+        level += 1;
+    }
+    level
+}
+
+/// The source pixels one output pixel of `halve_rgba` averages along an axis of `len` pixels, with their weights in
+/// quarters: a pair, or three weighted 1-2-1 when the length is odd, so that no pixel is dropped.
+#[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
+fn half_taps(len: usize, i: usize) -> [(usize, u32); 3] {
+    match len {
+        1 => [(0, 4), (0, 0), (0, 0)],
+        _ if len % 2 == 0 => [(2 * i, 2), (2 * i + 1, 2), (2 * i, 0)],
+        _ => [(2 * i, 1), (2 * i + 1, 2), (2 * i + 2, 1)],
     }
 }
 
-/// For each output pixel along one axis: the first source index it reads and its normalised weights.
-/// Shrinking widens the kernel by the scale, so each output pixel averages its whole footprint, as PIL does.
+/// The next mip level of an RGBA bitmap, half its size rounded down. It averages premultiplied colour, so a transparent
+/// neighbour cannot darken an edge. `src` holds `w * h * 4` bytes and `w`, `h` are not zero.
 #[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
-fn hamming_taps(src_len: usize, dst_len: usize) -> Vec<(usize, Vec<f32>)> {
-    let scale = src_len as f32 / dst_len as f32;
-    let support = scale.max(1.0);
-    (0..dst_len)
-        .map(|i| {
-            let center = (i as f32 + 0.5) * scale;
-            let lo = (center - support + 0.5).floor().max(0.0) as usize;
-            let hi = ((center + support + 0.5).floor() as usize).min(src_len);
-            let mut w: Vec<f32> = (lo..hi).map(|j| hamming_kernel((j as f32 + 0.5 - center) / support)).collect();
-            let sum: f32 = w.iter().sum();
-            if sum.abs() > 1e-9 {
-                w.iter_mut().for_each(|v| *v /= sum);
-            }
-            (lo, w)
-        })
-        .collect()
-}
-
-/// Resamples RGBA with the Hamming kernel for the GDI image cache. It filters premultiplied colour, so a transparent
-/// neighbour cannot darken an edge. The wgpu path keeps `resize_rgba_lanczos3`.
-#[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
-pub(crate) fn resize_rgba_hamming(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 {
-        return src.to_vec();
-    }
-    let xt = hamming_taps(sw, dw);
-    let yt = hamming_taps(sh, dh);
-    // Horizontal pass: premultiplied colour in 0..255, alpha in 0..255 in the fourth channel.
-    let mut mid = vec![0f32; dw * sh * 4];
-    for y in 0..sh {
-        let row = &src[y * sw * 4..(y + 1) * sw * 4];
-        for (x, (start, w)) in xt.iter().enumerate() {
-            let mut acc = [0f32; 4];
-            for (k, wk) in w.iter().enumerate() {
-                let p = &row[(start + k) * 4..(start + k) * 4 + 4];
-                let a = p[3] as f32;
-                for c in 0..3 {
-                    acc[c] += wk * p[c] as f32 * a / 255.0;
-                }
-                acc[3] += wk * a;
-            }
-            mid[(y * dw + x) * 4..(y * dw + x) * 4 + 4].copy_from_slice(&acc);
-        }
-    }
-    // Vertical pass, then divide the premultiplied colour back out by alpha.
+pub(crate) fn halve_rgba(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (w as usize, h as usize);
+    let (dw, dh) = ((w / 2).max(1), (h / 2).max(1));
     let mut out = vec![0u8; dw * dh * 4];
-    for (y, (start, w)) in yt.iter().enumerate() {
+    for y in 0..dh {
+        let ys = half_taps(h, y);
         for x in 0..dw {
-            let mut acc = [0f32; 4];
-            for (k, wk) in w.iter().enumerate() {
-                let i = ((start + k) * dw + x) * 4;
-                for c in 0..4 {
-                    acc[c] += wk * mid[i + c];
+            let xs = half_taps(w, x);
+            // Colour is summed times alpha; both sums carry a weight of 16.
+            let (mut color, mut alpha) = ([0u32; 3], 0u32);
+            for (sy, wy) in ys {
+                for (sx, wx) in xs {
+                    let p = &src[(sy * w + sx) * 4..(sy * w + sx) * 4 + 4];
+                    let weighted = wx * wy * p[3] as u32;
+                    alpha += weighted;
+                    for c in 0..3 {
+                        color[c] += weighted * p[c] as u32;
+                    }
                 }
             }
-            let a = acc[3].clamp(0.0, 255.0);
             let o = (y * dw + x) * 4;
-            if a > 0.0 {
+            if alpha > 0 {
                 for c in 0..3 {
-                    out[o + c] = (acc[c] * 255.0 / a).round().clamp(0.0, 255.0) as u8;
+                    out[o + c] = ((color[c] + alpha / 2) / alpha) as u8;
                 }
             }
-            out[o + 3] = a.round() as u8;
+            out[o + 3] = ((alpha + 8) / 16) as u8;
         }
     }
-    out
+    (out, dw as u32, dh as u32)
 }
 
 #[cfg(test)]
-mod resize_tests {
-    use super::resize_rgba_hamming;
+mod mip_tests {
+    use super::{halve_rgba, mip_level};
 
     #[test]
-    fn a_constant_image_stays_constant_when_shrunk_and_grown() {
-        let src: Vec<u8> = (0..5 * 4).flat_map(|_| [100u8, 150, 200, 255]).collect();
-        for (dw, dh) in [(3u32, 7u32), (9, 2)] {
-            let out = resize_rgba_hamming(&src, 5, 4, dw, dh);
-            assert_eq!(out.len(), (dw * dh * 4) as usize);
-            for px in out.chunks(4) {
-                assert!(px.iter().zip([100u8, 150, 200, 255]).all(|(a, b)| a.abs_diff(b) <= 1), "{px:?}");
-            }
-        }
+    fn the_level_is_the_smallest_one_not_below_the_destination() {
+        // A 2560x1709 photo covering 1280x854.5: level 1 is 854 rows, one short, so the full photo is sampled.
+        assert_eq!(mip_level(2560, 1709, 1280.0, 854.5), 0);
+        assert_eq!(mip_level(2560, 1708, 1280.0, 854.0), 1);
+        assert_eq!(mip_level(512, 512, 32.0, 32.0), 4);
+        assert_eq!(mip_level(512, 512, 33.0, 33.0), 3);
+        assert_eq!(mip_level(100, 100, 400.0, 400.0), 0, "a bitmap drawn larger is sampled as it is");
+        assert_eq!(mip_level(1000, 2, 10.0, 2.0), 0, "a short axis holds the level back");
     }
 
     #[test]
-    fn a_same_size_resize_is_the_identity() {
-        let src: Vec<u8> = (0..4 * 3 * 4).map(|i| (i * 7 % 256) as u8).collect();
-        assert_eq!(resize_rgba_hamming(&src, 4, 3, 4, 3), src);
+    fn halving_averages_each_pair_of_pixels() {
+        let src = [0u8, 0, 0, 255, 100, 200, 40, 255];
+        assert_eq!(halve_rgba(&src, 2, 1), (vec![50, 100, 20, 255], 1, 1));
+    }
+
+    #[test]
+    fn halving_an_odd_length_keeps_its_last_pixel() {
+        let src = [0u8, 0, 0, 255, 0, 0, 0, 255, 200, 200, 200, 255];
+        assert_eq!(halve_rgba(&src, 3, 1), (vec![50, 50, 50, 255], 1, 1));
     }
 
     #[test]
     fn a_transparent_neighbour_does_not_darken_an_edge() {
-        // Opaque red beside fully transparent black: the colour stays pure red where the two are averaged.
         let src = [255u8, 0, 0, 255, 0, 0, 0, 0];
-        let out = resize_rgba_hamming(&src, 2, 1, 1, 1);
-        assert_eq!(&out[..3], &[255, 0, 0]);
-        assert!(out[3] > 0 && out[3] < 255, "alpha is averaged: {}", out[3]);
+        assert_eq!(halve_rgba(&src, 2, 1).0, vec![255, 0, 0, 128]);
     }
 }
 

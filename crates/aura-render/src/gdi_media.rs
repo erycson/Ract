@@ -353,13 +353,24 @@ impl Renderer {
                     let i01 = ((sy1 * sw + sx0) * 4) as usize;
                     let i11 = ((sy1 * sw + sx1) * 4) as usize;
 
+                    let mix4 = |p00: f32, p10: f32, p01: f32, p11: f32| {
+                        mix_f32(mix_f32(p00, p10, fx), mix_f32(p01, p11, fx), fy)
+                    };
+                    let alpha = |i: usize| src[i + 3] as f32;
+                    let src_alpha = mix4(alpha(i00), alpha(i10), alpha(i01), alpha(i11));
+                    // Colour is mixed premultiplied, as browsers do, so a transparent texel cannot darken an edge.
+                    let opaque = src[i00 + 3] & src[i10 + 3] & src[i01 + 3] & src[i11 + 3] == 255;
                     let sample = |ch: usize| -> f32 {
-                        let a = mix_f32(src[i00 + ch] as f32, src[i10 + ch] as f32, fx);
-                        let b = mix_f32(src[i01 + ch] as f32, src[i11 + ch] as f32, fx);
-                        mix_f32(a, b, fy)
+                        let p = |i: usize| src[i + ch] as f32;
+                        if opaque {
+                            mix4(p(i00), p(i10), p(i01), p(i11))
+                        } else {
+                            let pm = |i: usize| p(i) * alpha(i);
+                            mix4(pm(i00), pm(i10), pm(i01), pm(i11)) / src_alpha.max(f32::MIN_POSITIVE)
+                        }
                     };
 
-                    let a = (sample(3) / 255.0) * opacity * fill_alpha;
+                    let a = (src_alpha / 255.0) * opacity * fill_alpha;
                     if a <= 0.002 {
                         continue;
                     }

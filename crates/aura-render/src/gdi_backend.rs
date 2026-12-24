@@ -495,22 +495,26 @@ impl Renderer {
                         ..
                     } => {
                         let clip = clip_within(self.current_clip(&clip_stack), fill);
-                        let dw = (rect.width * s).round().max(1.0) as u32;
-                        let dh = (rect.height * s).round().max(1.0) as u32;
-                        if *width != dw || *height != dh {
-                            let ck = (*key, dw, dh);
+                        let level = crate::mip_level(*width, *height, rect.width * s, rect.height * s);
+                        if level == 0 {
+                            self.blit_rgba_scaled(rect, rgba, *width, *height, *border_radius, *opacity, clip);
+                        } else {
+                            // Built once per bitmap and level; the sampling to the destination size is the blit's.
+                            let (mw, mh) = (*width >> level, *height >> level);
+                            let ck = (*key, mw, mh);
                             if !self.image_cache.contains_key(&ck) {
                                 if self.image_cache.len() >= 64 {
                                     self.image_cache.clear();
                                 }
-                                let resized = crate::resize_rgba_hamming(rgba, *width, *height, dw, dh);
-                                self.image_cache.insert(ck, resized);
+                                let mut mip = crate::halve_rgba(rgba, *width, *height);
+                                for _ in 1..level {
+                                    mip = crate::halve_rgba(&mip.0, mip.1, mip.2);
+                                }
+                                self.image_cache.insert(ck, mip.0);
                             }
-                            if let Some(cached) = self.image_cache.get(&ck) {
-                                self.blit_rgba_scaled(rect, cached, dw, dh, *border_radius, *opacity, clip);
+                            if let Some(mip) = self.image_cache.get(&ck) {
+                                self.blit_rgba_scaled(rect, mip, mw, mh, *border_radius, *opacity, clip);
                             }
-                        } else {
-                            self.blit_rgba_scaled(rect, rgba, *width, *height, *border_radius, *opacity, clip);
                         }
                     }
                 }
