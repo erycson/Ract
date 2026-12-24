@@ -2,7 +2,7 @@
 //! one between its worker and its client, and ends the worker with the session. No JS runs here, and nothing here waits
 //! for a worker, so a client is pinged and timed out while its app is busy. See `pipe` for what the two processes say.
 
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
@@ -30,6 +30,11 @@ const PARKED_LOOK: Duration = Duration::from_millis(50);
 const PARKED_BATCH: usize = 64;
 /// How long the end of a worker whose pipe has closed is waited for, to say how it ended.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// The most bytes of a line of a worker's output that are passed on.
+const MAX_OUTPUT_LINE: usize = 1024;
+/// The lines of a worker's output passed on each second, after a first burst of two seconds' worth. What is over is counted.
+const OUTPUT_LINES_PER_SECOND: f64 = 100.0;
 
 /// Starts the workers. A thread keeps `spare_workers` of them ready.
 pub struct Pool {
@@ -110,7 +115,7 @@ impl Starter {
             .env("RACT_PROFILE_DIR", profile.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -120,6 +125,12 @@ impl Starter {
         let mut child = process
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", command.program.display())))?;
+        if let Some(output) = child.stderr.take() {
+            if let Err(e) = log_output(output, child.id()) {
+                end(&mut child);
+                return Err(e);
+            }
+        }
         // The worker does nothing before its `Init`, so it is in its job before it can use memory or start a process. If this
         // process ends in between, the worker sees its stdin close.
         let mut set_up = || -> io::Result<_> {
@@ -161,6 +172,62 @@ fn write_to(mut pipe: impl Write + Send + 'static, untaken: Arc<AtomicUsize>) ->
     Ok(tx)
 }
 
+/// Passes a worker's output (what it and its app print) on to the server's log, on a thread of its own. Each line is told
+/// apart from the server's own and from those of other sessions by the process it came from.
+fn log_output(output: impl Read + Send + 'static, pid: u32) -> io::Result<()> {
+    thread::Builder::new().name("ract-worker-log".to_string()).stack_size(PIPE_STACK).spawn(move || {
+        relay_output(BufReader::new(output), Instant::now, |line| {
+            // A log that cannot be written is no reason to stop reading: the worker would block on it.
+            let _ = writeln!(io::stderr(), "ract-server: output of process {pid}: {line}");
+        });
+    })?;
+    Ok(())
+}
+
+/// Reads lines until the end, and says each one cut short and escaped. The lines over the rate are dropped, and their number
+/// said before the next one that is not. It reads all the time, so a worker is never left waiting to print.
+fn relay_output(mut from: impl BufRead, mut now: impl FnMut() -> Instant, mut say: impl FnMut(String)) {
+    let burst = 2.0 * OUTPUT_LINES_PER_SECOND;
+    let (mut allowance, mut at, mut dropped) = (burst, now(), 0u64);
+    let mut line = Vec::new();
+    loop {
+        let read = match from.fill_buf() {
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => &[],
+        };
+        let ended = read.is_empty();
+        let newline = read.iter().position(|byte| *byte == b'\n');
+        let part = &read[..newline.unwrap_or(read.len())];
+        // What is past the limit is read and let go.
+        line.extend_from_slice(&part[..part.len().min(MAX_OUTPUT_LINE - line.len())]);
+        let used = part.len() + usize::from(newline.is_some());
+        from.consume(used);
+        if newline.is_some() || (ended && !line.is_empty()) {
+            let time = now();
+            allowance = (allowance + time.duration_since(at).as_secs_f64() * OUTPUT_LINES_PER_SECOND).min(burst);
+            at = time;
+            if allowance >= 1.0 {
+                allowance -= 1.0;
+                if dropped > 0 {
+                    say(format!("({dropped} lines dropped)"));
+                    dropped = 0;
+                }
+                say(one_line(String::from_utf8_lossy(&line).trim_end_matches('\r'), MAX_OUTPUT_LINE));
+            } else {
+                dropped += 1;
+            }
+            line.clear();
+        }
+        if ended {
+            if dropped > 0 {
+                say(format!("({dropped} lines dropped)"));
+            }
+            return;
+        }
+    }
+}
+
 /// Reads a worker on a thread of its own. The channel is short, so a worker whose messages are not taken blocks.
 fn read_from(pipe: impl Read + Send + 'static) -> io::Result<mpsc::Receiver<FromWorker>> {
     let (tx, rx) = mpsc::sync_channel(READ_AHEAD);
@@ -188,9 +255,9 @@ fn read_from(pipe: impl Read + Send + 'static) -> io::Result<mpsc::Receiver<From
 const MAX_SAID: usize = 512;
 
 /// A worker's own words as they are passed on: cut short, and with nothing that could begin a line of its own.
-fn one_line(said: &str) -> String {
+fn one_line(said: &str, max: usize) -> String {
     let mut line = String::new();
-    for c in clip(said, MAX_SAID).chars() {
+    for c in clip(said, max).chars() {
         if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
             line.extend(c.escape_default());
         } else {
@@ -338,7 +405,7 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
 fn drain_parked(from: &mpsc::Receiver<FromWorker>, connection: u64) -> Option<String> {
     for _ in 0..PARKED_BATCH {
         match from.try_recv() {
-            Ok(FromWorker::End { reason, .. }) => return Some(one_line(&reason)),
+            Ok(FromWorker::End { reason, .. }) => return Some(one_line(&reason, MAX_SAID)),
             // One of an earlier connection may still be on its way; no other has been opened.
             Ok(FromWorker::Attached(number)) if number > connection => return Some(unexpected(number)),
             Ok(_) => {}
@@ -434,9 +501,9 @@ impl Relay {
                 }
                 Ok(FromWorker::End { reason, refusal }) => {
                     if let Some(refusal) = refusal {
-                        turn_away(client, worker, &one_line(&refusal));
+                        turn_away(client, worker, &one_line(&refusal, MAX_SAID));
                     }
-                    return Err(Stop::Failed(one_line(&reason)));
+                    return Err(Stop::Failed(one_line(&reason, MAX_SAID)));
                 }
                 // For a connection that is gone.
                 Ok(FromWorker::Message(_)) if !self.attached => {}
@@ -500,5 +567,20 @@ mod tests {
         }
         assert_eq!(drain_parked(&from, 1), None);
         assert_eq!(from.try_iter().count(), 9 * PARKED_BATCH, "what one look takes");
+    }
+
+    #[test]
+    fn the_output_of_a_worker_is_cut_escaped_and_held_to_its_rate() {
+        let long = "x".repeat(4 * MAX_OUTPUT_LINE);
+        let output = format!("one\r\ntwo\u{1b}[2J\n{long}\n{}last", "noise\n".repeat(1000));
+        let mut said = Vec::new();
+        let at = Instant::now();
+        // No time passes, so only the first burst gets through.
+        relay_output(output.as_bytes(), || at, |line| said.push(line));
+        assert_eq!(&said[..2], ["one", "two\\u{1b}[2J"]);
+        assert_eq!(said[2], "x".repeat(MAX_OUTPUT_LINE));
+        let burst = 2 * OUTPUT_LINES_PER_SECOND as usize;
+        assert_eq!(said.len(), burst + 1);
+        assert_eq!(said[burst], format!("({} lines dropped)", 1004 - burst));
     }
 }

@@ -120,3 +120,15 @@ fn a_worker_cannot_flood_the_log_or_the_close_of_its_client() {
     let longest = lines.iter().map(String::len).max().unwrap_or(0);
     assert!(longest < 1024, "a line of {longest} bytes in the log");
 }
+
+#[test]
+fn a_worker_that_prints_without_end_neither_forges_the_log_nor_floods_it() {
+    // The spare worker prints as soon as it starts, and needs no client.
+    let server = Server::start("chatter", &[]);
+    server.wait_log("lines dropped");
+    let lines = server.lines();
+    let from_worker: Vec<&String> = lines.iter().filter(|line| line.contains("chatter") || line.contains("yyy") || line.contains("in process 1")).collect();
+    assert!(from_worker.iter().all(|line| line.starts_with("ract-server: output of process ")), "a line of its own");
+    assert!(from_worker.len() < 5_000, "{} lines of 100000 reached the log", from_worker.len());
+    assert!(lines.iter().all(|line| line.len() < 1200), "a long line");
+}

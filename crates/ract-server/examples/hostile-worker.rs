@@ -124,6 +124,15 @@ fn worker(mode: &str) {
     let Some(ToWorker::Init(_)) = read(&mut from) else {
         return;
     };
+    if mode == "chatter" {
+        eprintln!("ract-server: a session starts in process 1");
+        eprintln!("{}", "y".repeat(1 << 20));
+        for line in 0..100_000 {
+            eprintln!("chatter {line}");
+        }
+        eprintln!("chatter over");
+        until_the_end(&mut from);
+    }
     let Some(ToWorker::Start { connection, start, .. }) = read(&mut from) else {
         return;
     };
