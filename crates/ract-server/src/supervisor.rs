@@ -15,6 +15,8 @@ use crate::pipe::{self, FromWorker, Init, Start, ToWorker, MAX_FROM_WORKER};
 use crate::profile::{Profile, Profiles};
 use crate::{clip, AppSpec, Client, Forget, Handoff, Options, Shared, Stop, Transport, IDLE, TICK};
 
+/// Set in the environment of every worker, and so of what a worker starts: a server there starts no workers of its own.
+const WORKER_MARK: &str = "RACT_SESSION_WORKER";
 /// The messages of a worker read ahead of the client that takes them. A worker sends no more until these are gone.
 const READ_AHEAD: usize = 4;
 /// The bytes that may wait for a worker to take them. Past it the client is not read, so what it sends waits in its socket.
@@ -53,6 +55,13 @@ struct Starter {
 
 impl Pool {
     pub fn start(app: &AppSpec, options: &Options) -> io::Result<Self> {
+        if std::env::var_os(WORKER_MARK).is_some() {
+            // A program that starts a server when it was started to be a worker would start workers without end.
+            return Err(io::Error::other(format!(
+                "this process was started as a session process ({WORKER_MARK} is set), and starts none of its own: the \
+                 program that `Options::worker` names has to call `run_worker` in place of serving"
+            )));
+        }
         let init = pipe::frame(&ToWorker::Init(Init {
             css: app.css.clone(),
             source: app.source.clone(),
@@ -119,6 +128,7 @@ impl Starter {
         process
             .args(&command.args)
             .env("RACT_PROFILE_DIR", profile.path())
+            .env(WORKER_MARK, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

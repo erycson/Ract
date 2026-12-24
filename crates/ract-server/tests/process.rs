@@ -163,6 +163,36 @@ fn a_session_whose_process_dies_ends_alone_and_its_client_is_told() {
 }
 
 #[test]
+fn a_program_started_as_a_session_process_that_serves_instead_is_told_so() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("process-recursion");
+    std::fs::create_dir_all(&dir).expect("the app's folder");
+    std::fs::write(dir.join("bundle.css"), "").expect("the app's CSS");
+    std::fs::write(dir.join("bundle.js"), APP).expect("the app's JS");
+    // What a worker's environment has, as a program that takes no `--worker` would find it.
+    let mut server = Command::new(env!("CARGO_BIN_EXE_ract-server"))
+        .arg(&dir)
+        .args(["--addr", "127.0.0.1:0"])
+        .env("RACT_SESSION_WORKER", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("the server");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.try_wait().expect("the server's state").is_none() {
+        if Instant::now() >= deadline {
+            let _ = server.kill();
+            panic!("a server started as a session process went on serving");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ended = server.wait_with_output().expect("the server's log");
+    let log = String::from_utf8_lossy(&ended.stderr);
+    assert!(!ended.status.success() && log.contains("started as a session process"), "{log}");
+}
+
+#[test]
 fn a_session_resumes_in_the_process_it_ran_in() {
     let server = Server::start("resumes", &[]);
     let (mut first, welcome) = server.connect();

@@ -107,8 +107,9 @@ pub struct WorkerCommand {
 }
 
 impl Default for WorkerCommand {
-    /// This same program with `--worker`, as `ract-server` takes it. A program that embeds the server and has no such
-    /// argument names another one.
+    /// This same program with `--worker`, as `ract-server` takes it. A program that embeds the server has to call
+    /// `run_worker` when it gets that argument, or name another program: `serve` fails in a process that was started as a
+    /// worker, so that one that does neither does not start itself without end.
     fn default() -> Self {
         // With no path to itself the program is looked up by name, and a failure is reported when a worker starts.
         let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ract-server"));
