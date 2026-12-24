@@ -11,7 +11,7 @@ use crate::properties::font_shorthand_families;
 use crate::resolve::{apply_declarations_with_vars, extract_vars_and_var_decls, parse_pseudo_box, resolve_css_vars};
 use crate::selector::{find_matching_brace, matches_media_query, strip_css_comments, unescape_css_selector};
 use crate::selector_parse::{parse_selector_list, state_deps, Complex, Pseudo, PseudoKind, Simple};
-use crate::values::{split_top_level, split_top_level_commas, split_ws};
+use crate::values::{split_top_level, split_top_level_commas, split_ws, unescape};
 use crate::{debug_log_missing, fnv1a64, CssRule, CssStylesheet, FontFaceRule, FontRel, RelLen, DEFAULT_VIEWPORT};
 
 /// The user-agent sheet, which every author sheet is cascaded over.
@@ -850,7 +850,7 @@ impl CssStylesheet {
                                                 && !f.eq_ignore_ascii_case("-apple-system")
                                                 && !f.eq_ignore_ascii_case("BlinkMacSystemFont")
                                         })
-                                        .map(str::to_string)
+                                        .map(|f| unescape(f).into_owned())
                                         .collect();
                                     if !fams.is_empty() {
                                         primary_font_family = Some(fams.join(", "));
@@ -926,7 +926,7 @@ impl CssStylesheet {
                             let prop = p.trim();
                             let val = v.trim();
                             if prop.eq_ignore_ascii_case("font-family") {
-                                family = val.trim_matches(|c| c == '"' || c == '\'').to_string();
+                                family = unescape(val.trim_matches(|c| c == '"' || c == '\'')).into_owned();
                             } else if prop.eq_ignore_ascii_case("unicode-range") {
                                 unicode_range = parse_unicode_range(val);
                             } else if prop.eq_ignore_ascii_case("src") {
@@ -936,7 +936,7 @@ impl CssStylesheet {
                                     let Some(end) = after.find(')') else { break };
                                     let raw_u = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
                                     if !raw_u.is_empty() {
-                                        src_urls.push(raw_u.to_string());
+                                        src_urls.push(unescape(raw_u).into_owned());
                                     }
                                     rest = &after[end + 1..];
                                 }

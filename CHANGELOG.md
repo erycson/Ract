@@ -91,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   / `go`, `location.assign` / `replace` and setters, `popstate` and `hashchange` events.
 
 ### Fixed
+- Escapes in CSS strings (`content`, `url()`, font family names) are decoded; `'\2022'` showed as text.
 - The GDI backend draws a shrunk image the way Chromium does: the mip level not below the destination, sampled
   bilinearly at the exact geometry. A cover background was resampled twice and came out blurred.
 - `background-color` no longer clears a background gradient; only `background` resets it.

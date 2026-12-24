@@ -64,8 +64,8 @@ reference is missing or of another size. Commit `refs/` with the change, and say
   has none). Its score is 0 when accepted, so any number later is what a change moved. Heroic and Notely are captured
   on their first-run screens (consent dialog, onboarding tour).
   Bruno is captured on the empty default workspace, which its preload stub opens in place of Electron's main process.
-  That baseline only guards against movement, it is not a correct rendering: the sidebar is squeezed, the Quick Actions
-  row is smeared and CSS escapes in `content` show as text (`\2022`).
+  That baseline only guards against movement, it is not a correct rendering: the sidebar is squeezed and the Quick Actions
+  row is smeared.
 
 Adding an app: add it to `apps.json`, make its reference (browser if it has a web build), run `-Accept`.
 

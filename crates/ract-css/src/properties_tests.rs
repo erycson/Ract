@@ -280,3 +280,23 @@ fn an_inset_box_shadow_ring_is_drawn_without_taking_layout_space() {
     apply_property(&mut cleared, "box-shadow", "none");
     assert_eq!(cleared.inset_ring, 0.0);
 }
+
+#[test]
+fn a_string_value_has_its_escapes_decoded() {
+    let content = |css: &str| apply("content", css).generated_content.flatten().unwrap_or_default();
+    assert_eq!(content(r#"'\2022'"#), "\u{2022}");
+    // One white space ends the digits and belongs to the escape; a second one is text.
+    assert_eq!(content(r#""\2022  a""#), "\u{2022} a");
+    assert_eq!(content(r#""\0000411""#), "A1");
+    assert_eq!(content(r#""a\"b\\c\d800""#), "a\"b\\c\u{FFFD}");
+    assert_eq!(content("\"a\\\r\nb\""), "ab");
+    assert_eq!(apply("background-image", r#"url("a\ b\29 .png")"#).background_image.as_deref(), Some("a b).png"));
+
+    let sheet = CssStylesheet::parse(
+        r#"body { font-family: "Ic\6Fn s", serif; }
+           @font-face { font-family: 'Ic\6Fn s'; src: url(a\20 b.woff2); }
+           .dot::before { content: "\2022"; }"#,
+    );
+    assert_eq!(sheet.primary_font_family.as_deref(), Some("Icon s, serif"));
+    assert_eq!((sheet.font_faces[0].family.as_str(), sheet.font_faces[0].src.as_str()), ("Icon s", "a b.woff2"));
+}

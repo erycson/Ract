@@ -1,5 +1,7 @@
 //! CSS value parsers (lengths, colors, edges, gradients, grid tracks).
 
+use std::borrow::Cow;
+
 use aura_layout::{BackgroundGradient, Color, Edges, GradientKind, Val};
 
 pub(crate) fn to_kebab_case(s: &str) -> String {
@@ -567,6 +569,45 @@ fn split_top_level_by(s: &str, is_delimiter: impl Fn(char) -> bool) -> Vec<&str>
         out.push(&s[start..]);
     }
     out
+}
+
+/// The text of a CSS string or `url()` body with its escapes decoded: one to six hex digits (and one white space after
+/// them), a line continuation, or the next character as it is.
+pub(crate) fn unescape(s: &str) -> Cow<'_, str> {
+    if !s.contains('\\') {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut code = 0;
+        let mut digits = 0;
+        while digits < 6 {
+            let Some(digit) = chars.peek().and_then(|d| d.to_digit(16)) else { break };
+            code = code * 16 + digit;
+            digits += 1;
+            chars.next();
+        }
+        if digits > 0 {
+            if chars.next_if(|w| w.is_ascii_whitespace()) == Some('\r') {
+                chars.next_if_eq(&'\n');
+            }
+            out.push(char::from_u32(code).filter(|_| code != 0).unwrap_or('\u{FFFD}'));
+            continue;
+        }
+        match chars.next() {
+            Some('\r') => {
+                chars.next_if_eq(&'\n');
+            }
+            Some('\n' | '\x0c') | None => {}
+            Some(other) => out.push(other),
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn parse_pct(s: &str) -> Option<f32> {

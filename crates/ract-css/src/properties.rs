@@ -4,7 +4,7 @@ use aura_layout::{Align, DisplayMode, FlexDir, Justify, ListStyle, OverflowMode,
 
 use crate::debug_log_missing;
 use crate::values::{split_ws, 
-    parse_color, parse_edges, parse_gradient, parse_px, parse_val, split_top_level_commas,
+    parse_color, parse_edges, parse_gradient, parse_px, parse_val, split_top_level_commas, unescape,
 };
 
 pub fn apply_property(style: &mut Style, prop: &str, val: &str) {
@@ -351,7 +351,7 @@ fn apply_background_layer(style: &mut Style, prop: &str, val: &str) -> bool {
     let Some(end) = val[start..].find(')').map(|i| start + i) else {
         return false;
     };
-    style.background_image = Some(val[start + 4..end].trim().trim_matches(['"', '\'']).to_owned());
+    style.background_image = Some(unescape(val[start + 4..end].trim().trim_matches(['"', '\''])).into_owned());
     if prop != "background" {
         return true;
     }
@@ -629,7 +629,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
         "content" => {
             if let Some(quote) = val.chars().next().filter(|q| *q == '\'' || *q == '"') {
                 if let Some(inner) = val.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
-                    style.generated_content = Some(Some(inner.to_owned()));
+                    style.generated_content = Some(Some(unescape(inner).into_owned()));
                 }
             } else if matches!(val, "none" | "normal") {
                 style.generated_content = Some(None);
