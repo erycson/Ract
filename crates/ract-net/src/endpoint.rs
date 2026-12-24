@@ -1,5 +1,6 @@
 //! Where a client connects to, as a person writes it.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs};
@@ -66,6 +67,20 @@ impl Endpoint {
     }
 }
 
+/// `text` as an error may repeat it: with `***` for all that is before its last `@`, but the scheme. A password may hold
+/// any character, and an error ends up in a log.
+fn without_userinfo(text: &str) -> Cow<'_, str> {
+    let Some((before, after)) = text.rsplit_once('@') else {
+        return Cow::Borrowed(text);
+    };
+    match before.split_once("://") {
+        Some((scheme, _)) if scheme.bytes().all(|byte| byte.is_ascii_alphabetic()) => {
+            Cow::Owned(format!("{scheme}://***@{after}"))
+        }
+        _ => Cow::Owned(format!("***@{after}")),
+    }
+}
+
 /// Whether `zone` may be what follows the `%` of an IPv6 address: the number of an interface, or its name.
 fn is_zone(zone: &str) -> bool {
     !zone.is_empty() && zone.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -111,7 +126,7 @@ impl FromStr for Endpoint {
     type Err = NetError;
 
     fn from_str(text: &str) -> Result<Self, NetError> {
-        let wrong = |why: &str| NetError::Address(format!("{text}: {why}"));
+        let wrong = |why: &str| NetError::Address(format!("{}: {why}", without_userinfo(text)));
         let (secure, default_port, rest) = match text.split_once("://") {
             None => (false, None, text),
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("ws") => (false, Some(80), rest),
@@ -189,6 +204,24 @@ mod tests {
         assert_eq!(named.server_name().unwrap(), ServerName::try_from("fe80::1").unwrap());
         assert_eq!(named.request_url(), "wss://[fe80::1]:1/");
         assert_eq!(given.request_url(), "ws://[fe80::1]:7878/");
+    }
+
+    #[test]
+    fn an_error_does_not_repeat_a_password() {
+        for text in [
+            "wss://user:s3cret@host:1",
+            "user:s3cret@host:1",
+            "wss://s3cret@host",
+            "https://user:s3cret@host:1",
+            "wss://user:s3@cret@host:1",
+            "wss://user:s3cret/x@host:1",
+            "user:s3cret://x@host:1",
+        ] {
+            let said = text.parse::<Endpoint>().expect_err(text);
+            let said = format!("{said} {said:?}");
+            assert!(!said.contains("s3") && !said.contains("cret") && !said.contains("user"), "{text}: {said}");
+            assert!(said.contains("***@host"), "{said}");
+        }
     }
 
     #[test]
