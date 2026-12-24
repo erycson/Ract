@@ -126,13 +126,16 @@ fn build_engine(
     // The runner's CSS is applied already, so a link naming the same bytes must not inject it again.
     engine.ctx.with(|qctx| ract_js::web_apis::set_base_css_hash(&qctx, ract_js::fnv1a64(css_source.as_bytes())));
     if let Some(state) = reloaded {
-        engine.ctx.with(|qctx| ract_js::web_apis::seed_reload_state(&qctx, state))?;
+        engine
+            .ctx
+            .with(|qctx| ract_js::web_apis::seed_reload_state(&qctx, state))
+            .map_err(|e| engine.fault().map_or(e, |fault| fault.message().to_string()))?;
     }
     let faulted = |engine: &JsEngine, error: String| engine.fault().map_or(error, |fault| fault.message().to_string());
     engine.eval_script(include_str!("dom_shim.js")).map_err(|e| faulted(&engine, e))?;
     // Before setup and the app script, so the first geometry read already sees the window's size.
     engine.set_viewport(viewport.0, viewport.1, viewport.2).map_err(|e| faulted(&engine, e))?;
-    setup(&mut engine)?;
+    setup(&mut engine).map_err(|e| faulted(&engine, e))?;
     let debug = std::env::var_os("RACT_DEBUG").is_some();
     if debug {
         eprintln!(
