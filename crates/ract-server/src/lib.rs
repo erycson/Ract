@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -33,6 +33,8 @@ const TICK: Duration = Duration::from_millis(16);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the loop sleeps when there was nothing to read, run or send.
 const IDLE: Duration = Duration::from_millis(1);
+/// How long the accept loop waits after an error from `accept`, before it tries again.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// The bytes a message takes beyond the file itself: its tag, digest and length.
 const ASSET_MESSAGE_OVERHEAD: usize = 64;
 /// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
@@ -107,15 +109,32 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Accepts connections until the listener fails. Each runs on its own thread. A connection beyond `max_connections` is
-/// closed at once, before its handshake.
+/// Accepts connections for as long as the server runs. Each runs on its own thread. A connection beyond `max_connections` is
+/// closed at once, before its handshake. An error from `accept` is logged, and the loop goes on after a short pause, so a
+/// listener that fails for a moment does not end the server.
 pub fn serve(listener: TcpListener, app: AppSpec, options: Options) -> io::Result<()> {
+    serve_from(|| listener.accept(), app, options)
+}
+
+/// The accept loop of `serve`, which takes its connections from `accept`.
+fn serve_from(
+    mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    app: AppSpec,
+    options: Options,
+) -> io::Result<()> {
     let app = Arc::new(app);
     let limit = options.max_connections;
     let shared = Arc::new(Shared::new(options));
     let active = Arc::new(AtomicUsize::new(0));
     loop {
-        let (stream, peer) = listener.accept()?;
+        let (stream, peer) = match accept() {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                eprintln!("ract-server: accept failed: {e}");
+                thread::sleep(ACCEPT_PAUSE);
+                continue;
+            }
+        };
         if active.load(Ordering::SeqCst) >= limit {
             eprintln!("ract-server: {peer} refused, {limit} connections are open");
             continue;
@@ -466,6 +485,51 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
         }
         if !busy {
             thread::sleep(IDLE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const APP: &str = r#"
+        function App() {
+            return <span>Accept</span>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+
+    #[test]
+    fn an_accept_error_is_logged_and_the_server_goes_on_accepting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut failed = false;
+        let accept = move || {
+            if !failed {
+                failed = true;
+                return Err(io::Error::other("accept failed on purpose"));
+            }
+            listener.accept()
+        };
+        let app = AppSpec { css: String::new(), source: APP.to_string(), filename: "App.tsx".to_string() };
+        thread::spawn(move || {
+            let _ = serve_from(accept, app, Options::default());
+        });
+
+        let mut link = Link::connect(addr).expect("the handshake after the failed accept");
+        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None };
+        link.queue(encode(&hello).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            link.service().unwrap();
+            if let Some(bytes) = link.recv().unwrap() {
+                let msg: ServerMsg = decode(&bytes).unwrap();
+                assert!(matches!(msg, ServerMsg::Welcome { .. }), "the first message was not a welcome: {msg:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "no welcome after the failed accept");
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }
