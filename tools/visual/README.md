@@ -20,10 +20,14 @@ Bruno      baseline 0.00%    0.00%    0.00  12      MOVED
 ...
 ```
 
-- **Mismatch**: the share of pixels that differ from the reference by more than 24 of 255 on a channel.
+- **Mismatch**: the share of pixels that count. The difference of each pixel, per channel, is turned into luminance
+  (Pillow's `convert("L")`: 0.299 red, 0.587 green, 0.114 blue), and a pixel counts when that is over 24 of 255. So a
+  change on one channel alone must be large to count: 82 levels of red, 42 of green or 215 of blue (measured with
+  `pixdiff.py`). A 25-level change on red reads `0.00%`. The red paint in `<App>-diff.png` uses the same mask.
 - **Changed**: the number of pixels that differ from the reference at all, on any channel, with no threshold. It is
   exact: one pixel one level off is `1` while **Mismatch** reads `0.00%`. Every app shows it. Only a `baseline` can
-  fail on it (`MOVED`). It exists because **Mismatch** cannot see a small change (a few pixels, or levels under 24).
+  fail on it (`MOVED`). It exists because **Mismatch** cannot see a small change: a few pixels, or a change under the
+  levels above.
   A `browser` reference is the browser's own render, which Ract does not match pixel for pixel, so its count is
   information only.
 - **Recorded**: the score last accepted, in `refs/scores.json`. **Delta** is the change since.
