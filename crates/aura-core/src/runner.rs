@@ -16,7 +16,7 @@ use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
 use crate::calc_tree::{calc_value, CalcTree};
 use crate::layout_tree::{assign_calc, build_taffy_node, built_style, BuiltKind, BuiltNode, TextMeasure};
-use crate::paint::{content_bottom, find_hit_by_label, paint_root, CollectCtx, Layers};
+use crate::paint::{content_bottom, deliver_boxes, find_hit_by_label, paint_root, CollectCtx, Layers};
 
 pub fn run_app<F>(config: WindowConfig, root_component: F) -> Result<(), String>
 where
@@ -483,13 +483,7 @@ impl FrameState {
             measured
         };
         let layout_start = std::time::Instant::now();
-        let key = [vp.0.to_bits(), vp.1.to_bits(), scale.to_bits()];
-        let reused = layout_still_holds(self.cx.root_unchanged(), self.frame_layout.key, key);
-        if !reused {
-            self.frame_layout.built = layout_frame(root_el, vp.0, vp.1, &mut measure_fn);
-            self.frame_layout.count += 1;
-            self.frame_layout.key = Some(key);
-        }
+        let reused = self.frame_layout.update(root_el, self.cx.root_unchanged(), vp, scale, &mut measure_fn);
         crate::perf::note("layout_reused", u8::from(reused));
         if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
             crate::perf::note_ms("layout_ms", layout_start);
@@ -523,6 +517,19 @@ impl FrameState {
 
         let refocus = self.interaction.reconcile_input_focus(&self.inputs);
         (commands, refocus)
+    }
+
+    /// `lay_out` for a frame that nobody sees: the layout alone, and the boxes to the nodes the app measures. It paints
+    /// nothing, so the targets of the input are not made. Returns each scroll view with the furthest it can move.
+    pub fn measure<T: FrameText>(&mut self, root_el: &Element, text: &mut T, size: (u32, u32), scale: f32) -> Vec<(String, f32)> {
+        let vp = (size.0 as f32 / scale, size.1 as f32 / scale);
+        let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, ls: f32, mw: Option<f32>| text.measure(t, fs, fw, lh, ls, mw);
+        self.frame_layout.update(root_el, self.cx.root_unchanged(), vp, scale, &mut measure_fn);
+        let mut views = Vec::new();
+        if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
+            deliver_boxes(taffy, root_node, 0.0, 0.0, &self.interaction.scroll_offsets.borrow(), &mut views);
+        }
+        views
     }
 }
 
@@ -775,6 +782,20 @@ struct FrameLayout {
     count: u64,
 }
 
+impl FrameLayout {
+    /// Lays `root_el` out in a window of `vp` CSS pixels, unless the last layout still holds. Returns whether it did.
+    fn update(&mut self, root_el: &Element, root_unchanged: bool, vp: (f32, f32), scale: f32, measure: &mut Measure<'_>) -> bool {
+        let key = [vp.0.to_bits(), vp.1.to_bits(), scale.to_bits()];
+        let reused = layout_still_holds(root_unchanged, self.key, key);
+        if !reused {
+            self.built = layout_frame(root_el, vp.0, vp.1, measure);
+            self.count += 1;
+            self.key = Some(key);
+        }
+        reused
+    }
+}
+
 /// Whether the last layout holds for this frame: the root is the element it laid out, and the window size and scale are the
 /// ones it was made at. Paint alone depends on hover and scroll, so those frames repaint without laying out again.
 fn layout_still_holds(root_unchanged: bool, cached: Option<[u32; 3]>, key: [u32; 3]) -> bool {
@@ -796,13 +817,89 @@ mod layout_reuse_tests {
 }
 
 #[cfg(test)]
+mod measure_tests {
+    use super::popup_tests::FixedText;
+    use super::*;
+    use crate::element::{LayoutHandler, ScrollViewProps};
+
+    type Log = Rc<RefCell<Vec<(&'static str, String)>>>;
+
+    fn sized(height: f32) -> Style {
+        Style { width: Val::Px(100.0), height: Val::Px(height), ..Style::default() }
+    }
+
+    /// `child`, whose box goes to `log` under `name`.
+    fn measured(log: &Log, name: &'static str, child: Element) -> Element {
+        let log = Rc::clone(log);
+        let handler = LayoutHandler::new(move |b| log.borrow_mut().push((name, format!("{:?} {:?} {:?}", b.rect, b.padding, b.border))));
+        Element::Measured(Box::new(child), handler)
+    }
+
+    fn list(id: &str, children: Vec<Element>) -> Element {
+        Element::ScrollView(ScrollViewProps { id: id.into(), style: sized(50.0), children })
+    }
+
+    /// Boxes in the flow, in a scrolled view, in one inside it, against the window, and where nobody sees them.
+    fn page(log: &Log) -> Element {
+        let leaf = |name, height| measured(log, name, Element::div(sized(height), None, Vec::new()));
+        let fixed = Style { position_fixed: true, inset: aura_layout::Edges::all(Val::Px(7.0)), ..sized(10.0) };
+        let layered = Style { z_index: 2, ..sized(20.0) };
+        let unseen = Style { opacity: 0.0, ..sized(20.0) };
+        Element::div(
+            Style::default(),
+            None,
+            vec![
+                leaf("flow", 30.0),
+                measured(log, "text", Element::span(Style::default(), "Some text")),
+                list(
+                    "outer",
+                    vec![
+                        leaf("row", 80.0),
+                        list("inner", vec![leaf("deep", 90.0)]),
+                        measured(log, "fixed", Element::div(fixed, None, vec![leaf("in fixed", 5.0)])),
+                    ],
+                ),
+                Element::div(layered, None, vec![leaf("layer", 5.0)]),
+                measured(log, "unseen", Element::div(unseen, None, vec![leaf("in unseen", 5.0), list("unseen", Vec::new())])),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_measured_node_gets_the_box_that_paint_gives_it_and_a_view_the_same_limit() {
+        let run = |paint: bool| {
+            let log = Log::default();
+            let mut frame = FrameState::new();
+            frame.interaction.scroll_offsets.borrow_mut().extend([("outer".to_string(), 33.0), ("inner".to_string(), 12.0)]);
+            let root = frame.render(&mut |_, _, _, _| page(&log), &mut FixedText, (400, 300), 1.0);
+            let views: Vec<(String, f32)> = if paint {
+                frame.lay_out(&root, &mut FixedText, (400, 300), 1.0);
+                frame.scrolls.iter().map(|s| (s.id.clone(), (s.content_height - s.rect.height).max(0.0))).collect()
+            } else {
+                frame.measure(&root, &mut FixedText, (400, 300), 1.0)
+            };
+            assert_eq!(frame.layouts(), 1);
+            let boxes = log.borrow().clone();
+            (boxes, views)
+        };
+        let (boxes, views) = run(false);
+        assert_eq!((boxes.clone(), views.clone()), run(true));
+        let names: Vec<&str> = boxes.iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&"deep") && names.contains(&"in fixed") && names.contains(&"unseen"), "{names:?}");
+        assert!(!names.contains(&"in unseen"), "{names:?}");
+        assert_eq!(views.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["outer", "inner"]);
+        assert!(views.iter().all(|(_, furthest)| *furthest > 0.0), "{views:?}");
+    }
+}
+
+#[cfg(test)]
 mod popup_tests {
     use super::*;
     use crate::element::{SelectInfo, TextChangeHandler};
     use aura_render::select::{self, SelectSlot};
 
     /// Text whose width is its character count times its size, so that a layout is the same on every run.
-    struct FixedText;
+    pub(super) struct FixedText;
 
     impl FrameText for FixedText {
         fn load_font(&mut self, _font: FontFile) {}

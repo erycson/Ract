@@ -1,5 +1,6 @@
 //! DisplayCommand collection, z-index layering, and hit-target lookup.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
@@ -115,6 +116,63 @@ pub(crate) fn content_bottom(tree: &CalcTree<TextMeasure>, node: &BuiltNode) -> 
     bottom
 }
 
+/// The furthest the content of a scroll view can move up, for a view `height` high whose content ends at `max_bottom`.
+fn scroll_limit(max_bottom: f32, height: f32) -> f32 {
+    (scroll::content_height(max_bottom) - height).max(0.0)
+}
+
+/// Gives each measured node under `node` its box, and nothing else: no command, no target and no interaction state. The
+/// nodes it reaches and the boxes are the ones `collect_commands` has with no pointer on the page. Each scroll view it
+/// reaches goes to `views`, with the furthest its content can move.
+pub(crate) fn deliver_boxes(
+    tree: &CalcTree<TextMeasure>,
+    node: &BuiltNode,
+    parent_x: f32,
+    parent_y: f32,
+    offsets: &HashMap<String, f32>,
+    views: &mut Vec<(String, f32)>,
+) {
+    let layout = tree.layout(node.taffy_id).unwrap();
+    let rect = box_rect(layout, parent_x, parent_y);
+    deliver_box(node, layout, rect);
+    let mut scroll_y = 0.0;
+    match &node.kind {
+        // Paint skips a box nobody can see, with all that is in it.
+        BuiltKind::Quad { style, .. } if style.opacity <= 0.001 => return,
+        BuiltKind::Scroll { id, .. } => {
+            scroll_y = offsets.get(id).copied().unwrap_or(0.0);
+            let max_bottom = content_bottom(tree, node) + layout.padding.bottom;
+            views.push((id.clone(), scroll_limit(max_bottom, rect.height)));
+        }
+        _ => {}
+    }
+    for child in &node.children {
+        let fixed = built_style(&child.kind).position_fixed;
+        let (x, y) = if fixed { (0.0, 0.0) } else { (rect.x, rect.y - scroll_y) };
+        deliver_boxes(tree, child, x, y, offsets, views);
+    }
+}
+
+fn box_rect(layout: &taffy::Layout, parent_x: f32, parent_y: f32) -> ComputedRect {
+    ComputedRect {
+        x: parent_x + layout.location.x,
+        y: parent_y + layout.location.y,
+        width: layout.size.width,
+        height: layout.size.height,
+    }
+}
+
+/// Runs the layout handler of `node`, if the app measures it.
+fn deliver_box(node: &BuiltNode, layout: &taffy::Layout, rect: ComputedRect) {
+    if let Some(on_layout) = &node.on_layout {
+        on_layout(LayoutBox {
+            rect,
+            padding: [layout.padding.top, layout.padding.right, layout.padding.bottom, layout.padding.left],
+            border: [layout.border.top, layout.border.right, layout.border.bottom, layout.border.left],
+        });
+    }
+}
+
 /// Whether `node` or a box under it needs the server to hear the pointer or to lay it out: a pointer-move handler, a hover
 /// style, a select, a text input, a nested view, or a box placed against the window (a fixed box does not move with its
 /// scroll view). Paint records most of these as state it leaves behind, and `paint` checks that too. These are the ones it
@@ -162,19 +220,8 @@ pub(crate) fn collect_commands(
     under_hover: bool,
 ) {
     let layout = ctx.tree.layout(node.taffy_id).unwrap();
-    let rect = ComputedRect {
-        x: parent_x + layout.location.x,
-        y: parent_y + layout.location.y,
-        width: layout.size.width,
-        height: layout.size.height,
-    };
-    if let Some(on_layout) = &node.on_layout {
-        on_layout(LayoutBox {
-            rect,
-            padding: [layout.padding.top, layout.padding.right, layout.padding.bottom, layout.padding.left],
-            border: [layout.border.top, layout.border.right, layout.border.bottom, layout.border.left],
-        });
-    }
+    let rect = box_rect(layout, parent_x, parent_y);
+    deliver_box(node, layout, rect);
     // A pointer box is the parent of what paint draws inside it, until the scope drops at the end of this box.
     let interaction = ctx.interaction;
     // A frame that asks for pointer slots gets the box's region as a marker, the same region the pointer is tested against.

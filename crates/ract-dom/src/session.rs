@@ -409,11 +409,10 @@ impl Session {
             }
         }
         if self.measured && (changed || self.scrolled) {
-            // Paint gives each measured node its box. The commands are dropped, and so is the focus: it is the client's.
-            // shortcut: the whole screen is painted for those boxes; upgrade when layout can give them without paint, or when
-            // the client sends them as `ActKind::Layout`.
-            let (mut commands, _) = self.frame.lay_out(&root, &mut text, self.size, self.scale);
-            self.note_views(&mut commands, Cmd::from_display);
+            // Only the boxes are wanted, so nothing is painted: the hover, the focus and the targets are the client's.
+            let views = self.frame.measure(&root, &mut text, self.size, self.scale);
+            self.scroll_limits = views.into_iter().collect();
+            self.frame.interaction.scroll_offsets.borrow_mut().retain(|id, _| self.scroll_limits.contains_key(id));
         }
         self.scrolled = false;
 
