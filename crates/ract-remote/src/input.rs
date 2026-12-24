@@ -8,6 +8,9 @@ use crate::WireError;
 const MAX_SIDE: u32 = 16_384;
 /// The largest scale factor of a resize accepted.
 const MAX_SCALE: f32 = 8.0;
+/// The most points a pointer path may carry. A client cuts a path that waits for an ack to its own 32, but sends a path that
+/// goes out at once whole, so this bound is above the client's.
+pub const MAX_PATH: usize = 256;
 
 /// A mouse button, as `aura_pal::MouseButton`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +71,16 @@ pub fn check_resize(width: u32, height: u32, scale: f32) -> Result<(), WireError
     Ok(())
 }
 
+/// Checks the values of a pointer event against what a client may send: a path carries at most `MAX_PATH` points.
+fn check_pointer(event: &Event) -> Result<(), WireError> {
+    if let Event::PointerPath { via, .. } = event {
+        if via.len() > MAX_PATH {
+            return Err(WireError::Codec(format!("a pointer path of {} points is over the {MAX_PATH} point limit", via.len())));
+        }
+    }
+    Ok(())
+}
+
 impl InputGate {
     /// The highest number run so far, 0 if none. A resumed session tells its client this, so the client resends only what
     /// came after it.
@@ -84,6 +97,7 @@ impl InputGate {
         if let Event::Resize { width, height, scale } = input.event {
             check_resize(width, height, scale)?;
         }
+        check_pointer(&input.event)?;
         self.last = input.seq;
         Ok(true)
     }
@@ -146,6 +160,15 @@ mod tests {
         }
         // Number 1 was never run, so a valid event with it runs.
         assert_eq!(gate.admit(&input(1, Event::Resize { width: 800, height: 600, scale: 2.0 })), Ok(true));
+    }
+
+    #[test]
+    fn a_pointer_path_over_the_limit_is_refused_and_does_not_count_as_seen() {
+        let mut gate = InputGate::default();
+        let over = Event::PointerPath { x: 2.0, y: 2.0, via: vec![(1.0, 1.0); MAX_PATH + 1] };
+        assert!(matches!(gate.admit(&input(1, over)), Err(WireError::Codec(_))), "a path longer than the limit is refused");
+        let at_limit = Event::PointerPath { x: 2.0, y: 2.0, via: vec![(1.0, 1.0); MAX_PATH] };
+        assert_eq!(gate.admit(&input(1, at_limit)), Ok(true), "a path at the limit is admitted, and number 1 was not used up by the refusal");
     }
 
     #[test]
