@@ -1,0 +1,494 @@
+//! TLS over loopback, with certificates made here: what crosses it, what each side refuses, and that no peer holds a
+//! handshake past its deadline.
+
+mod certs;
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use certs::{Authority, Identity};
+use ract_net::{CertificateFault, Endpoint, Heartbeat, Link, NetError, TlsAcceptor, TlsConnector};
+use ract_remote::MAX_MESSAGE_BYTES;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+const HOST: &str = "127.0.0.1";
+/// How long a test waits for what should come at once, on a loaded machine.
+const PATIENCE: Duration = Duration::from_secs(20);
+/// The stack that the server gives a connection's thread when the session runs in another process.
+const RELAY_STACK: usize = 1 << 20;
+
+fn acceptor(identity: &Identity) -> TlsAcceptor {
+    TlsAcceptor::from_pem(identity.certificate.as_bytes(), identity.key.as_bytes()).unwrap()
+}
+
+fn trusting(authority: &Authority) -> TlsConnector {
+    TlsConnector::with_authorities_pem(authority.pem.as_bytes()).unwrap()
+}
+
+fn endpoint(scheme: &str, addr: SocketAddr) -> Endpoint {
+    format!("{scheme}://{addr}").parse().unwrap()
+}
+
+/// Both sides of one handshake: what the server got, and what the client got.
+fn meet(
+    server: Option<&TlsAcceptor>,
+    scheme: &str,
+    client: Option<&TlsConnector>,
+) -> (Result<Link, NetError>, Result<Link, NetError>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = endpoint(scheme, listener.local_addr().unwrap());
+    thread::scope(|scope| {
+        let connecting = scope.spawn(move || Link::connect_to(&endpoint, client));
+        let (stream, _) = listener.accept().unwrap();
+        let accepting = thread::Builder::new()
+            .stack_size(RELAY_STACK)
+            .spawn_scoped(scope, move || Link::accept_with(stream, server, Instant::now() + PATIENCE))
+            .unwrap();
+        (accepting.join().unwrap(), connecting.join().unwrap())
+    })
+}
+
+/// The two ends of a TLS connection.
+fn pair(server: &TlsAcceptor, client: &TlsConnector) -> (Link, Link) {
+    let (server, client) = meet(Some(server), "wss", Some(client));
+    let (server, client) = (server.unwrap(), client.unwrap());
+    assert!(server.is_secure() && client.is_secure());
+    (server, client)
+}
+
+/// The two ends of a TLS connection with a certificate of its own.
+fn any_pair() -> (Link, Link) {
+    let authority = Authority::new("ract test authority");
+    pair(&acceptor(&authority.issue(HOST)), &trusting(&authority))
+}
+
+fn error(result: Result<Link, NetError>) -> NetError {
+    match result {
+        Ok(_) => panic!("the handshake was served"),
+        Err(e) => e,
+    }
+}
+
+/// Runs both ends on this thread until `to` has a message, or its connection ends.
+fn next(from: &mut Link, to: &mut Link) -> Result<Vec<u8>, NetError> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        // An end that is closed says so where it reads.
+        let _ = from.service();
+        if let Some(bytes) = to.recv()? {
+            return Ok(bytes);
+        }
+        assert!(Instant::now() < deadline, "no message arrived");
+        thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// What ends the connection as `link` sees it.
+fn ending(link: &mut Link) -> NetError {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match link.recv() {
+            Ok(_) => assert!(Instant::now() < deadline, "the connection did not end"),
+            Err(e) => return e,
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A client of another make: rustls's own blocking stream, which says no goodbye when it is dropped.
+fn foreign(authority: &Authority, addr: SocketAddr, versions: &[&'static rustls::SupportedProtocolVersion]) -> StreamOwned<ClientConnection, TcpStream> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(authority.pem.as_bytes()).unwrap()).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let conn = ClientConnection::new(Arc::new(config), ServerName::try_from(HOST).unwrap()).unwrap();
+    StreamOwned::new(conn, TcpStream::connect(addr).unwrap())
+}
+
+/// A pattern that a lost, repeated or moved record would break.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i ^ i >> 8 ^ i >> 16) as u8).collect()
+}
+
+#[test]
+fn messages_of_every_size_cross_in_both_directions() {
+    let (mut server, mut client) = any_pair();
+    for len in [0, 1, 125, 126, 16 * 1024 - 14, 16 * 1024, 65_535, 65_536, 1 << 20, (1 << 20) + 1, MAX_MESSAGE_BYTES] {
+        server.queue(pattern(len));
+        assert!(next(&mut server, &mut client).unwrap() == pattern(len), "{len} bytes from the server");
+        assert!(server.is_idle());
+    }
+    for len in [0, 1, 126, 16 * 1024, 64 * 1024] {
+        client.queue(pattern(len));
+        assert!(next(&mut client, &mut server).unwrap() == pattern(len), "{len} bytes from the client");
+    }
+    // Many small ones in a row keep their order and their edges.
+    for i in 0..1000u32 {
+        client.queue(i.to_le_bytes().to_vec());
+    }
+    for i in 0..1000u32 {
+        assert_eq!(next(&mut client, &mut server).unwrap(), i.to_le_bytes());
+    }
+}
+
+#[test]
+fn a_server_takes_no_message_over_the_limit_of_a_client() {
+    let (mut server, mut client) = any_pair();
+    client.queue(vec![1; 100 * 1024]);
+    let ended = next(&mut client, &mut server);
+    assert!(matches!(ended, Err(NetError::Protocol(_))), "got {:?}", ended.map(|bytes| bytes.len()));
+}
+
+#[test]
+fn a_full_socket_stops_the_writes_and_not_the_reads() {
+    let (mut server, mut client) = any_pair();
+    // The client does not read, so the socket fills.
+    let mut sent = 0;
+    while server.is_idle() {
+        assert!(sent < 64, "the socket took {sent} messages with nobody reading");
+        server.queue(vec![7; MAX_MESSAGE_BYTES / 2]);
+        sent += 1;
+        server.service().unwrap();
+    }
+    let every_time = Heartbeat { every: Duration::ZERO, silence: Duration::from_secs(5) };
+    server.keep_alive(every_time).expect("a ping on a full socket");
+
+    // What the client sends still arrives, while the server's own message does not move.
+    client.queue(b"input".to_vec());
+    assert_eq!(next(&mut client, &mut server).unwrap(), b"input");
+    assert!(!server.is_idle());
+
+    for _ in 0..sent {
+        assert_eq!(next(&mut server, &mut client).unwrap().len(), MAX_MESSAGE_BYTES / 2);
+    }
+    // The ping was in there too, and its pong comes back.
+    let deadline = Instant::now() + PATIENCE;
+    thread::sleep(Duration::from_millis(50));
+    while server.silent_for() >= Duration::from_millis(50) {
+        assert!(Instant::now() < deadline, "no pong");
+        server.service().unwrap();
+        client.recv().unwrap();
+        client.service().unwrap();
+        server.recv().unwrap();
+    }
+}
+
+#[test]
+fn a_certificate_the_client_cannot_trust_is_refused_with_why() {
+    let authority = Authority::new("ract test authority");
+    let stranger = Authority::new("ract other authority");
+    let good = authority.issue(HOST);
+    let cases = [
+        ("another host's", authority.issue("other.example"), &authority, CertificateFault::WrongName),
+        ("another address's", authority.issue("127.0.0.2"), &authority, CertificateFault::WrongName),
+        ("an expired one", authority.issue_for_years(HOST, 2001, 2002), &authority, CertificateFault::Expired),
+        ("one not valid yet", authority.issue_for_years(HOST, 2080, 2090), &authority, CertificateFault::Expired),
+        ("a stranger's", good, &stranger, CertificateFault::UnknownIssuer),
+    ];
+    for (what, identity, trusted, expected) in cases {
+        let (server, client) = meet(Some(&acceptor(&identity)), "wss", Some(&trusting(trusted)));
+        match error(client) {
+            NetError::Certificate(fault) => assert_eq!(fault, expected, "{what}"),
+            other => panic!("{what}: {other}"),
+        }
+        error(server);
+    }
+    // With no authority of its own, the client has only the system's, which do not know the test's.
+    let (_, client) = meet(Some(&acceptor(&authority.issue(HOST))), "wss", Some(&TlsConnector::new(None).unwrap()));
+    let refused = error(client);
+    assert!(matches!(refused, NetError::Certificate(CertificateFault::UnknownIssuer)), "{refused}");
+}
+
+#[test]
+fn a_host_name_is_looked_up_and_verified() {
+    let authority = Authority::new("ract test authority");
+    let acceptor = acceptor(&authority.issue("localhost"));
+    // Whichever address the name has first.
+    let listener = TcpListener::bind("localhost:0").unwrap();
+    let endpoint: Endpoint = format!("wss://localhost:{}", listener.local_addr().unwrap().port()).parse().unwrap();
+    let connector = trusting(&authority);
+    let client = thread::spawn(move || Link::connect_to(&endpoint, Some(&connector)).map(|_| ()));
+    let (stream, _) = listener.accept().unwrap();
+    Link::accept_with(stream, Some(&acceptor), Instant::now() + PATIENCE).unwrap();
+    client.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_pin_takes_one_certificate_and_no_other() {
+    let authority = Authority::new("ract test authority");
+    // Neither its name nor its dates count.
+    let pinned = acceptor(&authority.issue_for_years("other.example", 2001, 2002));
+    let connector = TlsConnector::pinned(pinned.fingerprint().to_string().parse().unwrap()).unwrap();
+    pair(&pinned, &connector);
+    let (_, client) = meet(Some(&acceptor(&authority.issue(HOST))), "wss", Some(&connector));
+    let refused = error(client);
+    assert!(matches!(refused, NetError::Certificate(CertificateFault::NotPinned)), "{refused}");
+}
+
+#[test]
+fn a_side_without_tls_and_one_with_it_say_so_at_once() {
+    let authority = Authority::new("ract test authority");
+    let started = Instant::now();
+    let (server, client) = meet(Some(&acceptor(&authority.issue(HOST))), "ws", None);
+    let (server, client) = (error(server), error(client));
+    assert!(matches!(server, NetError::PeerSpeaksPlain), "{server}");
+    assert!(matches!(client, NetError::PeerSpeaksTls), "{client}");
+
+    let (server, client) = meet(None, "wss", Some(&trusting(&authority)));
+    let (server, client) = (error(server), error(client));
+    assert!(matches!(server, NetError::PeerSpeaksTls), "{server}");
+    assert!(matches!(client, NetError::PeerSpeaksPlain), "{client}");
+    assert!(started.elapsed() < Duration::from_secs(5), "it took {:?}", started.elapsed());
+}
+
+#[test]
+fn a_secure_endpoint_is_never_reached_without_tls() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = error(Link::connect_to(&endpoint("wss", listener.local_addr().unwrap()), None));
+    assert!(matches!(refused, NetError::TlsConfig(_)), "{refused}");
+}
+
+#[test]
+fn a_server_that_never_answers_is_given_up_on() {
+    // The system takes the connection, and nobody accepts it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let connector = trusting(&Authority::new("ract test authority"));
+    let started = Instant::now();
+    let given_up = error(Link::connect_to(&endpoint("wss", listener.local_addr().unwrap()), Some(&connector)));
+    assert!(given_up.to_string().contains("not done in time"), "{given_up}");
+    assert!(started.elapsed() < Duration::from_secs(15), "it took {:?}", started.elapsed());
+}
+
+/// Serves one connection with a short deadline while `peer` talks to it, and checks that the deadline was kept.
+fn drops_in_time(peer: impl FnOnce(SocketAddr, &Authority) + Send) {
+    let authority = Authority::new("ract test authority");
+    let acceptor = acceptor(&authority.issue(HOST));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::scope(|scope| {
+        let authority = &authority;
+        scope.spawn(move || peer(addr, authority));
+        let (stream, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let dropped = error(Link::accept_with(stream, Some(&acceptor), started + Duration::from_millis(400)));
+        let took = started.elapsed();
+        assert!(dropped.to_string().contains("not done in time"), "{dropped}");
+        assert!((Duration::from_millis(400)..Duration::from_secs(3)).contains(&took), "the deadline was not kept: {took:?}");
+    });
+}
+
+/// Waits until the server closes the connection.
+fn wait_for_the_end(stream: &mut TcpStream) {
+    let _ = stream.set_read_timeout(Some(PATIENCE));
+    let mut rest = [0; 256];
+    while matches!(stream.read(&mut rest), Ok(n) if n > 0) {}
+}
+
+#[test]
+fn a_peer_that_connects_and_says_nothing_is_dropped_in_time() {
+    drops_in_time(|addr, _| wait_for_the_end(&mut TcpStream::connect(addr).unwrap()));
+}
+
+#[test]
+fn a_tls_handshake_sent_a_byte_at_a_time_is_dropped_in_time() {
+    drops_in_time(|addr, _| {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        // The start of a client hello of 508 bytes, whose bytes never all come.
+        let hello = [0x16, 3, 1, 2, 0, 1, 0, 1, 252, 3, 3].into_iter().chain(std::iter::repeat(0));
+        for byte in hello.take(400) {
+            if stream.write_all(&[byte]).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+#[test]
+fn a_peer_that_stops_after_the_tls_handshake_is_dropped_in_time() {
+    drops_in_time(|addr, authority| {
+        let mut stream = foreign(authority, addr, rustls::ALL_VERSIONS);
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock).unwrap();
+        }
+        // Half of a WebSocket handshake.
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
+        wait_for_the_end(&mut stream.sock);
+    });
+}
+
+#[test]
+fn a_client_of_either_version_is_served_and_its_sudden_end_is_seen() {
+    let authority = Authority::new("ract test authority");
+    let acceptor = acceptor(&authority.issue(HOST));
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::scope(|scope| {
+            let authority = &authority;
+            scope.spawn(move || {
+                let stream = foreign(authority, addr, &[version]);
+                let (mut ws, _) = tungstenite::client(format!("wss://{addr}/"), stream).unwrap();
+                assert_eq!(ws.get_ref().conn.protocol_version(), Some(version.version));
+                ws.send(tungstenite::Message::Binary(b"hello".to_vec().into())).unwrap();
+                // Dropped here: the socket closes with no goodbye of the WebSocket or of TLS.
+            });
+            let (stream, _) = listener.accept().unwrap();
+            let mut server = Link::accept_with(stream, Some(&acceptor), Instant::now() + PATIENCE).unwrap();
+            let deadline = Instant::now() + PATIENCE;
+            let hello = loop {
+                if let Some(bytes) = server.recv().unwrap() {
+                    break bytes;
+                }
+                assert!(Instant::now() < deadline, "no message arrived");
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(hello, b"hello");
+            let ended = ending(&mut server);
+            assert!(matches!(ended, NetError::WebSocket(_) | NetError::Closed), "{ended}");
+        });
+    }
+}
+
+#[test]
+fn a_dropped_link_and_a_refusal_are_seen_by_the_peer() {
+    let (mut server, client) = any_pair();
+    drop(client);
+    ending(&mut server);
+    // A connection that ended stays ended.
+    ending(&mut server);
+
+    let (mut server, mut client) = any_pair();
+    server.refuse("protocol version 7").unwrap();
+    match ending(&mut client) {
+        NetError::Refused(reason) => assert_eq!(reason, "protocol version 7"),
+        other => panic!("the refusal did not arrive: {other}"),
+    }
+}
+
+#[test]
+fn a_handshake_with_an_origin_is_refused_over_tls_too() {
+    let authority = Authority::new("ract test authority");
+    let acceptor = acceptor(&authority.issue(HOST));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::scope(|scope| {
+        let page = scope.spawn(|| {
+            let uri = format!("wss://{addr}/").parse().unwrap();
+            let request = tungstenite::ClientRequestBuilder::new(uri).with_header("Origin", "https://page.example");
+            match tungstenite::client(request, foreign(&authority, addr, rustls::ALL_VERSIONS)) {
+                Ok(_) => panic!("a handshake with an Origin header was served"),
+                Err(e) => e.to_string(),
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let refused = error(Link::accept_with(stream, Some(&acceptor), Instant::now() + PATIENCE));
+        assert!(refused.to_string().contains("403"), "{refused}");
+        let page = page.join().unwrap();
+        assert!(page.contains("403"), "{page}");
+    });
+}
+
+#[test]
+fn a_replaced_certificate_is_used_by_new_connections_and_the_old_ones_go_on() {
+    let authority = Authority::new("ract test authority");
+    let (first, second) = (authority.issue(HOST), authority.issue(HOST));
+    let acceptor = acceptor(&first);
+    let old_pin = TlsConnector::pinned(acceptor.fingerprint()).unwrap();
+    let (mut old_server, mut old_client) = pair(&acceptor, &old_pin);
+
+    acceptor.reload_pem(second.certificate.as_bytes(), second.key.as_bytes()).unwrap();
+    let new_pin = TlsConnector::pinned(acceptor.fingerprint()).unwrap();
+    pair(&acceptor, &new_pin);
+    error(meet(Some(&acceptor), "wss", Some(&old_pin)).1);
+
+    // One that cannot be used changes nothing.
+    assert!(acceptor.reload_pem(first.certificate.as_bytes(), second.key.as_bytes()).is_err());
+    pair(&acceptor, &new_pin);
+
+    old_server.queue(pattern(1 << 20));
+    assert!(next(&mut old_server, &mut old_client).unwrap() == pattern(1 << 20));
+    old_client.queue(b"still here".to_vec());
+    assert_eq!(next(&mut old_client, &mut old_server).unwrap(), b"still here");
+}
+
+#[test]
+fn the_files_are_read_and_an_error_names_them_and_not_the_key() {
+    let folder = std::env::temp_dir().join(format!("ract-net-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (certificate, key, authority_file) = (folder.join("cert.pem"), folder.join("key.pem"), folder.join("ca.pem"));
+    let authority = Authority::new("ract test authority");
+    let mut identity = authority.issue(HOST);
+    identity.key = identity.key.replace('\r', "");
+    std::fs::write(&certificate, &identity.certificate).unwrap();
+    std::fs::write(&key, &identity.key).unwrap();
+    std::fs::write(&authority_file, &authority.pem).unwrap();
+
+    let acceptor = TlsAcceptor::from_pem_files(&certificate, &key).unwrap();
+    pair(&acceptor, &TlsConnector::new(Some(&authority_file)).unwrap());
+
+    // The key of another certificate, and a key that is damaged, in every place that a parser may quote.
+    std::fs::write(&key, authority.issue(HOST).key).unwrap();
+    let other = acceptor.reload_pem_files(&certificate, &key).unwrap_err().to_string();
+    assert!(other.contains("key.pem") && other.contains("not that of"), "{other}");
+    for damaged in [
+        identity.key.replace("PRIVATE KEY-----\n", "PRIVATE KEY-----\n!SECRET!"),
+        identity.key.replace("-----END", "SECRET\n-----BEGIN"),
+        "-----BEGIN SECRET".to_string(),
+        "-----BEGIN PRIVATE KEY-----\nU0VDUkVU\n-----END PRIVATE KEY-----\n".to_string(),
+    ] {
+        std::fs::write(&key, &damaged).unwrap();
+        let said = acceptor.reload_pem_files(&certificate, &key).expect_err(&damaged);
+        assert!(said.to_string().contains("key.pem"), "{said}");
+        assert!(!format!("{said} {said:?}").contains("SECRET"), "{said}");
+        // A key in the place of a certificate is not repeated either.
+        let said = TlsConnector::new(Some(&key)).unwrap_err();
+        assert!(!format!("{said} {said:?}").contains("SECRET"), "{said}");
+    }
+    let missing = TlsConnector::new(Some(&folder.join("missing.pem"))).unwrap_err();
+    assert!(missing.to_string().contains("missing.pem"), "{missing}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn an_older_form_of_the_key_is_read() {
+    let identity = Authority::new("ract test authority").issue(HOST);
+    let der = rustls::pki_types::PrivatePkcs8KeyDer::from_pem_slice(identity.key.as_bytes()).unwrap();
+    // PKCS#8 of a P-384 key is 27 bytes about the algorithm and then the SEC1 form.
+    let sec1 = pem("EC PRIVATE KEY", &der.secret_pkcs8_der()[27..]);
+    TlsAcceptor::from_pem(identity.certificate.as_bytes(), sec1.as_bytes()).unwrap();
+}
+
+/// PEM with the DER in base64, on one line.
+fn pem(label: &str, der: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for group in der.chunks(3) {
+        let bits = group.iter().fold(0u32, |bits, byte| bits << 8 | u32::from(*byte)) << (8 * (3 - group.len()));
+        for i in 0..4 {
+            let digit = DIGITS[(bits >> (18 - 6 * i) & 63) as usize];
+            text.push(if i <= group.len() { char::from(digit) } else { '=' });
+        }
+    }
+    format!("-----BEGIN {label}-----\n{text}\n-----END {label}-----\n")
+}
+
+#[test]
+fn a_link_may_be_moved_to_another_thread_and_an_acceptor_shared() {
+    fn sent<T: Send>() {}
+    fn shared<T: Send + Sync>() {}
+    sent::<Link>();
+    shared::<TlsAcceptor>();
+    shared::<TlsConnector>();
+}
