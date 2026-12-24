@@ -90,10 +90,13 @@ pub(crate) fn arr_get<'js>(obj: &Object<'js>, idx: usize) -> QjsResult<Value<'js
 }
 
 pub(crate) fn run_jobs(ctx: &Ctx<'_>) {
+    let watch = crate::limits::of(ctx);
     unsafe {
         let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
         let mut pctx = std::ptr::null_mut();
-        while rquickjs::qjs::JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+        while !watch.as_ref().is_some_and(|watch| watch.stopped())
+            && rquickjs::qjs::JS_ExecutePendingJob(rt, &mut pctx) > 0
+        {}
     }
 }
 

@@ -464,6 +464,9 @@ pub fn tick_timers(ctx: &Ctx<'_>) -> bool {
         fired_any = true;
         if let Ok(func) = ctx.globals().get::<_, Function<'_>>("__ract_invoke_timer_cb") {
             for id in due_cbs {
+                if crate::limits::stopped(ctx) {
+                    break;
+                }
                 let _ = func.call::<_, Value<'_>>((id as i32,));
             }
             crate::qjs::run_jobs(ctx);
@@ -485,6 +488,9 @@ pub fn tick_timers(ctx: &Ctx<'_>) -> bool {
         fired_any = true;
         if let Ok(func) = ctx.globals().get::<_, Function<'_>>("__ract_invoke_fetch_cb") {
             for reply in completed_fetches {
+                if crate::limits::stopped(ctx) {
+                    break;
+                }
                 match fetch_reply_object(ctx, reply.result) {
                     Ok(payload) => {
                         let _ = func.call::<_, Value<'_>>((reply.id as i32, payload));

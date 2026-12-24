@@ -561,6 +561,9 @@ pub(crate) fn poll(ctx: &Ctx<'_>) -> bool {
     });
     let fired = !messages.is_empty();
     for (id, message) in messages {
+        if crate::limits::stopped(ctx) {
+            break;
+        }
         let (message, is_error) = match message {
             Ok(message) => (message, false),
             Err(text) => (WorkerMessage::text(text), true),

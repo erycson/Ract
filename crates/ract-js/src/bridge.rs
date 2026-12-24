@@ -213,6 +213,8 @@ impl JsEngine {
     }
 
     pub fn is_dirty(&mut self) -> bool {
+        // Reading a global may run a getter of the app.
+        let Some(_turn) = self.watch.enter() else { return false };
         self.ctx.with(|qctx| {
             qctx.globals()
                 .get::<_, Value>("__ract_dirty")
@@ -359,6 +361,10 @@ impl JsEngine {
                     crate::qjs::eval_compiled_jsval(&qctx, val)?;
                 }
                 Err(_) => {
+                    // A compilation stopped by a limit is not tried again as a classic script.
+                    if let Some(fault) = self.watch.fault() {
+                        return Err(fault.message().to_string());
+                    }
                     eval_classic(&qctx, js_code)
                         .map_err(|e| format!("JS eval error: {}", format_error(&qctx, e)))?;
                 }
@@ -419,6 +425,7 @@ impl JsEngine {
 
     /// How many viewport or geometry reads the page has made (`__ract_viewport_reads`, see runtime.js).
     pub fn viewport_reads(&mut self) -> f64 {
+        let Some(_turn) = self.watch.enter() else { return 0.0 };
         self.ctx.with(|qctx| qctx.globals().get::<_, f64>("__ract_viewport_reads").unwrap_or(0.0))
     }
 

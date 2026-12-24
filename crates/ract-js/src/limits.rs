@@ -2,22 +2,21 @@
 //! into JS). A runtime that passes a limit is faulted for good. Its running script is interrupted with an error that
 //! `try` cannot catch, and the host runs nothing more in it: an app that was stopped halfway is not continued.
 //!
-//! Not covered by the memory limit: what Rust allocates for the app (decoded images, audio, canvas pixels, fetch
-//! bodies, fonts, layout and the frame), WebAssembly memory, and SharedArrayBuffer memory. Not covered by the turn
-//! limit while it lasts: a native call that does not return (a blocking read, `Atomics.wait` in a worker). One that
-//! returns late faults the runtime then.
+//! The memory limit covers the QuickJS heap. It does not cover what else Rust allocates for the app (decoded images, audio, canvas pixels, fetch bodies, fonts, layout and the
+//! frame), WebAssembly memory, or SharedArrayBuffer memory. Not covered by the turn limit while it lasts: a native call
+//! that does not return (`Atomics.wait` in a worker, a blocking read). One that returns late faults the runtime then.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rquickjs::allocator::{Allocator, RustAllocator};
-use rquickjs::{Ctx, JsLifetime, Runtime};
+use rquickjs::{qjs, Ctx, JsLifetime, Runtime};
 
 /// The limits of a runtime. Zero turns a limit off, which is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JsLimits {
-    /// Bytes the QuickJS heap may hold.
+    /// Bytes the QuickJS heap may hold. Under `MIN_MEMORY` is taken as `MIN_MEMORY`.
     pub memory_bytes: u64,
     /// How long one turn may run.
     pub turn: Duration,
@@ -44,9 +43,16 @@ impl Fault {
     }
 }
 
-/// Memory allowed past the limit once it has been passed, so that QuickJS can still build the error and unwind.
-/// Without it, an error that cannot be allocated reaches paths in QuickJS that abort the process.
+/// Memory allowed past the limit once the runtime has failed or been cancelled, so that QuickJS can still build the
+/// error and unwind. Without it, an error that cannot be allocated reaches paths in QuickJS that abort the process.
 const UNWIND_RESERVE: usize = 16 * 1024 * 1024;
+
+/// Memory allowed past what is held when the script is interrupted, whatever the script did with the reserve. An
+/// interrupt whose error cannot be allocated is thrown as `null`, which `try` catches.
+const INTERRUPT_HEADROOM: usize = 256 * 1024;
+
+/// The least memory limit: enough to create a runtime, which QuickJS does not survive failing at every point.
+const MIN_MEMORY: usize = 4 * 1024 * 1024;
 
 /// The state of one runtime's limits, shared by its allocator, its interrupt handler and its host.
 pub(crate) struct Watch {
@@ -57,11 +63,27 @@ pub(crate) struct Watch {
     fault: AtomicU8,
     /// Set by the owner of a worker that no longer wants it.
     cancelled: Arc<AtomicBool>,
+    /// Turns entered and not left.
+    depth: AtomicU32,
+    /// Bytes of the QuickJS heap.
+    heap: AtomicUsize,
+    /// What may be held whatever the limit says, set by an interrupt.
+    headroom: AtomicUsize,
 }
 
 impl Watch {
     pub(crate) fn new(limits: JsLimits, cancelled: Arc<AtomicBool>) -> Arc<Self> {
-        Arc::new(Self { limits, start: Instant::now(), deadline: AtomicU64::new(0), fault: AtomicU8::new(0), cancelled })
+        let watch = Self {
+            limits,
+            start: Instant::now(),
+            deadline: AtomicU64::new(0),
+            fault: AtomicU8::new(0),
+            cancelled,
+            depth: AtomicU32::new(0),
+            heap: AtomicUsize::new(0),
+            headroom: AtomicUsize::new(0),
+        };
+        Arc::new(watch)
     }
 
     pub(crate) fn limits(&self) -> JsLimits {
@@ -85,27 +107,34 @@ impl Watch {
         let _ = self.fault.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    /// Whether nothing more of the app is to run.
+    pub(crate) fn stopped(&self) -> bool {
+        self.fault().is_some() || self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// What is left of the running turn, when one is running.
+    pub(crate) fn time_left(&self) -> Option<Duration> {
+        match self.deadline.load(Ordering::Relaxed) {
+            0 => None,
+            deadline => Some(Duration::from_nanos(deadline.saturating_sub(self.now()))),
+        }
+    }
+
     fn now(&self) -> u64 {
         self.start.elapsed().as_nanos() as u64
     }
 
     /// The interrupt handler: whether the running script must stop.
-    fn should_stop(&self) -> bool {
-        if self.fault().is_some() || self.cancelled.load(Ordering::Relaxed) {
-            return true;
-        }
-        let deadline = self.deadline.load(Ordering::Relaxed);
-        if deadline != 0 && self.now() >= deadline {
+    pub(crate) fn should_stop(&self) -> bool {
+        if !self.stopped() {
+            let deadline = self.deadline.load(Ordering::Relaxed);
+            if deadline == 0 || self.now() < deadline {
+                return false;
+            }
             self.trip(Fault::Turn);
-            return true;
         }
-        false
-    }
-
-    /// The time the running turn has left, or `None` when turns have no limit.
-    pub(crate) fn time_left(&self) -> Option<Duration> {
-        let deadline = self.deadline.load(Ordering::Relaxed);
-        (deadline != 0).then(|| Duration::from_nanos(deadline.saturating_sub(self.now())))
+        self.headroom.store(self.held().saturating_add(INTERRUPT_HEADROOM), Ordering::Relaxed);
+        true
     }
 
     /// Starts a turn, which ends when the guard is dropped. A turn started inside another is part of it. `None` when
@@ -114,22 +143,48 @@ impl Watch {
         if self.fault().is_some() {
             return None;
         }
-        let limit = self.limits.turn.as_nanos() as u64;
-        let outer = limit != 0 && self.deadline.load(Ordering::Relaxed) == 0;
-        if outer {
-            self.deadline.store(self.now().saturating_add(limit), Ordering::Relaxed);
+        if self.depth.fetch_add(1, Ordering::Relaxed) == 0 {
+            let limit = self.limits.turn.as_nanos() as u64;
+            if limit != 0 {
+                self.deadline.store(self.now().saturating_add(limit), Ordering::Relaxed);
+            }
         }
-        Some(Turn(outer.then(|| Arc::clone(self))))
+        Some(Turn(Arc::clone(self)))
     }
+
+    fn memory_limit(&self) -> usize {
+        match usize::try_from(self.limits.memory_bytes).unwrap_or(usize::MAX) {
+            0 => 0,
+            limit => limit.max(MIN_MEMORY),
+        }
+    }
+
+    fn held(&self) -> usize {
+        self.heap.load(Ordering::Relaxed)
+    }
+
+    /// Whether `more` bytes may be held. Refusing faults the runtime.
+    fn admits(&self, more: usize) -> bool {
+        let reserve = if self.stopped() { UNWIND_RESERVE } else { 0 };
+        let ceiling = self.memory_limit().saturating_add(reserve).max(self.headroom.load(Ordering::Relaxed));
+        let fits = self.held().saturating_add(more) <= ceiling;
+        if !fits {
+            self.trip(Fault::Memory);
+        }
+        fits
+    }
+
 }
 
-pub(crate) struct Turn(Option<Arc<Watch>>);
+pub(crate) struct Turn(Arc<Watch>);
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if let Some(watch) = &self.0 {
+        let watch = &self.0;
+        if watch.depth.fetch_sub(1, Ordering::Relaxed) == 1 {
             // A native call runs no interrupt handler, so a turn it made late is found here.
-            if watch.now() >= watch.deadline.swap(0, Ordering::Relaxed) {
+            let deadline = watch.deadline.swap(0, Ordering::Relaxed);
+            if deadline != 0 && watch.now() >= deadline {
                 watch.trip(Fault::Turn);
             }
         }
@@ -137,26 +192,13 @@ impl Drop for Turn {
 }
 
 /// The Rust allocator, refusing what would take the heap past the limit.
-struct Capped {
-    used: usize,
-    limit: usize,
-    watch: Arc<Watch>,
-}
+struct Capped(Arc<Watch>);
 
 impl Capped {
-    fn admits(&self, more: usize) -> bool {
-        let reserve = if self.watch.fault() == Some(Fault::Memory) { UNWIND_RESERVE } else { 0 };
-        let fits = self.used.saturating_add(more) <= self.limit.saturating_add(reserve);
-        if !fits {
-            self.watch.trip(Fault::Memory);
-        }
-        fits
-    }
-
     fn count(&mut self, ptr: *mut u8) -> *mut u8 {
         if !ptr.is_null() {
             // SAFETY: `ptr` came from `RustAllocator`.
-            self.used += unsafe { RustAllocator::usable_size(ptr) };
+            self.0.heap.fetch_add(unsafe { RustAllocator::usable_size(ptr) }, Ordering::Relaxed);
         }
         ptr
     }
@@ -165,7 +207,7 @@ impl Capped {
 // SAFETY: every pointer is `RustAllocator`'s; this only counts them and refuses some requests.
 unsafe impl Allocator for Capped {
     fn alloc(&mut self, size: usize) -> *mut u8 {
-        if !self.admits(size) {
+        if !self.0.admits(size) {
             return std::ptr::null_mut();
         }
         let ptr = RustAllocator.alloc(size);
@@ -173,7 +215,7 @@ unsafe impl Allocator for Capped {
     }
 
     fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
-        if !self.admits(count.saturating_mul(size)) {
+        if !self.0.admits(count.saturating_mul(size)) {
             return std::ptr::null_mut();
         }
         let ptr = RustAllocator.calloc(count, size);
@@ -183,7 +225,7 @@ unsafe impl Allocator for Capped {
     unsafe fn dealloc(&mut self, ptr: *mut u8) {
         // SAFETY: the caller passes a pointer of this allocator.
         unsafe {
-            self.used -= RustAllocator::usable_size(ptr);
+            self.0.heap.fetch_sub(RustAllocator::usable_size(ptr), Ordering::Relaxed);
             RustAllocator.dealloc(ptr);
         }
     }
@@ -195,12 +237,12 @@ unsafe impl Allocator for Capped {
         // SAFETY: the caller passes a pointer of this allocator, which stays valid when the request is refused.
         unsafe {
             let old = RustAllocator::usable_size(ptr);
-            if !self.admits(new_size.saturating_sub(old)) {
+            if !self.0.admits(new_size.saturating_sub(old)) {
                 return std::ptr::null_mut();
             }
             let moved = RustAllocator.realloc(ptr, new_size);
             if !moved.is_null() {
-                self.used -= old;
+                self.0.heap.fetch_sub(old, Ordering::Relaxed);
                 self.count(moved);
             }
             moved
@@ -216,12 +258,11 @@ unsafe impl Allocator for Capped {
 /// A runtime held to the watch's limits. `interruptible` installs the interrupt handler even with no turn limit, for a
 /// runtime that its owner may cancel.
 pub(crate) fn runtime(watch: &Arc<Watch>, interruptible: bool) -> rquickjs::Result<Runtime> {
-    let limits = watch.limits();
-    let rt = match usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX) {
+    let rt = match watch.memory_limit() {
         0 => Runtime::new()?,
-        limit => Runtime::new_with_alloc(Capped { used: 0, limit, watch: Arc::clone(watch) })?,
+        _ => Runtime::new_with_alloc(Capped(Arc::clone(watch)))?,
     };
-    if interruptible || limits != JsLimits::default() {
+    if interruptible || watch.limits() != JsLimits::default() {
         let watch = Arc::clone(watch);
         rt.set_interrupt_handler(Some(Box::new(move || watch.should_stop())));
     }
@@ -244,4 +285,225 @@ pub(crate) fn store(ctx: &Ctx<'_>, watch: &Arc<Watch>) -> Result<(), String> {
 
 pub(crate) fn of(ctx: &Ctx<'_>) -> Option<Arc<Watch>> {
     ctx.userdata::<WatchHandle>().map(|handle| Arc::clone(&handle.0))
+}
+
+/// Whether nothing more of the app is to run in `ctx`. A host that calls several callbacks asks before each one.
+pub(crate) fn stopped(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<WatchHandle>().is_some_and(|handle| handle.0.stopped())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JsEngine;
+    use rquickjs::{Context, Function, Value};
+
+    const MIB: usize = 1 << 20;
+
+    fn limits(memory_mib: usize, turn_ms: u64) -> JsLimits {
+        JsLimits { memory_bytes: (memory_mib * MIB) as u64, turn: Duration::from_millis(turn_ms) }
+    }
+
+    fn scripted(watch: &Arc<Watch>) -> (Runtime, Context) {
+        let rt = runtime(watch, false).expect("a runtime");
+        let ctx = Context::full(&rt).expect("a context");
+        ctx.with(|q| {
+            store(&q, watch).expect("the watch");
+            let held = Arc::clone(watch);
+            let used = Function::new(q.clone(), move || held.held() as f64).expect("a function");
+            q.globals().set("used", used).expect("a global");
+        });
+        (rt, ctx)
+    }
+
+    fn run(ctx: &Context, script: &str) -> Result<(), String> {
+        ctx.with(|q| {
+            let result = q.eval::<(), _>(script).map_err(|e| crate::qjs::format_error(&q, e));
+            crate::qjs::run_jobs(&q);
+            result
+        })
+    }
+
+    #[test]
+    fn small_objects_are_refused_at_the_limit_and_the_error_is_not_the_end_of_the_process() {
+        let watch = Watch::new(limits(16, 0), Default::default());
+        let (_rt, ctx) = scripted(&watch);
+        assert!(run(&ctx, "let head = null; for (;;) head = { next: head };").is_err());
+        assert_eq!(watch.fault(), Some(Fault::Memory));
+        assert!(watch.held() <= 16 * MIB + UNWIND_RESERVE, "held {}", watch.held());
+        assert!(watch.enter().is_none(), "nothing more runs");
+    }
+
+    #[test]
+    fn the_reserve_is_given_to_any_failure_and_an_interrupt_has_room_past_it() {
+        for fault in [Fault::Memory, Fault::Turn] {
+            let watch = Watch::new(limits(8, 0), Default::default());
+            assert!(watch.admits(8 * MIB));
+            watch.trip(fault);
+            assert!(watch.admits(UNWIND_RESERVE), "the reserve after {fault:?}");
+            watch.heap.store(8 * MIB + UNWIND_RESERVE, Ordering::Relaxed);
+            assert!(!watch.admits(1), "the reserve is used up");
+            assert!(watch.should_stop());
+            assert!(watch.admits(INTERRUPT_HEADROOM), "room for the interrupt's error");
+            assert!(!watch.admits(INTERRUPT_HEADROOM + 1));
+            assert_eq!(watch.fault(), Some(fault), "the first fault stays");
+        }
+    }
+
+    #[test]
+    fn a_tiny_limit_is_taken_as_the_least_that_a_runtime_can_start_with() {
+        let watch = Watch::new(JsLimits { memory_bytes: 1, turn: Duration::ZERO }, Default::default());
+        let (_rt, ctx) = scripted(&watch);
+        run(&ctx, "[1, 2, 3].map(x => x * 2)").expect("a script runs");
+        assert_eq!(watch.fault(), None);
+    }
+
+    #[test]
+    fn turns_nest_and_only_the_outer_one_ends_the_deadline() {
+        let watch = Watch::new(limits(0, 60_000), Default::default());
+        let outer = watch.enter().expect("a turn");
+        let deadline = watch.deadline.load(Ordering::Relaxed);
+        assert_ne!(deadline, 0);
+        let inner = watch.enter().expect("a turn");
+        drop(inner);
+        assert_eq!(watch.deadline.load(Ordering::Relaxed), deadline);
+        drop(outer);
+        assert_eq!(watch.deadline.load(Ordering::Relaxed), 0);
+    }
+
+    /// Runs `before` with the heap empty, fills the heap until no allocation of any small size fits, and lets the turn
+    /// run out in the function `before` left in `spin`, or in the job it left. Nothing is compiled once the heap is full.
+    fn stops_with_a_full_heap(before: &str) {
+        let watch = Watch::new(limits(32, 200), Default::default());
+        let (rt, ctx) = scripted(&watch);
+        ctx.with(|q| q.eval::<(), _>(before).expect("the script starts"));
+        rt.set_interrupt_handler(None);
+        ctx.with(|q| {
+            // Every function is made before the heap is full.
+            q.eval::<(), _>(
+                "globalThis.keep = null;
+                 globalThis.fill = (make) => { for (;;) keep = make(keep); };
+                 const makers = [(k) => new Array(100000).fill(k)];
+                 for (let size = 512; size >= 0; size -= size > 96 ? 8 : 1) makers.push((k) => [k, 'x'.repeat(size) + 'y']);
+                 const small = [(k) => [k, new Error('e')], (k) => ({ k }), (k) => [k]];
+                 globalThis.makers = makers.concat(small, makers, small, small, small);",
+            )
+            .expect("the makers");
+            let fill: Function = q.globals().get("fill").expect("fill");
+            let makers: rquickjs::Array = q.globals().get("makers").expect("the makers");
+            let makers: Vec<Function> = makers.iter().collect::<rquickjs::Result<_>>().expect("functions");
+            // Each is called until it is refused. A refusal whose error fits cannot be caught, so it ends the call.
+            for make in makers {
+                assert!(fill.call::<_, ()>((make,)).is_err());
+                let _ = q.catch();
+            }
+        });
+        // The scenario is a turn that runs out first, with the heap already full.
+        watch.fault.store(0, Ordering::Relaxed);
+        let handler = Arc::clone(&watch);
+        rt.set_interrupt_handler(Some(Box::new(move || handler.should_stop())));
+        let turn = watch.enter();
+        ctx.with(|q| {
+            if let Ok(spin) = q.globals().get::<_, Function>("spin") {
+                assert!(spin.call::<_, ()>(()).is_err(), "the script caught the interrupt and went on");
+                let _ = q.catch();
+            }
+            crate::qjs::run_jobs(&q);
+            assert!(!q.globals().contains_key("on").expect("a global"), "the job caught the interrupt and went on");
+        });
+        drop(turn);
+        assert!(watch.fault().is_some());
+    }
+
+    #[test]
+    fn a_turn_that_ends_with_a_full_heap_cannot_be_caught() {
+        stops_with_a_full_heap("globalThis.spin = () => { for (let n = 0; n < 3; n++) { try { for (;;) {} } catch {} } };");
+    }
+
+    #[test]
+    fn a_turn_that_ends_in_an_async_function_with_a_full_heap_does_not_abort() {
+        stops_with_a_full_heap(
+            "(async () => { await 0; for (let n = 0; n < 3; n++) { try { for (;;) {} } catch {} } globalThis.on = 1; })();",
+        );
+    }
+
+    #[test]
+    fn an_app_that_catches_a_refusal_and_goes_on_is_stopped() {
+        let watch = Watch::new(limits(16, 5_000), Default::default());
+        let (_rt, ctx) = scripted(&watch);
+        let turn = watch.enter();
+        let script = "(async () => { await 0; let head = null; for (;;) { try { for (;;) head = { next: head }; } catch {} } })();";
+        let _ = run(&ctx, script);
+        drop(turn);
+        assert_eq!(watch.fault(), Some(Fault::Memory));
+    }
+
+    fn engine(limits: JsLimits) -> JsEngine {
+        JsEngine::new_with_limits("", None, (800.0, 600.0), limits).expect("an engine").0
+    }
+
+    fn flag(engine: &JsEngine) -> bool {
+        engine.ctx.with(|q| q.globals().get::<_, Value>("__second").ok().and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    #[test]
+    fn nothing_else_of_a_tick_runs_after_the_fault() {
+        for script in [
+            "setTimeout(() => { for (;;); }, 0); setTimeout(() => { globalThis.__second = true; }, 0);",
+            "setTimeout(() => {
+                 Promise.resolve().then(() => { for (;;); });
+                 Promise.resolve().then(() => { globalThis.__second = true; });
+             }, 0);",
+        ] {
+            let mut engine = engine(limits(0, 2_000));
+            engine.eval_script(script).expect("the app starts");
+            std::thread::sleep(Duration::from_millis(20));
+            engine.tick();
+            assert_eq!(engine.fault(), Some(Fault::Turn));
+            assert!(!flag(&engine), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_getter_read_between_turns_has_a_deadline() {
+        let mut engine = engine(limits(0, 2_000));
+        engine
+            .eval_script("Object.defineProperty(globalThis, '__ract_viewport_reads', { get() { for (;;); } });")
+            .expect("the app starts");
+        engine.viewport_reads();
+        assert_eq!(engine.fault(), Some(Fault::Turn));
+    }
+
+    #[test]
+    fn a_compilation_stopped_by_the_limit_reports_it() {
+        let mut engine = engine(limits(16, 0));
+        let source = format!("globalThis.s = '{}';", "a".repeat(40 * MIB));
+        let cache = std::env::temp_dir().join(format!("ract-too-large-{}.bin", std::process::id()));
+        let error = engine.eval_source_cached(&source, "app.js", Some(&cache)).expect_err("too large to compile");
+        assert_eq!(error, Fault::Memory.message());
+    }
+
+    /// `JS_FreeRuntime` asserts that nothing is left; a refusal at any point must not leak what would trip it.
+    #[test]
+    fn a_runtime_refused_at_any_point_can_be_dropped() {
+        let scripts = [
+            "let head = null; for (;;) head = { next: head };",
+            "const k = []; for (let i = 0;; i++) k.push('x'.repeat(i % 5000) + i, [i], () => i, new Map([[i, {}]]));",
+            "const k = []; for (;;) k.push(new ArrayBuffer(70000), new Float64Array(500));",
+            "const k = []; for (let i = 0;; i++) k.push(eval('(function f' + i + '(a) { return () => a + ' + i + ' })'));",
+            "(async () => { const k = []; for (let i = 0;; i++) { k.push(new Promise(() => {})); await i; } })();",
+            "function* g() { let i = 0; for (;;) yield i++; } const k = []; for (;;) { const it = g(); it.next(); k.push(it, new Proxy({}, {}), /a(b)c/g.exec('abc'), new Error('e')); }",
+            "let s = ''; const k = []; for (;;) { s += 'abcdefgh'; k.push(JSON.parse('{\"a\":[1,2,{\"b\":\"' + s.length + '\"}]}'), 1n << 4000n, Symbol('q'), new WeakRef({}), new FinalizationRegistry(() => {})); }",
+        ];
+        for i in 0..350 {
+            let memory_bytes = (MIN_MEMORY + i * 7919) as u64;
+            let watch = Watch::new(JsLimits { memory_bytes, turn: Duration::from_secs(60) }, Default::default());
+            let (rt, ctx) = scripted(&watch);
+            let _turn = watch.enter();
+            let _ = run(&ctx, scripts[i % scripts.len()]);
+            assert_eq!(watch.fault(), Some(Fault::Memory), "script {}", i % scripts.len());
+            drop(ctx);
+            drop(rt);
+        }
+    }
 }
