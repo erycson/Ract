@@ -1,0 +1,446 @@
+//! The supervisor's side of a session that runs in a process of its own: it starts the workers and keeps some ready, relays
+//! one between its worker and its client, and ends the worker with the session. No JS runs here, and nothing here waits
+//! for a worker, so a client is pinged and timed out while its app is busy. See `pipe` for what the two processes say.
+
+use std::io::{self, BufReader, Read, Write};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::job::Job;
+use crate::pipe::{self, FromWorker, Init, Start, ToWorker, MAX_FROM_WORKER};
+use crate::profile::{Profile, Profiles};
+use crate::{AppSpec, Client, Handoff, Options, Shared, Stop, Transport, IDLE, TICK};
+
+/// The messages of a worker read ahead of the client that takes them. A worker sends no more until these are gone.
+const READ_AHEAD: usize = 4;
+/// The bytes that may wait for a worker to take them. Past it the client is not read, so what it sends waits in its socket.
+const MAX_UNTAKEN: usize = 1 << 20;
+/// How long a client is left unread for a worker that takes nothing. Its app is hung by then, and a client that went away
+/// meanwhile would never be noticed.
+const HUNG_AFTER: Duration = Duration::from_secs(30);
+/// The messages of a worker relayed before the client is read again.
+const RELAY_BURST: usize = 64;
+/// How often a parked worker is looked at, for its end and for what it still had to say.
+const PARKED_LOOK: Duration = Duration::from_millis(50);
+/// How long the end of a worker whose pipe has closed is waited for, to say how it ended.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// Starts the workers. A thread keeps `spare_workers` of them ready.
+pub struct Pool {
+    starter: Arc<Starter>,
+    /// Asks the thread for new spares.
+    refill: mpsc::Sender<()>,
+}
+
+struct Starter {
+    options: Options,
+    /// `ToWorker::Init`, as it goes to every worker.
+    init: Vec<u8>,
+    profiles: Profiles,
+    spares: Mutex<Vec<Worker>>,
+}
+
+impl Pool {
+    pub fn start(app: &AppSpec, options: &Options) -> io::Result<Self> {
+        let init = pipe::frame(&ToWorker::Init(Init {
+            css: app.css.clone(),
+            source: app.source.clone(),
+            filename: app.filename.clone(),
+            pointer: options.pointer,
+            assets: options.assets.clone(),
+        }))?;
+        let profiles = Profiles::create(&options.profile_root)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", options.profile_root.display())))?;
+        let starter = Arc::new(Starter { options: options.clone(), init, profiles, spares: Mutex::new(Vec::new()) });
+        let (refill, asked) = mpsc::channel();
+        let keeper = Arc::clone(&starter);
+        thread::Builder::new().name("ract-spares".to_string()).spawn(move || loop {
+            // A worker that does not start is not tried again until the next client, which is told of it in its turn.
+            while keeper.spares().len() < keeper.options.spare_workers {
+                match keeper.start_worker() {
+                    Ok(worker) => keeper.spares().push(worker),
+                    Err(e) => {
+                        eprintln!("ract-server: no spare session process: {e}");
+                        break;
+                    }
+                }
+            }
+            if asked.recv().is_err() {
+                return;
+            }
+        })?;
+        Ok(Self { starter, refill })
+    }
+
+    /// A worker for a new session: a spare one, or one started now.
+    fn take(&self) -> io::Result<Worker> {
+        loop {
+            // The lock is given back before a dead spare is dropped, which waits for its process.
+            let spare = self.starter.spares().pop();
+            let Some(mut worker) = spare else {
+                break;
+            };
+            // The thread ends only with the server.
+            let _ = self.refill.send(());
+            if matches!(worker.child.try_wait(), Ok(None)) {
+                return Ok(worker);
+            }
+        }
+        self.starter.start_worker()
+    }
+}
+
+impl Starter {
+    fn spares(&self) -> std::sync::MutexGuard<'_, Vec<Worker>> {
+        self.spares.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn start_worker(&self) -> io::Result<Worker> {
+        let profile = self.profiles.session()?;
+        let command = &self.options.worker;
+        let mut process = std::process::Command::new(&command.program);
+        process
+            .args(&command.args)
+            .env("RACT_PROFILE_DIR", profile.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            process.creation_flags(CREATE_NO_WINDOW.0);
+        }
+        let mut child = process
+            .spawn()
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", command.program.display())))?;
+        // The worker does nothing before its `Init`, so it is in its job before it can use memory or start a process. If this
+        // process ends in between, the worker sees its stdin close.
+        let mut set_up = || -> io::Result<_> {
+            let job = Job::hold(&child, self.options.session_memory_bytes)?;
+            let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+                return Err(io::Error::other("a session process with no pipes"));
+            };
+            let untaken = Arc::new(AtomicUsize::new(0));
+            let to = write_to(stdin, Arc::clone(&untaken))?;
+            let from = read_from(stdout)?;
+            Ok((job, untaken, to, from))
+        };
+        let (job, untaken, to, from) = match set_up() {
+            Ok(parts) => parts,
+            Err(e) => {
+                end(&mut child);
+                return Err(e);
+            }
+        };
+        let worker = Worker { child, to, untaken, from, over_memory: false, job, _profile: profile };
+        worker.push(self.init.clone());
+        Ok(worker)
+    }
+}
+
+/// Writes to a worker on a thread of its own, since a worker that runs JS does not read. `untaken` is what waits for it.
+fn write_to(mut pipe: impl Write + Send + 'static, untaken: Arc<AtomicUsize>) -> io::Result<mpsc::Sender<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::Builder::new().name("ract-to-worker".to_string()).stack_size(PIPE_STACK).spawn(move || {
+        for bytes in rx {
+            // A worker that is gone is noticed by the thread that reads it.
+            if pipe.write_all(&bytes).and_then(|()| pipe.flush()).is_err() {
+                return;
+            }
+            untaken.fetch_sub(bytes.len(), Ordering::SeqCst);
+        }
+    })?;
+    Ok(tx)
+}
+
+/// Reads a worker on a thread of its own. The channel is short, so a worker whose messages are not taken blocks.
+fn read_from(pipe: impl Read + Send + 'static) -> io::Result<mpsc::Receiver<FromWorker>> {
+    let (tx, rx) = mpsc::sync_channel(READ_AHEAD);
+    thread::Builder::new().name("ract-from-worker".to_string()).stack_size(PIPE_STACK).spawn(move || {
+        let mut pipe = BufReader::new(pipe);
+        loop {
+            match pipe::read(&mut pipe, MAX_FROM_WORKER) {
+                Ok(Some(msg)) => {
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("ract-server: a session process sent what cannot be read: {e}");
+                    return;
+                }
+            }
+        }
+    })?;
+    Ok(rx)
+}
+
+/// The stack of the threads that only move bytes.
+const PIPE_STACK: usize = 256 << 10;
+
+/// The process of one session. Dropping it kills the process, with any the app started, and deletes the session's profile.
+struct Worker {
+    child: Child,
+    to: mpsc::Sender<Vec<u8>>,
+    /// The bytes sent to `to` that the process has not taken.
+    untaken: Arc<AtomicUsize>,
+    /// Closed when the process ends.
+    from: mpsc::Receiver<FromWorker>,
+    /// Whether the process has asked for more memory than it may have.
+    over_memory: bool,
+    /// Dropped before the profile, whose files the processes in it may hold.
+    job: Job,
+    _profile: Profile,
+}
+
+impl Worker {
+    fn send(&self, msg: &ToWorker) -> io::Result<()> {
+        self.push(pipe::frame(msg)?);
+        Ok(())
+    }
+
+    fn push(&self, bytes: Vec<u8>) {
+        self.untaken.fetch_add(bytes.len(), Ordering::SeqCst);
+        // The thread that writes is gone when the process is, which `from` reports.
+        let _ = self.to.send(bytes);
+    }
+
+    fn over_memory(&mut self) -> bool {
+        self.over_memory = self.over_memory || self.job.over_memory();
+        self.over_memory
+    }
+
+    /// How the process ended, once its pipe has closed.
+    fn exit(&mut self) -> Option<ExitStatus> {
+        let deadline = Instant::now() + EXIT_WAIT;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            thread::sleep(IDLE);
+        }
+        None
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        end(&mut self.child);
+    }
+}
+
+fn end(child: &mut Child) {
+    // An error here is a process that has ended already.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs a new session in a worker for as long as it has a connection or a client that may come back. `handoff` is its first
+/// connection. Returns when the session ends for good.
+pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Result<(), String> {
+    let (link, slot, limit) = handoff;
+    let token = start.token.clone();
+    let mut worker = pool.take().map_err(|e| format!("no session process: {e}"))?;
+    let pid = worker.child.id();
+    eprintln!("ract-server: a session starts in process {pid}");
+    let mut connection = 1;
+    let mut opening = ToWorker::Start { connection, limit: limit as u64, start };
+    let mut client = Client::new(link, &shared.options);
+    let mut slot = Some(slot);
+    loop {
+        worker.send(&opening).map_err(|e| e.to_string())?;
+        let mut relay = Relay { connection, attached: false, relayed: 0, reported: 0, full_since: None };
+        match relay.run(&mut client, &mut worker, &token, shared) {
+            Stop::Failed(e) => {
+                shared.forget(&token);
+                return Err(format!("the session of process {pid}: {e}"));
+            }
+            // A client that left while the app started never got a token, so its session could not be resumed: it ends here.
+            Stop::Dropped if connection == 1 && !relay.attached => {
+                return Err("the client left while the app started".to_string());
+            }
+            Stop::Dropped => {}
+        }
+        worker.send(&ToWorker::Detach).map_err(|e| e.to_string())?;
+        // The socket closes now, and it no longer counts against the connection limit while the session waits.
+        drop(client);
+        drop(slot.take());
+        let Some((link, new_slot, limit)) = wait_parked(&mut worker, &token, shared)? else {
+            return Ok(());
+        };
+        client = Client::new(link, &shared.options);
+        slot = Some(new_slot);
+        connection += 1;
+        opening = ToWorker::Resume { connection, limit: limit as u64 };
+    }
+}
+
+/// Keeps a worker for its client, and returns the connection it comes back on, or None when it does not.
+fn wait_parked(worker: &mut Worker, token: &[u8], shared: &Shared) -> Result<Option<Handoff>, String> {
+    let Some(waiting) = shared.park(token) else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + shared.options.park_for;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match waiting.recv_timeout(left.min(PARKED_LOOK)) {
+            Ok(handoff) => return Ok(Some(handoff)),
+            // Forgotten, to make room for another.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        // What the worker still sends was for the connection that is gone. It is taken, so that the worker is not left
+        // blocked on it.
+        let ended = loop {
+            match worker.from.try_recv() {
+                Ok(FromWorker::End { reason, .. }) => break Some(reason),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => break worker.over_memory().then(|| "over its memory limit".to_string()),
+                Err(TryRecvError::Disconnected) => break Some("its process ended".to_string()),
+            }
+        };
+        if ended.is_none() && Instant::now() < deadline {
+            continue;
+        }
+        // A client that came back at this very moment is in the channel. With a session it gets it, and without one its
+        // connection closes, so that it asks again and is told that the session expired.
+        let back = if shared.expired(token) { waiting.recv().ok() } else { None };
+        return match ended {
+            Some(reason) => {
+                shared.forget(token);
+                Err(format!("a session without a client ended: {reason}"))
+            }
+            None => Ok(back),
+        };
+    }
+}
+
+/// One connection between a client and a worker.
+struct Relay {
+    /// Its number, which the worker answers with.
+    connection: u64,
+    /// Whether the worker has answered, so that what it sends is for this connection.
+    attached: bool,
+    /// The messages of the worker the client was given, and how many of them the worker knows to be gone.
+    relayed: u64,
+    reported: u64,
+    /// Since when the worker has taken nothing and the client is left unread.
+    full_since: Option<Instant>,
+}
+
+impl Relay {
+    fn run(&mut self, client: &mut Client, worker: &mut Worker, token: &[u8], shared: &Shared) -> Stop {
+        let mut looked = Instant::now();
+        loop {
+            let busy = match self.up(client, worker).and_then(|up| Ok(self.down(client, worker, token, shared)? || up)) {
+                Ok(busy) => busy,
+                Err(stop) => return stop,
+            };
+            if looked.elapsed() >= TICK {
+                looked = Instant::now();
+                // The app may go on after a refused allocation, but in no state anyone meant.
+                if worker.over_memory() {
+                    return died(client, worker);
+                }
+            }
+            if let Err(stop) = client.service() {
+                return stop;
+            }
+            if !busy {
+                thread::sleep(IDLE);
+            }
+        }
+    }
+
+    /// Hands the client's messages to the worker. Returns whether there was any.
+    fn up(&mut self, client: &mut Client, worker: &Worker) -> Result<bool, Stop> {
+        let mut busy = false;
+        loop {
+            if worker.untaken.load(Ordering::SeqCst) >= MAX_UNTAKEN {
+                if self.full_since.get_or_insert_with(Instant::now).elapsed() >= HUNG_AFTER {
+                    let reason = "the app does not answer";
+                    client.refuse(reason);
+                    return Err(Stop::Failed(reason.to_string()));
+                }
+                client.keep_alive()?;
+                return Ok(busy);
+            }
+            self.full_since = None;
+            let Some(bytes) = client.recv()? else {
+                return Ok(busy);
+            };
+            // A client says nothing between its Hello and the welcome.
+            if !self.attached {
+                return Err(Stop::Failed("a message before the welcome".to_string()));
+            }
+            worker.send(&ToWorker::Client(bytes)).map_err(|e| Stop::Failed(e.to_string()))?;
+            busy = true;
+        }
+    }
+
+    /// Hands the worker's messages to the client, each once its socket has taken the one before. Returns whether there was
+    /// any.
+    fn down(&mut self, client: &mut Client, worker: &mut Worker, token: &[u8], shared: &Shared) -> Result<bool, Stop> {
+        let mut busy = false;
+        for _ in 0..RELAY_BURST {
+            if !client.is_idle() {
+                break;
+            }
+            match worker.from.try_recv() {
+                Ok(FromWorker::Attached(connection)) => {
+                    self.attached = connection == self.connection;
+                    if self.attached && connection == 1 {
+                        shared.insert_live(token);
+                    }
+                }
+                Ok(FromWorker::End { reason, refusal }) => {
+                    if let Some(refusal) = refusal {
+                        client.refuse(&refusal);
+                    }
+                    return Err(Stop::Failed(reason));
+                }
+                // For a connection that is gone.
+                Ok(FromWorker::Message(_)) if !self.attached => {}
+                Ok(FromWorker::Message(bytes)) => {
+                    client.queue(bytes);
+                    self.relayed += 1;
+                    client.service()?;
+                }
+                Err(TryRecvError::Empty) => {
+                    if self.relayed > self.reported {
+                        self.reported = self.relayed;
+                        worker.send(&ToWorker::Sent(self.relayed)).map_err(|e| Stop::Failed(e.to_string()))?;
+                    }
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => return Err(died(client, worker)),
+            }
+            busy = true;
+        }
+        Ok(busy)
+    }
+}
+
+/// The end of a session whose worker is gone, or has to go. The client is told.
+fn died(client: &mut Client, worker: &mut Worker) -> Stop {
+    let reason = if worker.over_memory() {
+        "the app went over its memory limit".to_string()
+    } else {
+        let how = worker.exit().map_or_else(|| "its pipe closed".to_string(), |status| status.to_string());
+        // Asked again: the end may have come before the word of the refused allocation.
+        if worker.over_memory() {
+            "the app went over its memory limit".to_string()
+        } else {
+            eprintln!("ract-server: process {} ended by itself: {how}", worker.child.id());
+            "the app ended unexpectedly".to_string()
+        }
+    };
+    client.refuse(&reason);
+    Stop::Failed(reason)
+}

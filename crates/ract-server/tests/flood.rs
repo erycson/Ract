@@ -1,5 +1,7 @@
 //! A client that sends more messages than a person could is disconnected, and told why.
 
+mod common;
+
 use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,17 +56,20 @@ fn flood(options: Options, count: usize) -> Option<String> {
     }
 }
 
-#[test]
 fn a_burst_over_the_rate_is_slowed_down_and_not_cut() {
     // 400 go at once, and the other 200 at 200 a second.
     let started = Instant::now();
-    assert_eq!(flood(Options { max_message_rate: 200, ..Options::default() }, 600), None);
+    assert_eq!(flood(Options { max_message_rate: 200, ..common::options() }, 600), None);
     assert!(started.elapsed() >= Duration::from_millis(900), "not slowed down: {:?}", started.elapsed());
 }
 
-#[test]
 fn a_flood_that_goes_on_ends_the_connection_with_the_reason() {
-    let options = Options { max_message_rate: 50, flood_patience: Duration::from_secs(1), ..Options::default() };
+    let options = Options { max_message_rate: 50, flood_patience: Duration::from_secs(1), ..common::options() };
     let reason = flood(options, 500).expect("a refusal");
     assert!(reason.contains("too many messages"), "{reason}");
 }
+
+in_both_isolations!(
+    a_burst_over_the_rate_is_slowed_down_and_not_cut,
+    a_flood_that_goes_on_ends_the_connection_with_the_reason,
+);

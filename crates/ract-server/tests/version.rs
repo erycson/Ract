@@ -1,13 +1,15 @@
 //! The protocol version, over raw connections: a client whose `Hello` has another version is refused with a close frame that
 //! names the server's version, and the server goes on serving the clients that match.
 
+mod common;
+
 use std::net::{SocketAddr, TcpListener};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_net::{Link, NetError};
 use ract_remote::{decode, encode, refused_version, ClientMsg, Resume, ServerMsg, PROTOCOL_VERSION};
-use ract_server::{serve, AppSpec, Options};
+use ract_server::{serve, AppSpec};
 
 const APP: &str = r#"
     function App() {
@@ -21,8 +23,9 @@ fn start() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().expect("the listener's address");
     let app = AppSpec { css: String::new(), source: APP.to_string(), filename: "App.tsx".to_string() };
+    let options = common::options();
     thread::spawn(move || {
-        let _ = serve(listener, app, Options::default());
+        let _ = serve(listener, app, options);
     });
     addr
 }
@@ -43,7 +46,6 @@ fn hello(addr: SocketAddr, version: u32) -> Result<ServerMsg, NetError> {
     }
 }
 
-#[test]
 fn a_client_of_another_version_is_refused_with_the_server_version() {
     let addr = start();
     match hello(addr, PROTOCOL_VERSION + 1) {
@@ -58,3 +60,7 @@ fn a_client_of_another_version_is_refused_with_the_server_version() {
         other => panic!("a client of this version was not welcomed: {other:?}"),
     }
 }
+
+in_both_isolations!(
+    a_client_of_another_version_is_refused_with_the_server_version,
+);

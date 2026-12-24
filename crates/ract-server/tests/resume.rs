@@ -2,6 +2,8 @@
 //! runs once; a token that is wrong or never issued gets a new session; an expired session is told as such; a live token is
 //! refused; the parked sessions are capped; a silent client is dropped by the heartbeat and its session waits for it.
 
+mod common;
+
 use std::net::{SocketAddr, TcpListener};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,7 +48,7 @@ fn options() -> Options {
         heartbeat: Heartbeat::default(),
         pointer: PointerMode::Events,
         assets: AssetPolicy::default(),
-        ..Options::default()
+        ..common::options()
     }
 }
 
@@ -163,7 +165,6 @@ fn reconnect(addr: SocketAddr, token: &Token) -> (Peer, Welcome) {
     }
 }
 
-#[test]
 fn a_dropped_client_resumes_its_session_and_its_input_runs_once() {
     let addr = start(options());
     let (mut first, welcome) = Peer::connect(addr, None).expect("a first session");
@@ -188,7 +189,6 @@ fn a_dropped_client_resumes_its_session_and_its_input_runs_once() {
     assert!(has_text(again.mirror.display(), "Count 2"), "an input ran twice: the count moved past 2");
 }
 
-#[test]
 fn a_token_that_is_wrong_or_never_issued_gets_a_new_session() {
     let addr = start(options());
     let (mut first, welcome) = Peer::connect(addr, None).expect("a first session");
@@ -210,7 +210,6 @@ fn a_token_that_is_wrong_or_never_issued_gets_a_new_session() {
     assert_eq!(back.resume, Resume::Expired, "a token of the wrong length is told it expired");
 }
 
-#[test]
 fn an_expired_session_is_told_to_its_client_which_gets_a_new_one() {
     let addr = start(Options { park_for: Duration::from_millis(300), ..options() });
     let (mut first, welcome) = Peer::connect(addr, None).expect("a first session");
@@ -227,7 +226,6 @@ fn an_expired_session_is_told_to_its_client_which_gets_a_new_one() {
     again.wait_for_text("Count 0");
 }
 
-#[test]
 fn a_live_token_is_refused_until_its_connection_drops() {
     let addr = start(options());
     let (mut first, welcome) = Peer::connect(addr, None).expect("a first session");
@@ -244,7 +242,6 @@ fn a_live_token_is_refused_until_its_connection_drops() {
     again.wait_for_text("Count 1");
 }
 
-#[test]
 fn the_parked_sessions_are_capped_and_the_oldest_makes_room_for_the_newest() {
     let addr = start(Options { max_parked: 2, ..options() });
     let (mut a, welcome_a) = Peer::connect(addr, None).expect("session A");
@@ -271,7 +268,6 @@ fn the_parked_sessions_are_capped_and_the_oldest_makes_room_for_the_newest() {
     assert_eq!(back_c.resume, Resume::Resumed, "the newest session was not parked");
 }
 
-#[test]
 fn a_silent_client_is_dropped_by_the_heartbeat_and_its_session_waits_for_it() {
     let heartbeat = Heartbeat { every: Duration::from_millis(100), silence: Duration::from_millis(500) };
     let addr = start(Options { heartbeat, ..options() });
@@ -288,3 +284,12 @@ fn a_silent_client_is_dropped_by_the_heartbeat_and_its_session_waits_for_it() {
     let (_back, resumed) = reconnect(addr, &welcome.token);
     assert_eq!(resumed.resume, Resume::Resumed, "a silent client's session was not kept for it");
 }
+
+in_both_isolations!(
+    a_dropped_client_resumes_its_session_and_its_input_runs_once,
+    a_token_that_is_wrong_or_never_issued_gets_a_new_session,
+    an_expired_session_is_told_to_its_client_which_gets_a_new_one,
+    a_live_token_is_refused_until_its_connection_drops,
+    the_parked_sessions_are_capped_and_the_oldest_makes_room_for_the_newest,
+    a_silent_client_is_dropped_by_the_heartbeat_and_its_session_waits_for_it,
+);

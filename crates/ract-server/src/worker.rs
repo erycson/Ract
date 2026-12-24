@@ -1,0 +1,203 @@
+//! The worker: a process that runs one session for a supervisor, which holds its client's socket (see `pipe`). The session
+//! loop is the server's own (`serve_session`), on a pipe in place of a socket.
+
+use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter};
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
+
+use ract_dom::session::Session;
+use ract_remote::Resume;
+
+use crate::pipe::{self, FromWorker, Init, Start, ToWorker};
+use crate::{serve_session, welcome, Stop, Transport, CONNECTION_STACK};
+
+/// The messages of the supervisor read ahead of the session. Past them they wait in the pipe, and then in the supervisor.
+const READ_AHEAD: usize = 64;
+
+/// Runs a session for the supervisor on the other end of stdin and stdout, until it ends. A program that `WorkerCommand`
+/// names calls this first, before it writes anything to stdout.
+pub fn run_worker() -> Result<(), String> {
+    let (stdin, stdout) = take_pipes().map_err(|e| format!("no pipes to the server: {e}"))?;
+    let (tx, rx) = mpsc::sync_channel(READ_AHEAD);
+    let spawned = thread::Builder::new().name("ract-from-server".to_string()).spawn(move || {
+        let mut stdin = BufReader::new(stdin);
+        loop {
+            match pipe::read::<ToWorker>(&mut stdin, u32::MAX as usize) {
+                Ok(Some(msg)) => {
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
+                }
+                // The server is gone, so the session is over, whatever its app is doing.
+                Ok(None) => std::process::exit(0),
+                Err(e) => {
+                    eprintln!("ract-server: session process: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    });
+    spawned.map_err(|e| format!("no thread for the pipe: {e}"))?;
+    let session = thread::Builder::new().name("ract-session".to_string()).stack_size(CONNECTION_STACK);
+    let ran = session.spawn(move || {
+        let mut client = PipeEnd { from: rx, to: BufWriter::new(stdout), outbox: VecDeque::new(), sent: 0, taken: 0, refusal: None };
+        let Err(reason) = own(&mut client);
+        let end = FromWorker::End { reason, refusal: client.refusal.take() };
+        pipe::write(&mut client.to, &end).map_err(|e| e.to_string())
+    });
+    let ran = ran.map_err(|e| format!("no thread for the session: {e}"))?;
+    ran.join().unwrap_or_else(|_| Err("the session failed".to_string()))
+}
+
+/// Runs the session on every connection the supervisor gives it. Returns why it cannot go on; a session that ends for
+/// another reason ends with the process.
+fn own(client: &mut PipeEnd) -> Result<std::convert::Infallible, String> {
+    let Some(ToWorker::Init(app)) = client.next() else {
+        return Err("no app to run".to_string());
+    };
+    let Some(ToWorker::Start { mut connection, limit, start }) = client.next() else {
+        return Err("no session to run".to_string());
+    };
+    let mut limit = to_usize(limit);
+    let Start { token, resume: mut kind, width, height, scale } = start;
+    let Init { css, source, filename, pointer, assets } = app;
+    let mut session = Session::new(&css, &source, &filename, width, height, scale)?;
+    drop((css, source));
+    session.set_pointer_mode(pointer);
+    session.set_assets(assets);
+    // The first frame is drawn before the welcome, as it is in the server's own process.
+    let mut first = session.next_frame();
+    // The files the session has named to its client. It outlives a connection, as the session does.
+    let mut named = HashSet::new();
+    loop {
+        client.attach(connection)?;
+        welcome(client, &mut session, &token, kind, pointer)?;
+        if let Stop::Failed(e) = serve_session(client, &mut session, &mut named, std::mem::take(&mut first), limit) {
+            return Err(e);
+        }
+        // The session stands still while it has no client. What is left for the connection that is gone is passed over.
+        (connection, limit) = loop {
+            match client.next() {
+                Some(ToWorker::Resume { connection, limit }) => break (connection, to_usize(limit)),
+                Some(_) => {}
+                None => return Err("the server is gone".to_string()),
+            }
+        };
+        kind = Resume::Resumed;
+    }
+}
+
+fn to_usize(limit: u64) -> usize {
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
+/// The pipe to the supervisor, which stands for the client. The supervisor keeps the client's heartbeat and its rate.
+struct PipeEnd {
+    from: mpsc::Receiver<ToWorker>,
+    to: BufWriter<File>,
+    outbox: VecDeque<Vec<u8>>,
+    /// The messages of this connection that were sent, and how many of them the client's socket has taken.
+    sent: u64,
+    taken: u64,
+    /// What the client is to be told when the session ends.
+    refusal: Option<String>,
+}
+
+impl PipeEnd {
+    /// The next message, waited for. None when the supervisor is gone.
+    fn next(&self) -> Option<ToWorker> {
+        self.from.recv().ok()
+    }
+
+    /// Begins a connection: what is written from here on is for it.
+    fn attach(&mut self, connection: u64) -> Result<(), String> {
+        self.outbox.clear();
+        self.sent = 0;
+        self.taken = 0;
+        pipe::write(&mut self.to, &FromWorker::Attached(connection)).map_err(|e| e.to_string())
+    }
+}
+
+impl Transport for PipeEnd {
+    fn recv(&mut self) -> Result<Option<Vec<u8>>, Stop> {
+        loop {
+            match self.from.try_recv() {
+                Ok(ToWorker::Client(bytes)) => return Ok(Some(bytes)),
+                Ok(ToWorker::Sent(taken)) => self.taken = taken,
+                Ok(ToWorker::Detach) => return Err(Stop::Dropped),
+                Ok(ToWorker::Init(_) | ToWorker::Start { .. } | ToWorker::Resume { .. }) => {
+                    return Err(Stop::Failed("the server began a connection inside another".to_string()));
+                }
+                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Disconnected) => return Err(Stop::Failed("the server is gone".to_string())),
+            }
+        }
+    }
+
+    fn queue(&mut self, bytes: Vec<u8>) {
+        self.outbox.push_back(bytes);
+    }
+
+    fn is_idle(&self) -> bool {
+        self.outbox.is_empty() && self.taken == self.sent
+    }
+
+    /// Writes what is queued, and waits when the pipe is full: the supervisor reads it as the client takes it.
+    fn service(&mut self) -> Result<(), Stop> {
+        while let Some(bytes) = self.outbox.pop_front() {
+            pipe::write(&mut self.to, &FromWorker::Message(bytes)).map_err(|e| Stop::Failed(e.to_string()))?;
+            self.sent += 1;
+        }
+        Ok(())
+    }
+
+    fn refuse(&mut self, reason: &str) {
+        self.refusal = Some(reason.to_string());
+    }
+}
+
+/// Takes stdin and stdout for this process's own use. The app may print, read its input or start a process, so what those
+/// names stand for from now on is not the pipes: output goes to stderr, there is no input, and no child inherits them.
+#[cfg(windows)]
+fn take_pipes() -> io::Result<(File, File)> {
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+    use windows::Win32::System::Console::{
+        GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // SAFETY: the two handles are this process's own, and once replaced nothing else names them, so each file owns its handle.
+    unsafe {
+        let stdin = GetStdHandle(STD_INPUT_HANDLE)?;
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE)?;
+        for pipe in [stdin, stdout] {
+            if pipe.0.is_null() {
+                return Err(io::Error::other("this process was not started by a server"));
+            }
+            SetHandleInformation(pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+        }
+        SetStdHandle(STD_INPUT_HANDLE, HANDLE::default())?;
+        SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE).unwrap_or_default())?;
+        Ok((File::from_raw_handle(stdin.0), File::from_raw_handle(stdout.0)))
+    }
+}
+
+#[cfg(unix)]
+fn take_pipes() -> io::Result<(File, File)> {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    extern "C" {
+        fn dup2(from: i32, to: i32) -> i32;
+    }
+    // The copies are closed in a child, as every descriptor std makes is.
+    let stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let null = File::open("/dev/null")?;
+    // SAFETY: both sources are open, and 0 and 1 are only made to name them.
+    if unsafe { dup2(null.as_raw_fd(), 0) < 0 || dup2(2, 1) < 0 } {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((stdin, stdout))
+}

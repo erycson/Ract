@@ -1,6 +1,9 @@
 //! Where the client gets the app's files: from its own folder, from a URL on a listed host, or from the server when neither has
 //! them. The servers and the responders here listen on 127.0.0.1 only; nothing goes to the internet.
 
+#[path = "../../ract-server/tests/common/mod.rs"]
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -80,7 +83,7 @@ fn start(css: &str, source: &str, assets: AssetPolicy) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().expect("the listener's address");
     let app = AppSpec { css: css.to_string(), source: source.to_string(), filename: "App.tsx".to_string() };
-    let options = Options { assets, ..Options::default() };
+    let options = Options { assets, ..common::options() };
     thread::spawn(move || {
         let _ = serve(listener, app, options);
     });
@@ -164,7 +167,6 @@ fn connect(addr: SocketAddr, dir: PathBuf, hosts: &[String]) -> Client {
     Client::connect_with(addr, 400, 300, 1.0, assets).expect("a connection")
 }
 
-#[test]
 fn a_file_in_the_client_folder_is_read_there_and_no_bytes_come_from_the_server() {
     let folder = client_folder("local", &[("img/a.png", &PNG)]);
     let addr = start("", IMAGE_APP, AssetPolicy::new(Source::Local));
@@ -173,7 +175,6 @@ fn a_file_in_the_client_folder_is_read_there_and_no_bytes_come_from_the_server()
     assert_eq!(asset_bytes, 0, "the server sent no file: the client read its own");
 }
 
-#[test]
 fn a_file_missing_from_the_client_folder_is_sent_by_the_server() {
     let folder = client_folder("missing", &[]);
     let addr = start("", IMAGE_APP, AssetPolicy::new(Source::Local));
@@ -182,7 +183,6 @@ fn a_file_missing_from_the_client_folder_is_sent_by_the_server() {
     assert!(asset_bytes >= PNG.len(), "the server sent the picture: {asset_bytes} bytes");
 }
 
-#[test]
 fn a_file_in_the_client_folder_that_is_not_the_named_file_is_sent_by_the_server() {
     let folder = client_folder("changed", &[("img/a.png", NOT_THE_PICTURE)]);
     let addr = start("", IMAGE_APP, AssetPolicy::new(Source::Local));
@@ -191,7 +191,6 @@ fn a_file_in_the_client_folder_that_is_not_the_named_file_is_sent_by_the_server(
     assert!(asset_bytes >= PNG.len(), "the digest did not match, so the server sent the picture: {asset_bytes} bytes");
 }
 
-#[test]
 fn a_file_is_fetched_from_a_listed_host_and_the_server_sends_nothing() {
     let (host, hits) = responder(picture_only);
     let addr = start("", IMAGE_APP, AssetPolicy::new(Source::Url(format!("http://{host}"))));
@@ -201,7 +200,6 @@ fn a_file_is_fetched_from_a_listed_host_and_the_server_sends_nothing() {
     assert_eq!(hits.load(Ordering::SeqCst), 1, "the client asked the listed host once");
 }
 
-#[test]
 fn a_file_on_a_host_that_is_not_listed_is_never_requested_and_the_server_sends_it() {
     let (host, hits) = responder(|_| (200, None, PNG.to_vec()));
     let addr = start("", IMAGE_APP, AssetPolicy::new(Source::Url(format!("http://{host}"))));
@@ -211,7 +209,6 @@ fn a_file_on_a_host_that_is_not_listed_is_never_requested_and_the_server_sends_i
     assert_eq!(hits.load(Ordering::SeqCst), 0, "no host was listed, so nothing was requested");
 }
 
-#[test]
 fn a_url_that_answers_with_an_error_falls_back_to_the_server() {
     let (host, hits) = responder(|_| (404, None, Vec::new()));
     let addr = start("", IMAGE_APP, AssetPolicy::new(Source::Url(format!("http://{host}"))));
@@ -221,7 +218,6 @@ fn a_url_that_answers_with_an_error_falls_back_to_the_server() {
     assert_eq!(hits.load(Ordering::SeqCst), 1, "one request, and no retry on the same connection");
 }
 
-#[test]
 fn a_redirect_from_a_listed_host_is_not_followed() {
     let (host, hits) = responder(|path| match path {
         "/img/a.png" => (302, Some("/elsewhere.png"), Vec::new()),
@@ -235,7 +231,6 @@ fn a_redirect_from_a_listed_host_is_not_followed() {
     assert_eq!(hits.load(Ordering::SeqCst), 1, "the redirect was not followed");
 }
 
-#[test]
 fn a_font_in_the_client_folder_is_registered_from_there() {
     let folder = client_folder("font", &[("fonts/a.woff2", FONT)]);
     let policy = AssetPolicy::new(Source::Server).with_rule("fonts", Source::Local).expect("a rule");
@@ -253,7 +248,6 @@ fn a_font_in_the_client_folder_is_registered_from_there() {
     assert_eq!(asset_bytes, 0, "the server sent no font file: the client read its own");
 }
 
-#[test]
 fn a_picture_the_server_serves_travels_as_its_file_not_as_pixels() {
     let addr = start("", IMAGE_APP, AssetPolicy::default());
     let mut client = connect(addr, client_folder("file-bytes", &[]), &[]);
@@ -265,3 +259,15 @@ fn a_picture_the_server_serves_travels_as_its_file_not_as_pixels() {
     });
     assert_eq!(pixels, Some((2, 2, 16)), "the client decoded it");
 }
+
+in_both_isolations!(
+    a_file_in_the_client_folder_is_read_there_and_no_bytes_come_from_the_server,
+    a_file_missing_from_the_client_folder_is_sent_by_the_server,
+    a_file_in_the_client_folder_that_is_not_the_named_file_is_sent_by_the_server,
+    a_file_is_fetched_from_a_listed_host_and_the_server_sends_nothing,
+    a_file_on_a_host_that_is_not_listed_is_never_requested_and_the_server_sends_it,
+    a_url_that_answers_with_an_error_falls_back_to_the_server,
+    a_redirect_from_a_listed_host_is_not_followed,
+    a_font_in_the_client_folder_is_registered_from_there,
+    a_picture_the_server_serves_travels_as_its_file_not_as_pixels,
+);

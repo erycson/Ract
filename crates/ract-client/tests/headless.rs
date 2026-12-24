@@ -1,6 +1,9 @@
 //! The server and a headless client, in one process: the server listens on an ephemeral loopback port, the client has no
 //! window, receives the first frame, clicks the button, and receives the text that the click changed.
 
+#[path = "../../ract-server/tests/common/mod.rs"]
+mod common;
+
 use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,13 +25,13 @@ const APP: &str = r#"
     ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 "#;
 
-#[test]
 fn a_click_through_the_server_changes_the_text_the_client_receives() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().unwrap();
     let app = AppSpec { css: String::new(), source: APP.to_string(), filename: "App.tsx".to_string() };
+    let options = common::options();
     thread::spawn(move || {
-        let _ = serve(listener, app, Options::default());
+        let _ = serve(listener, app, options);
     });
 
     let mut client = Client::connect(addr, 400, 300, 1.0).expect("connect to the server");
@@ -68,7 +71,7 @@ const POINTER_APP: &str = r#"
 
 /// A client connected to a server running `app`, with its first frame received.
 fn connected(app: &str) -> Client {
-    connected_with(app, Options::default())
+    connected_with(app, common::options())
 }
 
 /// A client connected to a server running `app` with `options`, with its first frame received.
@@ -108,7 +111,6 @@ fn across_the_box(client: &Client) -> ((f32, f32), (f32, f32)) {
     ((x, 0.5), (x, y))
 }
 
-#[test]
 fn a_move_over_an_element_without_pointer_handlers_sends_no_pointer() {
     let mut client = connected(POINTER_APP);
     let (x, y) = text_centre(client.mirror().display(), "Plain").expect("the plain element is drawn");
@@ -117,7 +119,6 @@ fn a_move_over_an_element_without_pointer_handlers_sends_no_pointer() {
     assert_eq!(client.pointer_sent(), 0, "no element here takes the pointer, so the server is not told");
 }
 
-#[test]
 fn a_move_over_an_element_with_an_enter_handler_sends_the_pointer_and_the_app_shows_the_enter() {
     let mut client = connected(POINTER_APP);
     let (x, y) = text_centre(client.mirror().display(), "Box").expect("the box is drawn");
@@ -126,7 +127,6 @@ fn a_move_over_an_element_with_an_enter_handler_sends_the_pointer_and_the_app_sh
     wait_for(&mut client, "Enters 1 Leaves 0");
 }
 
-#[test]
 fn a_move_that_crosses_an_element_runs_its_enter_and_its_leave_in_one_message() {
     let mut client = connected(POINTER_APP);
     let (above, below) = across_the_box(&client);
@@ -137,7 +137,6 @@ fn a_move_that_crosses_an_element_runs_its_enter_and_its_leave_in_one_message() 
     wait_for(&mut client, "Enters 1 Leaves 1");
 }
 
-#[test]
 fn a_burst_of_crossings_keeps_one_message_unanswered_and_loses_no_enter_or_leave() {
     let mut client = connected(POINTER_APP);
     let (above, below) = across_the_box(&client);
@@ -155,10 +154,9 @@ fn a_burst_of_crossings_keeps_one_message_unanswered_and_loses_no_enter_or_leave
 }
 
 fn streamed(app: &str) -> Client {
-    connected_with(app, Options { pointer: PointerMode::Stream, ..Options::default() })
+    connected_with(app, Options { pointer: PointerMode::Stream, ..common::options() })
 }
 
-#[test]
 fn a_stream_client_sends_every_move_whatever_the_element_under_the_pointer() {
     let mut client = streamed(POINTER_APP);
     assert_eq!(client.pointer_mode(), PointerMode::Stream, "the welcome says the server streams its input");
@@ -186,7 +184,6 @@ const SELECT_APP: &str = r#"
     ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 "#;
 
-#[test]
 fn an_events_client_opens_a_select_itself_and_sends_nothing() {
     let mut client = connected(SELECT_APP);
     assert_eq!(client.pointer_mode(), PointerMode::Events, "the default server is told to resolve the states in the client");
@@ -197,7 +194,6 @@ fn an_events_client_opens_a_select_itself_and_sends_nothing() {
     assert_eq!(client.pointer_sent(), 0);
 }
 
-#[test]
 fn a_stream_client_sends_a_select_click_and_the_server_opens_and_runs_its_popup() {
     let mut client = streamed(SELECT_APP);
     let (x, y) = text_centre(client.mirror().display(), "Apple  v").expect("the select is drawn");
@@ -214,7 +210,6 @@ fn a_stream_client_sends_a_select_click_and_the_server_opens_and_runs_its_popup(
     wait_for(&mut client, "Choice b");
 }
 
-#[test]
 fn a_stream_client_leaves_the_state_to_the_server_and_shows_the_enter_and_the_leave() {
     let mut client = streamed(POINTER_APP);
     let (x, y) = text_centre(client.mirror().display(), "Box").expect("the box is drawn");
@@ -276,9 +271,8 @@ const LIST_PICK_APP: &str = r#"
     ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 "#;
 
-#[test]
 fn a_wheel_turn_over_a_list_with_no_listeners_is_taken_by_the_client_with_no_message() {
-    let mut client = connected_in(LIST_CSS, LIST_APP, ract_server::Options::default());
+    let mut client = connected_in(LIST_CSS, LIST_APP, common::options());
     wait_for(&mut client, "Row 0");
     let (x, y) = text_centre(client.mirror().display(), "Row 0").expect("row 0 is drawn");
     assert_eq!(client.input(Event::Wheel { x, y, dx: 0.0, dy: -40.0 }).unwrap(), None, "the client moves the list itself");
@@ -290,9 +284,8 @@ fn a_wheel_turn_over_a_list_with_no_listeners_is_taken_by_the_client_with_no_mes
     assert_eq!(client.mirror().server_scroll("list"), Some(0.0), "the server has not been told the offset yet");
 }
 
-#[test]
 fn a_click_on_a_row_after_a_local_turn_runs_the_handler_of_the_row_under_the_pointer() {
-    let mut client = connected_in(LIST_CSS, LIST_PICK_APP, ract_server::Options::default());
+    let mut client = connected_in(LIST_CSS, LIST_PICK_APP, common::options());
     wait_for(&mut client, "Row 0");
     let (x, y) = text_centre(client.mirror().display(), "Row 0").expect("row 0 is drawn");
     assert_eq!(client.input(Event::Wheel { x, y, dx: 0.0, dy: -40.0 }).unwrap(), None, "the client moves the list itself");
@@ -306,9 +299,8 @@ fn a_click_on_a_row_after_a_local_turn_runs_the_handler_of_the_row_under_the_poi
     assert_eq!(client.mirror().server_scroll("list"), Some(40.0), "the server painted the list at the offset the client showed");
 }
 
-#[test]
 fn a_wheel_turn_over_a_list_with_a_listener_goes_to_the_server_and_the_server_moves_it() {
-    let mut client = connected_in(LIST_CSS, LIST_LISTENER_APP, ract_server::Options::default());
+    let mut client = connected_in(LIST_CSS, LIST_LISTENER_APP, common::options());
     wait_for(&mut client, "Row 0");
     let (x, y) = text_centre(client.mirror().display(), "Row 0").expect("row 0 is drawn");
     assert!(matches!(client.input(Event::Wheel { x, y, dx: 0.0, dy: -40.0 }), Ok(Some(_))), "the server takes the turn");
@@ -324,9 +316,8 @@ fn a_wheel_turn_over_a_list_with_a_listener_goes_to_the_server_and_the_server_mo
     }
 }
 
-#[test]
 fn a_press_after_a_local_turn_hears_the_offset_first_and_the_button_under_the_list_still_runs() {
-    let mut client = connected_in(LIST_CSS, LIST_APP, ract_server::Options::default());
+    let mut client = connected_in(LIST_CSS, LIST_APP, common::options());
     wait_for(&mut client, "Row 0");
     let (x, y) = text_centre(client.mirror().display(), "Row 0").expect("row 0 is drawn");
     assert_eq!(client.input(Event::Wheel { x, y, dx: 0.0, dy: -40.0 }).unwrap(), None);
@@ -339,3 +330,19 @@ fn a_press_after_a_local_turn_hears_the_offset_first_and_the_button_under_the_li
     wait_for(&mut client, "Clicks 1");
     assert_eq!(client.mirror().server_scroll("list"), Some(40.0), "the server painted the list at the offset the client showed");
 }
+
+in_both_isolations!(
+    a_click_through_the_server_changes_the_text_the_client_receives,
+    a_move_over_an_element_without_pointer_handlers_sends_no_pointer,
+    a_move_over_an_element_with_an_enter_handler_sends_the_pointer_and_the_app_shows_the_enter,
+    a_move_that_crosses_an_element_runs_its_enter_and_its_leave_in_one_message,
+    a_burst_of_crossings_keeps_one_message_unanswered_and_loses_no_enter_or_leave,
+    a_stream_client_sends_every_move_whatever_the_element_under_the_pointer,
+    an_events_client_opens_a_select_itself_and_sends_nothing,
+    a_stream_client_sends_a_select_click_and_the_server_opens_and_runs_its_popup,
+    a_stream_client_leaves_the_state_to_the_server_and_shows_the_enter_and_the_leave,
+    a_wheel_turn_over_a_list_with_no_listeners_is_taken_by_the_client_with_no_message,
+    a_click_on_a_row_after_a_local_turn_runs_the_handler_of_the_row_under_the_pointer,
+    a_wheel_turn_over_a_list_with_a_listener_goes_to_the_server_and_the_server_moves_it,
+    a_press_after_a_local_turn_hears_the_offset_first_and_the_button_under_the_list_still_runs,
+);

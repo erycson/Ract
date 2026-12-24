@@ -1,5 +1,7 @@
 //! A client that gives up while the app starts leaves no session behind.
 
+mod common;
+
 use std::net::{SocketAddr, TcpListener};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,13 +43,12 @@ fn welcome(link: &mut Link) -> Option<(Token, Resume)> {
     }
 }
 
-#[test]
 fn a_client_that_leaves_while_the_app_starts_does_not_take_a_parked_place() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().expect("the listener's address");
     let app = AppSpec { css: String::new(), source: APP.to_string(), filename: "App.tsx".to_string() };
     // One place for a session without a client, so an orphan would push out the one parked there.
-    let options = Options { max_parked: 1, ..Options::default() };
+    let options = Options { max_parked: 1, ..common::options() };
     thread::spawn(move || {
         let _ = serve(listener, app, options);
     });
@@ -66,3 +67,7 @@ fn a_client_that_leaves_while_the_app_starts_does_not_take_a_parked_place() {
     let (_, resume) = welcome(&mut again).expect("the resumed session");
     assert_eq!(resume, Resume::Resumed);
 }
+
+in_both_isolations!(
+    a_client_that_leaves_while_the_app_starts_does_not_take_a_parked_place,
+);
