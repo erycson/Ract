@@ -18,6 +18,7 @@ impl RenderState {
         on_change: Option<TextChangeHandler>,
         on_key_down: Option<TextChangeHandler>,
         multiline: bool,
+        disabled: bool,
         node_path: &str,
         idx: u32,
     ) -> Element {
@@ -41,9 +42,15 @@ impl RenderState {
             let sw_style = style;
             return Element::button(sw_style, toggle_click, Vec::new());
         }
-        let id = props
-            .and_then(|p| get_str(p, "id"))
-            .unwrap_or_else(|| format!("input-{node_path}"));
+        // An input without an id is a disabled one (see `TextInputProps`).
+        let id = if disabled {
+            String::new()
+        } else {
+            props
+                .and_then(|p| get_str(p, "id"))
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| format!("input-{node_path}"))
+        };
         let value = props
             .and_then(|p| get_str(p, "value"))
             .unwrap_or_default();
@@ -52,7 +59,7 @@ impl RenderState {
             .unwrap_or_default();
         let auto_focus = props
             .and_then(|p| p.get::<_, Value<'js>>("autoFocus").ok())
-            .is_some_and(|value| val_to_bool(&value));
+            .is_some_and(|value| !disabled && val_to_bool(&value));
         let el = self.arena.element(idx);
         let placeholder_style = self.stylesheet.resolve_placeholder_style(&el, &style);
         let mut focused_style = self.stylesheet.resolve_state(&el, &style, ElementState::FOCUS).unwrap_or_else(|| style.clone());
@@ -83,6 +90,7 @@ impl RenderState {
     ) -> Element {
         let id = props
             .and_then(|p| get_str(p, "id"))
+            .filter(|id| !id.is_empty())
             .unwrap_or_else(|| format!("ce-{node_path}"));
         let placeholder = props
             .and_then(|p| {
@@ -118,6 +126,7 @@ impl RenderState {
         props: Option<&Object<'js>>,
         style: Style,
         on_change: Option<TextChangeHandler>,
+        disabled: bool,
     ) -> Element {
         let cur_val = props
             .and_then(|p| get_str(p, "value"))
@@ -182,8 +191,10 @@ impl RenderState {
         // A click opens the select's popup (see `SelectInfo`), so the box itself takes no click handler. The popup's choice
         // runs `on_change`, if the select has one.
         let mut element = Element::button(sel_style, None, vec![Element::span(txt_style, label)]);
-        if let Element::Button { select, .. } = &mut element {
-            if !opts.is_empty() {
+        if let Element::Button { select, on_click, .. } = &mut element {
+            if disabled {
+                *on_click = Some(ClickHandler::inert());
+            } else if !opts.is_empty() {
                 *select = Some(SelectInfo { options: opts, selected: cur_idx, on_choose: on_change });
             }
         }

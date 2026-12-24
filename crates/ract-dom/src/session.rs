@@ -1064,6 +1064,30 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_control_takes_no_click_and_no_text_and_neither_does_what_is_behind_it() {
+        let app = include_str!("../tests/disabled_controls.jsx");
+        for mode in [PointerMode::Events, PointerMode::Stream] {
+            let app = format!(r#"{app} ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#);
+            let mut remote = Remote::start("", &app);
+            remote.session.set_pointer_mode(mode);
+            remote.draw();
+            for row in 0..9 {
+                remote.input(Event::Char { ch: 'x' });
+                remote.click(20.0, 28.0 * row as f32 + 14.0);
+                remote.draw();
+                remote.input(Event::Char { ch: 'x' });
+                remote.input(Event::Key { virtual_key: 0x0D, down: true });
+                remote.draw();
+                assert!(!remote.mirror.popup_open());
+            }
+            let shown = texts(remote.screen.commands());
+            assert!(shown.contains(&"Log legend outer enabled outer.".to_string()), "{mode:?}: {shown:?}");
+            assert!(shown.contains(&"input".to_string()) && shown.contains(&"area".to_string()), "{mode:?}: {shown:?}");
+            assert!(!shown.contains(&"Second".to_string()), "{mode:?}: {shown:?}");
+        }
+    }
+
+    #[test]
     fn a_select_opens_highlights_scrolls_and_closes_with_no_message_to_the_server() {
         let mut remote = Remote::start("", SELECT_APP);
         assert_eq!(remote.mirror.selects().len(), 1, "the select is one the client may open");

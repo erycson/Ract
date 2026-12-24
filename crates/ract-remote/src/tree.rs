@@ -101,6 +101,11 @@ pub struct StyleId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Target(pub u64);
 
+impl Target {
+    /// The click of a disabled control. The client takes it there and sends nothing, and it names no closure of the server.
+    pub const NOTHING: Target = Target(u64::MAX);
+}
+
 /// What a pointer handler hears, with the discriminants of `aura_core::PointerKind`: the bit of each in a `kinds` mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PointerKind {

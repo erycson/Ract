@@ -52,6 +52,15 @@ impl Handler<dyn Fn()> {
     pub fn new(run: impl Fn() + 'static) -> Self {
         Self { run: Rc::new(run), key: 0 }
     }
+
+    /// The handler of a disabled control: it takes the click, so what is behind the control does not get it, and does nothing.
+    pub fn inert() -> Self {
+        Self::new(|| {}).with_key(u64::MAX)
+    }
+
+    pub fn is_inert(&self) -> bool {
+        self.key == u64::MAX
+    }
 }
 
 impl Handler<dyn Fn(String)> {
@@ -122,6 +131,7 @@ pub struct SelectInfo {
 
 #[derive(Clone)]
 pub struct TextInputProps {
+    /// What names it for the focus. An input with none is disabled: it takes no focus, so no text, and swallows its clicks.
     pub id: String,
     pub value: String,
     pub placeholder: String,

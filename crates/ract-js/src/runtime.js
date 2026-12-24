@@ -1073,6 +1073,8 @@
     return rootContainer ?? doc.body;
   }
 
+  const DISABLEABLE = new Set(["button", "input", "select", "textarea"]);
+
   // Order follows React 17+: capture root-to-target, the target's own listeners, native bubble listeners
   // below the root container, React handlers target-to-root (click and press only), then native bubble
   // listeners on the root container and above. stopPropagation applies across all of these.
@@ -1096,7 +1098,10 @@
       if (reactAware) {
         for (let i = 0; i < reactTop && !stops.stop; i++) {
           if (i > 0 && !event.bubbles) break;
-          const handler = hostGeometry.get(path[i])?.reactClick;
+          const record = hostGeometry.get(path[i]);
+          // React gives a disabled control no click, not even one that bubbles from its content.
+          if (record?.props?.disabled && DISABLEABLE.has(record.tag)) continue;
+          const handler = record?.reactClick;
           if (typeof handler !== "function") continue;
           event.currentTarget = path[i];
           handler(event);

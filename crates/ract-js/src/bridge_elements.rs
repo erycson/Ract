@@ -11,8 +11,8 @@ use ract_css::HoverStyles;
 
 use crate::bridge_arena::NONE;
 
-use crate::bridge::{layout_nums, propagate_text_style, RenderState};
-use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_str};
+use crate::bridge::{layout_nums, propagate_text_style, Fieldset, RenderState};
+use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_bool, val_to_str};
 
 /// Which closure of a node a handler is. It is part of the handler's key, as a node may have one of each.
 #[derive(Clone, Copy)]
@@ -150,6 +150,22 @@ impl RenderState {
             return self.render_svg_element(ctx, obj, props.as_ref(), style);
         }
 
+        let own_disabled = props
+            .as_ref()
+            .and_then(|p| p.get::<_, Value<'js>>("disabled").ok())
+            .is_some_and(|value| val_to_bool(&value));
+        let around = self.fieldset;
+        let is_control = matches!(tag.as_str(), "button" | "input" | "select" | "textarea" | "Pressable" | "TextInput");
+        let disabled = is_control && (own_disabled || around.disabled);
+        // A fragment has no element, so its children are the fieldset's own.
+        if tag != "__fragment__" {
+            self.fieldset = match around.legend {
+                _ if tag == "fieldset" && own_disabled => Fieldset { disabled: true, legend: Some(around.disabled) },
+                Some(outer) if tag == "legend" => Fieldset { disabled: outer, legend: None },
+                _ => Fieldset { disabled: around.disabled, legend: None },
+            };
+        }
+
         let mut children = self.collect_children(
             ctx,
             obj,
@@ -157,6 +173,9 @@ impl RenderState {
             &grid_frs,
             node_path,
         );
+        if tag != "__fragment__" {
+            self.fieldset = Fieldset { legend: around.legend.filter(|_| tag != "legend"), ..around };
+        }
 
         let has_before = style.before_style.is_some();
         if let Some(before) = style.before_style.take() {
@@ -191,6 +210,9 @@ impl RenderState {
             }
         }
         let on_click = props.as_ref().and_then(|p| {
+            if disabled {
+                return Some(ClickHandler::inert());
+            }
             let id = get_num(p, "__onClickId")?;
             let id_usize = id as usize;
             let eng = self.engine.clone();
@@ -244,7 +266,7 @@ impl RenderState {
             };
         }
 
-        let text_callback = |name: &str, kind| props.as_ref().and_then(|p| {
+        let text_callback = |name: &str, kind| props.as_ref().filter(|_| !disabled).and_then(|p| {
             let id = get_num(p, name)?;
             let id_usize = id as usize;
             let eng = self.engine.clone();
@@ -326,12 +348,12 @@ impl RenderState {
                     Element::ScrollView(ScrollViewProps { id, style, children })
                 }
                 "TextInput" | "input" => {
-                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, false, node_path, idx)
+                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, false, disabled, node_path, idx)
                 }
                 "textarea" => {
-                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, true, node_path, idx)
+                    self.build_input_element(ctx, props.as_ref(), style, on_click, on_change, on_key_down, true, disabled, node_path, idx)
                 }
-                "select" => self.build_select_element(obj, props.as_ref(), style, on_change),
+                "select" => self.build_select_element(obj, props.as_ref(), style, on_change, disabled),
                 "Pressable" | "button" | "a" => {
                     let kids = propagate_text_style(&style, children);
                     Element::button(style, on_click, kids)

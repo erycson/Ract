@@ -48,6 +48,18 @@ pub(crate) struct RenderState {
     scroll_offsets: aura_core::events::ScrollOffsets,
     /// Synchronous layouts run so far.
     sync_layouts: usize,
+    /// The disabled fieldset around the node being built.
+    pub(crate) fieldset: Fieldset,
+}
+
+/// What a disabled `<fieldset>` means for the node being built: it disables every control in it, except those in its first
+/// `<legend>`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Fieldset {
+    pub(crate) disabled: bool,
+    /// Among the children of a disabled fieldset whose first legend has not come: whether that fieldset is itself in a
+    /// disabled one.
+    pub(crate) legend: Option<bool>,
 }
 
 /// The ctx userdata handle to the render state.
@@ -460,6 +472,7 @@ impl RenderState {
             measurer: Box::new(fallback_measure),
             scroll_offsets: Rc::default(),
             sync_layouts: 0,
+            fieldset: Fieldset::default(),
         }
     }
 

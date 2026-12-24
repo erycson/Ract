@@ -10,7 +10,7 @@ use aura_render::select::{Look, SelectSlot};
 use aura_render::DisplayCommand;
 
 use crate::calc_tree::CalcTree;
-use crate::element::LayoutBox;
+use crate::element::{ClickHandler, LayoutBox};
 use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
 use crate::inline::{layout_paragraph, WrapMode};
 use crate::layout_tree::{built_style, BuiltKind, BuiltNode, TextMeasure};
@@ -556,6 +556,10 @@ pub(crate) fn collect_commands(
                 });
             }
             ctx.commands.push(DisplayCommand::PopClip);
+            if id.is_empty() {
+                ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: ClickHandler::inert() });
+                return;
+            }
             ctx.inputs.push(TextInputTarget {
                 id: id.clone(),
                 rect,
@@ -805,7 +809,6 @@ pub(crate) fn find_hit_by_label<'a>(
 
 #[cfg(test)]
 mod tests {
-    use crate::ClickHandler;
     use super::*;
     use crate::element::{Element, ImageProps, InlineRun};
     use crate::layout_tree::build_taffy_node;

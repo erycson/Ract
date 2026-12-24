@@ -994,3 +994,19 @@ fn a_frame_of_commands_is_an_error_on_a_connection_of_trees() {
     let result = client.receive(&encode(&frame).unwrap(), &mut Received::default(), &mut Vec::new(), &mut false);
     assert!(result.unwrap_err().contains("screen trees"));
 }
+
+#[test]
+fn a_disabled_control_sends_no_act_and_neither_does_what_is_behind_it() {
+    let mut rig = Rig::new(include_str!("../../ract-dom/tests/disabled_controls.jsx"));
+    for row in 0..9 {
+        rig.typed("x");
+        rig.press(20.0, 28.0 * row as f32 + 14.0);
+        rig.draw();
+        rig.typed("x");
+        rig.enter();
+        assert_eq!(rig.acts().is_empty(), ![6, 8].contains(&row), "row {row}: {:?}", rig.acts());
+        rig.settle();
+        assert!(!rig.shows("Second"));
+    }
+    rig.assert_shows(&["Log legend outer enabled outer.", "input", "area"]);
+}

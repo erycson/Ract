@@ -77,8 +77,8 @@ impl Handlers {
         let mut target = Target(handler.key());
         loop {
             match self.actions.get(&target) {
-                // 0 is the key of a closure that has none.
-                None if target.0 != 0 => {
+                // 0 is the key of a closure that has none, and `NOTHING` is no closure's.
+                None if target.0 != 0 && target != Target::NOTHING => {
                     self.actions.insert(target, make());
                     return target;
                 }
@@ -255,6 +255,9 @@ impl Walk<'_> {
 
     fn click(&mut self, handler: &Option<ClickHandler>) -> Option<Target> {
         let handler = handler.as_ref()?;
+        if handler.is_inert() {
+            return Some(Target::NOTHING);
+        }
         let same = |a: &Action| matches!(a, Action::Click(other) if other.ptr_eq(handler));
         Some(self.handlers.add(handler, same, || Action::Click(handler.clone())))
     }

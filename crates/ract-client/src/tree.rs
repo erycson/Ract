@@ -670,6 +670,9 @@ impl Builder<'_> {
 
     fn click(&self, target: Option<Target>) -> Option<ClickHandler> {
         let target = target?;
+        if target == Target::NOTHING {
+            return Some(ClickHandler::inert());
+        }
         let calls = Rc::clone(self.calls);
         let run = move || {
             let rect = current_click_rect().unwrap_or(ComputedRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 });
