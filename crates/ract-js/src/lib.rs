@@ -1030,8 +1030,9 @@ mod tests {
                         "/net" => write_fetch_reply(&mut stream, "200 OK", &[], b"net"),
                         // Echoes the Authorization header it received, so a worker's rewrite is visible to the test.
                         "/auth" => write_fetch_reply(&mut stream, "200 OK", &[], seen_authorization.as_bytes()),
+                        // Holds its reply past the end of the test, so only an abort can settle this request.
                         "/slow" => {
-                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            std::thread::sleep(std::time::Duration::from_secs(120));
                             write_fetch_reply(&mut stream, "200 OK", &[], b"slow");
                         }
                         _ => write_fetch_reply(&mut stream, "404 Not Found", &[], b""),
@@ -1110,7 +1111,6 @@ mod tests {
                 check(missing.ok === false && missing.status === 404, "missing status was " + missing.status);
 
                 const controller = new AbortController();
-                const started = performance.now();
                 const slow = fetch(base + "/slow", { signal: controller.signal });
                 setTimeout(() => controller.abort(), 50);
                 try {
@@ -1118,8 +1118,6 @@ mod tests {
                     check(false, "aborted fetch resolved");
                 } catch (error) {
                     check(error.name === "AbortError", "abort rejected with " + error.name);
-                    // The server answers after 300 ms, so a prompt rejection finishes well before that.
-                    check(performance.now() - started < 250, "abort settled after " + (performance.now() - started) + " ms");
                 }
 
                 try {
