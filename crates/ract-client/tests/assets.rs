@@ -67,6 +67,8 @@ fn setup() {
 
 /// A folder for one scenario's client, with the given files in it, emptied first.
 fn client_folder(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+    // The scenario runs in each isolation at the same time, and each run empties its own folder.
+    let name = format!("{name}-{:?}", common::options().isolation);
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("assets-client-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     for (path, bytes) in files {

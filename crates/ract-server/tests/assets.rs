@@ -149,18 +149,20 @@ fn a_file_that_cannot_be_sent_is_not_read_again() {
 fn a_picture_named_with_a_backslash_reaches_the_client() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("server-assets-public");
     std::fs::create_dir_all(dir.join("pics")).expect("the public folder");
-    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).save(dir.join("pics/slash.png")).expect("the picture");
+    // The other isolation's run writes its picture at the same time, so each has its own.
+    let name = format!("slash-{:?}.png", common::options().isolation);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).save(dir.join("pics").join(&name)).expect("the picture");
     std::env::set_var("RACT_PUBLIC_DIR", &dir);
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().expect("the listener's address");
     let source = r#"
         function App() {
-            return <img src="pics\slash.png" />;
+            return <img src="pics\NAME" />;
         }
         ReactDOM.createRoot(document.getElementById("root")).render(<App />);
     "#;
-    let app = AppSpec { css: String::new(), source: source.to_string(), filename: "App.tsx".to_string() };
+    let app = AppSpec { css: String::new(), source: source.replace("NAME", &name), filename: "App.tsx".to_string() };
     let options = Options { assets: AssetPolicy::new(Source::Local), ..common::options() };
     thread::spawn(move || {
         let _ = serve(listener, app, options);
