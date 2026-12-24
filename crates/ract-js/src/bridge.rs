@@ -25,7 +25,7 @@ pub struct JsEngine {
     pub(crate) state: Rc<RefCell<RenderState>>,
     devtools: std::sync::Arc<crate::devtools::DevToolsState>,
     /// The engine's limits and whether it passed one.
-    watch: Arc<Watch>,
+    pub(crate) watch: Arc<Watch>,
 }
 
 /// What a render and a synchronous layout need: the stylesheet, the caches that conversion fills, the

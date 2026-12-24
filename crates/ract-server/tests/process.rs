@@ -430,7 +430,14 @@ fn ends_alone(server: &Server, button: &str, reason: &str) -> Duration {
     greedy.wait_for_text("Count 0");
     let started = Instant::now();
     greedy.click(1, button);
-    let told = refusal(&mut greedy);
+    // The other client is read meanwhile: the server drops one that stays silent for as long as a turn may last here.
+    let told = loop {
+        if let Err(e) = greedy.next(Instant::now() + Duration::from_millis(50)) {
+            break e;
+        }
+        other.read_for(Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(60), "the connection is still open");
+    };
     let took = started.elapsed();
     assert!(told.contains("refused") && told.contains(reason), "{told}");
     other.click(1, "Click");
@@ -440,10 +447,14 @@ fn ends_alone(server: &Server, button: &str, reason: &str) -> Duration {
     took
 }
 
-/// Whether an app given a turn of 2 s was ended at its limit: not before it, and well before the 30 s after which the
-/// watchdog of a session's process would end it. The upper bound leaves room for a loaded machine.
+/// The turn limit of the apps that are meant to pass it. Starting an app is a turn too, and a debug build on a loaded
+/// machine must get through it.
+const TURN_SECS: &str = "8";
+
+/// Whether an app given a turn of `TURN_SECS` was ended at its limit: not before it, and before the 30 s after which the
+/// watchdog of a session's process would end it.
 fn ended_by_the_turn_limit(took: Duration) -> bool {
-    took >= Duration::from_millis(1800) && took < Duration::from_secs(25)
+    took >= Duration::from_millis(7800) && took < Duration::from_secs(28)
 }
 
 #[test]
@@ -457,7 +468,7 @@ fn an_app_that_passes_its_javascript_memory_is_ended_with_that_reason() {
 #[test]
 fn an_app_that_does_not_yield_is_ended_after_the_turn_limit() {
     for mode in MODES {
-        let server = limited("turn", mode, &["--js-turn-secs", "2"]);
+        let server = limited("turn", mode, &["--js-turn-secs", TURN_SECS]);
         let took = ends_alone(&server, "Loop", "the app ran too long without yielding");
         assert!(ended_by_the_turn_limit(took), "{mode}: {took:?}");
     }
@@ -466,7 +477,7 @@ fn an_app_that_does_not_yield_is_ended_after_the_turn_limit() {
 #[test]
 fn a_webassembly_loop_is_ended_after_the_turn_limit() {
     for mode in MODES {
-        let server = limited("wasm", mode, &["--js-turn-secs", "2"]);
+        let server = limited("wasm", mode, &["--js-turn-secs", TURN_SECS]);
         let took = ends_alone(&server, "Wasm", "the app ran too long without yielding");
         assert!(ended_by_the_turn_limit(took), "{mode}: {took:?}");
     }
@@ -482,7 +493,7 @@ fn an_app_that_passes_a_limit_while_it_starts_says_which() {
     ];
     for mode in MODES {
         for (index, (app, reason)) in apps.iter().enumerate() {
-            let args = ["--isolation", mode, "--js-turn-secs", "2", "--js-memory-mib", "128"];
+            let args = ["--isolation", mode, "--js-turn-secs", TURN_SECS, "--js-memory-mib", "128"];
             let server = Server::start_app(&format!("startup-{index}-{mode}"), app, &args, &[]);
             let told = match Peer::connect(server.addr, None) {
                 Ok((mut peer, _)) => refusal(&mut peer),
@@ -496,7 +507,7 @@ fn an_app_that_passes_a_limit_while_it_starts_says_which() {
 #[test]
 fn a_worker_that_passes_a_limit_ends_alone_and_the_app_goes_on() {
     for mode in MODES {
-        let server = limited("worker", mode, &["--js-turn-secs", "2", "--js-memory-mib", "128"]);
+        let server = limited("worker", mode, &["--js-turn-secs", TURN_SECS, "--js-memory-mib", "128"]);
         let (mut peer, _) = server.connect();
         peer.wait_for_text("Count 0");
         peer.click(1, "Work");
@@ -525,7 +536,7 @@ fn a_heavy_render_within_the_limits_is_not_interrupted() {
 /// Two turns that each stay within the limit but together pass the stall time: a timer that keeps busy, then the render
 /// it asks for.
 const BUSY_TURNS_APP: &str = r#"
-    const busy = () => { const end = Date.now() + 2500; while (Date.now() < end) {} };
+    const busy = () => { const end = Date.now() + 6000; while (Date.now() < end) {} };
     function App() {
         const [state, setState] = React.useState("Idle");
         if (state === "Busy") busy();
@@ -539,7 +550,7 @@ const BUSY_TURNS_APP: &str = r#"
 
 #[test]
 fn turns_within_the_limit_that_add_up_past_the_stall_time_do_not_end_the_session() {
-    let args = ["--app-stall-secs", "4", "--js-turn-secs", "3"];
+    let args = ["--app-stall-secs", "9", "--js-turn-secs", "8"];
     let server = Server::start_app("busy-turns", BUSY_TURNS_APP, &args, &[]);
     let (mut peer, _) = server.connect();
     peer.wait_for_text("State Idle");

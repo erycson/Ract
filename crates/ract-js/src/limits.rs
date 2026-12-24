@@ -81,6 +81,8 @@ fn turn_boundary() {
 /// The state of one runtime's limits, shared by its allocator, its interrupt handler and its host.
 pub(crate) struct Watch {
     limits: JsLimits,
+    /// `limits.turn` in nanoseconds, apart so that a test can shorten it once an engine has started.
+    turn: AtomicU64,
     start: Instant,
     /// Nanoseconds after `start` at which the running turn is over. Zero between turns.
     deadline: AtomicU64,
@@ -106,6 +108,7 @@ impl Watch {
     pub(crate) fn new(limits: JsLimits, cancelled: Arc<AtomicBool>) -> Arc<Self> {
         let mut watch = Self {
             limits,
+            turn: AtomicU64::new(limits.turn.as_nanos() as u64),
             start: Instant::now(),
             deadline: AtomicU64::new(0),
             fault: AtomicU8::new(0),
@@ -178,7 +181,7 @@ impl Watch {
         }
         if self.depth.fetch_add(1, Ordering::Relaxed) == 0 {
             turn_boundary();
-            let limit = self.limits.turn.as_nanos() as u64;
+            let limit = self.turn.load(Ordering::Relaxed);
             if limit != 0 {
                 self.deadline.store(self.now().saturating_add(limit), Ordering::Relaxed);
             }
@@ -477,21 +480,21 @@ mod tests {
 
     #[test]
     fn a_late_turn_faults_and_time_blocked_does_not_count() {
-        let watch = Watch::new(limits(0, 100), Default::default());
+        let watch = Watch::new(limits(0, 2_000), Default::default());
         let turn = watch.enter();
-        watch.blocked(|| std::thread::sleep(Duration::from_millis(400)));
+        watch.blocked(|| std::thread::sleep(Duration::from_millis(3_000)));
         assert!(!watch.should_stop());
         drop(turn);
         assert_eq!(watch.fault(), None);
         let turn = watch.enter();
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(2_500));
         drop(turn);
         assert_eq!(watch.fault(), Some(Fault::Turn));
     }
 
     #[test]
     fn a_wait_in_a_worker_is_not_part_of_its_turn() {
-        let watch = Watch::new(limits(0, 1_000), Default::default());
+        let watch = Watch::new(limits(0, 3_000), Default::default());
         let rt = runtime(&watch, false).expect("a runtime");
         let ctx = Context::full(&rt).expect("a context");
         ctx.with(|q| {
@@ -505,7 +508,7 @@ mod tests {
         run(
             &ctx,
             "const a = new Int32Array(new SharedArrayBuffer(8)), b = new BigInt64Array(new SharedArrayBuffer(8));
-             if (Atomics.wait(a, 0, 0, 1500) !== 'timed-out' || Atomics.wait(b, 0, 0n, 1) !== 'timed-out') throw 1;
+             if (Atomics.wait(a, 0, 0, 4000) !== 'timed-out' || Atomics.wait(b, 0, 0n, 1) !== 'timed-out') throw 1;
              if (Atomics.wait(a, '0', 1) !== 'not-equal' || Atomics.wait.length !== 4) throw 2;
              for (let i = 0; i < 100000; i++);",
         )
@@ -575,7 +578,7 @@ mod tests {
 
     #[test]
     fn an_app_that_catches_a_refusal_and_goes_on_is_stopped() {
-        let watch = Watch::new(limits(16, 5_000), Default::default());
+        let watch = Watch::new(limits(16, 60_000), Default::default());
         let (_rt, ctx) = scripted(&watch);
         let turn = watch.enter();
         let script = "(async () => { await 0; let head = null; for (;;) { try { for (;;) head = { next: head }; } catch {} } })();";
@@ -661,6 +664,14 @@ mod tests {
         JsEngine::new_with_limits("", None, (800.0, 600.0), limits).expect("an engine").0
     }
 
+    /// An engine whose turns, once it has started, last `turn_ms`. Starting is a turn too, and in a debug build on a
+    /// loaded machine it takes longer than a test wants to wait for a loop to be ended.
+    fn started_then_given(turn_ms: u64) -> JsEngine {
+        let engine = engine(limits(0, 600_000));
+        engine.watch.turn.store(Duration::from_millis(turn_ms).as_nanos() as u64, Ordering::Relaxed);
+        engine
+    }
+
     fn flag(engine: &JsEngine) -> bool {
         engine.ctx.with(|q| q.globals().get::<_, Value>("__second").ok().and_then(|v| v.as_bool()).unwrap_or(false))
     }
@@ -674,7 +685,7 @@ mod tests {
                  Promise.resolve().then(() => { globalThis.__second = true; });
              }, 0);",
         ] {
-            let mut engine = engine(limits(0, 2_000));
+            let mut engine = started_then_given(2_000);
             engine.eval_script(script).expect("the app starts");
             std::thread::sleep(Duration::from_millis(20));
             engine.tick();
@@ -685,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_getter_read_between_turns_has_a_deadline() {
-        let mut engine = engine(limits(0, 2_000));
+        let mut engine = started_then_given(2_000);
         engine
             .eval_script("Object.defineProperty(globalThis, '__ract_viewport_reads', { get() { for (;;); } });")
             .expect("the app starts");
