@@ -65,12 +65,15 @@ pub struct Assembler {
     limit: usize,
     message: Vec<u8>,
     asset: Option<(Digest, Vec<u8>)>,
+    /// The totals the first pieces of the message and of the file gave.
+    message_total: usize,
+    asset_total: usize,
 }
 
 impl Assembler {
     /// An assembler that takes no file or message of more than `limit` bytes.
     pub fn new(limit: usize) -> Self {
-        Self { limit, message: Vec::new(), asset: None }
+        Self { limit, message: Vec::new(), asset: None, message_total: 0, asset_total: 0 }
     }
 
     /// Takes one message as it came. A message that is not a piece comes back as it is; a piece gives None until the one
@@ -83,16 +86,21 @@ impl Assembler {
         if total > self.limit {
             return Err(WireError::OverLimit { len: total, limit: self.limit });
         }
-        let buffer = match of {
-            ChunkOf::Message => &mut self.message,
+        let (buffer, pinned) = match of {
+            ChunkOf::Message => (&mut self.message, &mut self.message_total),
             ChunkOf::Asset(digest) => {
                 let (current, buffer) = self.asset.get_or_insert_with(|| (digest, Vec::new()));
                 if *current != digest {
                     return Err(WireError::BadChunk);
                 }
-                buffer
+                (buffer, &mut self.asset_total)
             }
         };
+        if buffer.is_empty() {
+            *pinned = total;
+        } else if total != *pinned {
+            return Err(WireError::BadChunk);
+        }
         if data.is_empty() || data.len() > total.saturating_sub(buffer.len()) {
             return Err(WireError::BadChunk);
         }
@@ -153,6 +161,18 @@ mod tests {
             assert!(wire.len() <= 64 * 1024 + 64, "a piece of {} bytes", wire.len());
             if last {
                 break;
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_piece_fixes_the_total() {
+        let chunk = |of, total| ServerMsg::Chunk { of, total, data: vec![0; 2] };
+        for of in [ChunkOf::Message, ChunkOf::Asset([1; 32])] {
+            for total in [4, 8] {
+                let mut assembler = Assembler::new(100);
+                assert_eq!(assembler.take(chunk(of, 6)), Ok(None));
+                assert_eq!(assembler.take(chunk(of, total)), Err(WireError::BadChunk), "a total of {total} after 6");
             }
         }
     }
