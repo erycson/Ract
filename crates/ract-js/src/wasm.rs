@@ -12,10 +12,10 @@ use rquickjs::{
     Result as QjsResult, TypedArray, Value,
 };
 use wasmtime::{
+    UpdateDeadline,
     Config, Engine, ExternType, Func, Instance, Memory, MemoryType, Module, Ref, Store, Trap, Val, ValType,
 };
 
-use crate::limits::Fault;
 use crate::qjs::{throw_err, throw_range, throw_type, val_to_bool, val_to_f64, val_to_str};
 
 struct CompiledModule(Module);
@@ -111,9 +111,9 @@ fn engine() -> &'static Engine {
 /// How often the epoch advances, which is how far past its turn Wasm may run.
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 
-/// Gives the next run in `store` what is left of the running turn.
+/// Holds the next run in `store` to the running turn.
 fn set_deadline(ctx: &Ctx<'_>, store: &mut Store<Option<HostCall>>) {
-    let Some(left) = crate::limits::of(ctx).and_then(|watch| watch.time_left()) else {
+    let Some(watch) = crate::limits::of(ctx).filter(|watch| watch.can_stop()) else {
         store.set_epoch_deadline(u64::MAX / 2);
         return;
     };
@@ -124,7 +124,14 @@ fn set_deadline(ctx: &Ctx<'_>, store: &mut Store<Option<HostCall>>) {
             engine().increment_epoch();
         });
     });
-    store.set_epoch_deadline((left.as_millis() / EPOCH_TICK.as_millis()) as u64 + 1);
+    // Asked at every tick, as the QuickJS interrupt handler is: a turn that is over, a fault or a cancellation stops it.
+    store.epoch_deadline_callback(move |_| {
+        if watch.should_stop() {
+            return Err(Trap::Interrupt.into());
+        }
+        Ok(UpdateDeadline::Continue(1))
+    });
+    store.set_epoch_deadline(1);
 }
 
 fn bytes_from_val<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> QjsResult<Vec<u8>> {
@@ -194,12 +201,6 @@ fn run_with_host<'js, T>(
 }
 
 fn wasm_error<'js>(ctx: &Ctx<'js>, err: wasmtime::Error, linking: bool) -> QjsError {
-    // The epoch ran out. The error below is one the app can catch, so the runtime is faulted here.
-    if matches!(err.downcast_ref::<Trap>(), Some(Trap::Interrupt)) {
-        if let Some(watch) = crate::limits::of(ctx) {
-            watch.trip(Fault::Turn);
-        }
-    }
     let name = if linking && !err.is::<Trap>() {
         "LinkError"
     } else {

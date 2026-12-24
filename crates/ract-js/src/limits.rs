@@ -87,6 +87,8 @@ pub(crate) struct Watch {
     fault: AtomicU8,
     /// Set by the owner of a worker that no longer wants it.
     cancelled: Arc<AtomicBool>,
+    /// Whether the runtime has an interrupt handler for `cancelled`.
+    cancellable: AtomicBool,
     /// Turns entered and not left.
     depth: AtomicU32,
     /// Bytes of the QuickJS heap, and of the buffers Rust holds for it.
@@ -108,6 +110,7 @@ impl Watch {
             deadline: AtomicU64::new(0),
             fault: AtomicU8::new(0),
             cancelled,
+            cancellable: AtomicBool::new(false),
             depth: AtomicU32::new(0),
             heap: AtomicUsize::new(0),
             external: AtomicUsize::new(0),
@@ -145,12 +148,9 @@ impl Watch {
         self.fault().is_some() || self.cancelled.load(Ordering::Relaxed)
     }
 
-    /// What is left of the running turn, when one is running.
-    pub(crate) fn time_left(&self) -> Option<Duration> {
-        match self.deadline.load(Ordering::Relaxed) {
-            0 => None,
-            deadline => Some(Duration::from_nanos(deadline.saturating_sub(self.now()))),
-        }
+    /// Whether a script of the runtime can be stopped while it runs.
+    pub(crate) fn can_stop(&self) -> bool {
+        !self.limits.turn.is_zero() || self.cancellable.load(Ordering::Relaxed)
     }
 
     fn now(&self) -> u64 {
@@ -359,6 +359,7 @@ pub(crate) fn runtime(watch: &Arc<Watch>, interruptible: bool) -> rquickjs::Resu
         0 => Runtime::new()?,
         _ => Runtime::new_with_alloc(Capped(Arc::clone(watch)))?,
     };
+    watch.cancellable.store(interruptible, Ordering::Relaxed);
     if interruptible || watch.limits() != JsLimits::default() {
         let watch = Arc::clone(watch);
         rt.set_interrupt_handler(Some(Box::new(move || watch.should_stop())));
@@ -623,6 +624,37 @@ mod tests {
         run(&ctx, "delete globalThis.a; delete globalThis.b; delete globalThis.c;").expect("they are dropped");
         rt.run_gc();
         assert_eq!(watch.external.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_cancelled_runtime_stops_wasm_with_no_turn_limit() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let watch = Watch::new(JsLimits::default(), Arc::clone(&cancelled));
+        let rt = runtime(&watch, true).expect("a runtime");
+        let ctx = Context::full(&rt).expect("a context");
+        ctx.with(|q| {
+            store(&q, &watch).expect("the watch");
+            crate::wasm::install(&q).expect("WebAssembly");
+        });
+        let (sent, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancelled.store(true, Ordering::Relaxed);
+            // A loop that does not end would hang the test: fail the run instead.
+            if done.recv_timeout(Duration::from_secs(30)).is_err() {
+                eprintln!("the Wasm loop was not stopped");
+                std::process::abort();
+            }
+        });
+        // (module (func (export "f") (loop br 0)))
+        let result = run(
+            &ctx,
+            "const code = new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,1,1,102,0,0,
+                 10,9,1,7,0,3,64,12,0,11,11]);
+             new WebAssembly.Instance(new WebAssembly.Module(code)).exports.f();",
+        );
+        sent.send(()).expect("the guard");
+        assert!(result.is_err());
     }
 
     fn engine(limits: JsLimits) -> JsEngine {
