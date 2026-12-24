@@ -1391,7 +1391,7 @@ mod table_tests {
         let clicked = Rc::new(Cell::new(false));
         let handler: ClickHandler = {
             let clicked = Rc::clone(&clicked);
-            Rc::new(move || clicked.set(true))
+            ClickHandler::new(move || clicked.set(true))
         };
         let striped = Element::div(role(TableRole::Row), Some(handler), vec![cell(vec![text("a")]), cell(vec![text("b")])]);
         let el = table(Style::default(), vec![striped]);

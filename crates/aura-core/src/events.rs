@@ -239,7 +239,7 @@ impl InteractionState {
             parent,
             rect,
             kinds: spec.kinds,
-            handler: Rc::clone(&spec.handler),
+            handler: spec.handler.clone(),
         });
         self.pointer_stack.borrow_mut().push(spec.key);
         PointerScope { state: Some(self) }
@@ -306,7 +306,7 @@ impl InteractionState {
             .filter_map(|(key, kind, target)| {
                 // A host the later paint dropped has no region, so no call reaches a stale callback.
                 let region = regions.iter().rev().find(|r| r.key == key)?;
-                (region.kinds & kind.bit() != 0).then(|| (Rc::clone(&region.handler), kind, target))
+                (region.kinds & kind.bit() != 0).then(|| (region.handler.clone(), kind, target))
             })
             .collect()
     }
@@ -592,7 +592,7 @@ mod tests {
             value: "Olá".to_string(),
             multiline: false,
             auto_focus: false,
-            on_change: Some(Rc::new(move |s| *latest_cb.borrow_mut() = s)),
+            on_change: Some(TextChangeHandler::new(move |s| *latest_cb.borrow_mut() = s)),
             on_key_down: None,
         }];
 
@@ -605,7 +605,7 @@ mod tests {
             value: "Oláç".to_string(),
             multiline: false,
             auto_focus: false,
-            on_change: Some(Rc::new(move |s| *latest.borrow_mut() = s)),
+            on_change: Some(TextChangeHandler::new(move |s| *latest.borrow_mut() = s)),
             on_key_down: None,
         }];
         let changed = Cell::new(false);
@@ -621,7 +621,7 @@ mod tests {
         let hits = vec![HitTarget {
             index: 1,
             rect: ComputedRect { x: 0.0, y: 0.0, width: 50.0, height: 50.0 },
-            on_click: Rc::new(|| {}),
+            on_click: ClickHandler::new(|| {}),
         }];
         assert!(state.update_hover(25.0, 25.0, &hits));
         assert!(state.is_hovered(0), "the container must stay hovered over its clickable child");
@@ -637,7 +637,7 @@ mod tests {
     /// A spec whose handler logs its calls to `calls` and answers `redraw`.
     fn logging(calls: &Calls, key: u64, kinds: u8, redraw: bool) -> PointerSpec {
         let calls = Rc::clone(calls);
-        let handler: PointerHandler = Rc::new(move |kind, _x, _y, target| {
+        let handler = PointerHandler::new(move |kind, _x, _y, target| {
             calls.borrow_mut().push((key, kind, target));
             redraw
         });

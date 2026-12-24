@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use aura_core::{
-    ClickHandler, Color, Edges, Element, InlineRun, OverflowMode, PointerHandler, PointerSpec, ScrollViewProps, Style,
+    ClickHandler, Color, Edges, Element, InlineRun, LayoutHandler, OverflowMode, PointerHandler, PointerSpec, ScrollViewProps, Style,
     TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
@@ -13,6 +13,29 @@ use crate::bridge_arena::NONE;
 
 use crate::bridge::{layout_nums, propagate_text_style, RenderState};
 use crate::qjs::{arr_get, arr_len, get_bool, get_num, get_str, val_to_str};
+
+/// Which closure of a node a handler is. It is part of the handler's key, as a node may have one of each.
+#[derive(Clone, Copy)]
+enum HandlerKind {
+    Click,
+    Change,
+    KeyDown,
+    Layout,
+    Pointer,
+}
+
+/// The key of a node's handler (see `aura_core::Handler`): the same in every render for the same node. The runtime's slot
+/// of the node holds its React keys, so a list that reorders keeps the key of each item. A node the app made with DOM calls
+/// has no slot and takes its mount id. `node_path` is for a node with neither.
+fn handler_key(node: &Object<'_>, node_path: &str, kind: HandlerKind) -> u64 {
+    let place = match (get_str(node, "slot"), get_num(node, "__mountId")) {
+        (Some(slot), _) => slot,
+        (None, Some(mount)) => format!("#{mount}"),
+        (None, None) => format!("/{node_path}"),
+    };
+    // 0 is the key of a handler that has none.
+    crate::fnv1a64(format!("{place}\n{}", kind as u8).as_bytes()).max(1)
+}
 
 impl RenderState {
     /// `list_number` is the number of a list item among its siblings, which its marker shows, and None for any other node.
@@ -171,7 +194,7 @@ impl RenderState {
             let id = get_num(p, "__onClickId")?;
             let id_usize = id as usize;
             let eng = self.engine.clone();
-            Some(Rc::new(move || {
+            Some(ClickHandler::new(move || {
                 let Some(eng) = eng.upgrade() else { return };
                 let mut engine = eng.borrow_mut();
                 let arg = aura_core::events::current_click_rect()
@@ -180,7 +203,7 @@ impl RenderState {
                     Some(nums) => engine.invoke_callback_f64_slice(id_usize, &nums),
                     None => engine.invoke_callback_unit(id_usize),
                 }
-            }) as ClickHandler)
+            }).with_key(handler_key(obj, node_path, HandlerKind::Click)))
         });
         // Block containers whose children are all text-only inline content lay out as one paragraph.
         let paragraph = if !children.is_empty()
@@ -221,18 +244,18 @@ impl RenderState {
             };
         }
 
-        let text_callback = |name: &str| props.as_ref().and_then(|p| {
+        let text_callback = |name: &str, kind| props.as_ref().and_then(|p| {
             let id = get_num(p, name)?;
             let id_usize = id as usize;
             let eng = self.engine.clone();
-            Some(Rc::new(move |new_val: String| {
+            Some(TextChangeHandler::new(move |new_val| {
                 if let Some(eng) = eng.upgrade() {
                     eng.borrow_mut().invoke_callback_str(id_usize, &new_val);
                 }
-            }) as TextChangeHandler)
+            }).with_key(handler_key(obj, node_path, kind)))
         });
-        let on_change = text_callback("__onChangeId");
-        let on_key_down = text_callback("__onKeyDownId");
+        let on_change = text_callback("__onChangeId", HandlerKind::Change);
+        let on_key_down = text_callback("__onKeyDownId", HandlerKind::KeyDown);
 
         // The element's mount id, which the loader uses to retry a failed CSS background when the element remounts.
         let mount = get_num(obj, "__mountId").map_or(0, |id| id as u32);
@@ -370,7 +393,7 @@ impl RenderState {
         let mut element = if let Some(id) = on_layout {
             let engine = self.engine.clone();
             let sink = Rc::clone(&self.bounds_sink);
-            Element::Measured(Box::new(element), Rc::new(move |layout| {
+            let handler = LayoutHandler::new(move |layout| {
                 let nums = layout_nums(&layout);
                 // During a synchronous layout the box is kept for the caller, which delivers it without a borrow.
                 if let Some(batch) = sink.borrow_mut().as_mut() {
@@ -380,7 +403,8 @@ impl RenderState {
                 if let Some(eng) = engine.upgrade() {
                     eng.borrow_mut().dispatch_callback_f64_slice(id as usize, &nums, false);
                 }
-            }))
+            });
+            Element::Measured(Box::new(element), handler.with_key(handler_key(obj, node_path, HandlerKind::Layout)))
         } else {
             element
         };
@@ -394,13 +418,14 @@ impl RenderState {
         });
         if let Some((id, key, kinds)) = pointer.filter(|(_, _, kinds)| *kinds != 0) {
             let engine = self.engine.clone();
-            let handler: PointerHandler = Rc::new(move |kind, x, y, target| {
+            let handler = PointerHandler::new(move |kind, x, y, target| {
                 let Some(eng) = engine.upgrade() else { return false };
                 let nums = [f64::from(kind as u8), f64::from(x), f64::from(y), target as f64];
                 let mut eng = eng.borrow_mut();
                 eng.dispatch_callback_f64_slice(id as usize, &nums, false);
                 eng.is_dirty()
             });
+            let handler = handler.with_key(handler_key(obj, node_path, HandlerKind::Pointer));
             element = Element::Pointer(Box::new(element), PointerSpec { key: key as u64, kinds, handler });
         }
         element
@@ -888,7 +913,7 @@ fn push_run(runs: &mut Vec<InlineRun>, style: Style, text: &str, on_click: Optio
 fn same_handler(a: &Option<ClickHandler>, b: &Option<ClickHandler>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        (Some(a), Some(b)) => a.ptr_eq(b),
         _ => false,
     }
 }

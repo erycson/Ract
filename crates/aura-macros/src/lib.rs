@@ -204,7 +204,7 @@ fn expand_node(node: &JsxNode) -> TokenStream2 {
                         style_expr = quote! { #expr };
                     }
                     ("onClick" | "on_click" | "onPress" | "on_press", JsxAttrValue::Expr(expr)) => {
-                        on_click_expr = quote! { Some(::std::rc::Rc::new(#expr)) };
+                        on_click_expr = quote! { Some(::aura_core::ClickHandler::new(#expr)) };
                     }
                     _ => {}
                 }

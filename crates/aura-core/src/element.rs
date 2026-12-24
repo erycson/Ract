@@ -1,13 +1,76 @@
 //! Declarative Element tree definitions for Aura / Ract UI.
 
+use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use aura_layout::{ComputedRect, Style};
 
-pub type ClickHandler = Rc<dyn Fn()>;
-pub type TextChangeHandler = Rc<dyn Fn(String)>;
-pub type LayoutHandler = Rc<dyn Fn(LayoutBox)>;
+/// A closure of an element, and the key that names it. A clone is the same closure under the same key.
+///
+/// The key is for a server that sends the tree without its closures: the client names a closure by it. It is the same each
+/// time the element is rendered, though the closure is a new one. 0 is no key, which is what a closure gets here.
+pub struct Handler<F: ?Sized> {
+    run: Rc<F>,
+    key: u64,
+}
+
+impl<F: ?Sized> Handler<F> {
+    pub fn with_key(self, key: u64) -> Self {
+        Self { key, ..self }
+    }
+
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// Whether both are the same closure.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.run, &other.run)
+    }
+}
+
+impl<F: ?Sized> Clone for Handler<F> {
+    fn clone(&self) -> Self {
+        Self { run: Rc::clone(&self.run), key: self.key }
+    }
+}
+
+impl<F: ?Sized> Deref for Handler<F> {
+    type Target = F;
+
+    fn deref(&self) -> &F {
+        &self.run
+    }
+}
+
+pub type ClickHandler = Handler<dyn Fn()>;
+pub type TextChangeHandler = Handler<dyn Fn(String)>;
+pub type LayoutHandler = Handler<dyn Fn(LayoutBox)>;
+
+impl Handler<dyn Fn()> {
+    pub fn new(run: impl Fn() + 'static) -> Self {
+        Self { run: Rc::new(run), key: 0 }
+    }
+}
+
+impl Handler<dyn Fn(String)> {
+    pub fn new(run: impl Fn(String) + 'static) -> Self {
+        Self { run: Rc::new(run), key: 0 }
+    }
+}
+
+impl Handler<dyn Fn(LayoutBox)> {
+    pub fn new(run: impl Fn(LayoutBox) + 'static) -> Self {
+        Self { run: Rc::new(run), key: 0 }
+    }
+}
+
+impl Handler<dyn Fn(PointerKind, f32, f32, u64) -> bool> {
+    pub fn new(run: impl Fn(PointerKind, f32, f32, u64) -> bool + 'static) -> Self {
+        Self { run: Rc::new(run), key: 0 }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct LayoutBox {
@@ -37,7 +100,7 @@ impl PointerKind {
 
 /// Called with the kind, the pointer's window position in CSS pixels, and the key of the innermost box under the pointer
 /// (the box itself for enter and leave). Returns whether the handler changed state, so the frame has to be drawn again.
-pub type PointerHandler = Rc<dyn Fn(PointerKind, f32, f32, u64) -> bool>;
+pub type PointerHandler = Handler<dyn Fn(PointerKind, f32, f32, u64) -> bool>;
 
 /// A box that hears the pointer: its key, which is stable across frames, the kinds it wants as a mask of `PointerKind::bit`,
 /// and the handler. A box that wants no kind is not a pointer box at all.

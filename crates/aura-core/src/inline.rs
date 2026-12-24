@@ -263,7 +263,6 @@ pub fn layout_paragraph(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::rc::Rc;
 
     /// Every char is 10px wide and each line is 20px tall.
     fn fake(text: &str, _fs: f32, _fw: u16, _lh: f32, _ls: f32, _max: Option<f32>) -> (f32, f32) {
@@ -275,7 +274,7 @@ mod tests {
     }
 
     fn link(text: &str) -> InlineRun {
-        InlineRun { on_click: Some(Rc::new(|| {})), ..run(text) }
+        InlineRun { on_click: Some(crate::element::ClickHandler::new(|| {})), ..run(text) }
     }
 
     fn line_texts(layout: &ParagraphLayout) -> Vec<String> {

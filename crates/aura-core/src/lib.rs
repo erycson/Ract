@@ -18,7 +18,7 @@ pub use aura_render::{
     content_digest, decode_image_bytes, perf, rasterize_svg, rasterize_svg_intrinsic, AssetFile, TextFonts, TextMeasurer,
 };
 pub use element::{
-    ClickHandler, Element, ImageProps, InlineRun, PointerHandler, PointerKind, PointerSpec, ScrollViewProps, SelectInfo,
+    ClickHandler, Element, Handler, ImageProps, InlineRun, LayoutBox, LayoutHandler, PointerHandler, PointerKind, PointerSpec, ScrollViewProps, SelectInfo,
     TextChangeHandler, TextInputProps,
 };
 pub use hooks::{use_effect, use_memo, use_ref, use_state, HookContext, StateSetter};

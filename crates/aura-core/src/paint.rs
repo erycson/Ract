@@ -1,6 +1,5 @@
 //! DisplayCommand collection, z-index layering, and hit-target lookup.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
@@ -265,7 +264,7 @@ pub(crate) fn collect_commands(
                 ctx.commands.push(DisplayCommand::Quad { rect, style: quad_style });
                 paint_background(ctx.commands, rect, node);
                 if let Some(cb) = on_click {
-                    ctx.hits.push(HitTarget { index: idx, rect, on_click: Rc::clone(cb) });
+                    ctx.hits.push(HitTarget { index: idx, rect, on_click: cb.clone() });
                 }
                 if hover_style.is_some() || *hover_anchor {
                     ctx.interaction.add_hover_region(idx, rect);
@@ -532,7 +531,7 @@ pub(crate) fn collect_commands(
                 file: file.clone(),
             });
             if let Some(cb) = on_click {
-                ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: Rc::clone(cb) });
+                ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: cb.clone() });
             }
         }
         BuiltKind::Paragraph { style, runs, on_click } => {
@@ -542,7 +541,7 @@ pub(crate) fn collect_commands(
             paint_background(ctx.commands, rect, node);
             // The container takes no quad index, so the hover pass bookkeeping in the Quad arm is unchanged.
             if let Some(cb) = on_click {
-                ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: Rc::clone(cb) });
+                ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: cb.clone() });
             }
             let inset_l = layout.padding.left + layout.border.left;
             let inset_r = layout.padding.right + layout.border.right;
@@ -601,7 +600,7 @@ pub(crate) fn collect_commands(
                         color: Color { a: text_style.color.a * text_style.opacity, ..text_style.color },
                     });
                     if let Some(cb) = &run.on_click {
-                        ctx.hits.push(HitTarget { index: ctx.hit_counter, rect: seg_rect, on_click: Rc::clone(cb) });
+                        ctx.hits.push(HitTarget { index: ctx.hit_counter, rect: seg_rect, on_click: cb.clone() });
                     }
                 }
             }
@@ -759,6 +758,7 @@ pub(crate) fn find_hit_by_label<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::ClickHandler;
     use super::*;
     use crate::element::{Element, ImageProps, InlineRun};
     use crate::layout_tree::build_taffy_node;
@@ -837,7 +837,7 @@ mod tests {
             })
         };
         let mut tree: CalcTree<TextMeasure> = CalcTree::new();
-        let root = build_taffy_node(&mut tree, &image(Some(Rc::new(|| {}))), (400.0, 400.0)).pop().unwrap();
+        let root = build_taffy_node(&mut tree, &image(Some(ClickHandler::new(|| {}))), (400.0, 400.0)).pop().unwrap();
         tree.compute_layout(
             root.taffy_id,
             Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(400.0) },
@@ -860,7 +860,7 @@ mod tests {
     fn hover_style_survives_a_clickable_child_under_the_cursor() {
         let child = Element::div(
             Style { width: Val::Px(50.0), height: Val::Px(50.0), ..Default::default() },
-            Some(Rc::new(|| {})),
+            Some(ClickHandler::new(|| {})),
             Vec::new(),
         );
         let container = Element::Div {
@@ -1039,7 +1039,7 @@ mod tests {
             style: Style { width: Val::Px(200.0), text_align: Align::Center, ..Default::default() },
             runs: vec![
                 InlineRun { text: "Hello ".into(), style: Style::default(), on_click: None },
-                InlineRun { text: "world".into(), style: Style::default(), on_click: Some(Rc::new(|| {})) },
+                InlineRun { text: "world".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})) },
             ],
             on_click: None,
         };
@@ -1084,7 +1084,7 @@ mod tests {
         // A block with only a top border, holding text and a link: its runs make a paragraph that still paints the border.
         let runs = vec![
             InlineRun { text: "Have a backup? ".into(), style: Style::default(), on_click: None },
-            InlineRun { text: "Restore".into(), style: Style::default(), on_click: Some(Rc::new(|| {})) },
+            InlineRun { text: "Restore".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})) },
         ];
         let el = Element::Paragraph {
             style: Style { width: Val::Px(200.0), border_widths: [1.0, 0.0, 0.0, 0.0], border_color: Color::BLACK, ..Default::default() },
@@ -1773,7 +1773,7 @@ mod tests {
             style: Style { width: Val::Px(600.0), ..Default::default() },
             runs: vec![
                 InlineRun { text: "Otherwise you can ".into(), style: Style::default(), on_click: None },
-                InlineRun { text: link.into(), style: Style::default(), on_click: Some(Rc::new(|| {})) },
+                InlineRun { text: link.into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})) },
                 InlineRun { text: " and connect it".into(), style: Style::default(), on_click: None },
             ],
             on_click: None,

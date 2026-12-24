@@ -1,6 +1,5 @@
 //! Specialized HTML/React control builders (`input`, `select`, `text` containers).
 
-use std::rc::Rc;
 
 use aura_core::{ClickHandler, Element, SelectInfo, Style, TextChangeHandler, TextInputProps};
 use rquickjs::{Ctx, Object, Value};
@@ -34,7 +33,10 @@ impl RenderState {
                 .unwrap_or(false);
             let next_str = if checked { "false".to_string() } else { "true".to_string() };
             let toggle_click: Option<ClickHandler> = on_change
-                .map(|cb| Rc::new(move || cb(next_str.clone())) as ClickHandler)
+                .map(|cb| {
+                    let key = cb.key();
+                    ClickHandler::new(move || cb(next_str.clone())).with_key(key)
+                })
                 .or(on_click);
             let sw_style = style;
             return Element::button(sw_style, toggle_click, Vec::new());

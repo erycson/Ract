@@ -395,6 +395,11 @@ impl FrameState {
         }
     }
 
+    /// How many times this state has laid a root out. A frame that reuses the last layout does not count.
+    pub fn layouts(&self) -> u64 {
+        self.frame_layout.count
+    }
+
     /// Draws one frame: the root element, then the fonts it found, then layout and paint. `size` is the window in
     /// pixels. Returns the display list, and whether focus moved while painting, in which case the frame wants one more.
     pub fn draw<T: FrameText>(
@@ -404,6 +409,18 @@ impl FrameState {
         size: (u32, u32),
         scale: f32,
     ) -> (Vec<DisplayCommand>, bool) {
+        let root_el = self.render(root_component, text, size, scale);
+        self.lay_out(&root_el, text, size, scale)
+    }
+
+    /// The first half of `draw`: the root element, and the fonts it found registered in `text`.
+    pub fn render<T: FrameText>(
+        &mut self,
+        root_component: &mut dyn FnMut(&mut HookContext, f64, f64, f64) -> Element,
+        text: &mut T,
+        size: (u32, u32),
+        scale: f32,
+    ) -> Element {
         self.cx.reset_cursor();
         let ratio = f64::from(scale);
         let js_start = std::time::Instant::now();
@@ -418,8 +435,9 @@ impl FrameState {
         self.cx.flush_effects();
         // Fonts the render found are registered before layout, so this frame already measures and draws with them.
         let inbox = std::mem::take(&mut *self.fonts.borrow_mut());
-        // Fonts change the widths the last layout measured with, so that layout is made again.
-        if !inbox.faces.is_empty() || inbox.sans_family.is_some() {
+        // Fonts change the widths the last layout measured with, so that layout is made again. So does a new root, even when
+        // this frame is not laid out and a later one is.
+        if !inbox.faces.is_empty() || inbox.sans_family.is_some() || !self.cx.root_unchanged() {
             self.frame_layout.key = None;
         }
         for font in inbox.faces {
@@ -428,7 +446,17 @@ impl FrameState {
         if let Some(family) = inbox.sans_family {
             text.use_sans_family(&family);
         }
+        root_el
+    }
 
+    /// The second half of `draw`: the layout and paint of `root_el`, which `render` just returned.
+    pub fn lay_out<T: FrameText>(
+        &mut self,
+        root_el: &Element,
+        text: &mut T,
+        size: (u32, u32),
+        scale: f32,
+    ) -> (Vec<DisplayCommand>, bool) {
         let vp = (size.0 as f32 / scale, size.1 as f32 / scale);
         let mut commands = Vec::new();
         self.hits.clear();
@@ -450,7 +478,8 @@ impl FrameState {
         let key = [vp.0.to_bits(), vp.1.to_bits(), scale.to_bits()];
         let reused = layout_still_holds(self.cx.root_unchanged(), self.frame_layout.key, key);
         if !reused {
-            self.frame_layout.built = layout_frame(&root_el, vp.0, vp.1, &mut measure_fn);
+            self.frame_layout.built = layout_frame(root_el, vp.0, vp.1, &mut measure_fn);
+            self.frame_layout.count += 1;
             self.frame_layout.key = Some(key);
         }
         crate::perf::note("layout_reused", u8::from(reused));
@@ -734,6 +763,8 @@ fn measure_text_leaf(
 struct FrameLayout {
     key: Option<[u32; 3]>,
     built: Option<(CalcTree<TextMeasure>, BuiltNode)>,
+    /// How many layouts were made.
+    count: u64,
 }
 
 /// Whether the last layout holds for this frame: the root is the element it laid out, and the window size and scale are the
@@ -779,7 +810,7 @@ mod popup_tests {
     fn page(log: &Log, with_handler: bool) -> Element {
         let on_choose: Option<TextChangeHandler> = with_handler.then(|| {
             let log = Rc::clone(log);
-            Rc::new(move |value: String| log.borrow_mut().push(value)) as TextChangeHandler
+            TextChangeHandler::new(move |value| log.borrow_mut().push(value))
         });
         let options = vec![
             ("apple".to_string(), "Apple".to_string()),
