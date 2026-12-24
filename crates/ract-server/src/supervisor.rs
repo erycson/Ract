@@ -26,6 +26,8 @@ const HUNG_AFTER: Duration = Duration::from_secs(30);
 const RELAY_BURST: usize = 64;
 /// How often a parked worker is looked at, for its end and for what it still had to say.
 const PARKED_LOOK: Duration = Duration::from_millis(50);
+/// The messages of a parked worker taken before its deadline and its client are looked for again.
+const PARKED_BATCH: usize = 64;
 /// How long the end of a worker whose pipe has closed is waited for, to say how it ended.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
 
@@ -312,18 +314,8 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        // What the worker still sends was for the connection that is gone. It is taken, so that the worker is not left
-        // blocked on it.
-        let ended = loop {
-            match worker.from.try_recv() {
-                Ok(FromWorker::End { reason, .. }) => break Some(one_line(&reason)),
-                // One of an earlier connection may still be on its way; no other has been opened.
-                Ok(FromWorker::Attached(number)) if number > connection => break Some(unexpected(number)),
-                Ok(_) => {}
-                Err(TryRecvError::Empty) => break worker.over_memory().then(|| "over its memory limit".to_string()),
-                Err(TryRecvError::Disconnected) => break Some("its process ended".to_string()),
-            }
-        };
+        let ended = drain_parked(&worker.from, connection)
+            .or_else(|| worker.over_memory().then(|| "over its memory limit".to_string()));
         if ended.is_none() && Instant::now() < deadline {
             continue;
         }
@@ -337,6 +329,23 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
             None => Ok(back),
         };
     }
+}
+
+/// Takes some of what a parked worker sends, which was for the connection that is gone, so that the worker is not left
+/// blocked on it. Returns why the session is over, if it is. A worker may send without end, so this takes no more than
+/// `PARKED_BATCH` messages.
+fn drain_parked(from: &mpsc::Receiver<FromWorker>, connection: u64) -> Option<String> {
+    for _ in 0..PARKED_BATCH {
+        match from.try_recv() {
+            Ok(FromWorker::End { reason, .. }) => return Some(one_line(&reason)),
+            // One of an earlier connection may still be on its way; no other has been opened.
+            Ok(FromWorker::Attached(number)) if number > connection => return Some(unexpected(number)),
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => return Some("its process ended".to_string()),
+        }
+    }
+    None
 }
 
 /// One connection between a client and a worker.
@@ -470,4 +479,19 @@ fn died(client: &mut Client, worker: &mut Worker) -> Stop {
     };
     client.refuse(&reason);
     Stop::Failed(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_parked_worker_that_keeps_sending_is_not_drained_without_end() {
+        let (to, from) = mpsc::channel();
+        for _ in 0..10 * PARKED_BATCH {
+            to.send(FromWorker::Message(Vec::new())).unwrap();
+        }
+        assert_eq!(drain_parked(&from, 1), None);
+        assert_eq!(from.try_iter().count(), 9 * PARKED_BATCH, "what one look takes");
+    }
 }
