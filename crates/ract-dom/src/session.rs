@@ -2,7 +2,9 @@
 //! `FrameUpdate` with the images the client has not been sent yet. Layout and paint are the window's own, through
 //! `FrameState`, and text is measured with the window's font handling, through `TextFonts`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use aura_core::runner::{FontFile, FrameState, FrameText};
@@ -11,7 +13,7 @@ use ract_remote::{
     AssetPolicy, Button, Cmd, Digest, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError,
 };
 
-use crate::{engine_root, read_asset, startup_fonts, tick_app, AppHost, AppSource, JsEngine};
+use crate::{engine_root, find_asset, read_asset_at, startup_fonts, tick_app, AppHost, AppSource, JsEngine};
 
 /// One font or sans family registered on the session. It is sent to a client as the message `font_message` makes of it.
 enum FontItem {
@@ -51,6 +53,9 @@ pub struct Session {
     /// The scroll views of the last frame drawn, by id, with the furthest each can be moved: its content less its height.
     /// A client's scroll is taken only for these, and held to that range.
     scroll_limits: HashMap<String, f32>,
+    /// The file each referenced digest was found at, with the path it was referenced by. `asset` reads that file again
+    /// rather than search the app's folders, and searches again only when the file is gone or no longer has those bytes.
+    resolved: RefCell<HashMap<Digest, (String, PathBuf)>>,
 }
 
 /// The window's text handling, with each font and sans family it takes noted in `fonts`, so that the session can send
@@ -134,6 +139,7 @@ impl Session {
             stream: false,
             scrolled: false,
             scroll_limits: HashMap::new(),
+            resolved: RefCell::new(HashMap::new()),
         })
     }
 
@@ -146,7 +152,16 @@ impl Session {
     /// The bytes of an asset the client asked for by its digest, if this session has named that file to the client and the
     /// file still has those bytes. Nothing else is read for a client.
     pub fn asset(&self, digest: &Digest) -> Option<Vec<u8>> {
-        read_asset(self.referenced.get(digest)?, digest)
+        let path = self.referenced.get(digest)?;
+        let known = self.resolved.borrow().get(digest).filter(|(p, _)| p == path).map(|(_, file)| file.clone());
+        if let Some(file) = known {
+            if let Some(bytes) = read_asset_at(&file, path, digest) {
+                return Some(bytes);
+            }
+        }
+        let (file, bytes) = find_asset(path, digest)?;
+        self.resolved.borrow_mut().insert(*digest, (path.clone(), file));
+        Some(bytes)
     }
 
     /// Sets how the input reaches this session. `Events` is the default: the frame marks the hover states, the selects and the
@@ -1260,6 +1275,50 @@ mod tests {
         session.pump();
         deliver(session.next_frame(), &mut mirror, &mut screen);
         assert!(texts(screen.commands()).contains(&"Picked 5".to_string()), "the row under the pointer ran: {:?}", texts(screen.commands()));
+    }
+
+    /// The digest a client is given for the bytes of a file of the app at `name`.
+    fn asset_digest(name: &str, bytes: &[u8]) -> Digest {
+        aura_core::AssetFile::of(name.to_string(), bytes).digest
+    }
+
+    #[test]
+    fn an_asset_the_frame_named_is_read_from_its_file_and_that_file_is_kept() {
+        let name = "session-asset-named.bin";
+        let bytes = b"a file the frame named";
+        let file = crate::tests::link_public_dir().join(name);
+        std::fs::write(&file, bytes).unwrap();
+        let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let digest = asset_digest(name, bytes);
+        session.referenced.insert(digest, name.to_string());
+        assert_eq!(session.asset(&digest), Some(bytes.to_vec()));
+        assert_eq!(session.resolved.borrow().get(&digest), Some(&(name.to_string(), file)), "the file it was found at is kept");
+    }
+
+    #[test]
+    fn an_asset_whose_file_changed_is_not_returned_and_is_found_again_once_it_matches() {
+        let name = "session-asset-changed.bin";
+        let bytes = b"the bytes first";
+        let file = crate::tests::link_public_dir().join(name);
+        std::fs::write(&file, bytes).unwrap();
+        let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
+        let digest = asset_digest(name, bytes);
+        session.referenced.insert(digest, name.to_string());
+        assert_eq!(session.asset(&digest), Some(bytes.to_vec()));
+        std::fs::write(&file, b"other bytes now").unwrap();
+        assert_eq!(session.asset(&digest), None, "a file that changed since it was found is not returned");
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(session.asset(&digest), Some(bytes.to_vec()), "the file is found again when it has the bytes again");
+    }
+
+    #[test]
+    fn an_asset_no_frame_named_is_not_read_even_when_a_file_of_the_app_has_its_bytes() {
+        let name = "session-asset-unnamed.bin";
+        let bytes = b"a file of the app that no frame named";
+        std::fs::write(crate::tests::link_public_dir().join(name), bytes).unwrap();
+        let session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
+        assert_eq!(session.asset(&asset_digest(name, bytes)), None, "an unnamed digest gets nothing");
+        assert!(session.resolved.borrow().is_empty(), "nothing is resolved for a digest the session did not name");
     }
 
     /// A list, and a button above it that hides the list.

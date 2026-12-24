@@ -2523,7 +2523,7 @@ fn head_links_are_queryable_and_listed_in_style_sheets_after_load() {
 
 /// Directory served as RACT_PUBLIC_DIR to every test that loads a stylesheet by href. The variable is process-wide,
 /// so it is set once, to this one directory.
-fn link_public_dir() -> std::path::PathBuf {
+pub(crate) fn link_public_dir() -> std::path::PathBuf {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("ract-link-tests-{}", std::process::id()));
@@ -2532,6 +2532,39 @@ fn link_public_dir() -> std::path::PathBuf {
         dir
     })
     .clone()
+}
+
+/// The digest a client is given for the bytes of a file of the app at `name`.
+fn digest_of(name: &str, bytes: &[u8]) -> [u8; 32] {
+    aura_core::AssetFile::of(name.to_string(), bytes).digest
+}
+
+#[test]
+fn read_asset_returns_the_bytes_of_a_file_whose_digest_matches() {
+    let name = "read-asset-match.bin";
+    let bytes = b"the bytes the client asked for";
+    std::fs::write(link_public_dir().join(name), bytes).unwrap();
+    assert_eq!(read_asset(name, &digest_of(name, bytes)), Some(bytes.to_vec()));
+}
+
+#[test]
+fn read_asset_returns_nothing_for_a_file_whose_digest_differs() {
+    let name = "read-asset-mismatch.bin";
+    std::fs::write(link_public_dir().join(name), b"the bytes on disk now").unwrap();
+    let digest = digest_of(name, b"the bytes the client was given");
+    assert_eq!(read_asset(name, &digest), None, "a file that is not the one asked for is not returned");
+}
+
+#[test]
+fn read_asset_returns_nothing_for_a_path_no_file_of_the_app_has() {
+    let name = "read-asset-absent.bin";
+    assert_eq!(read_asset(name, &digest_of(name, b"absent bytes")), None, "no file of the app has this path");
+    // A file beside the app's folders, with bytes that do match the digest: a path that leaves those folders gets nothing.
+    let outside = std::env::temp_dir().join("read-asset-outside.bin");
+    std::fs::write(&outside, b"outside bytes").unwrap();
+    let escape = "../read-asset-outside.bin";
+    assert_eq!(read_asset(escape, &digest_of(escape, b"outside bytes")), None, "a path that leaves the app's folders is refused");
+    let _ = std::fs::remove_file(&outside);
 }
 
 /// An engine whose only element is a `div.probe`, styled by the given base CSS.
