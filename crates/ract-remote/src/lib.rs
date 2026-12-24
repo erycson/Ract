@@ -40,7 +40,7 @@ pub const TOKEN_BYTES: usize = 32;
 
 /// The version of this wire protocol, which the client sends in its `Hello`. It changes whenever a message's encoding or
 /// meaning changes. A server with another version refuses the connection (see `version_refusal`).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The secret that lets a client resume its session after its connection drops. It is never printed: `Debug` hides it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,8 +94,10 @@ pub enum ServerMsg {
     /// An image whose pixels the client takes from `via`, in place of `Image`: the file at `path`, which decodes to the
     /// pixels of `key` at `width` x `height`. Appended after `FontRef`.
     ImageRef { key: u64, width: u32, height: u32, path: String, digest: Digest, via: Via },
-    /// The bytes of a file the client asked for with `ClientMsg::Want`, or None when the server cannot read that file.
-    AssetBytes { digest: Digest, data: Option<Vec<u8>> },
+    /// The bytes of a file the client asked for with `ClientMsg::Want`.
+    AssetBytes { digest: Digest, data: Vec<u8> },
+    /// The server cannot send that file, with a short reason. The client stops waiting for it and draws without it.
+    AssetUnavailable { digest: Digest, reason: String },
 }
 
 /// A message from the client to the server. The first one must be `Hello`, which gives the window the session lays out.
@@ -276,8 +278,8 @@ mod tests {
                 digest,
                 via: Via::Url("https://cdn.example.com/app".to_string()),
             },
-            ServerMsg::AssetBytes { digest, data: Some(vec![1, 2, 3]) },
-            ServerMsg::AssetBytes { digest, data: None },
+            ServerMsg::AssetBytes { digest, data: vec![1, 2, 3] },
+            ServerMsg::AssetUnavailable { digest, reason: "gone".to_string() },
         ];
         for msg in msgs {
             assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);

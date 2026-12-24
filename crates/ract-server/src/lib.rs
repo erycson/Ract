@@ -450,11 +450,20 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
                         Err(e) => return Stop::Failed(e.to_string()),
                     }
                 }
-                // The bytes of a file the client could not get from its own folder or a URL. A file too large for one message
-                // is not sent, and the client keeps waiting for it, as it would for a file that is gone.
+                // The bytes of a file the client could not get from its own folder or a URL. A file that cannot be sent is
+                // answered with why, so that the client stops waiting for it.
                 Ok(ClientMsg::Want { digest }) => {
-                    let data = session.asset(&digest).filter(|bytes| bytes.len() + ASSET_MESSAGE_OVERHEAD <= MAX_MESSAGE_BYTES);
-                    match encode(&ServerMsg::AssetBytes { digest, data }) {
+                    let reply = match session.asset(&digest) {
+                        Some(data) if data.len() + ASSET_MESSAGE_OVERHEAD <= MAX_MESSAGE_BYTES => {
+                            ServerMsg::AssetBytes { digest, data }
+                        }
+                        Some(data) => {
+                            let reason = format!("{} bytes, too large for one message", data.len());
+                            ServerMsg::AssetUnavailable { digest, reason }
+                        }
+                        None => ServerMsg::AssetUnavailable { digest, reason: "the server cannot read it".to_string() },
+                    };
+                    match encode(&reply) {
                         Ok(bytes) => link.queue(bytes),
                         Err(e) => return Stop::Failed(e.to_string()),
                     }

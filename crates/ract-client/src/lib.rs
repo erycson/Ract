@@ -666,6 +666,7 @@ impl Client {
                             ServerMsg::Image(_) | ServerMsg::ImageRef { .. } => got.image_bytes += len,
                             ServerMsg::Font { .. } | ServerMsg::FontRef { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
                             ServerMsg::AssetBytes { .. } => got.asset_bytes += len,
+                            ServerMsg::AssetUnavailable { .. } => {}
                             ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
                             ServerMsg::Ack { seq } => acks.push(*seq),
                         }

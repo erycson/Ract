@@ -169,6 +169,8 @@ pub struct Mirror {
     /// The bytes of every asset the client has, by digest, so a file it has once is not fetched again. Each one was checked
     /// against its digest before it was kept.
     cache: HashMap<Digest, Arc<Vec<u8>>>,
+    /// The assets the server said it cannot send on this connection. Nothing waits for them.
+    unavailable: HashSet<Digest>,
     frame_changed: bool,
     /// The scroll views of the last frame that was drawn, by id: what the server painted each at, and what the client shows.
     scrolls: BTreeMap<String, ScrollState>,
@@ -185,6 +187,7 @@ impl Mirror {
         self.images.clear();
         // The server sends the references of the images again, so the ones waiting now are sent again with them.
         self.image_waits.clear();
+        self.unavailable.clear();
         self.screen = Screen::default();
         self.fonts_to_skip = if resumed { self.fonts_total } else { 0 };
         // A press or a key from the old connection has no release or key up to pair with on this one.
@@ -226,11 +229,11 @@ impl Mirror {
             }
             ServerMsg::FontRef { path, digest, via } => {
                 if !self.skip_font() {
-                    let font = match self.cache.get(&digest) {
-                        Some(bytes) => Font::Ready((**bytes).clone()),
-                        None => Font::Wait(Need { path, digest, via }),
-                    };
-                    self.fonts.push(font);
+                    match self.cache.get(&digest) {
+                        Some(bytes) => self.fonts.push(Font::Ready((**bytes).clone())),
+                        None if self.unavailable.contains(&digest) => {}
+                        None => self.fonts.push(Font::Wait(Need { path, digest, via })),
+                    }
                 }
                 Ok(())
             }
@@ -242,14 +245,16 @@ impl Mirror {
                             self.frame_changed = true;
                         }
                     }
+                    None if self.unavailable.contains(&digest) => {}
                     None => self.image_waits.push(wait),
                 }
                 Ok(())
             }
-            ServerMsg::AssetBytes { digest, data } => match data {
-                Some(bytes) => self.provide(digest, bytes),
-                None => Ok(()),
-            },
+            ServerMsg::AssetBytes { digest, data } => self.provide(digest, data),
+            ServerMsg::AssetUnavailable { digest, reason } => {
+                self.give_up(digest, &reason);
+                Ok(())
+            }
             ServerMsg::Sans { family } => {
                 self.sans = Some(family);
                 Ok(())
@@ -298,6 +303,18 @@ impl Mirror {
         out
     }
 
+    /// Stops waiting for the asset with `digest`: the images that use it are left out, and a font no longer holds back the
+    /// fonts after it.
+    fn give_up(&mut self, digest: Digest, reason: &str) {
+        let paths: Vec<String> = self.needs().into_iter().filter(|need| need.digest == digest).map(|need| need.path).collect();
+        eprintln!("ract-client: asset {} is unavailable ({reason}); drawing without it", paths.join(", "));
+        self.unavailable.insert(digest);
+        self.fonts.retain(|font| !matches!(font, Font::Wait(need) if need.digest == digest));
+        self.image_waits.retain(|wait| wait.need.digest != digest);
+        // The fonts behind it are ready to be taken now.
+        self.frame_changed = true;
+    }
+
     /// Takes the bytes of the asset with `digest`, read from the client's folder, fetched from a URL, or sent by the server.
     /// They must hash to `digest`: otherwise they are refused, and nothing changes. The bytes are kept, and every font and
     /// image that waits for them gets them.
@@ -330,9 +347,11 @@ impl Mirror {
     /// an image of the size the server gave.
     fn add_image(&mut self, wait: &ImageWait, bytes: &[u8]) -> Result<bool, WireError> {
         let Some((width, height, rgba)) = decode_image_bytes(bytes) else {
+            eprintln!("ract-client: {} is not an image; drawing without it", wait.need.path);
             return Ok(false);
         };
         if (width, height) != (wait.width, wait.height) {
+            eprintln!("ract-client: {} is {width}x{height}, not the size the server gave; drawing without it", wait.need.path);
             return Ok(false);
         }
         self.images.insert(ImageMsg { key: wait.key, width, height, rgba })?;
@@ -922,11 +941,10 @@ mod tests {
         let digest = content_digest(&bytes);
         let mut mirror = Mirror::default();
         mirror.apply(font_ref(digest)).unwrap();
-        let wrong = ServerMsg::AssetBytes { digest, data: Some(b"bad".to_vec()) };
+        let wrong = ServerMsg::AssetBytes { digest, data: b"bad".to_vec() };
         assert_eq!(mirror.apply(wrong), Err(WireError::DigestMismatch { digest }));
-        mirror.apply(ServerMsg::AssetBytes { digest, data: None }).unwrap();
         assert!(mirror.take_fonts().is_empty(), "nothing that came matched, so the font still waits");
-        mirror.apply(ServerMsg::AssetBytes { digest, data: Some(bytes.clone()) }).unwrap();
+        mirror.apply(ServerMsg::AssetBytes { digest, data: bytes.clone() }).unwrap();
         assert_eq!(mirror.take_fonts(), vec![bytes]);
     }
 
