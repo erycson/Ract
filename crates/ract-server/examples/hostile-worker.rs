@@ -169,6 +169,13 @@ fn worker(mode: &str) {
         eprintln!("environment over");
         until_the_end(&mut from);
     }
+    if mode == "deaf" {
+        // Neither it nor what it started notices that the server is gone, so only what holds them can end them.
+        let child = start_hoard(0).expect("a process").0;
+        eprintln!("deaf: {} {}", std::process::id(), child.id());
+        thread::sleep(Duration::from_secs(120));
+        return;
+    }
     let Some(ToWorker::Start { connection, start, .. }) = read(&mut from) else {
         return;
     };
@@ -183,6 +190,14 @@ fn worker(mode: &str) {
             thread::sleep(Duration::from_millis(300));
             let reason = format!("boom\nract-server: a line the worker forged\r\n{}", "x".repeat(1 << 20));
             write(&FromWorker::End { reason, refusal: Some("\u{e9}".repeat(1 << 16)) });
+        }
+        "garbage" | "endless-frame" => {
+            welcome(connection, start);
+            thread::sleep(Duration::from_millis(300));
+            // Bytes that are no message, or the length of a message of 4 GiB.
+            let bytes: &[u8] = if mode == "garbage" { &[4, 0, 0, 0, 0xff, 0xff, 0xff, 0xff] } else { &[0xff; 4] };
+            let mut out = io::stdout().lock();
+            out.write_all(bytes).and_then(|()| out.flush()).expect("the server's pipe");
         }
         "hoards" => {
             welcome(connection, start);

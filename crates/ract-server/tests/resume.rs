@@ -126,7 +126,9 @@ fn a_live_token_is_refused_until_its_connection_drops() {
     let (mut first, welcome) = Peer::connect(addr, None).expect("a first session");
     first.wait_for_text("Count 0");
 
-    assert!(Peer::connect(addr, Some(welcome.token.clone())).is_err(), "a live session took a second connection");
+    // The server closes the connection, with no welcome: a client that gets none in time has not been refused.
+    let refused = Peer::connect(addr, Some(welcome.token.clone())).err().expect("a live session took a second connection");
+    assert!(refused.contains("Connection reset") || refused.contains("os error 10054"), "{refused}");
     // The first connection is unaffected by the refused one.
     first.click(1, "Click");
     first.wait_for_text("Count 1");

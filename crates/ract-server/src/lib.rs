@@ -490,6 +490,8 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
         }
         Runner::Thread(app) => app,
     };
+    // Said as the supervisor says it, so that the log tells where each session runs.
+    eprintln!("ract-server: a session starts in process {}", std::process::id());
     // The app starts and draws its first frame before the welcome, which may take long.
     let started = while_starting(&mut link, shared.options.heartbeat, thread::Builder::new(), || -> Result<_, String> {
         let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;

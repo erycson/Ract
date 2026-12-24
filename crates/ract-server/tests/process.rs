@@ -155,6 +155,7 @@ fn a_session_whose_process_dies_ends_alone_and_its_client_is_told() {
     other.wait_for_text("Count 0");
     let pids = server.sessions(2);
     assert_ne!(pids[0], pids[1], "two sessions share a process");
+    assert!(!pids.contains(&server.process.id()), "a session runs in the server");
 
     output("taskkill", &["/F", "/PID", &pids[0].to_string()]);
     let told = refusal(&mut lost);
@@ -233,11 +234,7 @@ fn no_session_process_outlives_the_server() {
 
     server.process.kill().expect("the server ends");
     server.process.wait().expect("the server's end");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while pids.iter().any(|pid| is_running(*pid)) {
-        assert!(Instant::now() < deadline, "a session process is still running: {pids:?}");
-        thread::sleep(Duration::from_millis(50));
-    }
+    pids.into_iter().for_each(wait_for_the_end);
 }
 
 #[test]

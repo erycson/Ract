@@ -108,6 +108,20 @@ fn a_worker_that_says_it_is_attached_to_another_connection_ends_its_session() {
 }
 
 #[test]
+fn a_worker_that_sends_what_is_no_message_ends_its_session_and_no_more() {
+    for mode in ["garbage", "endless-frame"] {
+        let server = Server::start(mode, &[]);
+        let (mut peer, _) = Peer::connect(server.addr, None).expect("a session");
+        let told = closed(&mut peer, Duration::from_secs(10));
+        assert!(told.contains("ended unexpectedly"), "{mode}: {told}");
+        // The server goes on: the next client gets a session.
+        let (mut next, welcome) = Peer::connect(server.addr, None).expect("the next session");
+        assert_eq!(welcome.resume, Resume::New);
+        closed(&mut next, Duration::from_secs(10));
+    }
+}
+
+#[test]
 fn a_worker_cannot_flood_the_log_or_the_close_of_its_client() {
     let server = Server::start("huge-end", &[]);
     let (mut peer, _) = Peer::connect(server.addr, None).expect("a session");
@@ -170,5 +184,26 @@ fn a_session_process_gets_only_what_it_needs_of_the_servers_environment() {
     assert!(!names.contains("SECRET_OF_THE_SERVER"), "{names}");
     for needed in ["|SYSTEMROOT|", "|PATH|", "|LOCALAPPDATA|", "|RACT_DEBUG_OF_THE_TEST|", "|RACT_PROFILE_DIR|"] {
         assert!(names.contains(needed), "no {needed} in {names}");
+    }
+}
+
+fn is_running(pid: u32) -> bool {
+    let filter = format!("PID eq {pid}");
+    let run = Command::new("tasklist").args(["/NH", "/FO", "CSV", "/FI", &filter]).creation_flags(CREATE_NO_WINDOW).output();
+    String::from_utf8_lossy(&run.expect("tasklist").stdout).contains(&format!("\"{pid}\""))
+}
+
+#[test]
+fn a_session_process_that_does_not_end_by_itself_ends_with_the_server_and_so_does_what_it_started() {
+    let mut server = Server::start("deaf", &[]);
+    let said = server.wait_log("deaf: ");
+    let pids: Vec<u32> = said.split_whitespace().map(|pid| pid.parse().expect("a process id")).collect();
+    assert!(pids.len() == 2 && pids.iter().all(|pid| is_running(*pid)), "{said}");
+    server.process.kill().expect("the server ends");
+    server.process.wait().expect("the server's end");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pids.iter().any(|pid| is_running(*pid)) {
+        assert!(Instant::now() < deadline, "still running: {pids:?}");
+        thread::sleep(Duration::from_millis(50));
     }
 }
