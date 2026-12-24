@@ -4,14 +4,14 @@
 mod certs;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use certs::{Authority, Identity};
 use ract_net::{CertificateFault, Endpoint, Heartbeat, Link, NetError, TlsAcceptor, TlsConnector};
-use ract_remote::MAX_MESSAGE_BYTES;
+use ract_remote::{MAX_CLIENT_MESSAGE_BYTES, MAX_MESSAGE_BYTES};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -91,6 +91,18 @@ fn next(from: &mut Link, to: &mut Link) -> Result<Vec<u8>, NetError> {
         }
         assert!(Instant::now() < deadline, "no message arrived");
         thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// The next message that `link` gets.
+fn receive(link: &mut Link) -> Vec<u8> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(bytes) = link.recv().unwrap() {
+            return bytes;
+        }
+        assert!(Instant::now() < deadline, "no message arrived");
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -256,6 +268,130 @@ fn a_full_socket_stops_the_writes_and_not_the_reads() {
         client.recv().unwrap();
         client.service().unwrap();
         server.recv().unwrap();
+    }
+}
+
+#[test]
+fn two_sides_that_both_send_more_than_the_socket_holds_go_on() {
+    let (mut server, mut client) = any_pair();
+    let (large, small) = (pattern(MAX_MESSAGE_BYTES / 2), pattern(MAX_CLIENT_MESSAGE_BYTES));
+    // Nobody reads yet, so both directions fill.
+    let (mut from_server, mut from_client) = (0, 0);
+    while server.is_idle() {
+        assert!(from_server < 64, "the socket took {from_server} messages with nobody reading");
+        server.queue(large.clone());
+        from_server += 1;
+        server.service().unwrap();
+    }
+    while client.is_idle() {
+        assert!(from_client < 4096, "the socket took {from_client} messages with nobody reading");
+        client.queue(small.clone());
+        from_client += 1;
+        client.service().unwrap();
+    }
+    // More behind each, so that neither runs out while the other is still full.
+    for _ in 0..3 {
+        server.queue(large.clone());
+        from_server += 1;
+    }
+    for _ in 0..64 {
+        client.queue(small.clone());
+        from_client += 1;
+    }
+    server.service().unwrap();
+    client.service().unwrap();
+    assert!(!server.is_idle() && !client.is_idle());
+
+    let (mut to_server, mut to_client) = (0, 0);
+    let deadline = Instant::now() + PATIENCE;
+    while to_server < from_client || to_client < from_server {
+        server.service().unwrap();
+        client.service().unwrap();
+        if let Some(bytes) = server.recv().unwrap() {
+            assert!(bytes == small, "message {to_server} of the client");
+            to_server += 1;
+        }
+        if let Some(bytes) = client.recv().unwrap() {
+            assert!(bytes == large, "message {to_client} of the server");
+            to_client += 1;
+        }
+        assert!(Instant::now() < deadline, "{to_server} of {from_client} and {to_client} of {from_server} arrived");
+    }
+}
+
+#[test]
+fn a_record_changed_on_the_way_ends_the_connection() {
+    // A record of application data that no key of the connection made.
+    let mut forged = vec![0x17, 3, 3, 0, 32];
+    forged.resize(5 + 32, 0);
+
+    let (mut server, mut client) = with_foreign_client();
+    client.get_mut().sock.write_all(&forged).unwrap();
+    let ended = ending(&mut server);
+    assert!(matches!(ended, NetError::Tls(_)), "{ended}");
+    // And it stays ended.
+    let ended = ending(&mut server);
+    assert!(matches!(ended, NetError::Tls(_) | NetError::WebSocket(_) | NetError::Closed), "{ended}");
+
+    let (mut client, mut server) = with_foreign_server();
+    server.get_mut().sock.write_all(&forged).unwrap();
+    let ended = ending(&mut client);
+    assert!(matches!(ended, NetError::Tls(_)), "{ended}");
+}
+
+#[test]
+fn a_stream_that_ends_inside_a_message_is_no_clean_end() {
+    // Ten bytes of a frame of a hundred, and a whole first frame of a message that has more. Their mask is zero.
+    let cut_frame = [&[0x82, 0x80 | 100, 0, 0, 0, 0][..], &[7; 10]].concat();
+    let cut_message = [&[0x02, 0x80 | 10, 0, 0, 0, 0][..], &[7; 10]].concat();
+    for sent in [cut_frame, cut_message] {
+        for goodbye_in_tls in [false, true] {
+            let (mut server, mut client) = with_foreign_client();
+            let stream = client.get_mut();
+            stream.write_all(&sent).unwrap();
+            stream.flush().unwrap();
+            if goodbye_in_tls {
+                stream.conn.send_close_notify();
+                stream.conn.write_tls(&mut stream.sock).unwrap();
+            }
+            stream.sock.shutdown(Shutdown::Write).unwrap();
+            let deadline = Instant::now() + PATIENCE;
+            let ended = loop {
+                match server.recv() {
+                    Ok(None) => assert!(Instant::now() < deadline, "the connection did not end"),
+                    Ok(Some(part)) => panic!("{} bytes of a message that was cut were taken", part.len()),
+                    Err(e) => break e,
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert!(matches!(ended, NetError::WebSocket(_)), "goodbye in TLS: {goodbye_in_tls}: {ended}");
+        }
+    }
+}
+
+#[test]
+fn new_keys_that_the_peer_asks_for_are_taken_up() {
+    let message = |bytes: &[u8]| tungstenite::Message::Binary(bytes.to_vec().into());
+    let (mut server, mut client) = with_foreign_client();
+    client.get_ref().sock.set_read_timeout(Some(PATIENCE)).unwrap();
+    for _ in 0..3 {
+        // TLS 1.3: the peer changes its keys and asks for this side's to be changed too.
+        client.get_mut().conn.refresh_traffic_keys().unwrap();
+        client.send(message(b"after the update")).unwrap();
+        assert_eq!(receive(&mut server), b"after the update");
+        server.queue(b"answer".to_vec());
+        server.service().unwrap();
+        assert_eq!(client.read().unwrap(), message(b"answer"));
+    }
+
+    let (mut client, mut server) = with_foreign_server();
+    for _ in 0..3 {
+        server.get_mut().conn.refresh_traffic_keys().unwrap();
+        server.send(message(b"after the update")).unwrap();
+        assert_eq!(receive(&mut client), b"after the update");
+        client.queue(b"answer".to_vec());
+        client.service().unwrap();
+        assert_eq!(server.read().unwrap(), message(b"answer"));
     }
 }
 
