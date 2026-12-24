@@ -49,10 +49,15 @@ impl Client {
     }
 
     fn act(&mut self, session: &mut Session, target: Target, kind: ActKind) -> bool {
-        self.seq += 1;
-        let ran = session.act(&Act { target, frame: self.store.seq(), seq: self.seq, kind }).unwrap();
+        let ran = self.send(session, target, kind);
         session.pump();
         ran
+    }
+
+    /// An act among others of one batch: the session gets no tick and makes no screen after it.
+    fn send(&mut self, session: &mut Session, target: Target, kind: ActKind) -> bool {
+        self.seq += 1;
+        session.act(&Act { target, frame: self.store.seq(), seq: self.seq, kind }).unwrap()
     }
 
     fn nodes(&self) -> Vec<Node> {
@@ -584,4 +589,94 @@ fn an_act_on_a_session_of_frames_is_an_error() {
     let mut session = Session::new(CSS, &mount(COUNTER), "App.tsx", 400, 300, 1.0).unwrap();
     session.next_frame();
     assert!(session.act(&Act { target: Target(1), frame: 1, seq: 1, kind: CLICK }).is_err());
+}
+
+/// A field whose Enter sends its text, and a counter: both read the state of their own render.
+const COMPOSER: &str = r#"
+    function App() {
+        const [text, setText] = React.useState("");
+        const [sent, setSent] = React.useState([]);
+        const [count, setCount] = React.useState(0);
+        return <div>
+            <input value={text} onChange={(e) => setText(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") { setSent([...sent, text]); setText(""); } }} />
+            <span>{"Sent " + sent.join("|")}</span>
+            <span>{"Count " + count}</span>
+            <button onClick={() => setCount(count + 1)}>More</button>
+        </div>;
+    }
+"#;
+
+/// The change and key targets of the screen's text input, and its value.
+fn field(client: &Client) -> (Target, Target, String) {
+    client.find(|node| match node {
+        Node::TextInput { change, key_down, value, .. } => Some((change.unwrap(), key_down.unwrap(), value.clone())),
+        _ => None,
+    })
+}
+
+#[test]
+fn an_act_of_a_batch_runs_the_closure_of_the_state_the_one_before_it_left() {
+    let mut session = session(COMPOSER);
+    let mut client = Client::default();
+    client.take(&mut session);
+    let (change, key_down, _) = field(&client);
+    let button = client.button(0);
+    // The server takes up to 64 acts before it makes a screen, so none of these has one of its own.
+    for (target, kind) in [
+        (change, ActKind::Change("abc".into())),
+        (key_down, ActKind::KeyDown("Enter".into())),
+        (button, CLICK),
+        (button, CLICK),
+    ] {
+        client.send(&mut session, target, kind);
+    }
+    let update = client.take(&mut session).expect("one screen for all four");
+    assert_eq!((update.seq, update.acked), (2, 4), "the renders between the acts sent nothing");
+    assert_eq!(field(&client).2, "");
+    let texts = client.texts();
+    assert!(texts.contains(&"Sent abc".to_string()), "{texts:?}");
+    assert!(texts.contains(&"Count 2".to_string()), "{texts:?}");
+}
+
+#[test]
+fn the_burst_of_a_resumed_client_runs_in_order_before_its_first_screen() {
+    let mut session = session(COMPOSER);
+    let mut client = Client::default();
+    client.take(&mut session);
+    let (change, key_down, _) = field(&client);
+    let button = client.button(0);
+    client.send(&mut session, button, CLICK);
+
+    session.resync();
+    let mut resumed = Client { seq: client.seq, ..Client::default() };
+    resumed.send(&mut session, button, CLICK);
+    resumed.send(&mut session, change, ActKind::Change("hi".into()));
+    resumed.send(&mut session, key_down, ActKind::KeyDown("Enter".into()));
+    let update = resumed.take(&mut session).expect("a whole tree");
+    assert!(update.reset);
+    let texts = resumed.texts();
+    assert!(texts.contains(&"Sent hi".to_string()) && texts.contains(&"Count 2".to_string()), "{texts:?}");
+}
+
+#[test]
+fn an_image_met_in_a_render_between_acts_goes_with_the_next_screen() {
+    let pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let mut session = session(&format!(
+        r#"function App() {{
+            const [n, setN] = React.useState(0);
+            return <div>{{n > 0 && <img src="{pixel}" />}}<button onClick={{() => setN(n + 1)}}>N {{n}}</button></div>;
+        }}"#
+    ));
+    let mut client = Client::default();
+    client.take(&mut session);
+    let button = client.button(0);
+    client.send(&mut session, button, CLICK);
+    // This one renders first, which is where the image is met.
+    client.send(&mut session, button, CLICK);
+    session.pump();
+    let msgs = session.next_tree().unwrap();
+    let images = msgs.iter().filter(|msg| matches!(msg, ServerMsg::Image(_))).count();
+    assert_eq!(images, 1, "{} messages", msgs.len());
+    assert!(matches!(msgs.last(), Some(ServerMsg::Tree(_))));
 }

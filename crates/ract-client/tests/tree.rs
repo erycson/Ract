@@ -305,6 +305,44 @@ fn a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once() {
     window.until_shown(&format!("Top {}", -moved.round()));
 }
 
+/// A field whose Enter sends its text and empties it, and a counter whose click adds to the count of its own render.
+const COMPOSER: &str = r#"
+    function App() {
+        const [text, setText] = React.useState("");
+        const [sent, setSent] = React.useState([]);
+        const [count, setCount] = React.useState(0);
+        return <div>
+            <input value={text} onChange={(e) => setText(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") { setSent([...sent, text]); setText(""); } }} />
+            <span>{`Sent ${sent.join("|")}.`}</span>
+            <span>{`Count ${count}`}</span>
+            <button onClick={() => setCount(count + 1)}>Click</button>
+        </div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+fn enter(window: &mut Window) {
+    window.client.send(Event::Key { virtual_key: 0x0D, down: true }).expect("the key");
+    window.client.send(Event::Char { ch: '\r' }).expect("its character");
+}
+
+fn acts_that_arrive_together_each_see_what_the_one_before_them_did() {
+    let proxy = Proxy::start(start(COMPOSER, Options { park_for: Duration::from_secs(30), ..common::options() }));
+    let mut window = Window::open(proxy.addr);
+    window.until_shown("Count 0");
+    // What is done while away arrives in one burst at the resume.
+    drop_connection(&proxy, &mut window);
+    window.press((20.0, 12.0));
+    window.typed("abc");
+    enter(&mut window);
+    window.click("Click");
+    window.click("Click");
+    proxy.set(Mode::Forward);
+    window.until_shown("Count 2");
+    assert!(window.shows("Sent abc."), "{:?}", texts(&window.draw()));
+}
+
 fn a_session_that_expired_is_replaced_by_a_new_screen_that_works() {
     let proxy = Proxy::start(start(APP, Options { park_for: Duration::from_millis(300), ..common::options() }));
     let mut window = Window::open(proxy.addr);
@@ -384,6 +422,7 @@ in_both_isolations!(
     a_scroll_the_app_writes_does_nothing_as_in_a_local_window,
     an_image_the_client_has_no_file_of_is_asked_for_and_drawn,
     a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once,
+    acts_that_arrive_together_each_see_what_the_one_before_them_did,
     a_session_that_expired_is_replaced_by_a_new_screen_that_works,
     a_client_that_stops_reading_gets_one_screen_for_all_it_missed,
 );

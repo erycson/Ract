@@ -13,7 +13,7 @@ use std::rc::Rc;
 use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::{ElementState, HookContext, MouseButton, Element, TextFonts, WindowEvent};
 use ract_remote::{
-    tree::{Tree, TreeSender},
+    tree::{ActKind, Tree, TreeSender},
     Act, AssetPolicy, Button, Cmd, Digest, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError,
 };
 
@@ -29,6 +29,10 @@ enum FontItem {
 /// The space after a scroll view's content, in CSS px, as `aura_render::scroll` adds it to the content's bottom. A session
 /// cannot name that module, so the value is kept here, and a test holds it to the wheel's own range.
 const SCROLL_TAIL: f32 = 12.0;
+
+/// The most renders made before an input runs on them (see `Session::settle`). One is enough unless an effect of the render
+/// sets state, which asks for another. An app whose every render asks for the next would never be done.
+const SETTLE_RENDERS: usize = 4;
 
 /// One app running with no window. See the module docs.
 pub struct Session {
@@ -61,6 +65,8 @@ pub struct Session {
     handlers: Handlers,
     /// Whether the app reads the box of a node of the last screen, so the session lays it out.
     measured: bool,
+    /// The images met in the renders since the last `next_tree`, which sends them ahead of its tree.
+    tree_images: Vec<ServerMsg>,
     /// The highest input number a `TreeUpdate` or an `Ack` has told the client of.
     acked: u64,
     /// Whether the client has moved a view since the last draw. The hit targets are the last draw's, so until a draw they
@@ -172,6 +178,7 @@ impl Session {
             tree: None,
             handlers: Handlers::default(),
             measured: false,
+            tree_images: Vec::new(),
             acked: 0,
             scrolled: false,
             scroll_limits: HashMap::new(),
@@ -227,6 +234,7 @@ impl Session {
         self.fonts_sent = 0;
         self.trees.reset();
         self.tree = None;
+        self.tree_images.clear();
         // The welcome of the connection carries the number.
         self.acked = self.gate.last();
     }
@@ -252,6 +260,9 @@ impl Session {
     /// The closure is that of the last screen rendered, whatever `Act::frame` says, as an older one cannot run (see
     /// `Handlers`). A target keeps its node across renders, so an act on an older screen still finds its node. One whose
     /// node is gone runs nothing.
+    ///
+    /// Many acts may run before the next `next_tree`. A click, a key, an edit and a choice each see the state the one before
+    /// left, as React renders between two such events: a changed app is rendered first, and nothing of that render is sent.
     pub fn act(&mut self, act: &Act) -> Result<bool, WireError> {
         if !self.tree_mode {
             return Err(WireError::BadTree("an act on a session that sends no tree"));
@@ -259,8 +270,22 @@ impl Session {
         if !self.gate.admit_act(act) {
             return Ok(false);
         }
+        if !matches!(act.kind, ActKind::Pointer { .. }) {
+            self.settle(Self::render_tree);
+        }
         self.handlers.run(act.target, &act.kind);
         Ok(true)
+    }
+
+    /// Makes the closures an input runs those of the app as it is now: `render` renders it while its state is ahead of its
+    /// last render. An app that has not changed is not rendered.
+    fn settle(&mut self, render: fn(&mut Self)) {
+        for _ in 0..SETTLE_RENDERS {
+            if !self.host.current().borrow_mut().is_dirty() {
+                break;
+            }
+            render(self);
+        }
     }
 
     /// Runs an input event the gate admitted. Returns whether the event asked for a frame, or the app's state changed while
@@ -270,6 +295,11 @@ impl Session {
         // offset, so the frame is drawn again first. The commands are not sent: the next frame is the one that goes up.
         if self.scrolled && tests_targets(&input.event) {
             self.draw_targets();
+        }
+        // Many inputs may run before the next frame. A press, a key or a choice sees the state the one before it left, as in
+        // `act`.
+        if is_discrete(&input.event) {
+            self.settle(Self::draw_targets);
         }
         // A press or a wheel turn carries its pointer. In events mode the client does not send every move, so the server's
         // pointer is moved there first, and its hover state is the one the client shows.
@@ -392,30 +422,8 @@ impl Session {
     /// own layout, from the same tree and fonts at the same window size. An error is a screen over the limits of
     /// `ract_remote::tree`, which no client takes.
     pub fn next_tree(&mut self) -> Result<Vec<ServerMsg>, WireError> {
-        let mut text = Recording { text: &mut self.text, fonts: &mut self.fonts };
-        let root = self.frame.render(&mut *self.root, &mut text, self.size, self.scale);
-        let mut images = Vec::new();
-        let changed = !self.frame.cx.root_unchanged() || self.tree.is_none();
-        if changed {
-            let screen = screen_of(&root, self.tree.take(), &mut self.images, &self.assets);
-            self.tree = Some(screen.tree);
-            self.handlers = screen.handlers;
-            self.measured = screen.measured;
-            images = screen.images;
-            if !self.measured {
-                // With no layout there is no end to hold a scroll to.
-                self.scroll_limits = screen.views.into_iter().map(|id| (id, f32::INFINITY)).collect();
-                self.frame.interaction.scroll_offsets.borrow_mut().retain(|id, _| self.scroll_limits.contains_key(id));
-            }
-        }
-        if self.measured && (changed || self.scrolled) {
-            // Only the boxes are wanted, so nothing is painted: the hover, the focus and the targets are the client's.
-            let views = self.frame.measure(&root, &mut text, self.size, self.scale);
-            self.scroll_limits = views.into_iter().collect();
-            self.frame.interaction.scroll_offsets.borrow_mut().retain(|id, _| self.scroll_limits.contains_key(id));
-        }
-        self.scrolled = false;
-
+        self.render_tree();
+        let images = std::mem::take(&mut self.tree_images);
         let mut out = self.assets_first(images);
         let ran = self.gate.last();
         let tree = self.tree.as_ref().expect("built above when there was none");
@@ -431,6 +439,33 @@ impl Session {
         }
         self.acked = ran;
         Ok(out)
+    }
+
+    /// Renders the app, and takes the tree and the closures of the screen if it changed. Nothing is sent, and what the client
+    /// holds is not touched: `next_tree` sends the difference from there to the last screen rendered.
+    fn render_tree(&mut self) {
+        let mut text = Recording { text: &mut self.text, fonts: &mut self.fonts };
+        let root = self.frame.render(&mut *self.root, &mut text, self.size, self.scale);
+        let changed = !self.frame.cx.root_unchanged() || self.tree.is_none();
+        if changed {
+            let screen = screen_of(&root, self.tree.take(), &mut self.images, &self.assets);
+            self.tree = Some(screen.tree);
+            self.handlers = screen.handlers;
+            self.measured = screen.measured;
+            self.tree_images.extend(screen.images);
+            if !self.measured {
+                // With no layout there is no end to hold a scroll to.
+                self.scroll_limits = screen.views.into_iter().map(|id| (id, f32::INFINITY)).collect();
+                self.frame.interaction.scroll_offsets.borrow_mut().retain(|id, _| self.scroll_limits.contains_key(id));
+            }
+        }
+        if self.measured && (changed || self.scrolled) {
+            // Only the boxes are wanted, so nothing is painted: the hover, the focus and the targets are the client's.
+            let views = self.frame.measure(&root, &mut text, self.size, self.scale);
+            self.scroll_limits = views.into_iter().collect();
+            self.frame.interaction.scroll_offsets.borrow_mut().retain(|id, _| self.scroll_limits.contains_key(id));
+        }
+        self.scrolled = false;
     }
 
     /// Whether the session sends its screen as a tree (`PointerMode::Tree`), and not as frames of commands.
@@ -525,6 +560,14 @@ fn tests_targets(event: &Event) -> bool {
             | Event::Wheel { .. }
             | Event::PointerPath { .. }
             | Event::Choose { .. }
+    )
+}
+
+/// Whether an event is one of those React renders between: a press, a release, a key, a character, or a choice.
+fn is_discrete(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PointerDown { .. } | Event::PointerUp { .. } | Event::Key { down: true, .. } | Event::Char { .. } | Event::Choose { .. }
     )
 }
 
@@ -652,6 +695,43 @@ mod tests {
 
         // The click that already ran is a repeat, and the gate does not run it again.
         assert!(!session.apply(&click).unwrap());
+    }
+
+    #[test]
+    fn an_input_of_a_batch_runs_on_the_state_the_one_before_it_left() {
+        let app = r#"
+            function App() {
+                const [text, setText] = React.useState("");
+                const [sent, setSent] = React.useState("none");
+                const [count, setCount] = React.useState(0);
+                return <div>
+                    <input autoFocus value={text} onChange={(e) => setText(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === "Enter") { setSent(text); setText(""); } }} />
+                    <span>{"Sent " + sent}</span>
+                    <span>{"Count " + count}</span>
+                    <button onClick={() => setCount(count + 1)}>Click</button>
+                </div>;
+            }
+            ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+        "#;
+        for mode in [PointerMode::Events, PointerMode::Stream] {
+            let mut session = Session::new("", app, "App.tsx", 400, 300, 1.0).unwrap();
+            session.set_pointer_mode(mode);
+            let mut screen = Screen::default();
+            screen.apply(frame_of(&session.next_frame())).unwrap();
+            let (x, y) = centre_of(&screen, "Click");
+            let up = Event::PointerUp { button: Button::Left, x, y };
+            let enter = Event::Key { virtual_key: 0x0D, down: true };
+            // The server takes up to 64 inputs before it draws a frame, so none of these has one of its own.
+            let events = [Event::Char { ch: 'a' }, Event::Char { ch: 'b' }, enter, up.clone(), up];
+            for (i, event) in events.into_iter().enumerate() {
+                session.apply(&InputEvent { seq: i as u64 + 1, event }).unwrap();
+            }
+            screen.apply(frame_of(&session.next_frame())).unwrap();
+            let texts = texts(screen.commands());
+            assert!(texts.contains(&"Sent ab".to_string()), "{mode:?}: {texts:?}");
+            assert!(texts.contains(&"Count 2".to_string()), "{mode:?}: {texts:?}");
+        }
     }
 
     /// A card with its own hover colour, and a row whose hover colours the box inside it: both need no server.
