@@ -277,6 +277,25 @@ fn time_the_server(name: &str, session: &mut Session, mut seq: u64) {
     );
 }
 
+/// Prints how near the screens came to the limits of a tree: the most items and bytes of one, and the largest style.
+fn print_weights<'a>(name: &str, log: impl Iterator<Item = &'a Vec<u8>>) {
+    let mut tree = ract_remote::tree::TreeStore::default();
+    let (mut items, mut weight, mut style_bytes) = (0, 0, 0);
+    for bytes in log {
+        if let ServerMsg::Tree(update) = decode(bytes).unwrap() {
+            for (_, style) in &update.styles {
+                // The image URL does not count in the limit of a style.
+                let bare = aura_layout::Style { background_image: None, ..style.clone() };
+                style_bytes = style_bytes.max(encode(&bare).unwrap().len());
+            }
+            tree.apply(update).unwrap();
+            items = items.max(tree.weight().0);
+            weight = weight.max(tree.weight().1);
+        }
+    }
+    println!("WEIGHT {name}: {items} items, {weight} bytes, largest style {style_bytes} bytes");
+}
+
 /// Replays what the server sent on new clients, and prints the time of each part of the first screen and of the updates
 /// after the click.
 fn time_the_client(name: &str, first: &[Vec<u8>], click: &[Vec<u8>]) {
@@ -290,6 +309,7 @@ fn time_the_client(name: &str, first: &[Vec<u8>], click: &[Vec<u8>]) {
         }
     }
     let whole = whole_screen(&tree);
+    print_weights(name, first.iter().chain(click));
     let mut times: [Vec<Duration>; 8] = Default::default();
     for _ in 0..RUNS {
         let mut remote = Remote::new(size, scale);

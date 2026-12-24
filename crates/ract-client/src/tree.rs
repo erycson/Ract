@@ -538,6 +538,8 @@ fn fits(kind: &ActKind) -> bool {
     }
 }
 
+const _: () = assert!(size_of::<Element>() as u64 <= tree::ELEMENT_BYTES && size_of::<InlineRun>() as u64 <= tree::RUN_BYTES);
+
 /// Turns the nodes of a store back into the elements they were made of.
 struct Builder<'a> {
     store: &'a TreeStore,

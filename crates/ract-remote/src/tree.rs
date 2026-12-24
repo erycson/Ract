@@ -5,10 +5,30 @@
 //! the client does not hold: a changed leaf travels with its ancestors, and a subtree that repeats travels once. Styles go
 //! once each, in a table of the connection (`StyleId`); a node's hash takes the content of its styles, not their ids, so it
 //! is the same on every connection.
+//!
+//! # Limits
+//!
+//! The server checks each screen before it sends it, and the client again before it builds it. A screen over a limit ends
+//! the session, with the limit named to the client and in the server's log, though the same app runs in the other modes:
+//!
+//! | What | Limit |
+//! |---|---|
+//! | nodes, paragraph runs and select options of a screen, repeats included | `MAX_TREE_ITEMS`, 200 000 |
+//! | memory of the built elements (at least 3 KiB each, so about 80 000 of them) | `MAX_TREE_BYTES`, 256 MiB |
+//! | levels | `MAX_TREE_DEPTH`, 512 |
+//! | children of a node, runs of a paragraph, options of a select | `MAX_CHILDREN`, 65 536 |
+//! | encoding of a style, image URLs apart | `MAX_STYLE_BYTES`, 16 KiB |
+//! | `before_style` levels of a style | `MAX_STYLE_LEVELS`, 64 |
+//! | new styles of an update | `MAX_UPDATE_STYLES`, 65 536 |
+//!
+//! From the client, a text inserted by one act is at most `MAX_CHANGE_BYTES` (60 KiB; a longer paste goes in several acts),
+//! and so is the value of an option chosen; a key name is at most `MAX_KEY_BYTES`.
+//!
+//! The largest screens of the six reference apps have under 600 items, 2 MiB and styles of 400 bytes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use aura_layout::{Style, Val};
+use aura_layout::{BackgroundGradient, BoxShadow, GridEdge, GridLine, GridTrack, Style, Val};
 use aura_render::content_digest;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -27,15 +47,27 @@ pub const MAX_KEY_BYTES: usize = 64;
 pub const RETAINED_ROOTS: usize = 8;
 /// The most levels of a tree. The client builds and walks its elements by recursion.
 pub const MAX_TREE_DEPTH: u32 = 512;
-/// The most nodes, runs and options of a built tree, and the most bytes of their texts and image URLs. A repeated subtree
-/// counts each time, so a few shared nodes cannot stand for a tree too large to build.
+/// The most nodes, runs and options of a built tree, and the most bytes of memory it takes. A repeated subtree, and each use
+/// of a style, counts each time, as the client builds a copy of it, so a few shared nodes cannot stand for a tree too large
+/// to build. The heaviest screen of the six reference apps is far below both.
 pub const MAX_TREE_ITEMS: u64 = 200_000;
-pub const MAX_TREE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_TREE_BYTES: u64 = 256 * 1024 * 1024;
+/// What each part of a built tree weighs in `MAX_TREE_BYTES` before its texts and lists. They are fixed, and at least the
+/// sizes of the types in a 64-bit process, so that both ends count the same whatever they were built for. `ract-client`
+/// checks those of `aura_core` when it is compiled.
+pub const STYLE_BYTES: u64 = 1024;
+pub const ELEMENT_BYTES: u64 = 3 * STYLE_BYTES + 256;
+pub const RUN_BYTES: u64 = STYLE_BYTES + 64;
+const OPTION_BYTES: u64 = 64;
+/// What the allocator adds to a block, at most.
+const BLOCK_BYTES: u64 = 32;
+const _: () = assert!(size_of::<Style>() as u64 <= STYLE_BYTES);
 /// The most nodes and styles of one update.
 pub const MAX_UPDATE_NODES: usize = MAX_TREE_ITEMS as usize;
 pub const MAX_UPDATE_STYLES: usize = 65_536;
-/// The largest encoding of a style without its image URLs, and the most `before_style` levels of one.
-pub const MAX_STYLE_BYTES: usize = 4096;
+/// The largest encoding of a style without its image URLs, and the most `before_style` levels of one. The bytes leave room
+/// for a long `grid-template-areas` or some 350 gradients, and bound the recursion of the decoder (see `wire_styles`).
+pub const MAX_STYLE_BYTES: usize = 16 * 1024;
 pub const MAX_STYLE_LEVELS: usize = 64;
 /// The most styles a builder keeps for the next tree. An animation makes a new style each frame, so the table is emptied
 /// once it has this many.
@@ -61,6 +93,11 @@ impl NodeHash {
 pub struct StyleId(pub u32);
 
 /// The node of the server that a closure belonged to: what an `Act` names.
+///
+/// It comes from the node's place in the app's tree, where a React `key` stands for the place among siblings. So an act on
+/// its way while a list changes finds its item only if the items have a `key`. Without one, or with a key that a sibling
+/// has too, an item is known by its position, and the act runs the closure of the item that is there by then. A list that
+/// changes must have `key`s, each of them once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Target(pub u64);
 
@@ -392,7 +429,9 @@ fn encode_into<T: Serialize>(value: &T, out: &mut Vec<u8>) {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Act {
     pub target: Target,
-    /// The `TreeUpdate::seq` of the screen the client saw the node in.
+    /// The `TreeUpdate::seq` of the screen the client saw the node in. The server does not refuse an act of an older screen:
+    /// that would drop fast clicks on an element whose content changes, such as a counter. `Target` says what that means
+    /// for a list without `key`s.
     pub frame: u64,
     /// The number of this action, so that the server runs it once. It shares the numbers of `InputEvent::seq`.
     pub seq: u64,
@@ -558,8 +597,16 @@ trait Shape {
     fn styles(&self, f: &mut dyn FnMut(StyleId));
     /// The node, its runs and its options: what a client builds one value for.
     fn items(&self) -> u64;
-    /// The bytes of its texts.
+    /// The memory of what a client builds for it, without its children and without what its styles hold (`Heft`).
     fn bytes(&self) -> u64;
+}
+
+/// The memory of a list of `len` items of `T`, or of a text of `len` bytes.
+fn block<T>(len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    BLOCK_BYTES + len as u64 * size_of::<T>() as u64
 }
 
 impl Shape for Node {
@@ -580,29 +627,58 @@ impl Shape for Node {
     }
 
     fn bytes(&self) -> u64 {
-        (match self {
-            Node::Span { text, .. } => text.len(),
-            Node::Paragraph { runs, .. } => runs.iter().map(|r| r.text.len()).sum(),
-            Node::Button { select: Some(select), .. } => select.options.iter().map(|(v, l)| v.len() + l.len()).sum(),
-            Node::ScrollView { id, .. } => id.len(),
-            Node::TextInput { id, value, placeholder, .. } => id.len() + value.len() + placeholder.len(),
-            _ => 0,
-        }) as u64
+        let text = |text: &String| block::<u8>(text.len());
+        ELEMENT_BYTES
+            + match self {
+                Node::Span { text: content, .. } => text(content),
+                Node::Paragraph { runs, .. } => runs.iter().map(|run| RUN_BYTES + text(&run.text)).sum(),
+                // The handler of a select has the values too.
+                Node::Button { select: Some(select), .. } => {
+                    select.options.iter().map(|(value, label)| OPTION_BYTES + 2 * text(value) + text(label)).sum()
+                }
+                Node::ScrollView { id, .. } => text(id),
+                Node::TextInput { id, value, placeholder, .. } => 2 * text(id) + text(value) + text(placeholder),
+                _ => 0,
+            }
     }
 }
 
-/// A held style: the bytes of it that each node using it copies beyond a fixed size.
+/// A held style: the memory that each use of it takes beyond `STYLE_BYTES`, which the element or run that has it counts.
 trait Heft {
     fn heft(&self) -> u64;
 }
 
 impl Heft for Style {
     fn heft(&self) -> u64 {
+        let text = |text: &Option<String>| text.as_ref().map_or(0, |text| block::<u8>(text.len()));
+        let line = |line: &Option<GridLine>| {
+            let name = |edge: &Option<GridEdge>| match edge {
+                Some(GridEdge::Name(name)) => block::<u8>(name.len()),
+                _ => 0,
+            };
+            line.as_ref().map_or(0, |line| name(&line.start) + name(&line.end))
+        };
+        let areas = |areas: &[Vec<String>]| {
+            let row = |row: &Vec<String>| block::<String>(row.len()) + row.iter().map(|name| block::<u8>(name.len())).sum::<u64>();
+            block::<Vec<String>>(areas.len()) + areas.iter().map(row).sum::<u64>()
+        };
         let mut heft = 0;
         let mut level = Some(self);
         while let Some(style) = level {
-            heft += style.background_image.as_ref().map_or(0, String::len) as u64;
+            heft += text(&style.background_image)
+                + style.generated_content.as_ref().map_or(0, text)
+                + block::<f32>(style.grid_cols_fr.len())
+                + block::<GridTrack>(style.grid_template_columns.len())
+                + block::<GridTrack>(style.grid_template_rows.len())
+                + line(&style.grid_column)
+                + line(&style.grid_row)
+                + areas(&style.grid_template_areas)
+                + block::<BackgroundGradient>(style.gradients.len())
+                + block::<BoxShadow>(style.additional_shadows.len());
             level = style.before_style.as_deref();
+            if level.is_some() {
+                heft += STYLE_BYTES + BLOCK_BYTES;
+            }
         }
         heft
     }
@@ -626,7 +702,8 @@ struct Entry<N> {
 #[derive(Debug)]
 struct Retained<N, S> {
     nodes: HashMap<NodeHash, Entry<N>>,
-    styles: HashMap<StyleId, (S, u32)>,
+    /// Each style, with how many nodes use it and its heft.
+    styles: HashMap<StyleId, (S, u32, u64)>,
     roots: VecDeque<NodeHash>,
     last_style: u32,
 }
@@ -675,8 +752,8 @@ impl<N: Shape, S: Heft> Retained<N, S> {
                 let heft = if let Some(new) = new_styles.get_mut(&id) {
                     new.1 = true;
                     new.0
-                } else if let Some((style, _)) = self.styles.get(&id) {
-                    style.heft()
+                } else if let Some((_, _, heft)) = self.styles.get(&id) {
+                    *heft
                 } else {
                     unknown = true;
                     0
@@ -702,7 +779,7 @@ impl<N: Shape, S: Heft> Retained<N, S> {
         }
 
         self.last_style = last_style;
-        self.styles.extend(styles.into_iter().map(|(id, style)| (id, (style, 0))));
+        self.styles.extend(styles.into_iter().map(|(id, style)| (id, (style, 0, new_styles[&id].0))));
         for (hash, node) in nodes {
             for child in node.children() {
                 self.nodes.get_mut(child).expect("checked above").refs += 1;
@@ -941,7 +1018,12 @@ impl TreeStore {
     }
 
     pub fn style(&self, id: StyleId) -> Option<&Style> {
-        self.held.styles.get(&id).map(|(style, _)| style)
+        self.held.styles.get(&id).map(|(style, ..)| style)
+    }
+
+    /// The items and the bytes of the current screen, as `MAX_TREE_ITEMS` and `MAX_TREE_BYTES` count them.
+    pub fn weight(&self) -> (u64, u64) {
+        self.root().map_or((0, 0), |root| (self.held.nodes[&root].items, self.held.nodes[&root].bytes))
     }
 
     /// How many nodes are held.
@@ -1234,7 +1316,7 @@ mod tests {
     fn contents<N: Shape, S: Heft>(held: &Retained<N, S>) -> (BTreeMap<NodeHash, u32>, BTreeMap<u32, u32>) {
         (
             held.nodes.iter().map(|(hash, entry)| (*hash, entry.refs)).collect(),
-            held.styles.iter().map(|(id, (_, refs))| (id.0, *refs)).collect(),
+            held.styles.iter().map(|(id, (_, refs, _))| (id.0, *refs)).collect(),
         )
     }
 
@@ -1520,6 +1602,37 @@ mod tests {
         store.apply(chain(MAX_TREE_DEPTH as usize - 1, 1)).unwrap();
     }
 
+    /// A small update whose styles or nodes stand for gigabytes once every use of them is a copy of its own.
+    #[test]
+    fn a_small_update_that_builds_a_heavy_tree_is_refused() {
+        let grids = Style { grid_template_areas: vec![vec![String::new(); 100]; 20], ..Style::default() };
+        let shadow = BoxShadow { offset_x: 0.0, offset_y: 0.0, blur_radius: 0.0, spread_radius: 0.0, color: Color::WHITE };
+        let shadows = Style { additional_shadows: vec![shadow; 100], ..Style::default() };
+        let pseudo = nested_style(10);
+        for (name, style) in [("plain", Style::default()), ("grids", grids), ("shadows", shadows), ("before_style", pseudo)] {
+            // Five levels of ten children over a span: 111 111 nodes from 6.
+            let mut b = TreeBuilder::new();
+            let id = b.style(&Style { background_image: None, ..style });
+            let mut root = b.node(Node::Span { style: id, text: "x".into() });
+            for _ in 0..5 {
+                root = b.node(Node::Fragment(vec![root; 10]));
+            }
+            let tree = b.finish(root);
+            assert!(matches!(TreeSender::default().update(&tree, 0), Err(WireError::BadTree("a tree too large"))), "{name}");
+            let styles = tree.styles.list.iter().map(|s| (StyleId(1), s.style.clone())).collect();
+            let mut nodes: Vec<_> = tree.nodes.clone().into_iter().collect();
+            nodes.iter_mut().for_each(|(_, node)| node.for_each_style_mut(|id| *id = StyleId(1)));
+            let below = |hash: &NodeHash| std::iter::successors(Some(hash), |at| tree.nodes[*at].children().first()).count();
+            nodes.sort_by_key(|(hash, _)| below(hash));
+            let update = TreeUpdate { seq: 1, reset: true, acked: 0, root, styles, nodes };
+            let bytes = encode(&update).unwrap();
+            assert!(bytes.len() < 20_000, "{name}: {} bytes", bytes.len());
+            let mut store = TreeStore::default();
+            assert_eq!(store.apply(decode(&bytes).unwrap()), Err(WireError::BadTree("a tree too large")), "{name}");
+            assert!(store.is_empty(), "{name}");
+        }
+    }
+
     #[test]
     fn a_tree_over_the_limits_is_not_sent() {
         let (mut sender, mut store) = (TreeSender::default(), TreeStore::default());
@@ -1567,8 +1680,10 @@ mod tests {
         };
         // The deepest style the byte limit lets through decodes on a test thread; a deeper one is refused by its size.
         let one = wire_styles::strip(&Style::default()).0;
-        let fits = MAX_STYLE_BYTES / postcard::to_allocvec(&one).unwrap().len();
-        assert!(fits > 2);
+        let one = postcard::to_allocvec(&one).unwrap().len();
+        let bare = wire_styles::strip(&nested_style(MAX_STYLE_BYTES / one)).0;
+        assert_eq!(postcard::from_bytes::<Style>(&postcard::to_allocvec(&bare).unwrap()).unwrap(), bare);
+        let fits = MAX_STYLE_LEVELS.min(MAX_STYLE_BYTES / one);
         assert_eq!(decode::<TreeUpdate>(&deep(fits)).unwrap().styles[0].1, nested_style(fits));
         assert!(decode::<TreeUpdate>(&deep(500)).is_err());
 

@@ -31,7 +31,10 @@ Options:
   --pointer MODE        how the input reaches the server: events (default) or stream. Events: the client resolves the hover
                         states and selects it can, and sends the pointer only where a box takes it. Stream: every input is
                         sent as it happens, and the server paints every state. Tree: the client is sent the screen's elements,
-                        and lays them out, paints them and scrolls them itself.
+                        and lays them out, paints them and scrolls them itself. A tree screen has limits: 200000 elements,
+                        text runs and options, 256 MiB of built elements (at least 3 KiB each), 512 levels, and 16 KiB for
+                        one element's style without its image URLs. An app over one is told which, and its session ends;
+                        it runs in the other modes. A list that changes needs React keys, or a click can meet another item.
   --assets SOURCE       where each client gets the app's fonts and images (default server). server: sent as bytes by this
                         server. local: read from the client's own program folder, checked by digest, server as fallback.
                         url:BASE: downloaded from BASE/path by the client, checked by digest, server as fallback.

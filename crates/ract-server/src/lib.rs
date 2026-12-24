@@ -1229,7 +1229,7 @@ mod tests {
         // A style over `MAX_STYLE_BYTES`, which the session finds before the welcome and again in the loop.
         let mut session = tree_session(
             r#"
-            const areas = JSON.stringify("a".repeat(5000));
+            const areas = JSON.stringify("a".repeat(20000));
             const page = <div style={{ display: "grid", gridTemplateAreas: areas }}><span>Areas</span></div>;
             ReactDOM.createRoot(document.getElementById("root")).render(page);
         "#,
