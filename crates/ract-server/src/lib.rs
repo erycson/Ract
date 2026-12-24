@@ -153,7 +153,8 @@ pub struct Options {
     /// Processes started ahead of the clients that will need them, so that a client does not wait for one to start.
     pub spare_workers: usize,
     /// The memory a session's process may commit, in bytes. The session of one that asks for more ends, and its client is
-    /// told. 0 sets no limit. Enforced on Windows only.
+    /// told. What its app starts is held to the same, and all of it together to twice as much. 0 sets no limit. Enforced on
+    /// Windows only.
     pub session_memory_bytes: usize,
     /// How long the app of a session's process may run without returning, as in a loop that does not end, before the session
     /// ends and its client is told. It counts while the session waits for its client too. Under 3 s is taken as 3 s, and

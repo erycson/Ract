@@ -5,6 +5,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -58,6 +59,7 @@ fn main() {
     match words.as_slice() {
         ["serve", mode, set @ ..] => server(mode, set),
         ["worker", mode] => worker(mode),
+        ["hoard", mib] => hoard(mib.parse().expect("a number")),
         _ => panic!("hostile-worker serve MODE [NAME=NUMBER]... | worker MODE"),
     }
 }
@@ -77,6 +79,7 @@ fn server(mode: &str, set: &[&str]) {
             "spare" => options.spare_workers = number as usize,
             "park_ms" => options.park_for = Duration::from_millis(number),
             "connections" => options.max_connections = number as usize,
+            "memory_mib" => options.session_memory_bytes = (number as usize) << 20,
             _ => panic!("unknown setting {name}"),
         }
     }
@@ -120,6 +123,29 @@ fn until_the_end(from: &mut impl Read) -> ! {
     std::process::exit(0)
 }
 
+/// A process a worker starts: it takes `mib` MiB, says on stdout whether it got them, and keeps them.
+fn hoard(mib: usize) {
+    let mut held = Vec::<u8>::new();
+    let got = held.try_reserve_exact(mib << 20).is_ok();
+    println!("{}", if got { "held" } else { "refused" });
+    thread::sleep(Duration::from_secs(60));
+    drop(held);
+}
+
+/// Starts a `hoard` of `mib` MiB, and waits for it to say what it got. None when it did not start.
+fn start_hoard(mib: usize) -> Option<(Child, bool)> {
+    let mut child = Command::new(std::env::current_exe().expect("the path of this program"))
+        .args(["hoard", &mib.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut said = [0];
+    let held = child.stdout.as_mut().expect("its output").read_exact(&mut said).is_ok() && said == *b"h";
+    Some((child, held))
+}
+
 fn worker(mode: &str) {
     let mut from = io::stdin().lock();
     let Some(ToWorker::Init(_)) = read(&mut from) else {
@@ -148,6 +174,19 @@ fn worker(mode: &str) {
             thread::sleep(Duration::from_millis(300));
             let reason = format!("boom\nract-server: a line the worker forged\r\n{}", "x".repeat(1 << 20));
             write(&FromWorker::End { reason, refusal: Some("\u{e9}".repeat(1 << 16)) });
+        }
+        "hoards" => {
+            welcome(connection, start);
+            let too_much = start_hoard(600).expect("a process");
+            let hoards: Vec<_> = (0..4).map(|_| start_hoard(200).expect("a process")).collect();
+            let held = hoards.iter().filter(|hoard| hoard.1).count();
+            eprintln!("one of 600 MiB held: {}; of 200 MiB held: {held} of 4", too_much.1);
+        }
+        "many-processes" => {
+            welcome(connection, start);
+            // One that starts and is ended at once says nothing.
+            let running: Vec<_> = (0..40).filter_map(|_| start_hoard(0)).filter(|hoard| hoard.1).collect();
+            eprintln!("processes started: {}", running.len());
         }
         _ => panic!("unknown mode {mode}"),
     }

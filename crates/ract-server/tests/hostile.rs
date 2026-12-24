@@ -132,3 +132,30 @@ fn a_worker_that_prints_without_end_neither_forges_the_log_nor_floods_it() {
     assert!(from_worker.len() < 5_000, "{} lines of 100000 reached the log", from_worker.len());
     assert!(lines.iter().all(|line| line.len() < 1200), "a long line");
 }
+
+/// Asserts that the session is still served for a while: the connection stays open.
+fn stays_open(peer: &mut Peer) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        peer.next(deadline).expect("the session ended");
+    }
+}
+
+#[test]
+fn what_an_app_starts_is_held_to_the_memory_of_the_session_and_does_not_end_it() {
+    let server = Server::start("hoards", &["memory_mib=256"]);
+    let (mut peer, _) = Peer::connect(server.addr, None).expect("a session");
+    // Each may have 256 MiB, and the job 512: two of 200 MiB fit beside the worker.
+    let said = server.wait_log("one of 600 MiB held: ");
+    assert!(said == "false; of 200 MiB held: 2 of 4", "{said}");
+    stays_open(&mut peer);
+}
+
+#[test]
+fn an_app_starts_only_so_many_processes() {
+    let server = Server::start("many-processes", &[]);
+    let (mut peer, _) = Peer::connect(server.addr, None).expect("a session");
+    let started: usize = server.wait_log("processes started: ").trim().parse().expect("a number");
+    assert!((8..32).contains(&started), "{started} of 40 processes started");
+    stays_open(&mut peer);
+}

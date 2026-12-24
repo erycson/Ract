@@ -43,7 +43,8 @@ Options:
                         share localStorage. thread: all in this process, which takes less memory.
   --spare-workers N     session processes started ahead of their clients (default 1).
   --session-memory-mib N  the memory the process of a session may commit, in MiB (default 1024). A session that asks for more
-                        is ended. 0 sets no limit. Windows only.
+                        is ended. What its app starts is held to as much, and all of it together to twice as much. 0 sets no
+                        limit. Windows only.
   --app-stall-secs S    seconds the app of a session may run without returning, as in a loop that does not end, before the
                         session is ended (default 30, at least 3; 2 minutes at least while it starts). 0 sets no limit.
   --profile-dir DIR     holds the profile of each session, deleted with it (default RACT_PROFILE_DIR, or a folder in the
