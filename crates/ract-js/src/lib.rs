@@ -124,7 +124,7 @@ mod tests {
         match el {
             Element::Span { style, .. } | Element::Paragraph { style, .. } | Element::Div { style, .. } => Some(style),
             Element::Button { style, .. } => Some(style),
-            Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => box_style(inner),
+            Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => box_style(inner),
             _ => None,
         }
     }
@@ -137,7 +137,7 @@ mod tests {
             Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => {
                 children.iter().map(text_of).collect()
             }
-            Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => text_of(inner),
+            Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => text_of(inner),
             _ => String::new(),
         }
     }
@@ -3676,7 +3676,7 @@ mod tests {
             Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => {
                 children.iter().find_map(|c| text_style(c, text))
             }
-            Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => text_style(inner, text),
+            Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => text_style(inner, text),
             _ => None,
         }
     }
@@ -4182,7 +4182,7 @@ mod tests {
             match el {
                 Element::Div { style, .. } | Element::Paragraph { style, .. } | Element::Span { style, .. } => Some(style),
                 Element::Fragment(items) => items.iter().find_map(box_style),
-                Element::Measured(inner, _) | Element::Pointer(inner, _) => box_style(inner),
+                Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => box_style(inner),
                 _ => None,
             }
         }

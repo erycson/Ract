@@ -241,6 +241,7 @@ impl Walk<'_> {
                 let make = || Action::Pointer(spec.handler.clone(), spec.kinds);
                 Node::Pointer { child, key: spec.key, kinds: spec.kinds, target: self.handlers.add(&spec.handler, same, make) }
             }
+            Element::Anchor(inner, key) => Node::Anchor { child: self.node(inner)?, key: *key },
         };
         Some(self.builder.node(node))
     }

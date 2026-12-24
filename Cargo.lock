@@ -193,6 +193,7 @@ dependencies = [
  "aura-pal-desktop",
  "aura-pal-win32",
  "aura-render",
+ "serde",
  "taffy",
  "windows 0.58.0",
 ]

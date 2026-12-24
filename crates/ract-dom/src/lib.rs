@@ -613,6 +613,10 @@ fn engine_root(host: Rc<AppHost>) -> impl FnMut(&mut HookContext, f64, f64, f64)
             aura_core::perf::note("css_rebuilds", counts.1.saturating_sub(perf_counts.1));
             perf_counts = counts;
         }
+        // The scrolls the script has asked for are applied to the frame that draws this element.
+        for (key, action) in borrowed.take_scroll_requests() {
+            cx.request_scroll(key, action);
+        }
         cached_element = Some(el.clone());
         cached_generation = generation;
         el
@@ -680,7 +684,7 @@ fn dump_element_tree(el: &Element, depth: usize, out: &mut String) {
                 dump_element_tree(child, depth + 1, out);
             }
         }
-        Element::Measured(inner, _) | Element::Pointer(inner, _) => {
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => {
             out.push_str(&format!("{pad}Measured\n"));
             dump_element_tree(inner, depth + 1, out);
         }

@@ -1,9 +1,8 @@
 //! DisplayCommand collection, z-index layering, and hit-target lookup.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
+use aura_layout::{Align, Color, ComputedRect, DisplayMode, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
 use aura_render::hover::{hover_variant, HoverSlot};
 use aura_render::scroll;
 use aura_render::select::{Look, SelectSlot};
@@ -11,7 +10,7 @@ use aura_render::DisplayCommand;
 
 use crate::calc_tree::CalcTree;
 use crate::element::{ClickHandler, LayoutBox};
-use crate::events::{HitTarget, InteractionState, ScrollTarget, TextInputTarget};
+use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
 use crate::inline::{layout_paragraph, WrapMode};
 use crate::layout_tree::{built_style, BuiltKind, BuiltNode, TextMeasure};
 
@@ -129,18 +128,21 @@ pub(crate) fn deliver_boxes(
     node: &BuiltNode,
     parent_x: f32,
     parent_y: f32,
-    offsets: &HashMap<String, f32>,
+    offsets: &ScrollOffsets,
     views: &mut Vec<(String, f32)>,
 ) {
     let layout = tree.layout(node.taffy_id).unwrap();
     let rect = box_rect(layout, parent_x, parent_y);
-    deliver_box(node, layout, rect);
+    deliver_box(tree, node, layout, rect, offsets);
+    if draws_nothing(node) {
+        return;
+    }
     let mut scroll_y = 0.0;
     match &node.kind {
         // Paint skips a box nobody can see, with all that is in it.
         BuiltKind::Quad { style, .. } if style.opacity <= 0.001 => return,
         BuiltKind::Scroll { id, .. } => {
-            scroll_y = offsets.get(id).copied().unwrap_or(0.0);
+            scroll_y = offsets.borrow().get(id).copied().unwrap_or(0.0);
             let max_bottom = content_bottom(tree, node) + layout.padding.bottom;
             views.push((id.clone(), scroll_limit(max_bottom, rect.height)));
         }
@@ -163,14 +165,20 @@ fn box_rect(layout: &taffy::Layout, parent_x: f32, parent_y: f32) -> ComputedRec
 }
 
 /// Runs the layout handler of `node`, if the app measures it.
-fn deliver_box(node: &BuiltNode, layout: &taffy::Layout, rect: ComputedRect) {
+fn deliver_box(tree: &CalcTree<TextMeasure>, node: &BuiltNode, layout: &taffy::Layout, rect: ComputedRect, offsets: &ScrollOffsets) {
     if let Some(on_layout) = &node.on_layout {
         on_layout(LayoutBox {
             rect,
             padding: [layout.padding.top, layout.padding.right, layout.padding.bottom, layout.padding.left],
             border: [layout.border.top, layout.border.right, layout.border.bottom, layout.border.left],
+            scroll: crate::scrolling::metrics(tree, node, offsets),
         });
     }
+}
+
+/// Whether `node` is a `display: none` leaf or view: it has an empty box, and its text must not be drawn there.
+fn draws_nothing(node: &BuiltNode) -> bool {
+    built_style(&node.kind).display == DisplayMode::None && !matches!(node.kind, BuiltKind::Quad { .. })
 }
 
 /// Whether `node` or a box under it needs the server to hear the pointer or to lay it out: a pointer-move handler, a hover
@@ -221,7 +229,10 @@ pub(crate) fn collect_commands(
 ) {
     let layout = ctx.tree.layout(node.taffy_id).unwrap();
     let rect = box_rect(layout, parent_x, parent_y);
-    deliver_box(node, layout, rect);
+    deliver_box(ctx.tree, node, layout, rect, &ctx.interaction.scroll_offsets);
+    if draws_nothing(node) {
+        return;
+    }
     // A pointer box is the parent of what paint draws inside it, until the scope drops at the end of this box.
     let interaction = ctx.interaction;
     // A frame that asks for pointer slots gets the box's region as a marker, the same region the pointer is tested against.

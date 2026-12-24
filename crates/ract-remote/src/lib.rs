@@ -52,7 +52,7 @@ pub const TOKEN_BYTES: usize = 32;
 
 /// The version of this wire protocol, which the client sends in its `Hello`. It changes whenever a message's encoding or
 /// meaning changes. A server with another version refuses the connection (see `version_refusal`).
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The secret that lets a client resume its session after its connection drops. It is never printed: `Debug` hides it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

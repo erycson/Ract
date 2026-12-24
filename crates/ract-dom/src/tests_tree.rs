@@ -196,6 +196,10 @@ fn assert_same(el: &Element, store: &TreeStore, hash: &NodeHash) {
             assert_eq!((spec.key, spec.kinds), (*key, *kinds));
             assert_same(inner, store, child);
         }
+        (Element::Anchor(inner, key), Node::Anchor { child, key: sent }) => {
+            assert_eq!(key, sent);
+            assert_same(inner, store, child);
+        }
         (_, node) => panic!("another kind of node: {node:?}"),
     }
 }

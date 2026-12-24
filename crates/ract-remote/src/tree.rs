@@ -214,6 +214,11 @@ pub enum Node {
         kinds: u8,
         target: Target,
     },
+    /// The box a scroll request names by `key`.
+    Anchor {
+        child: NodeHash,
+        key: u64,
+    },
 }
 
 /// Calls `$f` on each style id of a node, in a fixed order. A macro, so that it serves `&Node` and `&mut Node`.
@@ -247,7 +252,7 @@ macro_rules! visit_styles {
                 let Image { style, .. } = image;
                 $f(style);
             }
-            Node::Fragment(_) | Node::Measured { .. } | Node::Pointer { .. } => {}
+            Node::Fragment(_) | Node::Measured { .. } | Node::Pointer { .. } | Node::Anchor { .. } => {}
         }
     };
 }
@@ -260,9 +265,10 @@ impl Node {
             | Node::Button { children, .. }
             | Node::ScrollView { children, .. }
             | Node::Fragment(children) => children,
-            Node::Measured { child, .. } | Node::Background { child, .. } | Node::Pointer { child, .. } => {
-                std::slice::from_ref(child)
-            }
+            Node::Measured { child, .. }
+            | Node::Background { child, .. }
+            | Node::Pointer { child, .. }
+            | Node::Anchor { child, .. } => std::slice::from_ref(child),
             Node::Span { .. } | Node::Paragraph { .. } | Node::TextInput { .. } | Node::Image(_) => &[],
         }
     }
@@ -1099,6 +1105,7 @@ mod tests {
             Node::Measured { child: H, layout: T },
             Node::Background { child: H, image },
             Node::Pointer { child: H, key: 7, kinds: 3, target: T },
+            Node::Anchor { child: H, key: 7 },
         ]
     }
 
@@ -1249,6 +1256,7 @@ mod tests {
                     edit(&|n| *n = Node::Pointer { child: H, key: 7, kinds: 1, target: T });
                     edit(&|n| *n = Node::Pointer { child: H, key: 7, kinds: 3, target: Target(1) });
                 }
+                Node::Anchor { .. } => edit(&|n| *n = Node::Anchor { child: H, key: 8 }),
             }
         }
         let hashes: HashSet<NodeHash> = all.iter().map(|n| hash_of(n.clone(), &Style::default(), &red())).collect();

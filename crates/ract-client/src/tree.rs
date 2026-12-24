@@ -634,6 +634,7 @@ impl Builder<'_> {
                 only(),
                 PointerSpec { key: *key, kinds: *kinds, handler: self.pointer(*target) },
             ),
+            Node::Anchor { key, .. } => Element::Anchor(only(), *key),
         })
     }
 

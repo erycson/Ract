@@ -247,10 +247,11 @@ impl RenderState {
         // Use a wrapping row for block containers whose children all
         // participate in inline layout. Explicit flex containers keep their direction.
         // shortcut: atom children (img, button, inputs, boxed or hovered inline elements) keep this atomic row, upgrade when paragraph runs can hold atoms.
+        // A `display: none` child has no box, so it has no say in the direction of the others.
         if paragraph.is_none()
-            && children.len() > 1
+            && children.iter().filter(|child| !is_gone(child)).count() > 1
             && is_block_container(style.display)
-            && children.iter().all(is_inline_element)
+            && children.iter().filter(|child| !is_gone(child)).all(is_inline_element)
         {
             // A table cell keeps its role, and its flex row comes from flex_direction alone.
             if matches!(style.display, aura_layout::DisplayMode::Unspecified | aura_layout::DisplayMode::Block) {
@@ -345,6 +346,7 @@ impl RenderState {
                         .as_ref()
                         .and_then(|p| get_str(p, "id"))
                         .unwrap_or_else(|| "scroll-root".to_string());
+                    let id = self.unique_scroll_id(id);
                     Element::ScrollView(ScrollViewProps { id, style, children })
                 }
                 "TextInput" | "input" => {
@@ -387,6 +389,7 @@ impl RenderState {
                             .as_ref()
                             .and_then(|p| get_str(p, "className"))
                             .unwrap_or_else(|| tag.clone());
+                        let id = self.unique_scroll_id(id);
                         Element::ScrollView(ScrollViewProps { id, style, children: kids })
                     } else {
                         Element::div(style, on_click, kids)
@@ -450,7 +453,18 @@ impl RenderState {
             let handler = handler.with_key(handler_key(obj, node_path, HandlerKind::Pointer));
             element = Element::Pointer(Box::new(element), PointerSpec { key: key as u64, kinds, handler });
         }
+        if let Some(key) = props.as_ref().and_then(|props| get_num(props, "__scrollKey")) {
+            element = Element::Anchor(Box::new(element), key as u64);
+        }
         element
+    }
+
+    /// A scroll view's offset is kept by its id, so a second view with the same class gets an id of its own, by its
+    /// place among them: scrolling one leaves the other where it is.
+    fn unique_scroll_id(&mut self, id: String) -> String {
+        let seen = self.scroll_ids.entry(id.clone()).or_insert(0);
+        *seen += 1;
+        if *seen == 1 { id } else { format!("{id}\u{1f}{seen}") }
     }
 
     fn resolve_node_style<'js>(
@@ -751,8 +765,8 @@ fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>>
 fn has_block_child(children: &[Element]) -> bool {
     children.iter().any(|child| match child {
         Element::Fragment(items) => has_block_child(items),
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => has_block_child(std::slice::from_ref(&**inner)),
-        Element::Div { style, .. } => !style.inline,
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => has_block_child(std::slice::from_ref(&**inner)),
+        Element::Div { style, .. } => !style.inline && style.display != aura_layout::DisplayMode::None,
         Element::Paragraph { .. } => true,
         Element::Span { style, .. } => matches!(style.display, aura_layout::DisplayMode::Block),
         _ => false,
@@ -803,7 +817,7 @@ fn inline_leaves(children: &[Element]) -> Vec<&Element> {
     for child in children {
         match child {
             Element::Fragment(items) => out.extend(inline_leaves(items)),
-            Element::Measured(inner, _) | Element::Pointer(inner, _) => out.extend(inline_leaves(std::slice::from_ref(&**inner))),
+            Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => out.extend(inline_leaves(std::slice::from_ref(&**inner))),
             Element::Div { style, children: inner, .. } if style.inline => out.extend(inline_leaves(inner)),
             other => out.push(other),
         }
@@ -820,6 +834,10 @@ struct InlineCtx {
 /// Appends the runs of one inline node. Returns false at the first atom: an image, input, a boxed
 /// or hovered element, or any element that is not inline.
 fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> bool {
+    // A `display: none` element has no text to flow and ends no paragraph.
+    if is_gone(el) {
+        return true;
+    }
     match el {
         Element::Span { style, text } => {
             if !is_plain_inline(style) {
@@ -843,9 +861,20 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
         // runs; its layout callback has no box to read here.
         // shortcut: a link inside a paragraph is not measured, so its onLayout callback never fires, upgrade when runs carry a box.
         Element::Fragment(items) => items.iter().all(|item| collect_runs(item, ctx, runs)),
-        Element::Measured(inner, _) | Element::Pointer(inner, _) => collect_runs(inner, ctx, runs),
+        // shortcut: a measured or pointer element that is `display: none` stays an element, so its callback still hears
+        // the empty box, at the cost of splitting the paragraph around it; upgrade when runs carry a box.
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => !is_gone(inner) && collect_runs(inner, ctx, runs),
         _ => false,
     }
+}
+
+/// Whether an element is `display: none` and has no wrapper that waits for its box.
+fn is_gone(element: &Element) -> bool {
+    matches!(
+        element,
+        Element::Span { style, .. } | Element::Div { style, .. } | Element::Button { style, .. }
+            if style.display == aura_layout::DisplayMode::None
+    )
 }
 
 /// Text properties a run takes from its inline ancestors. Text nodes carry only color, size and
@@ -952,7 +981,7 @@ fn is_inline_element(element: &Element) -> bool {
                     aura_layout::DisplayMode::Block | aura_layout::DisplayMode::None
                 )
         }
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => is_inline_element(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => is_inline_element(inner),
         _ => false,
     }
 }
