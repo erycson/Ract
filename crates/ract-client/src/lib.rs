@@ -1,8 +1,9 @@
 //! The client of remote rendering (steps 3 and 4 of `core/docs/REMOTE.md`). It connects to a `ract-server`, keeps the display
 //! list the server sends, and sends back the input. It has no JS engine.
 //!
-//! A connection can drop. The client notices (a closed socket at once, a silent one once the heartbeat's silence is over),
-//! and reconnects with a backoff, presenting the session's token so that the server resumes the session. A server that runs
+//! A connection can drop. A closed socket is noticed at once. A server that only says nothing may be busy: after the
+//! heartbeat's silence the client says it is not answering, and after `ClientOptions::dead_after` it counts the connection
+//! as dropped. The client then reconnects with a backoff, presenting the session's token so that the server resumes the session. A server that runs
 //! another protocol version refuses the client for good: `poll` fails with the two versions, and nothing is retried. Until the connection
 //! is up again, what the window shows is the overlay: by default a banner over the last frame, and `set_overlay` replaces it.
 //! Input sent while the client is not connected is discarded, unless `ClientOptions::queue_limit` keeps it to send after the
@@ -51,6 +52,8 @@ pub enum ConnState {
     Connecting,
     /// Connected, with the session running.
     Online,
+    /// Connected, but the server has said nothing for the heartbeat's silence. The connection is kept.
+    Unanswered,
     /// The connection dropped, and the client is trying to resume the session.
     Reconnecting,
     /// Connecting has failed for longer than `ClientOptions::offline_after`. The client keeps trying.
@@ -73,8 +76,10 @@ pub enum Delivery {
 /// The connection's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientOptions {
-    /// How often the client pings, and how long a silent server is waited for before the connection counts as dropped.
+    /// How often the client pings, and how long the server may be silent before the client says it does not answer.
     pub heartbeat: Heartbeat,
+    /// How long the server may be silent before the connection counts as dropped.
+    pub dead_after: Duration,
     /// How long the server may be silent during one attempt. A server starting the app pings while it does.
     pub attempt_timeout: Duration,
     /// How long one attempt may take, from the start of the connection to the server's welcome, which comes once the app has
@@ -95,6 +100,7 @@ impl Default for ClientOptions {
     fn default() -> Self {
         Self {
             heartbeat: Heartbeat::default(),
+            dead_after: Duration::from_secs(30),
             attempt_timeout: Duration::from_secs(5),
             start_timeout: Duration::from_secs(120),
             backoff: Duration::from_millis(250),
@@ -686,6 +692,7 @@ impl Client {
     /// Applies what the server sent on the connection, and checks it is alive.
     fn pump(&mut self, got: &mut Received) -> Result<(), String> {
         let mut dropped = false;
+        let mut unanswered = false;
         let mut first_frame = false;
         // The acks that came in, applied once the link is no longer borrowed.
         let mut acks = Vec::new();
@@ -754,10 +761,11 @@ impl Client {
                 }
             }
             if !dropped {
-                let silent = link.silent_for() >= self.options.heartbeat.silence;
-                if silent || link.keep_alive(self.options.heartbeat).is_err() {
+                let silent_for = link.silent_for();
+                if silent_for >= self.options.dead_after || link.keep_alive(self.options.heartbeat).is_err() {
                     dropped = true;
                 }
+                unanswered = silent_for >= self.options.heartbeat.silence;
             }
         }
         for seq in acks {
@@ -768,6 +776,10 @@ impl Client {
             self.lost();
         } else if first_frame && self.state == ConnState::Expired {
             self.set_state(ConnState::Online);
+        } else if unanswered && self.state == ConnState::Online {
+            self.set_state(ConnState::Unanswered);
+        } else if !unanswered && self.state == ConnState::Unanswered {
+            self.set_state(ConnState::Online);
         }
         Ok(())
     }
@@ -775,7 +787,7 @@ impl Client {
     /// The connection is gone. The client reconnects from the start of its backoff.
     fn lost(&mut self) {
         self.link = None;
-        if self.had_session && matches!(self.state, ConnState::Online | ConnState::Expired) {
+        if self.had_session && matches!(self.state, ConnState::Online | ConnState::Unanswered | ConnState::Expired) {
             self.since = Instant::now();
             self.set_state(ConnState::Reconnecting);
         }

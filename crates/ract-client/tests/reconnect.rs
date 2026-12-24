@@ -251,7 +251,8 @@ fn a_session_that_expired_while_the_client_was_away_is_replaced_and_the_client_s
 fn a_silent_connection_is_noticed_by_the_client_which_reconnects_and_resumes() {
     let proxy = Proxy::start(start_server(Duration::from_secs(30)));
     let heartbeat = Heartbeat { every: Duration::from_millis(100), silence: Duration::from_millis(500) };
-    let settings = ClientOptions { heartbeat, attempt_timeout: Duration::from_millis(300), ..options(0) };
+    let attempt_timeout = Duration::from_millis(300);
+    let settings = ClientOptions { heartbeat, dead_after: Duration::from_secs(1), attempt_timeout, ..options(0) };
     let mut client = Client::start(proxy.addr, 400, 300, 1.0, settings);
     let states = record_states(&mut client);
     drive_until(&mut client, "the first frame", |c| c.state() == ConnState::Online && on_screen(c, "Count 0"));
@@ -268,7 +269,8 @@ fn a_silent_connection_is_noticed_by_the_client_which_reconnects_and_resumes() {
     drive_until(&mut client, "the click", |c| on_screen(c, "Count 1"));
 
     let seen = states.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    assert_eq!(seen, vec![ConnState::Online, ConnState::Reconnecting, ConnState::Online], "the states the client went through");
+    let through = vec![ConnState::Online, ConnState::Unanswered, ConnState::Reconnecting, ConnState::Online];
+    assert_eq!(seen, through, "the states the client went through");
 }
 
 /// A box that counts its enters, with a plain element below it.
