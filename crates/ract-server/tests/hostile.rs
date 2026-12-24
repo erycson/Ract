@@ -159,3 +159,16 @@ fn an_app_starts_only_so_many_processes() {
     assert!((8..32).contains(&started), "{started} of 40 processes started");
     stays_open(&mut peer);
 }
+
+#[test]
+fn a_session_process_gets_only_what_it_needs_of_the_servers_environment() {
+    let secret = [("SECRET_OF_THE_SERVER", "hunter2"), ("RACT_DEBUG_OF_THE_TEST", "1")];
+    // The spare worker tells what it has.
+    let server = Server::start_with("environment", &[], &secret);
+    server.wait_log("environment over");
+    let names = server.lines().into_iter().filter(|line| line.contains("environment: ")).collect::<String>();
+    assert!(!names.contains("SECRET_OF_THE_SERVER"), "{names}");
+    for needed in ["|SYSTEMROOT|", "|PATH|", "|LOCALAPPDATA|", "|RACT_DEBUG_OF_THE_TEST|", "|RACT_PROFILE_DIR|"] {
+        assert!(names.contains(needed), "no {needed} in {names}");
+    }
+}

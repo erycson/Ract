@@ -2,6 +2,7 @@
 //! one between its worker and its client, and ends the worker with the session. No JS runs here, and nothing here waits
 //! for a worker, so a client is pinged and timed out while its app is busy. See `pipe` for what the two processes say.
 
+use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +18,36 @@ use crate::{clip, AppSpec, Client, Forget, Handoff, Options, Shared, Stop, Trans
 
 /// Set in the environment of every worker, and so of what a worker starts: a server there starts no workers of its own.
 const WORKER_MARK: &str = "RACT_SESSION_WORKER";
+/// The variables of the server's environment that its workers get, beside every `RACT_*` one. The rest is not theirs: a
+/// server's environment holds its secrets, and an app reads its process's as `process.env`.
+#[cfg(windows)]
+const WORKER_ENV: &[&str] = &[
+    // What Windows and the libraries it loads look for.
+    "SystemRoot", "windir", "SystemDrive", "ProgramData", "ProgramFiles", "ProgramFiles(x86)",
+    // Finding `rundll32` for `native_open_external`, and `node` for the app's native workers.
+    "PATH", "PATHEXT", "ComSpec",
+    // Temporary files, the engine's caches, and `os.homedir()`; the browser that opens a link looks for its profile here.
+    "TEMP", "TMP", "LOCALAPPDATA", "APPDATA", "USERPROFILE",
+    // A panic's trace.
+    "RUST_BACKTRACE",
+];
+#[cfg(not(windows))]
+const WORKER_ENV: &[&str] = &[
+    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "RUST_BACKTRACE",
+];
+
+/// The part of the server's environment that a worker is started with.
+fn worker_env() -> impl Iterator<Item = (OsString, OsString)> {
+    std::env::vars_os().filter(|(name, _)| {
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        // Windows does not tell names apart by case.
+        let name_is = |known: &str| if cfg!(windows) { name.eq_ignore_ascii_case(known) } else { name == known };
+        name.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("RACT_")) || WORKER_ENV.iter().any(|known| name_is(known))
+    })
+}
+
 /// The messages of a worker read ahead of the client that takes them. A worker sends no more until these are gone.
 const READ_AHEAD: usize = 4;
 /// The bytes that may wait for a worker to take them. Past it the client is not read, so what it sends waits in its socket.
@@ -131,6 +162,8 @@ impl Starter {
         let mut process = std::process::Command::new(&command.program);
         process
             .args(&command.args)
+            .env_clear()
+            .envs(worker_env())
             .env("RACT_PROFILE_DIR", profile.path())
             .env(WORKER_MARK, "1")
             .stdin(Stdio::piped())

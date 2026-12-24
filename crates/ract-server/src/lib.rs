@@ -115,6 +115,9 @@ impl Default for WorkerCommand {
     /// This same program with `--worker`, as `ract-server` takes it. A program that embeds the server has to call
     /// `run_worker` when it gets that argument, or name another program: `serve` fails in a process that was started as a
     /// worker, so that one that does neither does not start itself without end.
+    ///
+    /// The program does not get the whole environment of the server: every `RACT_*` variable, and what the system and the
+    /// engine need (`PATH`, the temporary and user folders and the like).
     fn default() -> Self {
         // With no path to itself the program is looked up by name, and a failure is reported when a worker starts.
         let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ract-server"));
@@ -1041,6 +1044,24 @@ mod tests {
         let stop = serve_session(&mut client, &mut session, &mut HashSet::new(), first, usize::MAX);
         assert!(matches!(stop, Stop::Dropped), "the session was not served");
         assert!(client.taken <= INPUT_BATCH, "{} messages before the session was served", client.taken);
+    }
+
+    /// A worker is started while clients are connected, and must not get their sockets: it would hold them open.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_started_by_the_server_does_not_inherit_a_clients_socket() {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        for socket in [accepted.as_raw_socket(), listener.as_raw_socket()] {
+            let mut flags = 0;
+            // SAFETY: the socket is open, and the call writes the one number.
+            unsafe { GetHandleInformation(HANDLE(socket as usize as *mut _), &mut flags) }.expect("the socket's flags");
+            assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0, "the socket is inherited");
+        }
     }
 
     #[test]

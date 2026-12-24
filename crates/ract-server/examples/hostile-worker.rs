@@ -160,6 +160,15 @@ fn worker(mode: &str) {
         eprintln!("chatter over");
         until_the_end(&mut from);
     }
+    if mode == "environment" {
+        let names: Vec<String> = std::env::vars_os().map(|(name, _)| name.to_string_lossy().to_uppercase()).collect();
+        // A few to a line: the server cuts a long one.
+        for some in names.chunks(8) {
+            eprintln!("environment: |{}|", some.join("|"));
+        }
+        eprintln!("environment over");
+        until_the_end(&mut from);
+    }
     let Some(ToWorker::Start { connection, start, .. }) = read(&mut from) else {
         return;
     };
