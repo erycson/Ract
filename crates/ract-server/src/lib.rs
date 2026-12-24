@@ -29,7 +29,8 @@ use ract_remote::{
 
 /// How often the app's timers and jobs are run, as the runner's window ticks.
 const TICK: Duration = Duration::from_millis(16);
-/// How long a client has to send its `Hello` after it connects.
+/// How long a client has to connect, do the WebSocket handshake and send its `Hello`, all together. The limit is total, not per
+/// read, so a client that trickles its bytes is cut off at it too.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the loop sleeps when there was nothing to read, run or send.
 const IDLE: Duration = Duration::from_millis(1);
@@ -307,8 +308,10 @@ enum Stop {
 
 /// Runs one connection: the handshake, the client's `Hello`, then either a new session or the parked one the token names.
 fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot) -> Result<(), String> {
-    let mut link = Link::accept(stream).map_err(|e| e.to_string())?;
-    let (width, height, scale, resume) = match first_message(&mut link)? {
+    // The handshake and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
+    let deadline = Instant::now() + HELLO_TIMEOUT;
+    let mut link = Link::accept_by(stream, deadline).map_err(|e| e.to_string())?;
+    let (width, height, scale, resume) = match first_message(&mut link, deadline)? {
         ClientMsg::Hello { version, width, height, scale, resume } => {
             if version != PROTOCOL_VERSION {
                 // The client is told this server's version, so it can say which two versions met. Then the connection ends.
@@ -400,14 +403,13 @@ fn new_token() -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn first_message(link: &mut Link) -> Result<ClientMsg, String> {
-    let deadline = Instant::now() + HELLO_TIMEOUT;
+fn first_message(link: &mut Link, deadline: Instant) -> Result<ClientMsg, String> {
     loop {
         if let Some(bytes) = link.recv().map_err(|e| e.to_string())? {
             return decode(&bytes).map_err(|e| e.to_string());
         }
         if Instant::now() >= deadline {
-            return Err("no Hello within the timeout".to_string());
+            return Err("no Hello in time".to_string());
         }
         thread::sleep(IDLE);
     }

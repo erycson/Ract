@@ -1,5 +1,6 @@
-//! The transport of remote rendering: a WebSocket (RFC 6455) over TCP, synchronous, with no async runtime. The handshake
-//! blocks, then the socket is nonblocking and carries the binary messages of `ract_remote`.
+//! The transport of remote rendering: a WebSocket (RFC 6455) over TCP, synchronous, with no async runtime. The client's
+//! handshake blocks, and the server's is polled against a deadline. Then the socket is nonblocking and carries the binary
+//! messages of `ract_remote`.
 //!
 //! There is no TLS and no authentication here. The server binds loopback unless it is told otherwise (`ract-server`), and
 //! the protocol is only safe for a peer on that same machine until those exist. A handshake that carries an `Origin`
@@ -18,7 +19,7 @@ use tungstenite::http::header::ORIGIN;
 use tungstenite::http::StatusCode;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, WebSocketConfig};
-use tungstenite::{Message, WebSocket};
+use tungstenite::{HandshakeError, Message, WebSocket};
 
 /// How long a handshake may take before it is abandoned.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -117,10 +118,19 @@ impl Link {
         Self::finish(ws)
     }
 
-    /// Does the server's side of the handshake on an accepted connection. A handshake with an `Origin` header is refused
-    /// with 403: a browser always sends one, and a web page must not reach the app through a socket on this machine.
+    /// Does the server's side of the handshake on an accepted connection, within `HANDSHAKE_TIMEOUT`. See `accept_by`.
     pub fn accept(stream: TcpStream) -> Result<Self, NetError> {
-        prepare(&stream)?;
+        Self::accept_by(stream, Instant::now() + HANDSHAKE_TIMEOUT)
+    }
+
+    /// Does the server's side of the handshake on an accepted connection, which must be done by `deadline`. The deadline is
+    /// total: a peer that sends its bytes one at a time is dropped at it, as one that sends nothing is. A handshake with an
+    /// `Origin` header is refused with 403: a browser always sends one, and a web page must not reach the app through a socket
+    /// on this machine.
+    pub fn accept_by(stream: TcpStream, deadline: Instant) -> Result<Self, NetError> {
+        stream.set_nodelay(true)?;
+        // Nonblocking, so that the handshake returns whenever the peer has nothing more yet, and the deadline is checked then.
+        stream.set_nonblocking(true)?;
         let refuse_origin = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
             if request.headers().contains_key(ORIGIN) {
                 let mut refused = ErrorResponse::new(Some("an Origin header is refused".to_string()));
@@ -129,9 +139,20 @@ impl Link {
             }
             Ok(response)
         };
-        let ws = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(config()))
-            .map_err(|e| NetError::Handshake(e.to_string()))?;
-        Self::finish(ws)
+        let mut result = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(config()));
+        loop {
+            match result {
+                Ok(ws) => return Self::finish(ws),
+                Err(HandshakeError::Interrupted(pending)) => {
+                    if Instant::now() >= deadline {
+                        return Err(NetError::Handshake("not done in time".to_string()));
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                    result = pending.handshake();
+                }
+                Err(HandshakeError::Failure(e)) => return Err(NetError::Handshake(e.to_string())),
+            }
+        }
     }
 
     fn finish(mut ws: WebSocket<TcpStream>) -> Result<Self, NetError> {
@@ -382,6 +403,20 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(client.silent_for() < Duration::from_millis(50), "the pong was not heard");
+    }
+
+    #[test]
+    fn a_handshake_that_is_not_done_by_the_deadline_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // A peer that connects and sends nothing.
+        let silent = TcpStream::connect(addr).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let served = Link::accept_by(stream, Instant::now() + Duration::from_millis(200)).is_ok();
+        assert!(!served, "a silent peer was served");
+        assert!(started.elapsed() < Duration::from_secs(2), "the deadline was not kept: {:?}", started.elapsed());
+        drop(silent);
     }
 
     #[test]
