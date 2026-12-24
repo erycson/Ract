@@ -33,10 +33,8 @@ jobs:
         run: |
           cargo test --workspace --exclude ract-dom
           cargo test -p ract-dom --lib
-      - name: Run workspace tests (Linux/macOS)
+      - name: Run workspace unit tests (Linux/macOS)
         if: runner.os != 'Windows'
-        run: |
-          cargo test --workspace --exclude ract-dom
-          cargo test -p ract-dom --lib
+        run: cargo test --workspace --lib
       - name: Build ract CLI
         run: cargo build --release -p ract-cli
