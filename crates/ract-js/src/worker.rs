@@ -252,6 +252,41 @@ fn incoming<'js>(ctx: &Ctx<'js>, message: WorkerMessage) -> QjsResult<(String, A
     Ok((message.json, blobs, shared))
 }
 
+/// Takes the time a worker sleeps in `Atomics.wait` out of its turn. The arguments are converted first, since converting
+/// them may run code of the app.
+pub(crate) fn discount_waits(ctx: &Ctx<'_>) -> QjsResult<()> {
+    let wrap: Function<'_> = ctx.eval(
+        r#"(function (block) {
+            const wait = Atomics.wait;
+            const Int64 = BigInt64Array;
+            const asIntN = BigInt.asIntN;
+            Atomics.wait = {
+                wait(array, index, value, timeout) {
+                    index = +index;
+                    value = array instanceof Int64 ? asIntN(64, value) : +value;
+                    timeout = timeout === undefined ? Infinity : +timeout;
+                    return block(wait, array, index, value, timeout);
+                },
+            }.wait;
+        })"#,
+    )?;
+    wrap.call((Function::new(ctx.clone(), block)?,))
+}
+
+fn block<'js>(
+    ctx: Ctx<'js>,
+    wait: Function<'js>,
+    array: Value<'js>,
+    index: Value<'js>,
+    value: Value<'js>,
+    timeout: Value<'js>,
+) -> QjsResult<Value<'js>> {
+    match crate::limits::of(&ctx) {
+        Some(watch) => watch.blocked(|| wait.call((array, index, value, timeout))),
+        None => wait.call((array, index, value, timeout)),
+    }
+}
+
 fn worker_main(
     root: PathBuf,
     script: PathBuf,
@@ -284,6 +319,7 @@ fn worker_main(
                     .map_err(|e| format_error(&qctx, e))?;
             }
             crate::web_apis::install(&qctx)?;
+            discount_waits(&qctx).map_err(|e| format_error(&qctx, e))?;
             match scope {
                 Some(scope) => call_global(&qctx, "__ract_enter_service_worker", (url, scope)),
                 None => call_global(&qctx, "__ract_enter_worker", (url,)),

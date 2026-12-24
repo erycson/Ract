@@ -4,7 +4,8 @@
 //!
 //! The memory limit covers the QuickJS heap. It does not cover what else Rust allocates for the app (decoded images, audio, canvas pixels, fetch bodies, fonts, layout and the
 //! frame), WebAssembly memory, or SharedArrayBuffer memory. Not covered by the turn limit while it lasts: a native call
-//! that does not return (`Atomics.wait` in a worker, a blocking read). One that returns late faults the runtime then.
+//! that does not return (a blocking read). One that returns late faults the runtime then. Time spent blocked in a wait
+//! (`Atomics.wait` in a worker) is not counted.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -180,6 +181,16 @@ impl Watch {
             }
         }
         Some(Turn(Arc::clone(self)))
+    }
+
+    /// Runs `wait`, a call that only blocks, without counting its time against the running turn.
+    pub(crate) fn blocked<T>(&self, wait: impl FnOnce() -> T) -> T {
+        let began = self.now();
+        let value = wait();
+        if self.deadline.load(Ordering::Relaxed) != 0 {
+            self.deadline.fetch_add(self.now() - began, Ordering::Relaxed);
+        }
+        value
     }
 
     fn memory_limit(&self) -> usize {
@@ -440,6 +451,48 @@ mod tests {
         assert_eq!(watch.deadline.load(Ordering::Relaxed), 0);
         assert_eq!(boundaries.get(), 2);
         on_turn(|| {});
+    }
+
+    #[test]
+    fn a_late_turn_faults_and_time_blocked_does_not_count() {
+        let watch = Watch::new(limits(0, 100), Default::default());
+        let turn = watch.enter();
+        watch.blocked(|| std::thread::sleep(Duration::from_millis(400)));
+        assert!(!watch.should_stop());
+        drop(turn);
+        assert_eq!(watch.fault(), None);
+        let turn = watch.enter();
+        std::thread::sleep(Duration::from_millis(200));
+        drop(turn);
+        assert_eq!(watch.fault(), Some(Fault::Turn));
+    }
+
+    #[test]
+    fn a_wait_in_a_worker_is_not_part_of_its_turn() {
+        let watch = Watch::new(limits(0, 1_000), Default::default());
+        let rt = runtime(&watch, false).expect("a runtime");
+        let ctx = Context::full(&rt).expect("a context");
+        ctx.with(|q| {
+            crate::worker::enable_shared_memory(&q);
+            store(&q, &watch).expect("the watch");
+            // SAFETY: a live context has a runtime.
+            unsafe { qjs::JS_SetCanBlock(qjs::JS_GetRuntime(q.as_raw().as_ptr()), true) };
+            crate::worker::discount_waits(&q).expect("the wrapper");
+        });
+        let turn = watch.enter();
+        run(
+            &ctx,
+            "const a = new Int32Array(new SharedArrayBuffer(8)), b = new BigInt64Array(new SharedArrayBuffer(8));
+             if (Atomics.wait(a, 0, 0, 1500) !== 'timed-out' || Atomics.wait(b, 0, 0n, 1) !== 'timed-out') throw 1;
+             if (Atomics.wait(a, '0', 1) !== 'not-equal' || Atomics.wait.length !== 4) throw 2;
+             for (let i = 0; i < 100000; i++);",
+        )
+        .expect("the waits are not counted");
+        drop(turn);
+        assert_eq!(watch.fault(), None);
+        let turn = watch.enter();
+        assert!(run(&ctx, "Atomics.wait(a, 0, 0, 1); for (;;) {}").is_err(), "compute still counts");
+        drop(turn);
     }
 
     /// Runs `before` with the heap empty, fills the heap until no allocation of any small size fits, and lets the turn
