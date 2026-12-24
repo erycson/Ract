@@ -7,7 +7,7 @@ use aura_core::{ElementState, MouseButton, TextFonts, WindowEvent};
 use aura_render::DisplayCommand;
 use ract_dom::session::{LocalWindow, Session};
 use ract_remote::tree::{ActKind, Node, NodeHash, StyleId, Target, Tree, TreeBuilder, TreeSender, TreeUpdate};
-use ract_remote::{decode, encode, ClientMsg, Event, Mirror, PointerMode, Resume, ServerMsg, WireError};
+use ract_remote::{decode, encode, ClientMsg, Event, Mirror, PointerMode, Resume, ServerMsg, TextEdit, WireError};
 
 use crate::tree::{TreeScreen, MAX_PENDING_ACTS};
 use crate::{Client, ClientOptions, Received};
@@ -184,6 +184,11 @@ impl Rig {
     }
 }
 
+/// The act of `text` typed at the end of an input.
+fn typed(text: &str) -> ActKind {
+    ActKind::Change(TextEdit { at: None, removed: 0, inserted: text.into() })
+}
+
 fn texts(commands: &[DisplayCommand]) -> Vec<String> {
     commands
         .iter()
@@ -289,7 +294,7 @@ fn a_popup_opens_here_and_a_choice_is_one_act() {
     assert!(rig.up.is_empty(), "the server does not hear of it");
     let at = centre(&rig.draw(), "Second");
     rig.press(at.0, at.1);
-    assert_eq!(rig.acts(), [ActKind::Choose(1)]);
+    assert_eq!(rig.acts(), [ActKind::Choose { index: 1, value: "b".into() }]);
     rig.settle();
     assert!(rig.shows("Second  v"), "{:?}", texts(&rig.draw()));
 }
@@ -308,7 +313,7 @@ fn typing_shows_at_once_and_a_slow_server_does_not_take_it_back() {
     rig.draw();
     // Three characters with no draw between them: each one edits the text the last one left.
     rig.typed("abc");
-    assert_eq!(rig.acts(), ["a", "ab", "abc"].map(|t| ActKind::Change(t.into())));
+    assert_eq!(rig.acts(), ["a", "b", "c"].map(typed));
     assert!(rig.shows("abc"), "{:?}", texts(&rig.draw()));
     assert!(rig.shows("Hello ."), "the rest of the screen is the server's");
 
@@ -324,12 +329,12 @@ fn typing_shows_at_once_and_a_slow_server_does_not_take_it_back() {
     assert!(rig.shows("abcd") && rig.shows("Hello abcd."), "{:?}", texts(&rig.draw()));
     assert_eq!(rig.screen.edited("any"), None);
 
-    // The app has the last word: once it has run the last edit, its text is the one shown.
+    // The app has the last word on each edit it has run, and the ones behind it are still shown.
     rig.typed("!e");
     assert!(rig.shows("abcd!e"));
     rig.serve();
     rig.deliver();
-    assert!(rig.shows("abcd!e"), "the app has not seen the last edit yet");
+    assert!(rig.shows("abcd?e"), "{:?}", texts(&rig.draw()));
     rig.settle();
     assert!(rig.shows("abcd?e"), "{:?}", texts(&rig.draw()));
 }
@@ -354,17 +359,191 @@ fn an_edit_the_app_refuses_goes_back_when_the_server_answers() {
 }
 
 #[test]
-fn an_edit_too_long_to_send_is_not_made() {
-    let mut rig = Rig::new(FIELD);
-    rig.press(20.0, 12.0);
-    rig.draw();
+fn an_edit_too_long_for_one_act_goes_up_in_several() {
+    let mut rig = Rig::focused(FIELD);
     let id = rig.input_id();
-    rig.screen.input(&WindowEvent::CharInput('a'));
-    // The next character edits a text that is at the limit already.
-    rig.screen.frame_mut().set_input_value(&id, &"x".repeat(ract_remote::tree::MAX_CHANGE_BYTES));
-    rig.screen.input(&WindowEvent::CharInput('y'));
-    rig.send();
-    assert_eq!(rig.acts(), [ActKind::Change("a".into())]);
+    // The engine has no paste, so its text is set, and the next character makes one long edit of it.
+    let long = "é".repeat(ract_remote::tree::MAX_CHANGE_BYTES);
+    rig.screen.frame_mut().set_input_value(&id, &long);
+    rig.typed("y");
+    assert_eq!(rig.acts().len(), 3);
+    assert!(rig.shows(&format!("{long}y")));
+    rig.settle();
+    assert!(rig.shows(&format!("Hello {long}y.")));
+    assert_eq!(rig.screen.edited(&id), None);
+}
+
+/// A field whose Enter sends its text and empties it, at once or after a moment as `clear` says.
+fn composer(clear: &str) -> String {
+    format!(
+        r#"function App() {{
+            const [text, setText] = React.useState("");
+            const [sent, setSent] = React.useState([]);
+            return <div><input value={{text}} onChange={{(e) => setText(e.target.value)}}
+                onKeyDown={{(e) => {{ if (e.key === "Enter") {{ setSent([...sent, text]); {clear} }} }}}} />
+                <span>{{`Sent ${{sent.join("|")}}.`}}</span><span>{{`Text ${{text}}.`}}</span></div>;
+        }}"#
+    )
+}
+
+/// A field whose app keeps `keep(value)` of each edit.
+fn field(start: &str, keep: &str) -> String {
+    format!(
+        r#"function App() {{
+            const [text, setText] = React.useState("{start}");
+            return <div><input value={{text}} onChange={{(e) => {{ const v = e.target.value; setText({keep}); }}}} />
+                <span>{{`Text ${{text}}.`}}</span></div>;
+        }}"#
+    )
+}
+
+impl Rig {
+    fn focused(body: &str) -> Self {
+        let mut rig = Self::new(body);
+        rig.press(20.0, 12.0);
+        rig.draw();
+        rig
+    }
+
+    fn enter(&mut self) {
+        self.event(WindowEvent::KeyInput { virtual_key: 0x0D, state: ElementState::Pressed });
+        self.event(WindowEvent::CharInput('\r'));
+    }
+
+    fn assert_shows(&mut self, texts: &[&str]) {
+        let drawn = self::texts(&self.draw());
+        assert!(texts.iter().all(|text| drawn.iter().any(|d| d == text)), "{texts:?} in {drawn:?}");
+    }
+
+    /// Runs the server with no input until the client shows `text`.
+    fn wait_for(&mut self, text: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !self.shows(text) {
+            assert!(std::time::Instant::now() < deadline, "{text:?} in {:?}", texts(&self.draw()));
+            self.session.pump();
+            self.answer();
+            self.deliver();
+        }
+    }
+}
+
+#[test]
+fn what_is_typed_behind_an_enter_that_empties_the_field_is_all_that_stays() {
+    let mut rig = Rig::focused(&composer(r#"setText("");"#));
+    rig.typed("abc");
+    rig.enter();
+    rig.typed("de");
+    rig.assert_shows(&["abcde", "Sent ."]);
+    rig.settle();
+    rig.assert_shows(&["de", "Sent abc.", "Text de."]);
+}
+
+#[test]
+fn a_field_emptied_later_keeps_what_is_on_its_way() {
+    let mut rig = Rig::focused(&composer(r#"setTimeout(() => setText(""), 1);"#));
+    rig.typed("abc");
+    rig.enter();
+    // The server runs these, and not what is typed next, before the timer empties the field.
+    let server = rig.up.len();
+    rig.typed("de");
+    for _ in 0..server {
+        rig.serve();
+        rig.deliver();
+    }
+    rig.wait_for("Text .");
+    rig.assert_shows(&["de", "Sent abc."]);
+    rig.settle();
+    rig.assert_shows(&["de", "Text de."]);
+}
+
+#[test]
+fn an_app_that_changes_the_text_is_seen_under_what_is_on_its_way() {
+    let mut rig = Rig::focused(&field("", "v.toUpperCase()"));
+    rig.typed("éab");
+    rig.assert_shows(&["éab"]);
+    rig.serve();
+    rig.deliver();
+    rig.assert_shows(&["Éab", "Text É."]);
+    rig.settle();
+    rig.assert_shows(&["ÉAB", "Text ÉAB."]);
+
+    // A mask that puts a slash behind the second digit. The third digit was typed before the slash came, at the end.
+    let mask = r#"v.replace(/[^0-9]/g, "").replace(/^(..)/, "$1/")"#;
+    let mut rig = Rig::focused(&field("", mask));
+    rig.typed("123");
+    rig.serve();
+    rig.serve();
+    rig.deliver();
+    rig.assert_shows(&["12/3", "Text 12/."]);
+    rig.settle();
+    rig.assert_shows(&["12/3", "Text 12/3."]);
+}
+
+#[test]
+fn an_app_that_refuses_the_text_keeps_its_own_and_takes_the_next_edit() {
+    let mut rig = Rig::focused(&field("", r#"/^[a-z]*$/.test(v) ? v : text"#));
+    rig.typed("a1b");
+    rig.assert_shows(&["a1b"]);
+    rig.settle();
+    rig.assert_shows(&["ab", "Text ab."]);
+}
+
+#[test]
+fn a_backspace_takes_a_whole_character_of_the_text_the_app_has() {
+    let mut rig = Rig::focused(&field("", "v"));
+    rig.typed("aé😀\u{8}\u{8}ç");
+    rig.assert_shows(&["aç"]);
+    rig.settle();
+    rig.assert_shows(&["aç", "Text aç."]);
+}
+
+const SELECT: &str = r#"
+    function App() {
+        const [pick, setPick] = React.useState("a");
+        const [all, setAll] = React.useState(["a", "b", "c"]);
+        return <div>
+            <button onClick={() => setAll(["a", "c", "d"])}>Change</button>
+            <select value={pick} onChange={(e) => setPick(e.target.value)}>
+                {all.map((v) => <option key={v} value={v}>{`Option ${v}`}</option>)}
+            </select>
+            <span>{`Pick ${pick}`}</span></div>;
+    }
+"#;
+
+#[test]
+fn a_choice_on_its_way_never_becomes_another_option() {
+    let mut rig = Rig::new(SELECT);
+    // The app changes the options before the choice comes. At the place of "b" there is "c" now.
+    rig.press_on("Change");
+    rig.press_on("Option a  v");
+    rig.press_on("Option b");
+    rig.settle();
+    rig.assert_shows(&["Pick a", "Option a  v"]);
+    // The same place with the same value is the same choice.
+    rig.press_on("Option a  v");
+    rig.press_on("Option c");
+    rig.settle();
+    rig.assert_shows(&["Pick c"]);
+}
+
+#[test]
+fn a_click_on_its_way_finds_its_keyed_item_after_the_list_changed() {
+    let mut rig = Rig::new(
+        r#"function App() {
+            const [items, setItems] = React.useState(["one", "two", "three"]);
+            const [got, setGot] = React.useState("none");
+            return <div><button onClick={() => setItems(items.slice(1))}>Drop first</button>
+                {items.map((item) => <button key={item} onClick={() => setGot(item)}>{`Take ${item}`}</button>)}
+                <span>{`Got ${got}`}</span></div>;
+        }"#,
+    );
+    rig.press_on("Drop first");
+    rig.press_on("Take two");
+    rig.press_on("Drop first");
+    rig.press_on("Take one");
+    rig.settle();
+    // "two" was clicked while its list lost "one". The click on "one" came after it was gone, and falls on no other item.
+    rig.assert_shows(&["Got two", "Take three"]);
 }
 
 impl Rig {

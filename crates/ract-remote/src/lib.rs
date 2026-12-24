@@ -22,6 +22,7 @@
 
 mod asset;
 mod command;
+mod edit;
 mod frame;
 mod input;
 mod mirror;
@@ -30,6 +31,7 @@ pub mod tree;
 
 pub use asset::{asset_url, is_safe_path, parse_rule, parse_source, AssetPolicy, Digest, Source, Via};
 pub use command::{Cmd, ImageMsg, ImageSender, ImageStore, Rect, StoredImage};
+pub use edit::TextEdit;
 pub use frame::{FrameSender, FrameUpdate, Screen, MAX_FRAME_COMMANDS};
 pub use input::{check_resize, Button, Event, InputEvent, InputGate};
 pub use mirror::{Mirror, Need};
@@ -50,7 +52,7 @@ pub const TOKEN_BYTES: usize = 32;
 
 /// The version of this wire protocol, which the client sends in its `Hello`. It changes whenever a message's encoding or
 /// meaning changes. A server with another version refuses the connection (see `version_refusal`).
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The secret that lets a client resume its session after its connection drops. It is never printed: `Debug` hides it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,7 +357,7 @@ mod tests {
         let chunk = ServerMsg::Chunk { of: ChunkOf::Message, total: 1, data: vec![0] };
         assert_eq!(encode(&chunk).unwrap()[0], 10, "the earlier messages keep their numbers");
 
-        let act = ClientMsg::Act(Act { target: tree::Target(1), frame: 2, seq: 3, kind: tree::ActKind::Choose(4) });
+        let act = ClientMsg::Act(Act { target: tree::Target(1), frame: 2, seq: 3, kind: tree::ActKind::Choose { index: 4, value: "d".into() } });
         let bytes = encode(&act).unwrap();
         assert_eq!(bytes[0], 3, "appended after Want");
         assert_eq!(decode::<ClientMsg>(&bytes).unwrap(), act);

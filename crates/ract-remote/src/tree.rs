@@ -13,12 +13,13 @@ use aura_render::content_digest;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::edit::TextEdit;
 use crate::frame::bounded;
 use crate::WireError;
 
 /// The most children of one node, runs of one paragraph, and options of one select.
 pub const MAX_CHILDREN: usize = 65_536;
-/// The longest text a `Change` carries, in bytes. It leaves room for the rest of a client message.
+/// The longest text a `Change` inserts and the longest value a `Choose` names, in bytes. It leaves room for the rest of a client message.
 pub const MAX_CHANGE_BYTES: usize = 60 * 1024;
 /// The longest key name a `KeyDown` carries, in bytes.
 pub const MAX_KEY_BYTES: usize = 64;
@@ -412,12 +413,18 @@ pub enum ActKind {
         #[serde(deserialize_with = "finite")]
         height: f32,
     },
-    /// The whole value of a text input after an edit.
-    Change(#[serde(deserialize_with = "text::<_, MAX_CHANGE_BYTES>")] String),
+    /// An edit of a text input. The server makes it on the text the app gives the input now, and calls `on_change` with the
+    /// outcome, unless the edit changes nothing of that text.
+    Change(TextEdit),
     /// The name of a key pressed in a focused text input ("Enter", "ArrowUp"), as `on_key_down` takes it.
     KeyDown(#[serde(deserialize_with = "text::<_, MAX_KEY_BYTES>")] String),
-    /// The index of the option chosen in a select. The server takes the value from its own options.
-    Choose(u32),
+    /// The option chosen in a select, by its index and its value. The app may have changed the options since the client drew
+    /// them: when the one at `index` has another value, the act runs nothing.
+    Choose {
+        index: u32,
+        #[serde(deserialize_with = "text::<_, MAX_CHANGE_BYTES>")]
+        value: String,
+    },
     /// A pointer handler's call: the window position in CSS pixels, and the key of the innermost box under the pointer.
     Pointer {
         kind: PointerKind,
@@ -444,7 +451,7 @@ pub enum ActKind {
     },
 }
 
-fn text<'de, D: Deserializer<'de>, const MAX: usize>(deserializer: D) -> Result<String, D::Error> {
+pub(crate) fn text<'de, D: Deserializer<'de>, const MAX: usize>(deserializer: D) -> Result<String, D::Error> {
     let text = String::deserialize(deserializer)?;
     if text.len() > MAX {
         return Err(D::Error::custom(format_args!("a text of {} bytes is over {MAX}", text.len())));
@@ -1198,9 +1205,9 @@ mod tests {
     fn acts_round_trip_and_keep_their_limits() {
         let kinds = [
             ActKind::Click { x: 1.0, y: 2.0, width: 3.0, height: 4.0 },
-            ActKind::Change("a".repeat(MAX_CHANGE_BYTES)),
+            ActKind::Change(TextEdit { at: Some(u32::MAX), removed: u32::MAX, inserted: "a".repeat(MAX_CHANGE_BYTES) }),
             ActKind::KeyDown("Enter".into()),
-            ActKind::Choose(3),
+            ActKind::Choose { index: 3, value: "c".repeat(MAX_CHANGE_BYTES) },
             ActKind::Pointer { kind: PointerKind::Move, x: 1.5, y: -2.0, target: 8 },
             ActKind::Layout { x: 1.0, y: 2.0, width: 3.0, height: 4.0, padding: [1.0; 4], border: [0.0; 4] },
         ];
@@ -1211,7 +1218,8 @@ mod tests {
             assert_eq!(decode::<Act>(&bytes).unwrap(), act);
         }
         let bad = [
-            ActKind::Change("a".repeat(MAX_CHANGE_BYTES + 1)),
+            ActKind::Change(TextEdit { at: None, removed: 0, inserted: "a".repeat(MAX_CHANGE_BYTES + 1) }),
+            ActKind::Choose { index: 0, value: "a".repeat(MAX_CHANGE_BYTES + 1) },
             ActKind::KeyDown("a".repeat(MAX_KEY_BYTES + 1)),
             ActKind::Pointer { kind: PointerKind::Move, x: f32::NAN, y: 0.0, target: 8 },
             ActKind::Layout { x: 0.0, y: 0.0, width: 0.0, height: 0.0, padding: [f32::INFINITY; 4], border: [0.0; 4] },

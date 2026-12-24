@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn acts_and_events_share_their_numbers() {
         use crate::tree::{ActKind, Target};
-        let act = |seq| Act { target: Target(1), frame: 1, seq, kind: ActKind::Choose(0) };
+        let act = |seq| Act { target: Target(1), frame: 1, seq, kind: ActKind::Choose { index: 0, value: String::new() } };
         let mut gate = InputGate::default();
         assert_eq!(gate.admit(&input(1, Event::Char { ch: 'a' })), Ok(true));
         assert!(!gate.admit_act(&act(1)), "an event had that number");

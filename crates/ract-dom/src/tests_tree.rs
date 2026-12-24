@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use aura_core::{ClickHandler, DisplayMode, Element, ImageProps, ScrollViewProps, Style, TextInputProps};
 use ract_remote::tree::{ActKind, Image, Node, NodeHash, PointerKind, StyleId, Target, TreeSender, TreeStore};
-use ract_remote::{encode, Act, AssetPolicy, Event, ImageSender, InputEvent, PointerMode, ServerMsg, TreeUpdate};
+use ract_remote::{encode, Act, AssetPolicy, Event, ImageSender, InputEvent, PointerMode, ServerMsg, TextEdit, TreeUpdate};
 
 use crate::create_react_engine_with_filename;
 use crate::screen_tree::{screen_of, Screen};
@@ -101,6 +101,11 @@ fn texts<'a>(nodes: impl Iterator<Item = &'a Node>) -> Vec<String> {
             _ => Vec::new(),
         })
         .collect()
+}
+
+/// The act of `text` typed at the end of an input.
+fn typed(text: &str) -> ActKind {
+    ActKind::Change(TextEdit { at: None, removed: 0, inserted: text.into() })
 }
 
 const CLICK: ActKind = ActKind::Click { x: 1.0, y: 2.0, width: 30.0, height: 40.0 };
@@ -279,9 +284,16 @@ fn a_change_reaches_a_controlled_input_and_a_key_its_handler() {
     };
     let (change, key_down, _) = input(&client);
     assert_ne!(change, key_down, "two closures of one node are two targets");
-    client.act(&mut session, change, ActKind::Change("ann".into()));
+    client.act(&mut session, change, typed("ann"));
     client.take(&mut session).expect("the value moved");
     assert_eq!(input(&client).2, "ANN");
+    // In the middle, and then past the end of the text the app has.
+    for (at, removed, inserted, value) in [(1, 1, "éé", "AÉÉN"), (90, 7, "x", "AÉÉNX")] {
+        let edit = TextEdit { at: Some(at), removed, inserted: inserted.into() };
+        client.act(&mut session, change, ActKind::Change(edit));
+        client.take(&mut session).expect("the value moved");
+        assert_eq!(input(&client).2, value);
+    }
     client.act(&mut session, key_down, ActKind::KeyDown("Enter".into()));
     client.take(&mut session).expect("the key moved");
     assert!(client.texts().contains(&"Key Enter".to_string()), "{:?}", client.texts());
@@ -308,13 +320,15 @@ fn a_choice_gives_a_select_the_value_of_its_option() {
     };
     let (choose, selected) = select(&client);
     assert_eq!(selected, 0);
-    client.act(&mut session, choose, ActKind::Choose(1));
+    client.act(&mut session, choose, ActKind::Choose { index: 1, value: "b".into() });
     client.take(&mut session).expect("a new screen");
     assert_eq!(select(&client).1, 1);
     assert!(client.texts().contains(&"Pick b".to_string()));
-    // An option the select does not have chooses nothing.
-    client.act(&mut session, choose, ActKind::Choose(7));
-    assert!(client.take(&mut session).is_none());
+    // An option the select does not have chooses nothing, and neither does another one at its place.
+    for (index, value) in [(7, "a"), (0, "b"), (1, "a")] {
+        client.act(&mut session, choose, ActKind::Choose { index, value: value.into() });
+        assert!(client.take(&mut session).is_none());
+    }
 }
 
 #[test]
@@ -346,7 +360,7 @@ fn an_act_that_changes_nothing_is_acknowledged_and_a_repeat_does_not_run() {
 
     // No node has this target, and the button's takes a click and not a text.
     client.act(&mut session, Target(12345), CLICK);
-    client.act(&mut session, button, ActKind::Change("x".into()));
+    client.act(&mut session, button, typed("x"));
     let msgs = session.next_tree().unwrap();
     assert!(matches!(msgs[..], [ServerMsg::Ack { seq: 2 }]), "{msgs:?}");
     assert!(session.next_tree().unwrap().is_empty(), "nothing is owed twice");
@@ -624,7 +638,7 @@ fn an_act_of_a_batch_runs_the_closure_of_the_state_the_one_before_it_left() {
     let button = client.button(0);
     // The server takes up to 64 acts before it makes a screen, so none of these has one of its own.
     for (target, kind) in [
-        (change, ActKind::Change("abc".into())),
+        (change, typed("abc")),
         (key_down, ActKind::KeyDown("Enter".into())),
         (button, CLICK),
         (button, CLICK),
@@ -651,7 +665,7 @@ fn the_burst_of_a_resumed_client_runs_in_order_before_its_first_screen() {
     session.resync();
     let mut resumed = Client { seq: client.seq, ..Client::default() };
     resumed.send(&mut session, button, CLICK);
-    resumed.send(&mut session, change, ActKind::Change("hi".into()));
+    resumed.send(&mut session, change, typed("hi"));
     resumed.send(&mut session, key_down, ActKind::KeyDown("Enter".into()));
     let update = resumed.take(&mut session).expect("a whole tree");
     assert!(update.reset);

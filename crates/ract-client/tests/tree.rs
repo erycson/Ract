@@ -336,11 +336,14 @@ fn acts_that_arrive_together_each_see_what_the_one_before_them_did() {
     window.press((20.0, 12.0));
     window.typed("abc");
     enter(&mut window);
+    window.press((20.0, 12.0));
+    window.typed("de");
     window.click("Click");
     window.click("Click");
     proxy.set(Mode::Forward);
     window.until_shown("Count 2");
     assert!(window.shows("Sent abc."), "{:?}", texts(&window.draw()));
+    assert!(window.shows("de"), "the Enter emptied the field in front of it: {:?}", texts(&window.draw()));
 }
 
 fn a_session_that_expired_is_replaced_by_a_new_screen_that_works() {

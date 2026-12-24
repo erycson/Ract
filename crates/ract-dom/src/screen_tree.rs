@@ -14,7 +14,8 @@ use ract_remote::{AssetPolicy, ImageSender, ServerMsg};
 /// A closure of the screen, with what its call needs from the server's side.
 enum Action {
     Click(ClickHandler),
-    Change(TextChangeHandler),
+    /// The handler of a text input, and the text the app gives it.
+    Change(TextChangeHandler, String),
     KeyDown(TextChangeHandler),
     /// The handler of a select, and the value of each of its options.
     Choose(TextChangeHandler, Vec<String>),
@@ -40,10 +41,15 @@ impl Handlers {
                 // As the window clicks it, so the app reads the box clicked as the event's target.
                 HitTarget { index: 0, rect: ComputedRect { x, y, width, height }, on_click: handler.clone() }.click();
             }
-            (Some(Action::Change(handler)), ActKind::Change(value)) => handler(value.clone()),
+            (Some(Action::Change(handler, value)), ActKind::Change(edit)) => {
+                let new = edit.apply(value);
+                if new != *value {
+                    handler(new);
+                }
+            }
             (Some(Action::KeyDown(handler)), ActKind::KeyDown(key)) => handler(key.clone()),
-            (Some(Action::Choose(handler, values)), ActKind::Choose(index)) => {
-                if let Some(value) = values.get(*index as usize) {
+            (Some(Action::Choose(handler, values)), ActKind::Choose { index, value }) => {
+                if values.get(*index as usize) == Some(value) {
                     handler(value.clone());
                 }
             }
@@ -203,7 +209,9 @@ impl Walk<'_> {
                     placeholder_style: self.builder.style(&props.placeholder_style),
                     style: self.builder.style(&props.style),
                     change: props.on_change.as_ref().map(|h| {
-                        self.handlers.add(h, |a| matches!(a, Action::Change(o) if o.ptr_eq(h)), || Action::Change(h.clone()))
+                        self.handlers.add(h, |a| matches!(a, Action::Change(o, _) if o.ptr_eq(h)), || {
+                            Action::Change(h.clone(), props.value.clone())
+                        })
                     }),
                     key_down: props.on_key_down.as_ref().map(|h| {
                         self.handlers.add(h, |a| matches!(a, Action::KeyDown(o) if o.ptr_eq(h)), || Action::KeyDown(h.clone()))

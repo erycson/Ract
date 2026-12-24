@@ -16,34 +16,36 @@ use aura_core::{
 };
 use aura_render::DisplayCommand;
 use ract_remote::tree::{self, Act, ActKind, Node, NodeHash, StyleId, Target, TreeStore, TreeUpdate};
-use ract_remote::{ClientMsg, Event, InputEvent, Mirror, WireError};
+use ract_remote::{ClientMsg, Event, InputEvent, Mirror, TextEdit, WireError};
 
 /// The acts sent and not yet answered, at most. The others wait for their turn.
 pub const MAX_PENDING_ACTS: usize = 64;
 /// The acts that wait for their turn, at most. Past it a pointer move gives its place up, and then a new act is dropped.
 const MAX_WAITING_ACTS: usize = 256;
 
-/// What a closure of the screen was called with, before it has a number. `input` is the id of the text input of a `Change`.
+/// What a closure of the screen was called with.
 struct Call {
     target: Target,
-    kind: ActKind,
-    input: Option<String>,
+    did: Did,
+}
+
+enum Did {
+    Act(ActKind),
+    /// The text input `input` was given `text`, as the engine edits it.
+    Edit { input: String, text: String },
 }
 
 /// The calls the closures made since they were last taken. Each closure of the screen holds this, so an element does not
 /// depend on the update it came from.
 type Calls = Rc<RefCell<Vec<Call>>>;
 
-/// A call that waits for its number, with the update the user saw when it was made.
+/// An act that waits for its number, with the update the user saw when it was made. `input` is the id of the text input of a
+/// `Change`.
 struct Waiting {
-    call: Call,
+    target: Target,
+    kind: ActKind,
+    input: Option<String>,
     frame: u64,
-}
-
-/// The text of an input the user edited ahead of the server, and the number of the act of the last edit, once it has one.
-struct Edit {
-    text: String,
-    seq: Option<u64>,
 }
 
 /// One screen, from the first update of a connection on. See the module docs.
@@ -67,8 +69,10 @@ pub struct TreeScreen {
     waiting: VecDeque<Waiting>,
     /// The numbers of the acts the server has not answered, in order.
     unanswered: VecDeque<u64>,
-    /// The inputs whose text is ahead of the server's, by id.
-    edits: HashMap<String, Edit>,
+    /// The edits the server has not answered, by the id of their input and in order. Those that wait are not here.
+    edits: HashMap<String, Vec<(u64, TextEdit)>>,
+    /// The text each input of the last screen built shows: the server's, with the edits it has not answered made on it.
+    texts: HashMap<String, String>,
     /// Where the server was last told each scroll view stands, and the number of a scroll it has not answered.
     told: HashMap<String, f32>,
     scroll_unanswered: Option<u64>,
@@ -96,6 +100,7 @@ impl TreeScreen {
             waiting: VecDeque::new(),
             unanswered: VecDeque::new(),
             edits: HashMap::new(),
+            texts: HashMap::new(),
             told: HashMap::new(),
             scroll_unanswered: None,
         }
@@ -103,15 +108,15 @@ impl TreeScreen {
 
     /// Starts a connection. The server sends the whole screen again on each one, so the store starts from nothing, and the
     /// last screen stays drawn until then. A resumed session keeps the focus, the scrolling and the acts that wait. It ran the
-    /// input up to `input_seq`, and the acts numbered in `resent` go to it again; an edit whose act is in neither is lost, so
-    /// its input goes back to the server's text. Any other session starts from nothing.
+    /// input up to `input_seq`, and the acts numbered in `resent` go to it again; an edit whose act is in neither is lost, and
+    /// is no longer shown. Any other session starts from nothing.
     pub fn begin(&mut self, resumed: bool, input_seq: u64, resent: &HashSet<u64>) {
         self.store = TreeStore::default();
         self.told.clear();
         self.scroll_unanswered = None;
         self.unanswered.clear();
         if resumed {
-            self.edits.retain(|_, edit| edit.seq.is_none_or(|seq| seq <= input_seq || resent.contains(&seq)));
+            self.keep_edits(|seq| seq <= input_seq || resent.contains(&seq));
             let mut again: Vec<u64> = resent.iter().copied().collect();
             again.sort_unstable();
             self.unanswered.extend(again);
@@ -138,8 +143,8 @@ impl TreeScreen {
         Ok(())
     }
 
-    /// The server has run every input and act up to `seq`. An input whose last edit is one of them shows the server's text
-    /// again, which is the same text unless the app changed it.
+    /// The server has run every input and act up to `seq`, so its text of an input has the edits up to there, as the app took
+    /// them. Only the later ones are still made on it here.
     pub fn acked(&mut self, seq: u64) {
         while self.unanswered.front().is_some_and(|&first| first <= seq) {
             self.unanswered.pop_front();
@@ -147,9 +152,19 @@ impl TreeScreen {
         if self.scroll_unanswered.is_some_and(|sent| sent <= seq) {
             self.scroll_unanswered = None;
         }
-        let before = self.edits.len();
-        self.edits.retain(|_, edit| edit.seq.is_none_or(|last| last > seq));
-        self.stale |= self.edits.len() != before;
+        self.keep_edits(|edit| edit > seq);
+    }
+
+    /// Drops the edits whose number `keep` refuses, and what they showed.
+    fn keep_edits(&mut self, keep: impl Fn(u64) -> bool) {
+        let mut dropped = false;
+        self.edits.retain(|_, edits| {
+            let before = edits.len();
+            edits.retain(|(seq, _)| keep(*seq));
+            dropped |= edits.len() != before;
+            !edits.is_empty()
+        });
+        self.stale |= dropped;
     }
 
     /// Whether the next draw shows something the last one did not, other than what `input` answers.
@@ -178,9 +193,10 @@ impl TreeScreen {
         self.frame.layouts()
     }
 
-    /// The text the input `id` shows, if it is ahead of the server's.
+    /// The text the input `id` shows, if an edit of it has no answer yet.
     pub fn edited(&self, id: &str) -> Option<&str> {
-        self.edits.get(id).map(|edit| edit.text.as_str())
+        let waits = self.waiting.iter().any(|act| act.input.as_deref() == Some(id));
+        self.texts.get(id).filter(|_| waits || self.edits.contains_key(id)).map(String::as_str)
     }
 
     /// Runs one event of the window against the last frame drawn, as the runner runs it. Returns whether to draw again, and
@@ -193,50 +209,76 @@ impl TreeScreen {
             return (redraw, hint);
         }
         let mut edited = false;
-        for call in calls {
-            if !fits(&call.kind) {
-                continue;
-            }
-            let edit = match (&call.input, &call.kind) {
-                (Some(id), ActKind::Change(text)) => Some((id.clone(), text.clone())),
-                _ => None,
-            };
-            if !self.wait(call) {
-                continue;
-            }
-            if let Some((id, text)) = edit {
-                self.frame.set_input_value(&id, &text);
-                self.edits.insert(id, Edit { text, seq: None });
-                edited = true;
+        for Call { target, did } in calls {
+            match did {
+                Did::Act(kind) => {
+                    if fits(&kind) {
+                        self.wait(target, kind, None);
+                    }
+                }
+                Did::Edit { input, text } => edited |= self.edit(target, input, &text),
             }
         }
         self.stale |= edited;
         (redraw || edited, if edited { None } else { hint })
     }
 
-    /// Puts a call behind the ones that wait. Returns false when there is no room for it.
-    fn wait(&mut self, call: Call) -> bool {
-        // Only the last position matters of a pointer that moves over one box, and only the last text of an input.
-        if let Some(last) = self.waiting.back_mut() {
-            let supersedes = last.call.target == call.target
-                && matches!(
-                    (&last.call.kind, &call.kind),
-                    (ActKind::Pointer { kind: tree::PointerKind::Move, .. }, ActKind::Pointer { kind: tree::PointerKind::Move, .. })
-                        | (ActKind::Change(_), ActKind::Change(_))
-                );
-            if supersedes {
-                last.call = call;
-                return true;
+    /// Makes the edit that gives the input `id` the text `new`, and shows it. Returns whether the input shows another text.
+    fn edit(&mut self, target: Target, id: String, new: &str) -> bool {
+        let mut shown = self.texts.get(&id).cloned().unwrap_or_default();
+        let Some(edit) = TextEdit::between(&shown, new) else {
+            return false;
+        };
+        let mut edited = false;
+        // A paste may be longer than an act carries.
+        for part in edit.split(tree::MAX_CHANGE_BYTES) {
+            let text = part.apply(&shown);
+            if !self.wait(target, ActKind::Change(part), Some(id.clone())) {
+                break;
             }
+            shown = text;
+            edited = true;
+        }
+        if edited {
+            // The next character edits this text, even with no draw between them.
+            self.frame.set_input_value(&id, &shown);
+            self.texts.insert(id, shown);
+        }
+        edited
+    }
+
+    /// Puts an act behind the ones that wait. Returns false when there is no room for it.
+    fn wait(&mut self, target: Target, mut kind: ActKind, input: Option<String>) -> bool {
+        // Only the last position matters of a pointer that moves over one box. Edits of one input go up as one, so that what
+        // is typed while the server is slow or away is one act and not one per key.
+        if let Some(last) = self.waiting.back_mut().filter(|last| last.target == target) {
+            kind = match (&mut last.kind, kind) {
+                (
+                    old @ ActKind::Pointer { kind: tree::PointerKind::Move, .. },
+                    new @ ActKind::Pointer { kind: tree::PointerKind::Move, .. },
+                ) => {
+                    *old = new;
+                    last.frame = self.shown;
+                    return true;
+                }
+                (ActKind::Change(edit), ActKind::Change(next)) => match edit.join(next) {
+                    Ok(()) => {
+                        last.frame = self.shown;
+                        return true;
+                    }
+                    Err(next) => ActKind::Change(next),
+                },
+                (_, kind) => kind,
+            };
         }
         if self.waiting.len() >= MAX_WAITING_ACTS {
-            let moved = |w: &Waiting| matches!(w.call.kind, ActKind::Pointer { kind: tree::PointerKind::Move, .. });
+            let moved = |w: &Waiting| matches!(w.kind, ActKind::Pointer { kind: tree::PointerKind::Move, .. });
             let Some(at) = self.waiting.iter().position(moved) else {
                 return false;
             };
             self.waiting.remove(at);
         }
-        self.waiting.push_back(Waiting { call, frame: self.shown });
+        self.waiting.push_back(Waiting { target, kind, input, frame: self.shown });
         true
     }
 
@@ -258,15 +300,15 @@ impl TreeScreen {
                 self.told.insert(id.clone(), offset);
             }
         }
-        for Waiting { call, frame } in self.waiting.drain(..acts) {
+        for Waiting { target, kind, input, frame } in self.waiting.drain(..acts) {
             *seq += 1;
-            if let Some(edit) = call.input.and_then(|id| self.edits.get_mut(&id)) {
-                edit.seq = Some(*seq);
+            if let (Some(id), ActKind::Change(edit)) = (input, &kind) {
+                self.edits.entry(id).or_default().push((*seq, edit.clone()));
             }
             if online {
                 self.unanswered.push_back(*seq);
             }
-            out.push(ClientMsg::Act(Act { target: call.target, frame, seq: *seq, kind: call.kind }));
+            out.push(ClientMsg::Act(Act { target, frame, seq: *seq, kind }));
         }
         out
     }
@@ -274,10 +316,8 @@ impl TreeScreen {
     /// Drops the acts that wait, as a client that keeps no input does while it is not connected. The inputs they edited go
     /// back to the text they had.
     pub fn discard(&mut self) {
+        self.stale |= self.waiting.iter().any(|act| act.input.is_some());
         self.waiting.clear();
-        let before = self.edits.len();
-        self.edits.retain(|_, edit| edit.seq.is_some());
-        self.stale |= self.edits.len() != before;
     }
 
     /// Draws the screen for a window of `size` device pixels at `scale`: the fonts that came in go to `text` first, then
@@ -323,8 +363,19 @@ impl TreeScreen {
         };
         // shortcut: every element is built again. An `Element` owns its children, so a cached one would be cloned as deep as it
         // is built; upgrade when `Element` can share a subtree, and then the layout can keep it too.
-        let builder = Builder { store: &self.store, mirror, edits: &self.edits, calls: &self.calls };
+        let mut edits: HashMap<&str, Vec<&TextEdit>> = HashMap::new();
+        for (id, sent) in &self.edits {
+            edits.insert(id, sent.iter().map(|(_, edit)| edit).collect());
+        }
+        for act in &self.waiting {
+            if let (Some(id), ActKind::Change(edit)) = (&act.input, &act.kind) {
+                edits.entry(id).or_default().push(edit);
+            }
+        }
+        let texts = RefCell::default();
+        let builder = Builder { store: &self.store, mirror, edits, texts: &texts, calls: &self.calls };
         self.root = builder.element(&root)?;
+        self.texts = texts.into_inner();
         self.built = self.store.seq();
         self.images = mirror.images_taken();
         self.stale = false;
@@ -360,15 +411,15 @@ fn scroll_views<'a>(store: &'a TreeStore, hash: &NodeHash, views: &mut HashSet<&
     node.children().iter().for_each(|child| scroll_views(store, child, views));
 }
 
-/// Whether the server takes `kind`: its numbers are finite and its text is not too long. An edit that does not fit is not
-/// made, so the input never shows a text the app cannot have.
+/// Whether the server takes `kind`: its numbers are finite and its text is not too long.
 fn fits(kind: &ActKind) -> bool {
     match kind {
         ActKind::Click { x, y, width, height } => [x, y, width, height].iter().all(|v| v.is_finite()),
         ActKind::Pointer { x, y, .. } => x.is_finite() && y.is_finite(),
-        ActKind::Change(text) => text.len() <= tree::MAX_CHANGE_BYTES,
+        ActKind::Change(edit) => edit.inserted.len() <= tree::MAX_CHANGE_BYTES,
         ActKind::KeyDown(key) => key.len() <= tree::MAX_KEY_BYTES,
-        ActKind::Choose(_) | ActKind::Layout { .. } => true,
+        ActKind::Choose { value, .. } => value.len() <= tree::MAX_CHANGE_BYTES,
+        ActKind::Layout { .. } => true,
     }
 }
 
@@ -376,7 +427,10 @@ fn fits(kind: &ActKind) -> bool {
 struct Builder<'a> {
     store: &'a TreeStore,
     mirror: &'a Mirror,
-    edits: &'a HashMap<String, Edit>,
+    /// The edits to make on the server's text of an input, by its id and in order.
+    edits: HashMap<&'a str, Vec<&'a TextEdit>>,
+    /// The text of each input built.
+    texts: &'a RefCell<HashMap<String, String>>,
     calls: &'a Calls,
 }
 
@@ -442,15 +496,15 @@ impl Builder<'_> {
                 key_down,
             } => Element::TextInput(TextInputProps {
                 id: id.clone(),
-                value: self.edits.get(id).map_or(value, |edit| &edit.text).clone(),
+                value: self.text(id, value),
                 placeholder: placeholder.clone(),
                 multiline: *multiline,
                 auto_focus: *auto_focus,
                 focused_style: self.style(*focused_style)?,
                 placeholder_style: self.style(*placeholder_style)?,
                 style: self.style(*style)?,
-                on_change: change.map(|target| self.text_handler(target, Some(id.clone()), ActKind::Change)),
-                on_key_down: key_down.map(|target| self.text_handler(target, None, ActKind::KeyDown)),
+                on_change: change.map(|target| self.edit_handler(target, id.clone())),
+                on_key_down: key_down.map(|target| self.key_handler(target)),
             }),
             Node::Image(image) => Element::Image(self.image(image)?),
             Node::Fragment(_) => Element::Fragment(children),
@@ -464,6 +518,14 @@ impl Builder<'_> {
                 PointerSpec { key: *key, kinds: *kinds, handler: self.pointer(*target) },
             ),
         })
+    }
+
+    /// What the input `id` shows for `value`, the server's text.
+    fn text(&self, id: &str, value: &str) -> String {
+        let edits = self.edits.get(id).into_iter().flatten();
+        let text = edits.fold(value.to_string(), |text, edit| edit.apply(&text));
+        self.texts.borrow_mut().insert(id.to_string(), text.clone());
+        text
     }
 
     fn style(&self, id: StyleId) -> Result<Style, WireError> {
@@ -495,14 +557,20 @@ impl Builder<'_> {
         let run = move || {
             let rect = current_click_rect().unwrap_or(ComputedRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 });
             let kind = ActKind::Click { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-            calls.borrow_mut().push(Call { target, kind, input: None });
+            calls.borrow_mut().push(Call { target, did: Did::Act(kind) });
         };
         Some(keyed(ClickHandler::new(run), target))
     }
 
-    fn text_handler(&self, target: Target, input: Option<String>, kind: fn(String) -> ActKind) -> TextChangeHandler {
+    fn edit_handler(&self, target: Target, input: String) -> TextChangeHandler {
         let calls = Rc::clone(self.calls);
-        let run = move |text| calls.borrow_mut().push(Call { target, kind: kind(text), input: input.clone() });
+        let run = move |text| calls.borrow_mut().push(Call { target, did: Did::Edit { input: input.clone(), text } });
+        keyed(TextChangeHandler::new(run), target)
+    }
+
+    fn key_handler(&self, target: Target) -> TextChangeHandler {
+        let calls = Rc::clone(self.calls);
+        let run = move |key| calls.borrow_mut().push(Call { target, did: Did::Act(ActKind::KeyDown(key)) });
         keyed(TextChangeHandler::new(run), target)
     }
 
@@ -513,7 +581,7 @@ impl Builder<'_> {
             // The engine gives the value. Two options of one value are the same choice to the app.
             let run = move |value: String| {
                 if let Some(index) = values.iter().position(|known| *known == value) {
-                    calls.borrow_mut().push(Call { target, kind: ActKind::Choose(index as u32), input: None });
+                    calls.borrow_mut().push(Call { target, did: Did::Act(ActKind::Choose { index: index as u32, value }) });
                 }
             };
             keyed(TextChangeHandler::new(run), target)
@@ -531,7 +599,7 @@ impl Builder<'_> {
                 PointerKind::Out => tree::PointerKind::Out,
                 PointerKind::Move => tree::PointerKind::Move,
             };
-            calls.borrow_mut().push(Call { target, kind: ActKind::Pointer { kind, x, y, target: inner }, input: None });
+            calls.borrow_mut().push(Call { target, did: Did::Act(ActKind::Pointer { kind, x, y, target: inner }) });
             // Only the app knows whether the call changed anything, and its next screen says so.
             false
         };
