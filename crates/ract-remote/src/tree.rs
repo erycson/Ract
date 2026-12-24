@@ -1486,4 +1486,106 @@ mod tests {
             }
         }
     }
+
+    /// Times the server's work for a frame. Run it in release:
+    /// `cargo test -p ract-remote --release measure -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn measure_building_and_sending_a_screen() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        use aura_layout::{Align, DisplayMode, Edges, FlexDir, Val};
+
+        // Forty styles with the fields an app commonly sets.
+        let styles: Vec<Style> = (0..40)
+            .map(|i| Style {
+                display: DisplayMode::Flex,
+                flex_direction: FlexDir::Row,
+                align_items: Align::Center,
+                gap: 8.0,
+                width: Val::Percent(100.0),
+                padding: Edges::xy(Val::Px(12.0), Val::Px(i as f32)),
+                background_color: Color::rgba(i * 6, 40, 40, 1.0),
+                border_radius: 6.0,
+                border_width: 1.0,
+                font_size: 14.0,
+                ..Style::default()
+            })
+            .collect();
+        // Rows of seven nodes: a row holds two spans, a button with its span, and a cell with its span.
+        let build = |rows: usize, changed: usize| {
+            let mut b = TreeBuilder::new();
+            let rows: Vec<NodeHash> = (0..rows)
+                .map(|i| {
+                    let leaf = |b: &mut TreeBuilder, n: usize, text: String| {
+                        let style = b.style(&styles[(i + n) % styles.len()]);
+                        b.node(Node::Span { style, text })
+                    };
+                    let name = leaf(&mut b, 0, format!("Item number {i}"));
+                    let detail = leaf(&mut b, 1, if i == changed { "edited".into() } else { format!("detail of {i}") });
+                    let label = leaf(&mut b, 2, format!("Open {i}"));
+                    let value = leaf(&mut b, 3, format!("{}.00", i * 7));
+                    let (style, hover) = (b.style(&styles[(i + 4) % 40]), b.style(&styles[(i + 5) % 40]));
+                    let button = b.node(Node::Button {
+                        style,
+                        hover_style: Some(hover),
+                        ancestor_hover_style: None,
+                        hover_anchor: false,
+                        click: Some(Target(i as u64)),
+                        children: vec![label],
+                        select: None,
+                    });
+                    let style = b.style(&styles[(i + 6) % 40]);
+                    let cell = div(&mut b, style, vec![value]);
+                    let style = b.style(&styles[i % 40]);
+                    div(&mut b, style, vec![name, detail, button, cell])
+                })
+                .collect();
+            let style = b.style(&styles[0]);
+            let root = div(&mut b, style, rows);
+            b.finish(root)
+        };
+        let median = |mut times: Vec<Duration>| {
+            times.sort();
+            times[times.len() / 2]
+        };
+        for nodes in [5_000, 50_000] {
+            let rows = nodes / 7;
+            let (mut builds, mut firsts, mut nexts) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut first_len, mut next_len) = (0, 0);
+            for round in 0..15 {
+                let mut sender = TreeSender::default();
+                let start = Instant::now();
+                let tree = black_box(build(rows, usize::MAX));
+                builds.push(start.elapsed());
+                let start = Instant::now();
+                let first = sender.update(&tree).unwrap().unwrap();
+                firsts.push(start.elapsed());
+                first_len = encode(&first).unwrap().len();
+                let changed = build(rows, round);
+                let start = Instant::now();
+                let next = sender.update(&changed).unwrap().unwrap();
+                nexts.push(start.elapsed());
+                next_len = encode(&next).unwrap().len();
+                assert_eq!(next.nodes.len(), 3);
+            }
+            // The share of the build that is finding each node's styles.
+            let uses = rows * 8 + 1;
+            let mut b = TreeBuilder::new();
+            let start = Instant::now();
+            for i in 0..uses {
+                black_box(b.style(&styles[i % styles.len()]));
+            }
+            let lookups = start.elapsed();
+            println!(
+                "{} nodes: build and hash {:?} (of which {uses} style lookups {lookups:?}), first update {:?} and \
+                 {first_len} bytes, one leaf changed {:?} and {next_len} bytes",
+                rows * 7 + 1,
+                median(builds),
+                median(firsts),
+                median(nexts),
+            );
+        }
+    }
 }
