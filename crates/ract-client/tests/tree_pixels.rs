@@ -527,6 +527,9 @@ fn a_small_app_draws_the_same_pixels_on_both_sides() {
         .card:hover { background-color: #ffd0d0; }
         .list { height: 90px; overflow-y: auto; }
         .row { height: 30px; opacity: 0.7; }
+        .inv { visibility: hidden; }
+        .seen { visibility: visible; }
+        .flip .inv { visibility: visible; }
         input { width: 200px; height: 24px; }";
     const APP: &str = r##"
         const dot = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10" fill="teal"/></svg>');
@@ -536,6 +539,7 @@ fn a_small_app_draws_the_same_pixels_on_both_sides() {
                 <h1>Title with <b>bold</b> and <i style={{ color: "#c00" }}>red</i></h1>
                 <button onClick={() => setOpen(true)}>Open</button>
                 {open && <div className="card">Now open <img src={dot} width="24" height="24" /></div>}
+                <div className={open ? "flip" : ""}><div className="card inv">Hidden at first <b className="seen">but not this</b></div></div>
                 <input defaultValue="Typed" /><input placeholder="Empty" />
                 <select defaultValue="b"><option value="a">First</option><option value="b">Second</option></select>
                 <div className="list">{[1, 2, 3, 4, 5].map((n) => <div className="row card" key={n}>{`Row ${n}`}</div>)}</div>

@@ -23,6 +23,8 @@ pub(crate) struct CollectCtx<'a> {
     pub inputs: &'a mut Vec<TextInputTarget>,
     pub measure_text: &'a mut dyn FnMut(&str, f32, u16, f32, f32, Option<f32>) -> (f32, f32),
     pub hit_counter: usize,
+    /// Whether the box being painted inherits `visibility: hidden`.
+    pub hidden: bool,
     /// The stacking context being painted: the child contexts it has collected so far.
     pub layers: Layers,
 }
@@ -212,6 +214,11 @@ fn hover_is_local(base: &Style, hover: Option<&Style>, ancestor: Option<&Style>)
         && ancestor.map_or(true, |v| same_paint_shape(base, v))
 }
 
+/// Whether a box with `style` is invisible: `visibility` is inherited, and a box that sets it decides for itself.
+fn hides(style: &Style, inherited: bool) -> bool {
+    style.visibility_hidden || (inherited && !style.visibility_visible)
+}
+
 /// Paints a child box. A fixed box is placed against the window, so the origin of its parent does not move it.
 fn collect_child(ctx: &mut CollectCtx<'_>, child: &BuiltNode, parent_x: f32, parent_y: f32, under_hover: bool) {
     let (x, y) = if built_style(&child.kind).position_fixed { (0.0, 0.0) } else { (parent_x, parent_y) };
@@ -286,7 +293,10 @@ pub(crate) fn collect_commands(
 
             let clipped = effective_style.overflow != OverflowMode::Visible;
             let after_box = effective_style.after_box;
-            if !effective_style.visibility_hidden {
+            let inherited = ctx.hidden;
+            let hidden = hides(&effective_style, inherited);
+            ctx.hidden = hidden;
+            if !hidden {
                 // An inset ring is drawn as a border, but layout gave it no space, so only the drawn width takes it.
                 let mut quad_style = effective_style;
                 quad_style.border_width = quad_style.border_width.max(quad_style.inset_ring);
@@ -340,7 +350,7 @@ pub(crate) fn collect_commands(
                 }
             }
             let mark = (ctx.commands.len(), ctx.hits.len());
-            if let Some(after) = after_box {
+            if let Some(after) = after_box.filter(|_| !hidden) {
                 let ax = if let Some(l) = after.left {
                     rect.x + l + after.translate_x
                 } else if let Some(r) = after.right {
@@ -381,6 +391,7 @@ pub(crate) fn collect_commands(
             if *hover_anchor {
                 ctx.interaction.pop_hover_anchor();
             }
+            ctx.hidden = inherited;
             // The layers over this content paint inside its clip, so they go in before the clip ends.
             if context {
                 paint_over(ctx);
@@ -400,8 +411,13 @@ pub(crate) fn collect_commands(
             if marked {
                 ctx.commands.push(DisplayCommand::PopClip);
             }
-            ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
-            paint_background(ctx.commands, rect, node);
+            let inherited = ctx.hidden;
+            let hidden = hides(style, inherited);
+            ctx.hidden = hidden;
+            if !hidden {
+                ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
+                paint_background(ctx.commands, rect, node);
+            }
             let scroll_y = ctx.interaction.scroll_offsets.borrow().get(id).copied().unwrap_or(0.0);
             // Taffy's overflow rect would count a clipped child's content too, so the extent is walked here. The end
             // padding is kept, as Taffy 0.7's content_size had it.
@@ -425,7 +441,8 @@ pub(crate) fn collect_commands(
             ctx.commands.push(DisplayCommand::PopClip);
 
             let border = [layout.border.top, layout.border.right, layout.border.bottom];
-            let bar = scroll::thumb(rect, border, max_bottom, scroll_y);
+            let bar = scroll::thumb(rect, border, max_bottom, scroll_y).filter(|_| !hidden);
+            ctx.hidden = inherited;
             if let Some(bar) = bar {
                 ctx.commands.push(DisplayCommand::Quad {
                     rect: bar,
@@ -488,6 +505,9 @@ pub(crate) fn collect_commands(
         } => {
             let is_focused = ctx.interaction.focused_input.as_deref() == Some(id.as_str());
             let style = if is_focused { focused_style } else { style };
+            if hides(style, ctx.hidden) {
+                return;
+            }
             ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
             let display_text = if value.is_empty() { placeholder.clone() } else { value.clone() };
             let text_style = if value.is_empty() { placeholder_style } else { style };
@@ -582,6 +602,9 @@ pub(crate) fn collect_commands(
             });
         }
         BuiltKind::Image { key, rgba, width, height, style, on_click, file } => {
+            if hides(style, ctx.hidden) {
+                return;
+            }
             ctx.commands.push(DisplayCommand::Image {
                 rect,
                 key: *key,
@@ -597,13 +620,16 @@ pub(crate) fn collect_commands(
             }
         }
         BuiltKind::Paragraph { style, runs, on_click } => {
-            if style.background_color.a > 0.01 || style.border_width > 0.0 || style.border_widths.iter().any(|w| *w > 0.0) || style.box_shadow.is_some() {
-                ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
-            }
-            paint_background(ctx.commands, rect, node);
-            // The container takes no quad index, so the hover pass bookkeeping in the Quad arm is unchanged.
-            if let Some(cb) = on_click {
-                ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: cb.clone() });
+            let hidden = hides(style, ctx.hidden);
+            if !hidden {
+                if style.background_color.a > 0.01 || style.border_width > 0.0 || style.border_widths.iter().any(|w| *w > 0.0) || style.box_shadow.is_some() {
+                    ctx.commands.push(DisplayCommand::Quad { rect, style: style.clone() });
+                }
+                paint_background(ctx.commands, rect, node);
+                // The container takes no quad index, so the hover pass bookkeeping in the Quad arm is unchanged.
+                if let Some(cb) = on_click {
+                    ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: cb.clone() });
+                }
             }
             let inset_l = layout.padding.left + layout.border.left;
             let inset_r = layout.padding.right + layout.border.right;
@@ -631,7 +657,8 @@ pub(crate) fn collect_commands(
                 for segment in &line.segments {
                     let run = &runs[segment.run];
                     let text_style = &run.style;
-                    if text_style.font_size <= 0.0 {
+                    // A hidden run keeps the room its line gave it.
+                    if text_style.font_size <= 0.0 || hides(text_style, hidden) {
                         continue;
                     }
                     let seg_rect = ComputedRect {
@@ -668,6 +695,9 @@ pub(crate) fn collect_commands(
             }
         }
         BuiltKind::Text { text, style } => {
+            if hides(style, ctx.hidden) {
+                return;
+            }
             if style.background_color.a > 0.01
                 || style.border_width > 0.0
                 || style.border_widths.iter().any(|w| *w > 0.0)
@@ -757,6 +787,7 @@ fn same_paint_shape(base: &Style, variant: &Style) -> bool {
         && variant.z_index == base.z_index
         && (variant.overflow != OverflowMode::Visible) == (base.overflow != OverflowMode::Visible)
         && variant.visibility_hidden == base.visibility_hidden
+        && variant.visibility_visible == base.visibility_visible
         && variant.after_box == base.after_box
 }
 
@@ -858,6 +889,7 @@ mod tests {
             inputs: &mut inputs,
             measure_text: measure,
             hit_counter: 0,
+            hidden: false,
             layers: Layers::default(),
         };
         paint_root(&mut ctx, root);
@@ -1164,6 +1196,7 @@ mod tests {
             inputs: &mut inputs,
             measure_text: &mut fake_measure,
             hit_counter: 0,
+            hidden: false,
             layers: Layers::default(),
         };
         paint_root(&mut ctx, &root);
@@ -1333,6 +1366,7 @@ mod tests {
             inputs: &mut inputs,
             measure_text: &mut fake_measure,
             hit_counter: 0,
+            hidden: false,
             layers: Layers::default(),
         };
         paint_root(&mut ctx, &root);
@@ -1365,6 +1399,7 @@ mod tests {
                 inputs: &mut inputs,
                 measure_text: &mut fake_measure,
                 hit_counter: 0,
+                hidden: false,
                 layers: Layers::default(),
             };
             paint_root(&mut ctx, &root);

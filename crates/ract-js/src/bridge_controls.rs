@@ -213,13 +213,19 @@ impl RenderState {
             get_str(p, "className").or_else(|| get_str(p, "class"))
         });
         // A clickable text element must keep its handler, so it never collapses into a bare Span.
-        // A `display: none` run adds no text.
+        // A `display: none` run adds no text, and one whose visibility differs from the box's keeps its own element.
         let shown = |cs: &Style| cs.display != aura_layout::DisplayMode::None;
         if on_click.is_none()
             && !children.is_empty()
             && children.iter().all(|c| match c {
                 // Plain text inherits the weight of its box, so a run in a bold box is plain too; a <strong> run is not.
-                Element::Span { style: cs, .. } => !shown(cs) || cs.font_weight == style.font_weight,
+                Element::Span { style: cs, .. } => {
+                    !shown(cs)
+                        || (cs.font_weight == style.font_weight
+                            && (!(cs.visibility_hidden || cs.visibility_visible)
+                                || (cs.visibility_hidden, cs.visibility_visible)
+                                    == (style.visibility_hidden, style.visibility_visible)))
+                }
                 _ => false,
             })
         {

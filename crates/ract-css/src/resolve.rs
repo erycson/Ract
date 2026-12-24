@@ -335,6 +335,10 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
         target.additional_shadows.clone_from(&src.additional_shadows);
     }
     if src.opacity != def.opacity { target.opacity = src.opacity; }
+    if src.visibility_hidden || src.visibility_visible {
+        target.visibility_hidden = src.visibility_hidden;
+        target.visibility_visible = src.visibility_visible;
+    }
     if src.backdrop_blur != def.backdrop_blur { target.backdrop_blur = src.backdrop_blur; }
     if src.rotate_deg.abs() > 0.01 { target.rotate_deg = src.rotate_deg; }
     if src.translate_x.abs() > 0.01 { target.translate_x = src.translate_x; }

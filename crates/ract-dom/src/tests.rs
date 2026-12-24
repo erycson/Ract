@@ -3665,3 +3665,39 @@ fn two_views_with_one_class_scroll_apart_and_the_window_scrolls_a_root_view() {
     page.settle();
     assert_eq!(page.offset("list"), 0.0);
 }
+
+#[test]
+fn visibility_hidden_keeps_its_space_and_paints_nothing() {
+    let css = ".inv { visibility: hidden } .seen { visibility: visible }";
+    let render = |case: &str| {
+        let js = format!(
+            "function App() {{ const h = React.createElement; return {case}; }}
+             ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App));"
+        );
+        let engine = create_react_engine(css, &js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        painted_text_boxes(&el)
+    };
+    let after = |boxes: &[(String, aura_core::ComputedRect)]| {
+        boxes.iter().find(|(text, _)| text.contains("after")).map(|(_, rect)| (rect.x, rect.y)).expect("the text after is painted")
+    };
+    for (shown, hidden) in [
+        (r#"h("p", null, "a ", h("span", { style: { color: "red" } }, "X"), " after")"#, r#"h("p", null, "a ", h("span", { className: "inv" }, "X"), " after")"#),
+        (r#"h("div", null, h("div", null, h("p", null, "X")), h("div", null, "after"))"#, r#"h("div", null, h("div", { className: "inv" }, h("p", null, "X")), h("div", null, "after"))"#),
+        (r#"h("div", null, h("p", null, "X ", h("b", null, "X")), h("div", null, "after"))"#, r#"h("div", null, h("p", { className: "inv" }, "X ", h("b", null, "X")), h("div", null, "after"))"#),
+        (r#"h("div", null, h("span", null, "X"), h("div", null, "after"))"#, r#"h("div", null, h("span", { style: { visibility: "hidden" } }, "X"), h("div", null, "after"))"#),
+    ] {
+        let (shown, boxes) = (render(shown), render(hidden));
+        assert!(boxes.iter().all(|(text, _)| !text.contains('X')), "{hidden} painted {boxes:?}");
+        assert_eq!(after(&boxes), after(&shown), "{hidden} keeps the space");
+    }
+    // A descendant that sets `visible` is painted inside a hidden box.
+    for case in [
+        r#"h("div", { className: "inv" }, h("div", null, "X"), h("div", { className: "seen" }, "after"))"#,
+        r#"h("p", { className: "inv" }, "X ", h("span", { className: "seen" }, "after"))"#,
+    ] {
+        let boxes = render(case);
+        assert!(boxes.iter().all(|(text, _)| !text.contains('X')), "{case} painted {boxes:?}");
+        after(&boxes);
+    }
+}

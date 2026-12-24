@@ -733,7 +733,6 @@ fn paragraph_allowed(tag: &str, style: &Style, is_ce: bool) -> bool {
         && style.overflow == OverflowMode::Visible
         && style.opacity >= 1.0
         && style.z_index == 0
-        && !style.visibility_hidden
         && style.after_box.is_none()
         && !matches!(
             tag,
@@ -904,6 +903,10 @@ fn inherit_text(own: &Style, parent: &Style) -> Style {
     style.text_underline |= parent.text_underline;
     style.text_line_through |= parent.text_line_through;
     style.text_uppercase |= parent.text_uppercase;
+    if !(style.visibility_hidden || style.visibility_visible) {
+        style.visibility_hidden = parent.visibility_hidden;
+        style.visibility_visible = parent.visibility_visible;
+    }
     // The nearest background paints behind the run.
     if style.background_color.a <= 0.01 {
         style.background_color = parent.background_color;
@@ -937,7 +940,6 @@ fn is_plain_inline(style: &Style) -> bool {
         && style.after_box.is_none()
         && style.opacity >= 1.0
         && style.z_index == 0
-        && !style.visibility_hidden
         && !style.text_overflow_ellipsis
         && style.rotate_deg == 0.0
         && style.translate_x == 0.0

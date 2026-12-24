@@ -570,6 +570,7 @@ fn contents_text_style(style: &Style) -> Style {
         text_overflow_ellipsis: style.text_overflow_ellipsis,
         white_space_nowrap: style.white_space_nowrap,
         visibility_hidden: style.visibility_hidden,
+        visibility_visible: style.visibility_visible,
         ..Style::default()
     }
 }
@@ -1341,6 +1342,7 @@ mod table_tests {
             inputs: &mut inputs,
             measure_text: &mut measure_fn,
             hit_counter: 0,
+            hidden: false,
             layers: Layers::default(),
         };
         paint_root(&mut cctx, &root);

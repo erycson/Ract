@@ -516,6 +516,7 @@ impl FrameState {
                 inputs: &mut self.inputs,
                 measure_text: &mut measure_fn,
                 hit_counter: 0,
+                hidden: false,
                 layers: Layers::default(),
             };
             paint_root(&mut cctx, root_node);
@@ -598,6 +599,7 @@ pub fn layout_text_boxes_requested(
         inputs: &mut inputs,
         measure_text,
         hit_counter: 0,
+        hidden: false,
         layers: Layers::default(),
     };
     paint_root(&mut cctx, &root_node);
