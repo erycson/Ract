@@ -22,6 +22,15 @@ fn application_callbacks_keep_their_lexical_receiver() {
     assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
 }
 
+/// Holds every delayed timer of the page, so what `tick()` answers never depends on how long the test took. A box that
+/// moved and that nothing had read asks for its frame 100 to 500 ms later on the wall clock (`deferFeedback` in
+/// runtime.js), which a loaded machine outlasts between two lines of a test. Timers with no delay, such as the
+/// ResizeObserver notification, run as ever.
+const HOLD_DELAYED_TIMERS: &str = r#"
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, delay, ...args) => delay > 0 ? 0 : realSetTimeout(fn, delay, ...args);
+"#;
+
 #[test]
 fn host_refs_observe_native_parent_geometry() {
     let engine = create_react_engine("", r#"
@@ -40,6 +49,7 @@ fn host_refs_observe_native_parent_geometry() {
         }
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
     "#).unwrap();
+    engine.borrow_mut().eval_script(HOLD_DELAYED_TIMERS).unwrap();
     let Element::Measured(_, on_layout) = engine.borrow_mut().render_element(&engine).unwrap()
     else {
         panic!("Expected a measured parent");
@@ -87,6 +97,7 @@ fn a_moved_box_renders_only_the_component_that_read_it() {
         padding: [0.0; 4],
         border: [0.0; 4],
     };
+    engine.borrow_mut().eval_script(HOLD_DELAYED_TIMERS).unwrap();
     let Element::Measured(_, on_layout) = engine.borrow_mut().render_element(&engine).unwrap() else {
         panic!("Expected the probe to be measured");
     };
