@@ -80,7 +80,7 @@ impl Remote {
     }
 
     fn send(&mut self, session: &mut Session) {
-        for msg in self.screen.take_messages(&mut self.seq, true) {
+        for msg in self.screen.take_messages(&mut self.seq) {
             match decode(&encode(&msg).unwrap()).unwrap() {
                 ClientMsg::Act(act) => drop(session.act(&act).unwrap()),
                 ClientMsg::Input(input) => drop(session.apply(&input).unwrap()),

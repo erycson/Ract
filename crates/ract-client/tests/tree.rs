@@ -346,6 +346,25 @@ fn acts_that_arrive_together_each_see_what_the_one_before_them_did() {
     assert!(window.shows("de"), "the Enter emptied the field in front of it: {:?}", texts(&window.draw()));
 }
 
+fn a_long_text_typed_while_away_drops_no_click() {
+    let proxy = Proxy::start(start(COMPOSER, Options { park_for: Duration::from_secs(30), ..common::options() }));
+    let mut window = Window::open(proxy.addr);
+    window.until_shown("Count 0");
+    drop_connection(&proxy, &mut window);
+    window.click("Click");
+    window.press((20.0, 12.0));
+    let text = "a text of far more letters than the acts that are kept";
+    window.typed(text);
+    enter(&mut window);
+    // The text is one act. Past the limit it is the new act that is refused, and the caller is told.
+    let kept = (0..20).filter(|_| matches!(window.click("Click"), Delivery::Queued(_))).count();
+    assert_eq!(kept, options().queue_limit - 3);
+    assert_eq!(window.click("Click"), Delivery::Discarded);
+    proxy.set(Mode::Forward);
+    window.until_shown(&format!("Count {}", kept + 1));
+    assert!(window.shows(&format!("Sent {text}.")), "{:?}", texts(&window.draw()));
+}
+
 fn a_session_that_expired_is_replaced_by_a_new_screen_that_works() {
     let proxy = Proxy::start(start(APP, Options { park_for: Duration::from_millis(300), ..common::options() }));
     let mut window = Window::open(proxy.addr);
@@ -426,6 +445,7 @@ in_both_isolations!(
     an_image_the_client_has_no_file_of_is_asked_for_and_drawn,
     a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once,
     acts_that_arrive_together_each_see_what_the_one_before_them_did,
+    a_long_text_typed_while_away_drops_no_click,
     a_session_that_expired_is_replaced_by_a_new_screen_that_works,
     a_client_that_stops_reading_gets_one_screen_for_all_it_missed,
 );

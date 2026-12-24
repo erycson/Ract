@@ -20,8 +20,11 @@ use ract_remote::{ClientMsg, Event, InputEvent, Mirror, TextEdit, WireError};
 
 /// The acts sent and not yet answered, at most. The others wait for their turn.
 pub const MAX_PENDING_ACTS: usize = 64;
-/// The acts that wait for their turn, at most. Past it a pointer move gives its place up, and then a new act is dropped.
-const MAX_WAITING_ACTS: usize = 256;
+/// The acts that wait for their turn, at most. Past it a pointer move gives its place up, and then a new act is refused: the
+/// ones the user did first are not lost for it. Only a pointer's leave of a box still waits then (see `TreeScreen::wait`).
+pub const MAX_WAITING_ACTS: usize = 256;
+/// The scroll views whose place is kept, at most, before those not on screen lose theirs.
+const MAX_SCROLL_PLACES: usize = 1024;
 
 /// What a closure of the screen was called with.
 struct Call {
@@ -48,6 +51,23 @@ struct Waiting {
     frame: u64,
 }
 
+/// One side of a pointer's visit to a box: the handler's target, whether it hears over and out rather than enter and leave,
+/// and the key of the innermost box. An enter and the leave that ends it are the same crossing.
+type Crossing = (Target, bool, u64);
+
+/// The crossing `kind` is a side of, and whether it is the way in. None for any act but these four.
+fn crossing(target: Target, kind: &ActKind) -> Option<(Crossing, bool)> {
+    let ActKind::Pointer { kind, target: inner, .. } = *kind else { return None };
+    let (over, enters) = match kind {
+        tree::PointerKind::Enter => (false, true),
+        tree::PointerKind::Leave => (false, false),
+        tree::PointerKind::Over => (true, true),
+        tree::PointerKind::Out => (true, false),
+        tree::PointerKind::Move => return None,
+    };
+    Some(((target, over, inner), enters))
+}
+
 /// One screen, from the first update of a connection on. See the module docs.
 pub struct TreeScreen {
     store: TreeStore,
@@ -67,14 +87,22 @@ pub struct TreeScreen {
     frame: FrameState,
     calls: Calls,
     waiting: VecDeque<Waiting>,
+    /// How many acts may wait now, and how many were taken in since the start.
+    room: usize,
+    taken: u64,
+    /// The boxes the pointer entered with no room for the act, so the server hears of no leave either (see `Crossing`).
+    unheard: HashSet<Crossing>,
     /// The numbers of the acts the server has not answered, in order.
     unanswered: VecDeque<u64>,
     /// The edits the server has not answered, by the id of their input and in order. Those that wait are not here.
     edits: HashMap<String, Vec<(u64, TextEdit)>>,
     /// The text each input of the last screen built shows: the server's, with the edits it has not answered made on it.
     texts: HashMap<String, String>,
-    /// Where the server was last told each scroll view stands, and the number of a scroll it has not answered.
-    told: HashMap<String, f32>,
+    /// The scroll views of the store's screen, once something asks after an update.
+    views: Option<HashSet<String>>,
+    /// Where the server was last told each scroll view stands, with how far the view could move here then (None before its
+    /// first draw), and the number of a scroll it has not answered.
+    told: HashMap<String, (f32, Option<f32>)>,
     scroll_unanswered: Option<u64>,
 }
 
@@ -98,9 +126,13 @@ impl TreeScreen {
             frame: FrameState::new(),
             calls: Calls::default(),
             waiting: VecDeque::new(),
+            room: MAX_WAITING_ACTS,
+            taken: 0,
+            unheard: HashSet::new(),
             unanswered: VecDeque::new(),
             edits: HashMap::new(),
             texts: HashMap::new(),
+            views: None,
             told: HashMap::new(),
             scroll_unanswered: None,
         }
@@ -112,6 +144,7 @@ impl TreeScreen {
     /// is no longer shown. Any other session starts from nothing.
     pub fn begin(&mut self, resumed: bool, input_seq: u64, resent: &HashSet<u64>) {
         self.store = TreeStore::default();
+        self.views = None;
         self.told.clear();
         self.scroll_unanswered = None;
         self.unanswered.clear();
@@ -123,6 +156,7 @@ impl TreeScreen {
         } else {
             self.edits.clear();
             self.waiting.clear();
+            self.unheard.clear();
             self.renew = true;
         }
     }
@@ -133,10 +167,14 @@ impl TreeScreen {
         self.store.apply(update)?;
         // The server forgets where a view stood once a screen lacks it. The client keeps the place, so it tells it again if
         // the view comes back.
+        self.views = None;
         if !self.told.is_empty() {
-            let mut views = HashSet::new();
-            self.store.root().iter().for_each(|root| scroll_views(&self.store, root, &mut views));
-            self.told.retain(|id, _| views.contains(id.as_str()));
+            let views = views_of(&mut self.views, &self.store);
+            self.told.retain(|id, _| views.contains(id));
+            let mut places = self.frame.interaction.scroll_offsets.borrow_mut();
+            if places.len() > MAX_SCROLL_PLACES {
+                places.retain(|id, _| views.contains(id));
+            }
         }
         self.stale = true;
         self.acked(acked);
@@ -204,8 +242,9 @@ impl TreeScreen {
     pub fn input(&mut self, event: &WindowEvent) -> (bool, Option<ComputedRect>) {
         let (redraw, hint) = self.frame.input(event);
         let calls = std::mem::take(&mut *self.calls.borrow_mut());
-        // With no screen of this connection yet, the one drawn is gone, and its closures with it.
-        if self.store.root().is_none() {
+        // The screen drawn is of a session that is gone, and its closures with it. While a resumed one has sent no screen yet,
+        // what is done in the last one waits for it: a target keeps its node.
+        if self.renew {
             return (redraw, hint);
         }
         let mut edited = false;
@@ -247,8 +286,38 @@ impl TreeScreen {
         edited
     }
 
+    /// How many acts may wait from now on, at most `MAX_WAITING_ACTS`. Those that wait already stay.
+    pub fn set_room(&mut self, room: usize) {
+        self.room = room.min(MAX_WAITING_ACTS);
+    }
+
+    /// How many acts were taken in since the start, sent or not. One that was refused does not count.
+    pub fn acts_taken(&self) -> u64 {
+        self.taken
+    }
+
+    /// The first act the server has not answered.
+    pub fn first_unanswered(&self) -> Option<u64> {
+        self.unanswered.front().copied()
+    }
+
+    /// How many acts wait for their number.
+    pub fn acts_waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
     /// Puts an act behind the ones that wait. Returns false when there is no room for it.
-    fn wait(&mut self, target: Target, mut kind: ActKind, input: Option<String>) -> bool {
+    fn wait(&mut self, target: Target, kind: ActKind, input: Option<String>) -> bool {
+        let moved = matches!(kind, ActKind::Pointer { kind: tree::PointerKind::Move, .. });
+        let taken = self.take_in(target, kind, input);
+        self.taken += u64::from(taken);
+        if !taken && !moved {
+            eprintln!("ract-client: {} acts wait for the server already, so a new one is dropped", self.waiting.len());
+        }
+        taken
+    }
+
+    fn take_in(&mut self, target: Target, mut kind: ActKind, input: Option<String>) -> bool {
         // Only the last position matters of a pointer that moves over one box. Edits of one input go up as one, so that what
         // is typed while the server is slow or away is one act and not one per key.
         if let Some(last) = self.waiting.back_mut().filter(|last| last.target == target) {
@@ -271,12 +340,39 @@ impl TreeScreen {
                 (_, kind) => kind,
             };
         }
-        if self.waiting.len() >= MAX_WAITING_ACTS {
+        let crossing = crossing(target, &kind);
+        if let Some((crossing, false)) = &crossing {
+            // The server did not hear of the enter, so it hears of no leave.
+            if self.unheard.remove(crossing) {
+                return true;
+            }
+        }
+        if self.waiting.len() >= self.room {
             let moved = |w: &Waiting| matches!(w.kind, ActKind::Pointer { kind: tree::PointerKind::Move, .. });
-            let Some(at) = self.waiting.iter().position(moved) else {
-                return false;
-            };
-            self.waiting.remove(at);
+            if let Some(at) = self.waiting.iter().position(moved) {
+                self.waiting.remove(at);
+            } else {
+                match crossing {
+                    // A box the server heard the pointer enter must not stay entered. The leave takes its enter out when that
+                    // still waits, and goes past the limit when not: once, however often the box is left.
+                    Some((left, false)) => {
+                        let same = |w: &Waiting| self::crossing(w.target, &w.kind).filter(|(crossing, _)| *crossing == left);
+                        match self.waiting.iter().rposition(|w| same(w).is_some()) {
+                            Some(at) if same(&self.waiting[at]).is_some_and(|(_, enters)| enters) => {
+                                self.waiting.remove(at);
+                                return true;
+                            }
+                            Some(_) => return true,
+                            None => {}
+                        }
+                    }
+                    Some((entered, true)) => {
+                        self.unheard.insert(entered);
+                        return false;
+                    }
+                    None => return false,
+                }
+            }
         }
         self.waiting.push_back(Waiting { target, kind, input, frame: self.shown });
         true
@@ -284,30 +380,40 @@ impl TreeScreen {
 
     /// What the server has to hear now, numbered on from `seq`: where the scroll views stand, and then the acts, of which at
     /// most `MAX_PENDING_ACTS` are unanswered. With no other act one scroll is unanswered at a time, so a wheel that turns
-    /// fast sends the last place and not each one. While not `online` only the acts are taken, and all of them, to be kept.
-    pub fn take_messages(&mut self, seq: &mut u64, online: bool) -> Vec<ClientMsg> {
+    /// fast sends the last place and not each one. Nothing goes before the first screen of the connection: until then, as while
+    /// there is no connection, the acts wait, where the edits of one input are one act. Call it only when the messages will be
+    /// sent.
+    pub fn take_messages(&mut self, seq: &mut u64) -> Vec<ClientMsg> {
         let mut out = Vec::new();
-        let room = if online { MAX_PENDING_ACTS.saturating_sub(self.unanswered.len()) } else { usize::MAX };
-        let acts = room.min(self.waiting.len());
-        if online && self.store.root().is_some() && (acts > 0 || self.scroll_unanswered.is_none()) {
-            for (id, &offset) in self.frame.interaction.scroll_offsets.borrow().iter() {
-                if self.told.get(id).copied().unwrap_or(0.0) == offset {
+        if self.store.root().is_none() {
+            return out;
+        }
+        let acts = MAX_PENDING_ACTS.saturating_sub(self.unanswered.len()).min(self.waiting.len());
+        let places = self.frame.interaction.scroll_offsets.borrow();
+        if !places.is_empty() && (acts > 0 || self.scroll_unanswered.is_none()) {
+            let views = views_of(&mut self.views, &self.store);
+            let limits: HashMap<&str, f32> = self.frame.scroll_limits().collect();
+            for (id, &offset) in places.iter().filter(|(id, _)| views.contains(*id)) {
+                // The server holds a scroll to the end the view has there. When that end moves here, what it did with the last
+                // scroll may not be this place, so it hears of it again.
+                let place = (offset, limits.get(id.as_str()).copied());
+                let told = self.told.get(id).copied();
+                if told == Some(place) || (offset == 0.0 && told.is_none_or(|(told, _)| told == 0.0)) {
                     continue;
                 }
                 *seq += 1;
                 self.scroll_unanswered = Some(*seq);
                 out.push(ClientMsg::Input(InputEvent { seq: *seq, event: Event::Scroll { id: id.clone(), offset } }));
-                self.told.insert(id.clone(), offset);
+                self.told.insert(id.clone(), place);
             }
         }
+        drop(places);
         for Waiting { target, kind, input, frame } in self.waiting.drain(..acts) {
             *seq += 1;
             if let (Some(id), ActKind::Change(edit)) = (input, &kind) {
                 self.edits.entry(id).or_default().push((*seq, edit.clone()));
             }
-            if online {
-                self.unanswered.push_back(*seq);
-            }
+            self.unanswered.push_back(*seq);
             out.push(ClientMsg::Act(Act { target, frame, seq: *seq, kind }));
         }
         out
@@ -402,11 +508,20 @@ impl TreeScreen {
     }
 }
 
+/// The scroll views of the store's screen, found once per update.
+fn views_of<'a>(views: &'a mut Option<HashSet<String>>, store: &TreeStore) -> &'a HashSet<String> {
+    views.get_or_insert_with(|| {
+        let mut found = HashSet::new();
+        store.root().iter().for_each(|root| scroll_views(store, root, &mut found));
+        found
+    })
+}
+
 /// Adds the id of each scroll view of the screen under `hash` to `views`.
-fn scroll_views<'a>(store: &'a TreeStore, hash: &NodeHash, views: &mut HashSet<&'a str>) {
+fn scroll_views(store: &TreeStore, hash: &NodeHash, views: &mut HashSet<String>) {
     let Some(node) = store.node(hash) else { return };
     if let Node::ScrollView { id, .. } = node {
-        views.insert(id);
+        views.insert(id.clone());
     }
     node.children().iter().for_each(|child| scroll_views(store, child, views));
 }

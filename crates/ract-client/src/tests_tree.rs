@@ -68,7 +68,7 @@ impl Rig {
     }
 
     fn send(&mut self) {
-        for msg in self.screen.take_messages(&mut self.seq, true) {
+        for msg in self.screen.take_messages(&mut self.seq) {
             self.up.push_back(encode(&msg).unwrap());
         }
     }
@@ -497,6 +497,87 @@ fn a_backspace_takes_a_whole_character_of_the_text_the_app_has() {
     rig.assert_shows(&["aç", "Text aç."]);
 }
 
+const SHRINKING: &str = r#"
+    function App() {
+        const [rows, setRows] = React.useState(9);
+        const [top, setTop] = React.useState("?");
+        const first = React.useRef(null);
+        const list = React.useRef(null);
+        const measure = () => setTop(Math.round(list.current.getBoundingClientRect().top - first.current.getBoundingClientRect().top));
+        return <div>
+            <button onClick={() => setRows(2)}>Less</button><button onClick={() => setRows(9)}>More</button>
+            <button onClick={measure}>Measure</button><span>{`Top ${top}`}</span>
+            <div className="list" ref={list}>{Array.from({ length: rows }, (_, n) =>
+                <div className="row" key={n} ref={n === 0 ? first : null}>{`Row ${n}`}</div>)}</div>
+        </div>;
+    }
+"#;
+
+#[test]
+fn a_scroll_the_server_held_back_is_told_again_when_the_view_grows() {
+    let mut rig = Rig::new(SHRINKING);
+    rig.press_on("Measure");
+    rig.settle();
+    rig.assert_shows(&["Top 0"]);
+    // The app has two rows by the time the scroll comes, so it holds the scroll to them.
+    rig.press_on("Less");
+    let (x, y) = centre(&rig.draw(), "Row 1");
+    rig.event(WindowEvent::CursorMoved { x, y });
+    rig.event(WindowEvent::MouseWheel { delta_x: 0.0, delta_y: -20.0 });
+    let place = centre(&rig.draw(), "Row 1").1;
+    rig.settle();
+    rig.draw();
+    rig.press_on("More");
+    rig.settle();
+    assert_eq!(centre(&rig.draw(), "Row 1").1, place, "the client's view stands where the user put it");
+    rig.press_on("Measure");
+    rig.settle();
+    rig.assert_shows(&[&format!("Top {}", (y - place).round())]);
+}
+
+#[test]
+fn what_is_done_between_a_resume_and_its_first_screen_is_kept() {
+    let mut rig = Rig::focused(FIELD);
+    rig.typed("a");
+    rig.settle();
+    rig.resume(&[]);
+    rig.typed("b");
+    assert!(rig.up.is_empty(), "the screen it was typed in is not there yet");
+    rig.deliver();
+    rig.settle();
+    rig.assert_shows(&["ab", "Hello ab."]);
+}
+
+/// A box that logs the pointer in and out, and a button in it.
+const HOVERED: &str = r#"
+    function App() {
+        const [log, setLog] = React.useState([]);
+        const [count, setCount] = React.useState(0);
+        const add = (what) => setLog((log) => [...log, what]);
+        return <div>
+            <div className="card" onMouseEnter={() => add("in")} onMouseLeave={() => add("out")}>
+                <button onClick={() => setCount((n) => n + 1)}>Inside</button></div>
+            <button onClick={() => setCount((n) => n + 1)}>Outside</button>
+            <span>{`Log ${log.join(" ")}.`}</span><span>{count > 0 ? "Clicked" : "Rest"}</span></div>;
+    }
+"#;
+
+#[test]
+fn a_full_queue_keeps_the_leave_of_an_enter_that_went_up() {
+    let mut rig = Rig::new(HOVERED);
+    let drawn = rig.draw();
+    let (inside, outside) = (centre(&drawn, "Inside"), centre(&drawn, "Outside"));
+    for _ in 0..400 {
+        rig.press(inside.0, inside.1);
+    }
+    rig.press(outside.0, outside.1);
+    // The queue is full, so the server never hears of this visit, and of neither end of it.
+    rig.event(WindowEvent::CursorMoved { x: inside.0, y: inside.1 });
+    rig.event(WindowEvent::CursorMoved { x: outside.0, y: outside.1 });
+    rig.settle();
+    rig.assert_shows(&["Log in out.", "Clicked"]);
+}
+
 const SELECT: &str = r#"
     function App() {
         const [pick, setPick] = React.useState("a");
@@ -642,17 +723,17 @@ fn acts_past_the_limit_wait_for_an_answer() {
     let mut sent = 0;
     for _ in 0..1000 {
         screen.input(&WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Released, x, y });
-        sent += screen.take_messages(&mut seq, true).len();
+        sent += screen.take_messages(&mut seq).len();
     }
     assert_eq!(sent, MAX_PENDING_ACTS);
     screen.acked(10);
-    assert_eq!(screen.take_messages(&mut seq, true).len(), 10);
+    assert_eq!(screen.take_messages(&mut seq).len(), 10);
     screen.acked(seq);
-    assert_eq!(screen.take_messages(&mut seq, true).len(), MAX_PENDING_ACTS);
+    assert_eq!(screen.take_messages(&mut seq).len(), MAX_PENDING_ACTS);
     screen.acked(seq);
     let mut left = 0;
     loop {
-        let n = screen.take_messages(&mut seq, true).len();
+        let n = screen.take_messages(&mut seq).len();
         if n == 0 {
             break;
         }
@@ -684,15 +765,16 @@ fn a_view_that_comes_back_is_told_to_the_server_again() {
     screen.input(&WindowEvent::CursorMoved { x: 5.0, y: 5.0 });
     screen.input(&WindowEvent::MouseWheel { delta_x: 0.0, delta_y: -10.0 });
     let mut seq = 0;
-    let first = screen.take_messages(&mut seq, true);
+    let first = screen.take_messages(&mut seq);
     assert_eq!(first.len(), 1, "{first:?}");
     screen.acked(seq);
-    assert!(screen.take_messages(&mut seq, true).is_empty());
+    assert!(screen.take_messages(&mut seq).is_empty());
 
-    // The server drops the offset of a view its screen lacks.
+    // The server drops the offset of a view its screen lacks, so the client does not tell it of one.
     show(&mut screen, &button_tree(""));
+    assert!(screen.take_messages(&mut seq).is_empty());
     show(&mut screen, &with_list);
-    let again = screen.take_messages(&mut seq, true);
+    let again = screen.take_messages(&mut seq);
     let place = |msgs: &[ClientMsg]| match &msgs[0] {
         ClientMsg::Input(input) => input.event.clone(),
         other => panic!("{other:?}"),
@@ -793,6 +875,7 @@ fn give(client: &mut Client, session: &mut Session) -> Received {
         client.receive(&encode(&msg).unwrap(), &mut got, &mut acks, &mut first).unwrap();
     }
     acks.into_iter().for_each(|seq| client.acked(seq).unwrap());
+    client.send_tree().unwrap();
     got
 }
 
@@ -809,10 +892,15 @@ fn the_client_takes_window_events_draws_the_tree_and_keeps_the_acts_made_while_a
     client.input(Event::PointerDown { button: ract_remote::Button::Left, x, y }).unwrap();
     let delivery = client.input(Event::PointerUp { button: ract_remote::Button::Left, x, y }).unwrap();
     assert_eq!(delivery, Some(crate::Delivery::Queued(1)));
-    let (_, ClientMsg::Act(act)) = client.pending[0].clone() else { panic!("an act") };
+    // The act has no number until the connection is back. The test is the connection.
+    let sent = client.tree.as_mut().unwrap().take_messages(&mut client.seq).pop();
+    let Some(ClientMsg::Act(act)) = sent else { panic!("{sent:?}") };
+    client.pending.push_back((act.seq, ClientMsg::Act(act.clone())));
     session.act(&act).unwrap();
     session.pump();
+    // An act that has its answer is not kept, so the client keeps no more than the unanswered ones.
     give(&mut client, &mut session);
+    assert!(client.pending.is_empty());
     let commands = client.draw_tree(&mut text).unwrap().unwrap();
     assert!(texts(&commands).iter().any(|t| t == "Count 1"));
 

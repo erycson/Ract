@@ -74,9 +74,10 @@ pub enum ConnState {
 pub enum Delivery {
     /// Sent to the server, with this number.
     Sent(u64),
-    /// Kept to send once the connection is back, with this number.
+    /// Kept to send once the connection is back, with this number. In `PointerMode::Tree` also an act that waits for the ones
+    /// before it to be answered. The number is then the one it gets if no scroll goes up in front of it.
     Queued(u64),
-    /// Dropped: the client is not connected, and it does not queue input.
+    /// Dropped: the client is not connected and does not queue input, or it keeps as much as it may.
     Discarded,
 }
 
@@ -97,7 +98,10 @@ pub struct ClientOptions {
     pub backoff_max: Duration,
     /// How long the client may fail to connect before it says `Offline`.
     pub offline_after: Duration,
-    /// How many input events are kept to send in order after a resume. 0 discards input while not connected.
+    /// How many input events are kept to send in order after a resume. 0 discards input while not connected. In
+    /// `PointerMode::Tree` it is the acts made while not connected, at most `tree::MAX_WAITING_ACTS`, and the text typed in one
+    /// input without a break is one act. Past the limit a new act is refused, and the banner shows why. The acts that were
+    /// sent and not answered are kept besides.
     pub queue_limit: usize,
     /// The largest font, image or frame taken from the server or a URL, in bytes.
     pub max_asset_bytes: usize,
@@ -184,7 +188,8 @@ pub struct Client {
     to_want: VecDeque<Digest>,
     wanted: HashSet<Digest>,
     seq: u64,
-    /// Input and acts that the session may not have run yet, by number, bounded by `queue_limit`. After a resume the ones the
+    /// Input and acts that the session may not have run yet, by number: at most `queue_limit` events, or
+    /// `tree::MAX_PENDING_ACTS` acts. After a resume the ones the
     /// session already ran are dropped, and the rest go out again.
     pending: VecDeque<(u64, ClientMsg)>,
     /// The screen of a server in `PointerMode::Tree`. None in the other modes, whose screen is the mirror's.
@@ -384,7 +389,8 @@ impl Client {
                 link.queue(bytes);
             }
         }
-        if kept {
+        // The kept acts of a tree have their own limit, and none makes way for a size: a resume sends the size as it is then.
+        if kept && self.tree.is_none() {
             self.keep(seq, input);
         }
         if online {
@@ -738,6 +744,7 @@ impl Client {
         if let WindowEvent::CursorMoved { x, y } = *event {
             self.pointer = Some((x, y));
         }
+        tree.set_room(if self.link.is_some() { tree::MAX_WAITING_ACTS } else { self.options.queue_limit });
         let answer = tree.input(event);
         self.send_tree()?;
         Ok(Some(answer))
@@ -784,39 +791,47 @@ impl Client {
             Event::Char { ch } => events.push(WindowEvent::CharInput(ch)),
             _ => {}
         }
-        let before = self.seq;
+        let taken = |client: &Self| client.tree.as_ref().map_or(0, TreeScreen::acts_taken);
+        let (seq, acts) = (self.seq, taken(self));
         for event in &events {
             self.window_event(event)?;
         }
-        if self.seq == before {
-            return Ok(None);
-        }
-        Ok(Some(if self.link.is_some() { Delivery::Sent(self.seq) } else { Delivery::Queued(self.seq) }))
+        let waiting = self.tree.as_ref().map_or(0, TreeScreen::acts_waiting);
+        Ok(if waiting > 0 && taken(self) > acts {
+            Some(Delivery::Queued(self.seq + waiting as u64))
+        } else {
+            (self.seq > seq).then_some(Delivery::Sent(self.seq))
+        })
     }
 
-    /// Sends what the client's screen has for the server. While the client is not connected the acts are kept to send after
-    /// the resume, or dropped, as `ClientOptions::queue_limit` says.
+    /// Sends what the client's screen has for the server. While the client is not connected the acts wait in the screen for the
+    /// resume, or are dropped, as `ClientOptions::queue_limit` says.
     fn send_tree(&mut self) -> Result<(), String> {
         let Some(tree) = self.tree.as_mut() else {
             return Ok(());
         };
-        let online = self.link.is_some();
-        let kept = self.options.queue_limit > 0;
-        if !online && !kept {
-            tree.discard();
-            return Ok(());
+        // The session ran the acts it answered, so a resume never sends them again.
+        let first = tree.first_unanswered();
+        while self.pending.front().is_some_and(|(seq, _)| first.is_none_or(|first| *seq < first)) {
+            self.pending.pop_front();
         }
-        let msgs = tree.take_messages(&mut self.seq, online);
+        let kept = self.options.queue_limit > 0;
+        let Some(link) = self.link.as_mut() else {
+            if !kept {
+                tree.discard();
+            }
+            return Ok(());
+        };
+        let msgs = tree.take_messages(&mut self.seq);
         if msgs.is_empty() {
             return Ok(());
         }
         for msg in msgs {
-            if let Some(link) = self.link.as_mut() {
-                link.queue(encode(&msg).map_err(|e| e.to_string())?);
-            }
-            // The scrolls are not kept: a new connection is told where every view stands.
+            link.queue(encode(&msg).map_err(|e| e.to_string())?);
+            // The scrolls are not kept: a new connection is told where every view stands. The acts have a limit of their own,
+            // `tree::MAX_PENDING_ACTS`, so none is dropped for another.
             if let (ClientMsg::Act(act), true) = (&msg, kept) {
-                self.keep(act.seq, msg);
+                self.pending.push_back((act.seq, msg));
             }
         }
         self.flush();

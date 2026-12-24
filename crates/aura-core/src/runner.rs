@@ -285,6 +285,11 @@ impl FrameState {
         &self.hits
     }
 
+    /// The scroll views of the last frame drawn, with the furthest the content of each can move.
+    pub fn scroll_limits(&self) -> impl Iterator<Item = (&str, f32)> {
+        self.scrolls.iter().map(|view| (view.id.as_str(), (view.content_height - view.rect.height).max(0.0)))
+    }
+
     /// Runs a choice a client made in an open select, against the last frame drawn (see `InteractionState::choose`). Returns
     /// whether the choice ran.
     pub fn choose(&mut self, id: usize, index: usize, value: &str) -> bool {
