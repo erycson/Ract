@@ -3,6 +3,10 @@
 //! A server makes one folder under the root, and one inside it for each worker. The server has no moment of its own to
 //! clean up, since it runs until it is killed, so it holds a lock on a file in its folder, and the next server deletes the
 //! folders whose lock nobody holds.
+//!
+//! An app keeps its user's data here, and the default root is in a folder every user of the system writes to. Off Windows,
+//! where the temporary folder is not the user's own, the folders are made for their owner only, and a root that another user
+//! owns is refused.
 
 use std::fs::{self, File};
 use std::io;
@@ -29,12 +33,12 @@ pub struct Profiles {
 
 impl Profiles {
     pub fn create(root: &Path) -> io::Result<Self> {
-        fs::create_dir_all(root)?;
+        create_root(root)?;
         delete_abandoned(root);
         let mut random = [0; 8];
         getrandom::getrandom(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
         let dir = root.join(format!("server-{:016x}", u64::from_le_bytes(random)));
-        fs::create_dir(&dir)?;
+        create_folder(&dir)?;
         // Locked before it has the name another server looks for, which would take this folder for an abandoned one.
         let unnamed = dir.join("new.lock");
         let lock = File::create_new(&unnamed)?;
@@ -46,9 +50,48 @@ impl Profiles {
     /// A new, empty folder for one session.
     pub fn session(&self) -> io::Result<Profile> {
         let dir = self.dir.join(self.made.fetch_add(1, Ordering::Relaxed).to_string());
-        fs::create_dir(&dir)?;
+        create_folder(&dir)?;
         Ok(Profile(dir))
     }
+}
+
+/// Makes the root and the folders above it that are missing.
+#[cfg(not(unix))]
+fn create_root(root: &Path) -> io::Result<()> {
+    fs::create_dir_all(root)
+}
+
+/// The same, each for its owner only. One that is there already keeps its mode, and has to be this user's: another user who
+/// made it first would have a say in what is kept in it.
+#[cfg(unix)]
+fn create_root(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    unsafe extern "C" {
+        /// `uid_t geteuid(void)`, of the C library. It cannot fail.
+        safe fn geteuid() -> u32;
+    }
+
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+    let user = geteuid();
+    // The folder itself, and a link to it that is named as the root: the system's own links are root's.
+    let (named, folder) = (fs::symlink_metadata(root)?, fs::metadata(root)?);
+    if folder.uid() != user || (named.uid() != user && named.uid() != 0) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the folder belongs to another user"));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_folder(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)
+}
+
+#[cfg(unix)]
+fn create_folder(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    fs::DirBuilder::new().mode(0o700).create(dir)
 }
 
 /// The folder of one session, deleted when dropped. The session's process must have ended by then.
@@ -114,5 +157,21 @@ mod tests {
         assert!(!path.exists(), "the folder outlived its session");
         drop((running, _next));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folders_are_for_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("ract-profile-modes-{}", std::process::id()));
+        let root = base.join("root");
+        let profiles = Profiles::create(&root).unwrap();
+        let session = profiles.session().unwrap();
+        for dir in [&base, &root, &profiles.dir, &session.path().to_path_buf()] {
+            assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o077, 0, "{}", dir.display());
+        }
+        drop((session, profiles));
+        fs::remove_dir_all(base).unwrap();
     }
 }
