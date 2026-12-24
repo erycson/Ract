@@ -1109,13 +1109,14 @@ mod tests {
             engine
                 .eval_script(&format!("globalThis.__ract_http_fetch(\"http://{host}:{port}/x\", \"GET\", [], null, {id});"))
                 .unwrap();
-            let reached = (0..400).any(|_| match listener.accept() {
-                Ok(_) => true,
-                Err(_) => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    false
-                }
-            });
+            // Windows takes about 2 s to give up on ::1 before it tries 127.0.0.1 for localhost, so the
+            // wait is for the connection itself, with a deadline far past that.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut reached = listener.accept().is_ok();
+            while !reached && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                reached = listener.accept().is_ok();
+            }
             assert!(reached, "fetch {id} to http://{host}:{port} never reached its server");
         }
     }
