@@ -3,13 +3,13 @@
 //! client reconnects, and the overlay says so over the last frame.
 
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use aura_core::runner::device_rect;
 use aura_layout::Color;
 use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
 use aura_pal_win32::{paint_rect, run_event_loop};
-use aura_render::damage;
-use aura_render::Renderer;
+use aura_render::{damage, perf, Renderer};
 use ract_client::{Assets, Client, ClientOptions};
 use ract_remote::{Button, Event};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -69,12 +69,14 @@ pub fn run(addr: SocketAddr, assets: Assets, options: ClientOptions) -> Result<(
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    let frame_start = Instant::now();
                     let invalid = paint_rect().map(|(left, top, right, bottom)| damage::Rect::new(left, top, right, bottom));
                     // The overlay is in CSS pixels, as the display list is.
                     let overlay = client.overlay(width as f32 / scale, height as f32 / scale);
                     if let Some(mut list) = client.draw_tree(&mut renderer).unwrap_or_else(|e| fatal(&e)) {
                         list.extend(overlay);
                         renderer.present(&list, Color::WHITE, invalid);
+                        perf::end_frame("tree", frame_start);
                         return;
                     }
                     if overlay.is_empty() {
@@ -84,6 +86,7 @@ pub fn run(addr: SocketAddr, assets: Assets, options: ClientOptions) -> Result<(
                         list.extend(overlay);
                         renderer.present(&list, Color::WHITE, invalid);
                     }
+                    perf::end_frame("commands", frame_start);
                 }
                 WindowEvent::Resized { width: w, height: h, scale_factor } => {
                     width = w;
