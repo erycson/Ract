@@ -179,6 +179,9 @@ impl Link {
         match self.ws.write(Message::Ping(Vec::new().into())) {
             Ok(()) => {}
             Err(tungstenite::Error::WriteBufferFull(_)) => return Ok(()),
+            // Over its write buffer the library writes to the socket at once. A full socket says so, with the frame already
+            // queued: a slow peer, not a failed connection.
+            Err(e) if is_would_block(&e) => return Ok(()),
             Err(e) => return Err(e.into()),
         }
         // `write` only buffers the frame. Flushing sends it now, rather than at the next `service`; a full socket keeps it for
@@ -416,6 +419,39 @@ mod tests {
         assert!(!served, "a silent peer was served");
         assert!(started.elapsed() < Duration::from_secs(2), "the deadline was not kept: {:?}", started.elapsed());
         drop(silent);
+    }
+
+    #[test]
+    fn a_ping_to_a_slow_reader_is_queued_and_the_transfer_goes_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || Link::connect(addr).unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Link::accept(stream).unwrap();
+        let mut client = client.join().unwrap();
+
+        // The client does not read, so the socket fills and the library keeps the rest, far over its write buffer.
+        let mut sent = 0;
+        while server.is_idle() {
+            assert!(sent < 64, "the socket took {sent} messages with nobody reading");
+            server.queue(vec![7; MAX_MESSAGE_BYTES / 2]);
+            sent += 1;
+            server.service().unwrap();
+        }
+        let every_time = Heartbeat { every: Duration::ZERO, silence: Duration::from_secs(5) };
+        server.keep_alive(every_time).expect("a ping on a full socket");
+
+        let mut got = 0;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while got < sent {
+            server.service().unwrap();
+            while let Some(bytes) = client.recv().unwrap() {
+                assert_eq!(bytes.len(), MAX_MESSAGE_BYTES / 2);
+                got += 1;
+            }
+            assert!(Instant::now() < deadline, "{got} of {sent} messages arrived");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
