@@ -22,6 +22,7 @@ mod frame;
 mod input;
 mod mirror;
 mod transfer;
+pub mod tree;
 
 pub use asset::{asset_url, is_safe_path, parse_rule, parse_source, AssetPolicy, Digest, Source, Via};
 pub use command::{Cmd, ImageMsg, ImageSender, ImageStore, Rect, StoredImage};
