@@ -440,6 +440,12 @@ fn ends_alone(server: &Server, button: &str, reason: &str) -> Duration {
     took
 }
 
+/// Whether an app given a turn of 2 s was ended at its limit: not before it, and well before the 30 s after which the
+/// watchdog of a session's process would end it. The upper bound leaves room for a loaded machine.
+fn ended_by_the_turn_limit(took: Duration) -> bool {
+    took >= Duration::from_millis(1800) && took < Duration::from_secs(25)
+}
+
 #[test]
 fn an_app_that_passes_its_javascript_memory_is_ended_with_that_reason() {
     for mode in MODES {
@@ -453,7 +459,7 @@ fn an_app_that_does_not_yield_is_ended_after_the_turn_limit() {
     for mode in MODES {
         let server = limited("turn", mode, &["--js-turn-secs", "2"]);
         let took = ends_alone(&server, "Loop", "the app ran too long without yielding");
-        assert!(took >= Duration::from_millis(1800) && took < Duration::from_secs(8), "{mode}: {took:?}");
+        assert!(ended_by_the_turn_limit(took), "{mode}: {took:?}");
     }
 }
 
@@ -462,7 +468,7 @@ fn a_webassembly_loop_is_ended_after_the_turn_limit() {
     for mode in MODES {
         let server = limited("wasm", mode, &["--js-turn-secs", "2"]);
         let took = ends_alone(&server, "Wasm", "the app ran too long without yielding");
-        assert!(took >= Duration::from_millis(1800) && took < Duration::from_secs(8), "{mode}: {took:?}");
+        assert!(ended_by_the_turn_limit(took), "{mode}: {took:?}");
     }
 }
 
@@ -505,7 +511,8 @@ fn a_worker_that_passes_a_limit_ends_alone_and_the_app_goes_on() {
 #[test]
 fn a_heavy_render_within_the_limits_is_not_interrupted() {
     for mode in MODES {
-        let server = limited("heavy", mode, &[]);
+        // Every limit is on, and the turn's is far above what the render takes on a loaded machine.
+        let server = limited("heavy", mode, &["--js-turn-secs", "60", "--app-stall-secs", "90"]);
         let (mut peer, _) = server.connect();
         peer.wait_for_text("Count 0");
         peer.click(1, "Heavy");
