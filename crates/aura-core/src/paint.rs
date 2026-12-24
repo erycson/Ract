@@ -174,6 +174,7 @@ pub(crate) fn collect_commands(
             rect,
             padding: [layout.padding.top, layout.padding.right, layout.padding.bottom, layout.padding.left],
             border: [layout.border.top, layout.border.right, layout.border.bottom, layout.border.left],
+            scroll: crate::scrolling::metrics(ctx.tree, node, &ctx.interaction.scroll_offsets),
         });
     }
     // A `display: none` leaf or view has an empty box, and its text must not be drawn there.

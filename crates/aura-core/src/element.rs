@@ -16,6 +16,7 @@ pub struct LayoutBox {
     pub padding: [f32; 4],
     /// Top, right, bottom, left.
     pub border: [f32; 4],
+    pub scroll: crate::scrolling::ScrollMetrics,
 }
 
 /// What a pointer handler hears. The discriminant is the kind's bit index in a `PointerSpec::kinds` mask.
@@ -142,6 +143,8 @@ pub enum Element {
     Background(Box<Element>, ImageProps),
     /// The element's box hears the pointer: its enter, leave, over, out and move, as its spec asks.
     Pointer(Box<Element>, PointerSpec),
+    /// The element's box can be named by a scroll request (see `scrolling`), by this key.
+    Anchor(Box<Element>, u64),
 }
 
 impl Element {

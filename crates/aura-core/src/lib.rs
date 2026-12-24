@@ -8,6 +8,7 @@ mod calc_tree;
 mod layout_tree;
 mod paint;
 pub mod runner;
+pub mod scrolling;
 
 pub use aura_layout::{
     Align, BoxShadow, Color, ComputedRect, DisplayMode, Edges, FlexDir, Justify, OverflowMode,

@@ -7,6 +7,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use aura_core::{Color, Element, Style, TextMeasurer};
+use aura_core::scrolling::{ScrollAction, ScrollAlign, ScrollRequest};
 use rquickjs::context::EvalOptions;
 use rquickjs::{Array, Context, Ctx, Function, JsLifetime, Runtime, Value};
 use ract_css::{apply_property, CssStylesheet};
@@ -46,11 +47,13 @@ pub(crate) struct RenderState {
     /// The engine that frame closures dispatch into. `render_element` keeps it current.
     pub(crate) engine: Weak<RefCell<JsEngine>>,
     /// Set only while a synchronous layout runs. Measured boxes land here instead of in the engine.
-    pub(crate) bounds_sink: Rc<RefCell<Option<Vec<(usize, [f64; 12])>>>>,
+    pub(crate) bounds_sink: Rc<RefCell<Option<Vec<(usize, [f64; 16])>>>>,
     viewport: (f64, f64),
     measurer: TextMeasurer,
     /// The window's scroll offsets, which synchronous layouts apply.
     scroll_offsets: aura_core::events::ScrollOffsets,
+    /// How many scroll views of each id the conversion in progress has made (see `unique_scroll_id`).
+    pub(crate) scroll_ids: std::collections::HashMap<String, u32>,
     /// Synchronous layouts run so far.
     sync_layouts: usize,
 }
@@ -410,6 +413,13 @@ impl JsEngine {
         self.state.borrow_mut().scroll_offsets = scroll_offsets;
     }
 
+    /// The scrolls the script asked for since the last call, in order, each with the key of the element it names. The
+    /// host passes them to the frame it draws (`HookContext::request_scroll`).
+    pub fn take_scroll_requests(&mut self) -> Vec<(u64, ScrollAction)> {
+        let Some(_turn) = self.watch.enter() else { return Vec::new() };
+        self.ctx.with(|qctx| scroll_requests(&qctx, "__ract_take_scroll_requests"))
+    }
+
     /// Records the viewport that layouts use. Engines without the DOM shim call this alone.
     pub fn set_layout_viewport(&mut self, width: f64, height: f64) {
         // The media queries follow the size; a resize that crosses no breakpoint leaves the sheet as it is.
@@ -515,13 +525,14 @@ impl RenderState {
             viewport: (800.0, 600.0),
             measurer: Box::new(fallback_measure),
             scroll_offsets: Rc::default(),
+            scroll_ids: Default::default(),
             sync_layouts: 0,
         }
     }
 
     /// Lays the tree out now, for a geometry read: a render as a frame does it, then every measured host's
     /// box. The boxes are returned for the caller to deliver, so no engine borrow happens here.
-    fn sync_layout<'js>(&mut self, qctx: &Ctx<'js>) -> Vec<(usize, [f64; 12])> {
+    fn sync_layout<'js>(&mut self, qctx: &Ctx<'js>) -> Vec<(usize, [f64; 16])> {
         self.sync_layouts += 1;
         let root = match self.render_root(qctx) {
             Ok(root) => root,
@@ -531,8 +542,13 @@ impl RenderState {
             }
         };
         let (width, height) = self.viewport;
+        // Scrolls no frame has applied yet show in the geometry read now, and stay queued for that frame.
+        let pending: Vec<ScrollRequest> = scroll_requests(qctx, "__ract_peek_scroll_requests")
+            .into_iter()
+            .map(|(key, action)| ScrollRequest { seq: 0, key, action })
+            .collect();
         *self.bounds_sink.borrow_mut() = Some(Vec::new());
-        aura_core::runner::layout_text_boxes_scrolled(&root, width as f32, height as f32, &mut *self.measurer, &self.scroll_offsets);
+        aura_core::runner::layout_text_boxes_requested(&root, width as f32, height as f32, &mut *self.measurer, &self.scroll_offsets, &pending);
         self.bounds_sink.borrow_mut().take().unwrap_or_default()
     }
 
@@ -657,6 +673,7 @@ impl RenderState {
             .and_then(|props| props.get::<_, Value<'js>>("__ract_document_mount").ok())
             .is_some_and(|value| val_to_bool(&value));
         body_style.color = base_color;
+        self.scroll_ids.clear();
         let mut root_el = self.js_to_element(qctx, &vdom, &body_style, "0", None);
         ensure_root_fills_width(&mut root_el);
         // The DOM-to-Element conversion, which runs the cascade for each element.
@@ -739,6 +756,32 @@ impl RenderState {
     }
 }
 
+/// The requests `name`, a function of the runtime, returns: `[key, kind, a, b]` each, kind 0 an offset (top, left, NaN
+/// for an axis left alone) and kind 1 an alignment (block, inline).
+fn scroll_requests<'js>(qctx: &Ctx<'js>, name: &str) -> Vec<(u64, ScrollAction)> {
+    let Ok(list) = qctx.globals().get::<_, Function<'js>>(name).and_then(|f| f.call::<_, Vec<Vec<f64>>>(())) else {
+        return Vec::new();
+    };
+    let offset = |n: f64| (!n.is_nan()).then_some(n as f32);
+    let align = |n: f64| match n as u8 {
+        0 => ScrollAlign::Start,
+        1 => ScrollAlign::Center,
+        2 => ScrollAlign::End,
+        _ => ScrollAlign::Nearest,
+    };
+    list.iter()
+        .filter_map(|entry| {
+            let &[key, kind, a, b] = entry.as_slice() else { return None };
+            let action = if kind == 0.0 {
+                ScrollAction::To { top: offset(a), left: offset(b) }
+            } else {
+                ScrollAction::IntoView { block: align(a), inline: align(b) }
+            };
+            Some((key as u64, action))
+        })
+        .collect()
+}
+
 /// `__ract_layout_now()`: the synchronous layout behind a geometry read. Returns `[id, box...]` per measured
 /// host. It returns nothing while the render state is in use, as during a render, and the read then gets the
 /// bounds it last had.
@@ -783,12 +826,15 @@ fn layout_now<'js>(ctx: Ctx<'js>) -> rquickjs::Result<Array<'js>> {
     Ok(out)
 }
 
-/// The six numbers a measured host receives: the border box, then padding and border per side.
-pub(crate) fn layout_nums(layout: &aura_core::element::LayoutBox) -> [f64; 12] {
+/// The numbers a measured host receives: the border box, padding and border per side, then its scroll metrics
+/// (client width and height, scroll height and offset).
+pub(crate) fn layout_nums(layout: &aura_core::element::LayoutBox) -> [f64; 16] {
     let r = layout.rect;
     let [pt, pr, pb, pl] = layout.padding;
     let [bt, br, bb, bl] = layout.border;
-    [r.x, r.y, r.width, r.height, pt, pr, pb, pl, bt, br, bb, bl].map(f64::from)
+    let s = layout.scroll;
+    [r.x, r.y, r.width, r.height, pt, pr, pb, pl, bt, br, bb, bl, s.client_width, s.client_height, s.scroll_height, s.scroll_top]
+        .map(f64::from)
 }
 
 /// Stand-in measure for unit tests and headless runs without a window: 0.55em per character, 1.2em lines,
@@ -813,7 +859,7 @@ fn eval_classic(qctx: &Ctx<'_>, source: &str) -> rquickjs::Result<()> {
 
 fn ensure_root_fills_width(el: &mut Element) {
     match el {
-        Element::Measured(element, _) | Element::Pointer(element, _) | Element::Background(element, _) => ensure_root_fills_width(element),
+        Element::Measured(element, _) | Element::Pointer(element, _) | Element::Anchor(element, _) | Element::Background(element, _) => ensure_root_fills_width(element),
         // A block-level box fills its container. A table or an inline-level box shrinks to fit, as in a browser.
         Element::Div { style, .. } if !style.inline && style.display != aura_core::DisplayMode::Table => {
             if matches!(style.width, aura_core::Val::Auto) {

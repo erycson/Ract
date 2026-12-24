@@ -11,6 +11,7 @@ use taffy::compute_leaf_layout;
 use taffy::prelude::*;
 
 use crate::element::Element;
+use crate::scrolling::{self, ScrollRequest};
 use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
 use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
@@ -263,6 +264,8 @@ pub struct FrameState {
     hits: Vec<HitTarget>,
     scrolls: Vec<ScrollTarget>,
     inputs: Vec<TextInputTarget>,
+    /// The scroll requests the last frame drawn applied.
+    applied_scrolls: Vec<ScrollRequest>,
 }
 
 impl FrameState {
@@ -277,7 +280,13 @@ impl FrameState {
             hits: Vec::new(),
             scrolls: Vec::new(),
             inputs: Vec::new(),
+            applied_scrolls: Vec::new(),
         }
+    }
+
+    /// The scroll requests the last frame drawn applied, in order. A host that mirrors this one can send them on.
+    pub fn applied_scrolls(&self) -> &[ScrollRequest] {
+        &self.applied_scrolls
     }
 
     /// The hit targets of the last frame drawn.
@@ -454,6 +463,11 @@ impl FrameState {
             self.frame_layout.key = Some(key);
         }
         crate::perf::note("layout_reused", u8::from(reused));
+        // Scrolls are applied to this frame's layout before it is painted, so they are clamped to what it holds.
+        self.applied_scrolls = self.cx.take_scroll_requests();
+        if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
+            scrolling::apply(taffy, root_node, &self.applied_scrolls, &self.interaction.scroll_offsets);
+        }
         if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
             crate::perf::note_ms("layout_ms", layout_start);
             let paint_start = std::time::Instant::now();
@@ -503,9 +517,25 @@ pub fn layout_text_boxes_scrolled(
     measure_text: &mut Measure<'_>,
     scroll_offsets: &ScrollOffsets,
 ) -> Vec<(String, ComputedRect)> {
+    layout_text_boxes_requested(root, width, height, measure_text, scroll_offsets, &[])
+}
+
+/// `layout_text_boxes_scrolled` as the frame will be once it has applied `requests`. `scroll_offsets` is left as it is.
+pub fn layout_text_boxes_requested(
+    root: &Element,
+    width: f32,
+    height: f32,
+    measure_text: &mut Measure<'_>,
+    scroll_offsets: &ScrollOffsets,
+    requests: &[ScrollRequest],
+) -> Vec<(String, ComputedRect)> {
     let Some((taffy, root_node)) = layout_frame(root, width, height, measure_text) else { return Vec::new() };
     let mut interaction = InteractionState::default();
     interaction.scroll_offsets = Rc::clone(scroll_offsets);
+    if !requests.is_empty() {
+        interaction.scroll_offsets = Rc::new(RefCell::new(scroll_offsets.borrow().clone()));
+        scrolling::apply(&taffy, &root_node, requests, &interaction.scroll_offsets);
+    }
     let (mut commands, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut cctx = CollectCtx {
         tree: &taffy,
@@ -562,6 +592,7 @@ pub(crate) fn layout_frame(
             taffy_id,
             on_layout: None,
             on_pointer: None,
+            scroll_key: None,
             background: None,
             kind: BuiltKind::Quad {
                 style: root_style,

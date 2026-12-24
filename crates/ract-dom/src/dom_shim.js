@@ -475,7 +475,8 @@
           removeProperty: function (k) { const old = this._vars[String(k)] || ""; delete this._vars[String(k)]; return old; },
           getPropertyPriority: function () { return ""; },
         }),
-        scrollTop: 0,
+        get scrollTop() { return 0; },
+        set scrollTop(value) { global.scrollTo?.({ top: value }); },
         scrollLeft: 0,
         getBoundingClientRect: function () {
           const w = global.innerWidth, h = global.innerHeight;
