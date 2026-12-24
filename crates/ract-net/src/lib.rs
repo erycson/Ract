@@ -13,7 +13,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ract_remote::MAX_MESSAGE_BYTES;
+use ract_remote::{MAX_CLIENT_MESSAGE_BYTES, MAX_MESSAGE_BYTES};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::http::header::ORIGIN;
 use tungstenite::http::StatusCode;
@@ -86,6 +86,8 @@ impl From<tungstenite::Error> for NetError {
     fn from(e: tungstenite::Error) -> Self {
         match e {
             tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => NetError::Closed,
+            // A message over the size limit: the peer's doing, not the network's.
+            tungstenite::Error::Capacity(e) => NetError::Protocol(e.to_string()),
             other => NetError::WebSocket(other),
         }
     }
@@ -139,7 +141,9 @@ impl Link {
             }
             Ok(response)
         };
-        let mut result = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(config()));
+        // A client's messages are small, so one is not buffered past that.
+        let taken = config().max_message_size(Some(MAX_CLIENT_MESSAGE_BYTES)).max_frame_size(Some(MAX_CLIENT_MESSAGE_BYTES));
+        let mut result = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(taken));
         loop {
             match result {
                 Ok(ws) => return Self::finish(ws),
@@ -179,6 +183,9 @@ impl Link {
         match self.ws.write(Message::Ping(Vec::new().into())) {
             Ok(()) => {}
             Err(tungstenite::Error::WriteBufferFull(_)) => return Ok(()),
+            // Over its write buffer the library writes to the socket at once. A full socket says so, with the frame already
+            // queued: a slow peer, not a failed connection.
+            Err(e) if is_would_block(&e) => return Ok(()),
             Err(e) => return Err(e.into()),
         }
         // `write` only buffers the frame. Flushing sends it now, rather than at the next `service`; a full socket keeps it for
@@ -242,28 +249,27 @@ impl Link {
         }
     }
 
-    /// The next binary message, or `None` if none has arrived yet. Pings are answered by the library. A close from the peer
+    /// The next binary message, or `None` if none has arrived yet. Pings are answered by the library, and one call takes no
+    /// more than one of them, so a peer that floods them does not keep the caller here. A close from the peer
     /// is `NetError::Closed`, a close with a refusal's reason is `NetError::Refused`, and any text message is a protocol error.
     pub fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
-        loop {
-            match self.ws.read() {
-                Ok(Message::Binary(bytes)) => {
-                    self.heard = Instant::now();
-                    return Ok(Some(bytes.into()));
-                }
-                Ok(Message::Text(_)) => return Err(NetError::Protocol("a text message".to_string())),
-                Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => {
-                    return Err(NetError::Refused(frame.reason.to_string()));
-                }
-                Ok(Message::Close(_)) => return Err(NetError::Closed),
-                Ok(_) => {
-                    // A ping, or a pong answering ours: the peer is there.
-                    self.heard = Instant::now();
-                    continue;
-                }
-                Err(e) if is_would_block(&e) => return Ok(None),
-                Err(e) => return Err(e.into()),
+        match self.ws.read() {
+            Ok(Message::Binary(bytes)) => {
+                self.heard = Instant::now();
+                return Ok(Some(bytes.into()));
             }
+            Ok(Message::Text(_)) => return Err(NetError::Protocol("a text message".to_string())),
+            Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => {
+                return Err(NetError::Refused(frame.reason.to_string()));
+            }
+            Ok(Message::Close(_)) => return Err(NetError::Closed),
+            Ok(_) => {
+                // A ping, or a pong answering ours: the peer is there.
+                self.heard = Instant::now();
+                return Ok(None);
+            }
+            Err(e) if is_would_block(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -417,6 +423,65 @@ mod tests {
         assert!(!served, "a silent peer was served");
         assert!(started.elapsed() < Duration::from_secs(2), "the deadline was not kept: {:?}", started.elapsed());
         drop(silent);
+    }
+
+    #[test]
+    fn a_ping_to_a_slow_reader_is_queued_and_the_transfer_goes_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || Link::connect(addr).unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Link::accept(stream).unwrap();
+        let mut client = client.join().unwrap();
+
+        // The client does not read, so the socket fills and the library keeps the rest, far over its write buffer.
+        let mut sent = 0;
+        while server.is_idle() {
+            assert!(sent < 64, "the socket took {sent} messages with nobody reading");
+            server.queue(vec![7; MAX_MESSAGE_BYTES / 2]);
+            sent += 1;
+            server.service().unwrap();
+        }
+        let every_time = Heartbeat { every: Duration::ZERO, silence: Duration::from_secs(5) };
+        server.keep_alive(every_time).expect("a ping on a full socket");
+
+        let mut got = 0;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while got < sent {
+            server.service().unwrap();
+            while let Some(bytes) = client.recv().unwrap() {
+                assert_eq!(bytes.len(), MAX_MESSAGE_BYTES / 2);
+                got += 1;
+            }
+            assert!(Instant::now() < deadline, "{got} of {sent} messages arrived");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_server_takes_no_message_over_the_limit_of_a_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut link = Link::connect(addr).unwrap();
+            link.queue(vec![1; 100 * 1024]);
+            while link.service().is_ok() && link.recv().is_ok() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Link::accept(stream).unwrap();
+        let mut result = Ok(None);
+        for _ in 0..5000 {
+            result = server.recv();
+            if !matches!(result, Ok(None)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(result, Err(NetError::Protocol(_))), "got {:?}", result.map(|m| m.map(|m| m.len())));
+        drop(server);
+        client.join().unwrap();
     }
 
     #[test]

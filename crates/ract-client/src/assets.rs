@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ract_remote::{is_safe_path, MAX_MESSAGE_BYTES};
+use ract_remote::is_safe_path;
 use ureq::http::Uri;
 
 /// Where the client reads and fetches the files the server names by path and digest.
@@ -54,10 +54,12 @@ pub(crate) fn parse_hosts(entries: &[String]) -> Result<Vec<Host>, String> {
 pub(crate) struct Fetcher {
     hosts: Vec<Host>,
     agent: ureq::Agent,
+    /// The largest file taken, in bytes.
+    limit: usize,
 }
 
 impl Fetcher {
-    pub(crate) fn new(hosts: Vec<Host>) -> Self {
+    pub(crate) fn new(hosts: Vec<Host>, limit: usize) -> Self {
         // The ring provider is passed explicitly: ureq would otherwise need aws-lc-rs for its default.
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
@@ -70,7 +72,7 @@ impl Fetcher {
             .max_redirects(0)
             .max_redirects_will_error(false)
             .build();
-        Self { hosts, agent: ureq::Agent::new_with_config(config) }
+        Self { hosts, agent: ureq::Agent::new_with_config(config), limit }
     }
 
     /// Whether `url` is an http or https address on a listed host. An entry with no port names the scheme's default port.
@@ -93,7 +95,7 @@ impl Fetcher {
             .any(|known| known.name.eq_ignore_ascii_case(host) && known.port.unwrap_or(default_port) == port)
     }
 
-    /// The bytes at `url`, if it answers 200 with no more than one message's worth. The caller has checked the host.
+    /// The bytes at `url`, if it answers 200 with no more than the limit. The caller has checked the host.
     pub(crate) fn get(&self, url: &str) -> Result<Vec<u8>, String> {
         let mut response = self.agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
         let status = response.status().as_u16();
@@ -103,7 +105,7 @@ impl Fetcher {
         response
             .body_mut()
             .with_config()
-            .limit(MAX_MESSAGE_BYTES as u64)
+            .limit(self.limit as u64)
             .read_to_vec()
             .map_err(|e| format!("{url}: {e}"))
     }
@@ -129,7 +131,7 @@ mod tests {
 
     fn hosts(entries: &[&str]) -> Fetcher {
         let entries: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
-        Fetcher::new(parse_hosts(&entries).expect("valid entries"))
+        Fetcher::new(parse_hosts(&entries).expect("valid entries"), 1024)
     }
 
     #[test]

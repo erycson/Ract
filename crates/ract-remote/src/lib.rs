@@ -13,7 +13,7 @@
 //! digest, and asks the server with `ClientMsg::Want` only if it cannot; the server answers with `AssetBytes`.
 //!
 //! Messages are encoded with postcard, the format `ract-css` already uses. `encode` and `decode` refuse anything over
-//! `MAX_MESSAGE_BYTES`, and a decoded message is checked again by the receiver (`Screen::apply`, `ImageStore::insert`,
+//! `MAX_MESSAGE_BYTES`; what is larger goes in pieces (`transfer`), and a decoded message is checked again by the receiver (`Screen::apply`, `ImageStore::insert`,
 //! `InputGate::admit`, `check_resize`), since the peer is untrusted.
 
 mod asset;
@@ -21,12 +21,14 @@ mod command;
 mod frame;
 mod input;
 mod mirror;
+mod transfer;
 
 pub use asset::{asset_url, is_safe_path, parse_rule, parse_source, AssetPolicy, Digest, Source, Via};
 pub use command::{Cmd, ImageMsg, ImageSender, ImageStore, Rect, StoredImage};
-pub use frame::{FrameSender, FrameUpdate, Screen};
+pub use frame::{FrameSender, FrameUpdate, Screen, MAX_FRAME_COMMANDS};
 pub use input::{check_resize, Button, Event, InputEvent, InputGate};
 pub use mirror::{Mirror, Need};
+pub use transfer::{Assembler, ChunkOf, Outgoing, CHUNK_BYTES, DEFAULT_MAX_ASSET_BYTES};
 
 use std::fmt;
 
@@ -34,13 +36,15 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// The largest encoded message `encode` produces and `decode` reads, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// The largest message a server takes from a client. What a client says is input and requests, all far smaller.
+pub const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// The length of a session token, in bytes: 256 random bits.
 pub const TOKEN_BYTES: usize = 32;
 
 /// The version of this wire protocol, which the client sends in its `Hello`. It changes whenever a message's encoding or
 /// meaning changes. A server with another version refuses the connection (see `version_refusal`).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The secret that lets a client resume its session after its connection drops. It is never printed: `Debug` hides it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,16 +98,22 @@ pub enum ServerMsg {
     /// An image whose pixels the client takes from `via`, in place of `Image`: the file at `path`, which decodes to the
     /// pixels of `key` at `width` x `height`. Appended after `FontRef`.
     ImageRef { key: u64, width: u32, height: u32, path: String, digest: Digest, via: Via },
-    /// The bytes of a file the client asked for with `ClientMsg::Want`, or None when the server cannot read that file.
-    AssetBytes { digest: Digest, data: Option<Vec<u8>> },
+    /// The bytes of a file the client asked for with `ClientMsg::Want`.
+    AssetBytes { digest: Digest, data: Vec<u8> },
+    /// The server cannot send that file, with a short reason. The client stops waiting for it and draws without it.
+    AssetUnavailable { digest: Digest, reason: String },
+    /// A piece of a file or of a message too large for one (see `transfer`). `total` is the length of the whole, and the
+    /// pieces of one come in order.
+    Chunk { of: ChunkOf, total: u64, data: Vec<u8> },
 }
 
 /// A message from the client to the server. The first one must be `Hello`, which gives the window the session lays out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
     /// The protocol version the client speaks, the window's size in device pixels, its scale factor, and the token of the
-    /// session to resume, if the client has one.
-    Hello { version: u32, width: u32, height: u32, scale: f32, resume: Option<Token> },
+    /// session to resume, if the client has one. `max_asset_bytes` is the largest file or message the client takes: the server
+    /// sends nothing over it, or over its own limit if that is smaller.
+    Hello { version: u32, width: u32, height: u32, scale: f32, resume: Option<Token>, max_asset_bytes: u64 },
     Input(InputEvent),
     /// The client could not get the file with this digest from its own source, so the server sends its bytes. Appended
     /// after `Input`.
@@ -126,8 +136,14 @@ pub enum WireError {
     ImageAlreadySent { key: u64 },
     /// A resize with a width, height or scale outside the accepted range.
     BadResize { width: u32, height: u32, scale: f32 },
+    /// A file or message of `len` bytes sent in pieces is over the receiver's limit.
+    OverLimit { len: usize, limit: usize },
+    /// A piece that does not fit the ones before it.
+    BadChunk,
     /// The bytes of an asset do not hash to the digest they came with.
     DigestMismatch { digest: Digest },
+    /// A display list of more commands than `MAX_FRAME_COMMANDS`.
+    TooManyCommands { count: usize },
 }
 
 impl std::fmt::Display for WireError {
@@ -144,7 +160,12 @@ impl std::fmt::Display for WireError {
             WireError::BadResize { width, height, scale } => {
                 write!(f, "resize to {width}x{height} at scale {scale} is out of range")
             }
+            WireError::OverLimit { len, limit } => write!(f, "{len} bytes are over the {limit} byte limit for one asset"),
+            WireError::BadChunk => write!(f, "a piece that does not fit the ones before it"),
             WireError::DigestMismatch { .. } => write!(f, "the bytes of an asset do not match its digest"),
+            WireError::TooManyCommands { count } => {
+                write!(f, "a display list of {count} commands is over the {MAX_FRAME_COMMANDS} limit")
+            }
         }
     }
 }
@@ -154,8 +175,13 @@ impl std::error::Error for WireError {}
 /// Encodes a message with postcard. A message over `MAX_MESSAGE_BYTES` is an error, so a sender cannot send what the
 /// receiver would refuse.
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, WireError> {
+    encode_within(msg, MAX_MESSAGE_BYTES)
+}
+
+/// `encode` with another limit, for a message that goes in pieces.
+pub fn encode_within<T: Serialize>(msg: &T, limit: usize) -> Result<Vec<u8>, WireError> {
     let bytes = postcard::to_allocvec(msg).map_err(|e| WireError::Codec(e.to_string()))?;
-    if bytes.len() > MAX_MESSAGE_BYTES {
+    if bytes.len() > limit {
         return Err(WireError::TooLarge { len: bytes.len() });
     }
     Ok(bytes)
@@ -163,7 +189,12 @@ pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, WireError> {
 
 /// Decodes a message. The size is checked before anything is read, and bytes left over after the message are an error.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WireError> {
-    if bytes.len() > MAX_MESSAGE_BYTES {
+    decode_within(bytes, MAX_MESSAGE_BYTES)
+}
+
+/// `decode` with another limit, for a message that came in pieces.
+pub fn decode_within<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, WireError> {
+    if bytes.len() > limit {
         return Err(WireError::TooLarge { len: bytes.len() });
     }
     let (msg, rest) = postcard::take_from_bytes(bytes).map_err(|e| WireError::Codec(e.to_string()))?;
@@ -251,7 +282,7 @@ mod tests {
             assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
         }
         for resume in [None, Some(Token(vec![1; TOKEN_BYTES]))] {
-            let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 1600, height: 1000, scale: 1.25, resume };
+            let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 1600, height: 1000, scale: 1.25, resume, max_asset_bytes: 1 };
             assert_eq!(decode::<ClientMsg>(&encode(&hello).unwrap()).unwrap(), hello);
         }
     }
@@ -276,8 +307,8 @@ mod tests {
                 digest,
                 via: Via::Url("https://cdn.example.com/app".to_string()),
             },
-            ServerMsg::AssetBytes { digest, data: Some(vec![1, 2, 3]) },
-            ServerMsg::AssetBytes { digest, data: None },
+            ServerMsg::AssetBytes { digest, data: vec![1, 2, 3] },
+            ServerMsg::AssetUnavailable { digest, reason: "gone".to_string() },
         ];
         for msg in msgs {
             assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
@@ -301,8 +332,8 @@ mod tests {
     fn truncated_bytes_an_unknown_variant_and_trailing_bytes_are_errors() {
         let bytes = encode(&frame_with(text("hello".to_string()))).unwrap();
         assert!(matches!(decode::<ServerMsg>(&bytes[..bytes.len() - 1]), Err(WireError::Codec(_))), "truncated");
-        // Variant index 9 does not exist in ServerMsg.
-        assert!(matches!(decode::<ServerMsg>(&[9]), Err(WireError::Codec(_))), "unknown variant");
+        // ServerMsg has no variant of index 127, the last that takes one byte.
+        assert!(matches!(decode::<ServerMsg>(&[127]), Err(WireError::Codec(_))), "unknown variant");
         let mut extra = bytes.clone();
         extra.push(0);
         assert!(matches!(decode::<ServerMsg>(&extra), Err(WireError::Codec(_))), "trailing byte");

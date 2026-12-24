@@ -11,11 +11,11 @@
 //! There is no authentication and no TLS yet. `serve` binds the listener it is given; the binary binds 127.0.0.1 unless
 //! told otherwise.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,9 +23,11 @@ use std::time::{Duration, Instant};
 use ract_dom::session::Session;
 use ract_net::{Heartbeat, Link, NetError};
 use ract_remote::{
-    check_resize, decode, encode, version_refusal, AssetPolicy, ClientMsg, Event, PointerMode, Resume, ServerMsg, Token,
-    MAX_MESSAGE_BYTES, PROTOCOL_VERSION, TOKEN_BYTES,
+    check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
+    PointerMode, Resume, ServerMsg, Token, MAX_FRAME_COMMANDS, PROTOCOL_VERSION, TOKEN_BYTES,
 };
+
+pub use ract_remote::DEFAULT_MAX_ASSET_BYTES;
 
 /// How often the app's timers and jobs are run, as the runner's window ticks.
 const TICK: Duration = Duration::from_millis(16);
@@ -36,8 +38,21 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_millis(1);
 /// How long the accept loop waits after an error from `accept`, before it tries again.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
-/// The bytes a message takes beyond the file itself: its tag, digest and length.
-const ASSET_MESSAGE_OVERHEAD: usize = 64;
+/// The refusals of requests that wait to go out at once. Only a client that makes digests up, or repeats itself, sends such
+/// requests, so past this they are dropped with no answer.
+const MAX_REFUSALS: usize = 4096;
+
+/// How long a refused client is read after the reason was sent, so that it gets the reason: a socket closed with bytes
+/// still unread is reset, and the reset may overtake it.
+const REFUSAL_DRAIN: Duration = Duration::from_millis(500);
+
+/// The messages a client may send per second, when no other limit is given. A person at the keyboard and mouse stays far
+/// below it.
+pub const DEFAULT_MAX_MESSAGE_RATE: u32 = 2000;
+/// How long a client may keep sending over its rate before it is disconnected, when no other time is given.
+pub const DEFAULT_FLOOD_PATIENCE: Duration = Duration::from_secs(10);
+/// A client that has stayed within its rate for this long has stopped flooding.
+const FLOOD_OVER_AFTER: Duration = Duration::from_secs(1);
 /// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
 /// recurses deeply when it runs a real app.
 const CONNECTION_STACK: usize = 16 << 20;
@@ -65,6 +80,14 @@ pub struct Options {
     pub pointer: PointerMode,
     /// Where each client gets the files of the app: the server (the default), its own folder, or a URL (see `AssetPolicy`).
     pub assets: AssetPolicy,
+    /// The largest file or message sent to a client, in pieces when it does not fit in one. A file over it is answered as
+    /// unavailable; a frame over it ends the session with that reason.
+    pub max_asset_bytes: usize,
+    /// The messages per second read from a client on one connection, with bursts of twice that. What is over the rate waits
+    /// in the socket, which slows the client down.
+    pub max_message_rate: u32,
+    /// How long a client may keep its allowance used up before it is disconnected with that reason.
+    pub flood_patience: Duration,
 }
 
 impl Default for Options {
@@ -76,6 +99,9 @@ impl Default for Options {
             heartbeat: Heartbeat::default(),
             pointer: PointerMode::default(),
             assets: AssetPolicy::default(),
+            max_asset_bytes: DEFAULT_MAX_ASSET_BYTES,
+            max_message_rate: DEFAULT_MAX_MESSAGE_RATE,
+            flood_patience: DEFAULT_FLOOD_PATIENCE,
         }
     }
 }
@@ -164,8 +190,9 @@ impl Drop for Slot {
     }
 }
 
-/// A connection handed to the parked session it resumes: the link, and the slot it holds.
-type Handoff = (Link, Slot);
+/// A connection handed to the parked session it resumes: the link, the slot it holds, and the largest file or message its
+/// client takes.
+type Handoff = (Link, Slot, usize);
 
 /// What a session's token is in the table.
 enum Entry {
@@ -311,14 +338,16 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
     // The handshake and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
     let deadline = Instant::now() + HELLO_TIMEOUT;
     let mut link = Link::accept_by(stream, deadline).map_err(|e| e.to_string())?;
-    let (width, height, scale, resume) = match first_message(&mut link, deadline)? {
-        ClientMsg::Hello { version, width, height, scale, resume } => {
+    let (width, height, scale, resume, limit) = match first_message(&mut link, deadline)? {
+        ClientMsg::Hello { version, width, height, scale, resume, max_asset_bytes } => {
             if version != PROTOCOL_VERSION {
                 // The client is told this server's version, so it can say which two versions met. Then the connection ends.
                 let _ = link.refuse(&version_refusal(PROTOCOL_VERSION));
                 return Err(format!("protocol version {version}, this server speaks {PROTOCOL_VERSION}"));
             }
-            (width, height, scale, resume)
+            // What goes to this client is within both limits.
+            let limit = usize::try_from(max_asset_bytes).unwrap_or(usize::MAX).min(shared.options.max_asset_bytes);
+            (width, height, scale, resume, limit)
         }
         ClientMsg::Input(_) => return Err("input before the Hello".to_string()),
         ClientMsg::Want { .. } => return Err("an asset request before the Hello".to_string()),
@@ -331,11 +360,11 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
         // A token that does not resume is an expired session, which the client is told of and gets a new one for.
         kind = Resume::Expired;
         if token.len() == TOKEN_BYTES {
-            match shared.resume(&token, (link, slot)) {
+            match shared.resume(&token, (link, slot, limit)) {
                 Ok(()) => return Ok(()),
                 // The connection is dropped here, which closes it: the client tries again after a while.
                 Err((_, Found::Live)) => return Err("the session is in use by another connection".to_string()),
-                Err(((back_link, back_slot), Found::Unknown)) => {
+                Err(((back_link, back_slot, _), Found::Unknown)) => {
                     link = back_link;
                     slot = back_slot;
                 }
@@ -344,23 +373,86 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
     }
 
     let token = new_token()?;
-    let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
-    session.set_pointer_mode(shared.options.pointer);
-    session.set_assets(shared.options.assets.clone());
+    // The app starts and draws its first frame before the welcome, which may take long.
+    let started = while_starting(&mut link, shared.options.heartbeat, thread::Builder::new(), || -> Result<_, String> {
+        let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
+        session.set_pointer_mode(shared.options.pointer);
+        session.set_assets(shared.options.assets.clone());
+        let first = session.next_frame();
+        Ok((session, first))
+    });
+    // A client that left while the app started never got a token, so its session could not be resumed: it ends here.
+    let (session, first) = match started {
+        (value, None) => value?,
+        (_, Some(why)) => return Err(format!("the client left while the app started: {why}")),
+    };
     shared.insert_live(&token);
-    own(link, Some(slot), session, token, kind, shared)
+    own((link, slot, limit), session, first, token, kind, shared)
+}
+
+/// Runs `start` on this thread, which a session is pinned to, while another tends the connection: it pings, so that the
+/// client knows the server is alive, and it notices a client that gives up. Returns why it did, if it did. A client says
+/// nothing between its Hello and the welcome.
+fn while_starting<T>(
+    link: &mut Link,
+    heartbeat: Heartbeat,
+    keeper: thread::Builder,
+    start: impl FnOnce() -> T,
+) -> (T, Option<String>) {
+    /// Ends the keeper however `start` ends, a panic included.
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let keeper = keeper.spawn_scoped(scope, || {
+            while !done.load(Ordering::SeqCst) {
+                match link.recv() {
+                    Ok(Some(_)) => return Some("a message before the welcome".to_string()),
+                    Ok(None) => {}
+                    Err(e) => return Some(e.to_string()),
+                }
+                if let Err(e) = link.service().and_then(|()| link.keep_alive(heartbeat)) {
+                    return Some(e.to_string());
+                }
+                if link.silent_for() >= heartbeat.silence {
+                    return Some("no answer".to_string());
+                }
+                thread::sleep(IDLE);
+            }
+            None
+        });
+        let finish = Done(&done);
+        let value = start();
+        drop(finish);
+        let left = match keeper {
+            Ok(keeper) => keeper.join().unwrap_or_else(|_| Some("the connection's keeper failed".to_string())),
+            // With nothing tending it, the connection is not kept.
+            Err(e) => Some(format!("no thread to tend the connection: {e}")),
+        };
+        (value, left)
+    })
 }
 
 /// Runs a session on this thread for as long as it has a connection or a client that may come back. `link` is its first
 /// connection. Returns when the session ends for good.
 fn own(
-    mut link: Link,
-    mut slot: Option<Slot>,
+    connection: Handoff,
     mut session: Session,
+    mut first: Vec<ServerMsg>,
     token: Vec<u8>,
     mut kind: Resume,
     shared: &Shared,
 ) -> Result<(), String> {
+    let (mut link, slot, mut limit) = connection;
+    let mut slot = Some(slot);
+    // The files the session has named to its client, which are the only ones it may ask for. It outlives a connection, as the
+    // session does.
+    let mut named = HashSet::new();
     loop {
         let welcome = ServerMsg::Welcome {
             token: Token(token.clone()),
@@ -372,7 +464,7 @@ fn own(
         if kind == Resume::Resumed {
             session.resync();
         }
-        if let Stop::Failed(e) = serve_session(&mut link, &mut session, shared.options.heartbeat) {
+        if let Stop::Failed(e) = serve_session(&mut link, &mut session, &mut named, std::mem::take(&mut first), limit, &shared.options) {
             shared.forget(&token);
             return Err(e);
         }
@@ -393,6 +485,7 @@ fn own(
         };
         link = handoff.0;
         slot = Some(handoff.1);
+        limit = handoff.2;
         kind = Resume::Resumed;
     }
 }
@@ -419,12 +512,51 @@ fn first_message(link: &mut Link, deadline: Instant) -> Result<ClientMsg, String
 /// `TICK`. A frame is made only when one is due and the last frame has gone out, so a client that lags receives the newest
 /// state and never a queue of stale frames, and an idle app sends nothing. The heartbeat pings the client, and a client that
 /// stays silent for `silence` counts as dropped.
-fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -> Stop {
-    let mut due = true;
+///
+/// What is large goes one piece each time the link is free. The messages of a frame go in order; the files the client asked
+/// for go between frames, and each is read only when its turn comes, so at most one is held.
+fn serve_session(
+    link: &mut Link,
+    session: &mut Session,
+    named: &mut HashSet<Digest>,
+    first: Vec<ServerMsg>,
+    limit: usize,
+    options: &Options,
+) -> Stop {
+    let heartbeat = options.heartbeat;
+    let mut ordered: VecDeque<Outgoing> = VecDeque::new();
+    let mut requested: VecDeque<Digest> = VecDeque::new();
+    // The digests in `requested`, so that a file asked for twice waits once.
+    let mut waiting: HashSet<Digest> = HashSet::new();
+    // What became of each file asked for on this connection: sent (None), or why it cannot be. A file is read once.
+    let mut answered: HashMap<Digest, Option<String>> = HashMap::new();
+    // The requests answered with a reason alone: for a file the session never named, or one that could not be sent before.
+    let mut refusals: VecDeque<(Digest, String)> = VecDeque::new();
+    let mut file: Option<(Digest, Outgoing)> = None;
+    // The acknowledgement waiting for the link to be free. Only the latest is kept: a client waits for the ack of the last
+    // pointer message it sent, so a client that reads slowly does not make a queue of them.
+    let mut ack = None;
+    let mut allowance = MessageAllowance::new(options.max_message_rate);
+    // A new session comes with its first frame drawn.
+    let mut due = first.is_empty();
+    if let Err(stop) = queue_messages(link, first, limit, named, &mut ordered) {
+        return stop;
+    }
     let mut last_tick = Instant::now();
     loop {
         let mut busy = false;
+        // Whether the client is over its rate, so that what it sent is left unread.
+        let mut held = false;
         loop {
+            if let Some(over_for) = allowance.over() {
+                if over_for >= options.flood_patience {
+                    let reason = format!("too many messages, over {} a second", options.max_message_rate);
+                    refuse_and_drain(link, &reason);
+                    return Stop::Failed(reason);
+                }
+                held = true;
+                break;
+            }
             let bytes = match link.recv() {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
@@ -432,6 +564,7 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
                 Err(_) => return Stop::Dropped,
             };
             busy = true;
+            allowance.take();
             match decode::<ClientMsg>(&bytes) {
                 Ok(ClientMsg::Input(input)) => {
                     let pointer = matches!(input.event, Event::PointerMove { .. } | Event::PointerPath { .. });
@@ -439,10 +572,7 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
                     // A pointer move is acknowledged once it has run, whether or not it changed anything, so that the client
                     // can send the next one. The ack goes out before any frame this input makes, on the same connection.
                     if pointer {
-                        match encode(&ServerMsg::Ack { seq: input.seq }) {
-                            Ok(bytes) => link.queue(bytes),
-                            Err(e) => return Stop::Failed(e.to_string()),
-                        }
+                        ack = Some(input.seq);
                     }
                     match applied {
                         Ok(true) => due = true,
@@ -450,20 +580,30 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
                         Err(e) => return Stop::Failed(e.to_string()),
                     }
                 }
-                // The bytes of a file the client could not get from its own folder or a URL. A file too large for one message
-                // is not sent, and the client keeps waiting for it, as it would for a file that is gone.
+                // The bytes of a file the client could not get from its own folder or a URL. They go when their turn comes.
                 Ok(ClientMsg::Want { digest }) => {
-                    let data = session.asset(&digest).filter(|bytes| bytes.len() + ASSET_MESSAGE_OVERHEAD <= MAX_MESSAGE_BYTES);
-                    match encode(&ServerMsg::AssetBytes { digest, data }) {
-                        Ok(bytes) => link.queue(bytes),
-                        Err(e) => return Stop::Failed(e.to_string()),
+                    let sending = file.as_ref().is_some_and(|(current, _)| *current == digest);
+                    let refusal = match answered.get(&digest) {
+                        _ if !named.contains(&digest) => Some("the app has not named this file".to_string()),
+                        Some(Some(reason)) => Some(reason.clone()),
+                        Some(None) => None,
+                        None => {
+                            if !sending && waiting.insert(digest) {
+                                requested.push_back(digest);
+                            }
+                            None
+                        }
+                    };
+                    if let Some(reason) = refusal.filter(|_| refusals.len() < MAX_REFUSALS) {
+                        refusals.push_back((digest, reason));
                     }
                 }
                 Ok(ClientMsg::Hello { .. }) => return Stop::Failed("a second Hello".to_string()),
                 Err(e) => return Stop::Failed(e.to_string()),
             }
         }
-        if link.silent_for() >= heartbeat.silence || link.keep_alive(heartbeat).is_err() {
+        // A client held back is not silent: what it sent is still to be read.
+        if (!held && link.silent_for() >= heartbeat.silence) || link.keep_alive(heartbeat).is_err() {
             return Stop::Dropped;
         }
         if last_tick.elapsed() >= TICK {
@@ -472,15 +612,74 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
                 due = true;
             }
         }
-        if due && link.is_idle() {
-            for msg in session.next_frame() {
-                match encode(&msg) {
+        if link.is_idle() {
+            if let Some(seq) = ack.take() {
+                match encode(&ServerMsg::Ack { seq }) {
                     Ok(bytes) => link.queue(bytes),
                     Err(e) => return Stop::Failed(e.to_string()),
                 }
+                busy = true;
             }
-            due = false;
-            busy = true;
+            if due && ordered.is_empty() {
+                if let Err(stop) = queue_messages(link, session.next_frame(), limit, named, &mut ordered) {
+                    return stop;
+                }
+                due = false;
+                busy = true;
+            }
+            // Every message that goes whole, or the next piece of one that does not.
+            while let Some(out) = ordered.front_mut() {
+                let (bytes, last) = match out.next_wire() {
+                    Ok(next) => next,
+                    Err(e) => return Stop::Failed(e.to_string()),
+                };
+                link.queue(bytes);
+                busy = true;
+                if !last {
+                    break;
+                }
+                ordered.pop_front();
+            }
+            if ordered.is_empty() {
+                while let Some((digest, reason)) = refusals.pop_front() {
+                    match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
+                        Ok(bytes) => link.queue(bytes),
+                        Err(e) => return Stop::Failed(e.to_string()),
+                    }
+                    busy = true;
+                }
+                if file.is_none() {
+                    if let Some(digest) = requested.pop_front() {
+                        waiting.remove(&digest);
+                        match asset_of(session, digest, limit) {
+                            Ok(out) => {
+                                answered.insert(digest, None);
+                                file = Some((digest, out));
+                            }
+                            Err(reason) => {
+                                answered.insert(digest, Some(reason.clone()));
+                                match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
+                                    Ok(bytes) => link.queue(bytes),
+                                    Err(e) => return Stop::Failed(e.to_string()),
+                                }
+                            }
+                        }
+                        busy = true;
+                    }
+                }
+                if let Some((_, out)) = file.as_mut() {
+                    match out.next_wire() {
+                        Ok((bytes, last)) => {
+                            link.queue(bytes);
+                            if last {
+                                file = None;
+                            }
+                        }
+                        Err(e) => return Stop::Failed(e.to_string()),
+                    }
+                    busy = true;
+                }
+            }
         }
         if link.service().is_err() {
             return Stop::Dropped;
@@ -489,6 +688,100 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
             thread::sleep(IDLE);
         }
     }
+}
+
+/// The messages a connection may still send: a bucket that holds two seconds' worth and fills at the rate.
+struct MessageAllowance {
+    rate: f64,
+    left: f64,
+    at: Instant,
+    /// When the client began to use up its allowance, and when it last had it used up.
+    over: Option<(Instant, Instant)>,
+}
+
+impl MessageAllowance {
+    fn new(rate: u32) -> Self {
+        Self { rate: f64::from(rate), left: f64::from(rate) * 2.0, at: Instant::now(), over: None }
+    }
+
+    /// None when a message may be read. Otherwise how long the client has been over its rate, with no pause of
+    /// `FLOOD_OVER_AFTER`.
+    fn over(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        self.left = (self.left + now.duration_since(self.at).as_secs_f64() * self.rate).min(self.rate * 2.0);
+        self.at = now;
+        if self.left >= 1.0 {
+            return None;
+        }
+        let since = match self.over {
+            Some((since, last)) if now.duration_since(last) < FLOOD_OVER_AFTER => since,
+            _ => now,
+        };
+        self.over = Some((since, now));
+        Some(now.duration_since(since))
+    }
+
+    /// Takes one message from the allowance, once `over` has said it may be read.
+    fn take(&mut self) {
+        self.left -= 1.0;
+    }
+}
+
+/// Refuses the client with `reason`, then reads what it still sends for a moment (see `REFUSAL_DRAIN`).
+fn refuse_and_drain(link: &mut Link, reason: &str) {
+    if link.refuse(reason).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + REFUSAL_DRAIN;
+    while Instant::now() < deadline {
+        match link.recv() {
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(1)),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Puts the messages of a frame in the order they go out, and notes the files they name. A frame over `limit` ends the
+/// session.
+fn queue_messages(
+    link: &mut Link,
+    msgs: Vec<ServerMsg>,
+    limit: usize,
+    named: &mut HashSet<Digest>,
+    ordered: &mut VecDeque<Outgoing>,
+) -> Result<(), Stop> {
+    for msg in msgs {
+        if matches!(&msg, ServerMsg::Frame(update) if update.commands_after() > MAX_FRAME_COMMANDS) {
+            // The client would not read it.
+            let reason = format!("a frame has over {MAX_FRAME_COMMANDS} commands");
+            refuse_and_drain(link, &reason);
+            return Err(Stop::Failed(reason));
+        }
+        if let ServerMsg::FontRef { digest, .. } | ServerMsg::ImageRef { digest, .. } = &msg {
+            named.insert(*digest);
+        }
+        match encode_within(&msg, limit) {
+            Ok(bytes) => ordered.push_back(Outgoing::message(bytes)),
+            Err(e) if matches!(msg, ServerMsg::Frame(_)) => {
+                // The client cannot go on without the frame, so it is told why, and the session ends.
+                let reason = format!("a frame is over the {limit} byte limit");
+                refuse_and_drain(link, &reason);
+                return Err(Stop::Failed(format!("{reason} ({e:?})")));
+            }
+            Err(e) => eprintln!("ract-server: a font or image is not sent, over the {limit} byte limit ({e:?})"),
+        }
+    }
+    Ok(())
+}
+
+/// The file with `digest`, ready to be sent, or why it is not.
+fn asset_of(session: &Session, digest: Digest, limit: usize) -> Result<Outgoing, String> {
+    let data = session.asset(&digest).ok_or("the server cannot read it")?;
+    if data.len() > limit {
+        return Err(format!("{} bytes, over the limit of {limit}", data.len()));
+    }
+    Ok(Outgoing::asset(digest, data))
 }
 
 #[cfg(test)]
@@ -501,6 +794,20 @@ mod tests {
         }
         ReactDOM.createRoot(document.getElementById("root")).render(<App />);
     "#;
+
+    #[test]
+    fn a_thread_the_system_will_not_start_ends_the_connection_and_no_panic() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || Link::connect(addr).unwrap());
+        let mut link = Link::accept(listener.accept().unwrap().0).unwrap();
+        // No system reserves a stack of this size.
+        let builder = thread::Builder::new().stack_size(usize::MAX / 4);
+        let (value, left) = while_starting(&mut link, Heartbeat::default(), builder, || 7);
+        assert_eq!(value, 7);
+        assert!(left.as_deref().is_some_and(|reason| reason.starts_with("no thread")), "{left:?}");
+        drop(client.join());
+    }
 
     #[test]
     fn an_accept_error_is_logged_and_the_server_goes_on_accepting() {
@@ -520,7 +827,7 @@ mod tests {
         });
 
         let mut link = Link::connect(addr).expect("the handshake after the failed accept");
-        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None };
+        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None, max_asset_bytes: u64::MAX };
         link.queue(encode(&hello).unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

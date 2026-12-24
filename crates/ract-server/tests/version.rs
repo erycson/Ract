@@ -30,7 +30,7 @@ fn start() -> SocketAddr {
 /// Connects, sends a `Hello` with `version`, and returns the server's first message. Or the error that ended the connection.
 fn hello(addr: SocketAddr, version: u32) -> Result<ServerMsg, NetError> {
     let mut link = Link::connect(addr).expect("the handshake");
-    let hello = ClientMsg::Hello { version, width: 400, height: 300, scale: 1.0, resume: None };
+    let hello = ClientMsg::Hello { version, width: 400, height: 300, scale: 1.0, resume: None, max_asset_bytes: u64::MAX };
     link.queue(encode(&hello).expect("a hello encodes"));
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

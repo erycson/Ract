@@ -963,7 +963,9 @@ fn decode_public_file(bytes: &[u8], svg: bool, rel: &str) -> Option<Decoded> {
     }
     let (width, height, rgba) = decode_image_bytes(bytes)?;
     // The file is named only when its path stays inside the folder, so a client can read it from its own copy.
-    let file = rel.split('/').all(|part| !part.is_empty() && part != "." && part != "..").then(|| AssetFile::of(rel.to_string(), bytes));
+    // A backslash or a colon is read differently by each system, so a path with one is not named to a client.
+    let inside = !rel.contains(['\\', ':']) && rel.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+    let file = inside.then(|| AssetFile::of(rel.to_string(), bytes));
     Some(Decoded { width, height, rgba, svg: None, file })
 }
 

@@ -1,9 +1,45 @@
 //! Frame updates: the difference between two display lists, and the client's copy of the list.
 
+use std::fmt;
+use std::marker::PhantomData;
+
 use aura_render::DisplayCommand;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{Cmd, WireError};
+
+/// The most commands a display list has. A command takes a byte on the wire and hundreds once read, so a receiver stops at
+/// this many rather than at the size of the message. A real app draws a few thousand.
+pub const MAX_FRAME_COMMANDS: usize = 200_000;
+
+/// Reads a sequence of at most `MAX` items, and fails at the one over it.
+pub(crate) fn bounded<'de, D, T, const MAX: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Bounded<T, const MAX: usize>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for Bounded<T, MAX> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "at most {MAX} items")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                if out.len() == MAX {
+                    return Err(A::Error::custom(format_args!("over {MAX} items")));
+                }
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(Bounded::<T, MAX>(PhantomData))
+}
 
 /// The change from one display list to the next. The receiver keeps the first `head` commands and the last `tail`
 /// commands of the list it holds, and puts `replace` between them.
@@ -13,6 +49,7 @@ pub struct FrameUpdate {
     pub seq: u64,
     pub head: u32,
     pub tail: u32,
+    #[serde(deserialize_with = "bounded::<_, _, MAX_FRAME_COMMANDS>")]
     pub replace: Vec<Cmd>,
 }
 
@@ -31,6 +68,11 @@ impl FrameUpdate {
         }
     }
 
+    /// How many commands the list has once this update is applied.
+    pub fn commands_after(&self) -> usize {
+        (self.head as usize).saturating_add(self.replace.len()).saturating_add(self.tail as usize)
+    }
+
     /// The list this update makes from `prev`. A head and tail that do not fit in `prev` are an error.
     pub fn apply_to(&self, prev: &[Cmd]) -> Result<Vec<Cmd>, WireError> {
         let (head, tail) = (self.head as usize, self.tail as usize);
@@ -38,7 +80,11 @@ impl FrameUpdate {
         if !fits {
             return Err(WireError::OutOfRange { head: self.head, tail: self.tail, previous: prev.len() });
         }
-        let mut next = Vec::with_capacity(head + self.replace.len() + tail);
+        let count = self.commands_after();
+        if count > MAX_FRAME_COMMANDS {
+            return Err(WireError::TooManyCommands { count });
+        }
+        let mut next = Vec::with_capacity(count);
         next.extend_from_slice(&prev[..head]);
         next.extend_from_slice(&self.replace);
         next.extend_from_slice(&prev[prev.len() - tail..]);
@@ -239,6 +285,25 @@ mod tests {
             let ServerMsg::Frame(update) = decode(&bytes).unwrap() else { panic!("expected a frame") };
             let expected: Vec<Cmd> = list.iter().map(Cmd::from_display).collect();
             assert_eq!(screen.apply(&update).unwrap(), &expected[..]);
+        }
+    }
+
+    #[test]
+    fn a_frame_with_too_many_commands_is_not_read() {
+        let list = vec![Cmd::PopClip; 200_001];
+        let bytes = encode(&ServerMsg::Frame(FrameUpdate::between(1, &[], &list))).unwrap();
+        assert!(decode::<ServerMsg>(&bytes).is_err(), "a frame of {} commands was read", list.len());
+    }
+
+    #[test]
+    fn updates_do_not_grow_the_list_without_end() {
+        let mut screen = Screen::default();
+        let mut grown = 0;
+        for seq in 1..=3 {
+            let update = FrameUpdate { seq, head: grown, tail: 0, replace: vec![Cmd::PopClip; 100_000] };
+            let applied = screen.apply(&update).map(<[Cmd]>::len);
+            assert_eq!(applied.is_ok(), seq < 3, "update {seq}: {applied:?}");
+            grown += 100_000;
         }
     }
 }

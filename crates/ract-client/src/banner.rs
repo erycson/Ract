@@ -15,7 +15,8 @@ const LINE_HEIGHT: f32 = 1.25;
 pub fn banner(state: ConnState, width: f32, _height: f32) -> Vec<DisplayCommand> {
     let text = match state {
         ConnState::Online => return Vec::new(),
-        ConnState::Connecting => "Connecting to the server...",
+        ConnState::Connecting => "Connecting and loading the app...",
+        ConnState::Unanswered => "The server is not answering...",
         ConnState::Reconnecting => "Connection lost. Reconnecting...",
         ConnState::Offline => "Offline. Still trying to reconnect.",
         ConnState::Expired => "The session ended. Starting a new one...",

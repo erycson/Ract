@@ -6,5 +6,6 @@ edition.workspace = true
 [dependencies]
 aura-layout = { path = "../aura-layout" }
 aura-render = { path = "../aura-render", default-features = false }
+image.workspace = true
 postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }

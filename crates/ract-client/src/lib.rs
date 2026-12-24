@@ -1,8 +1,9 @@
 //! The client of remote rendering (steps 3 and 4 of `core/docs/REMOTE.md`). It connects to a `ract-server`, keeps the display
 //! list the server sends, and sends back the input. It has no JS engine.
 //!
-//! A connection can drop. The client notices (a closed socket at once, a silent one once the heartbeat's silence is over),
-//! and reconnects with a backoff, presenting the session's token so that the server resumes the session. A server that runs
+//! A connection can drop. A closed socket is noticed at once. A server that only says nothing may be busy: after the
+//! heartbeat's silence the client says it is not answering, and after `ClientOptions::dead_after` it counts the connection
+//! as dropped. The client then reconnects with a backoff, presenting the session's token so that the server resumes the session. A server that runs
 //! another protocol version refuses the client for good: `poll` fails with the two versions, and nothing is retried. Until the connection
 //! is up again, what the window shows is the overlay: by default a banner over the last frame, and `set_overlay` replaces it.
 //! Input sent while the client is not connected is discarded, unless `ClientOptions::queue_limit` keeps it to send after the
@@ -26,16 +27,21 @@ use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link, NetError};
 pub use ract_remote::{PointerMode, Resume};
 use ract_remote::{
-    asset_url, decode, encode, refused_version, ClientMsg, Digest, Event, InputEvent, Mirror, ServerMsg, Token, Via,
-    PROTOCOL_VERSION,
+    asset_url, decode, encode, refused_version, Assembler, ChunkOf, ClientMsg, Digest, Event, InputEvent, Mirror,
+    ServerMsg, Token, Via, DEFAULT_MAX_ASSET_BYTES, PROTOCOL_VERSION,
 };
 
 pub use assets::Assets;
 use assets::{parse_hosts, read_local, Fetcher};
 pub use banner::banner;
 
-/// How long `Client::connect` waits for the first connection.
+/// How long `Client::connect` waits for a server to answer. An app that is starting is waited for longer (`start_timeout`).
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
+
+/// The files fetched from URLs at one time, each on its own thread. The others wait for a later poll.
+const MAX_FETCHES: usize = 4;
+/// The files asked of the server and not yet answered, at most. The others wait for their turn.
+const MAX_PENDING_WANTS: usize = 64;
 /// The most points of one pointer path that wait for an ack. Past it the oldest are dropped.
 const MAX_PATH: usize = 32;
 
@@ -46,6 +52,8 @@ pub enum ConnState {
     Connecting,
     /// Connected, with the session running.
     Online,
+    /// Connected, but the server has said nothing for the heartbeat's silence. The connection is kept.
+    Unanswered,
     /// The connection dropped, and the client is trying to resume the session.
     Reconnecting,
     /// Connecting has failed for longer than `ClientOptions::offline_after`. The client keeps trying.
@@ -68,10 +76,15 @@ pub enum Delivery {
 /// The connection's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientOptions {
-    /// How often the client pings, and how long a silent server is waited for before the connection counts as dropped.
+    /// How often the client pings, and how long the server may be silent before the client says it does not answer.
     pub heartbeat: Heartbeat,
-    /// How long one attempt may take, from the start of the connection to the server's welcome.
+    /// How long the server may be silent before the connection counts as dropped.
+    pub dead_after: Duration,
+    /// How long the server may be silent during one attempt. A server starting the app pings while it does.
     pub attempt_timeout: Duration,
+    /// How long one attempt may take, from the start of the connection to the server's welcome, which comes once the app has
+    /// started.
+    pub start_timeout: Duration,
     /// The first wait between two attempts. It doubles after each failure, up to `backoff_max`.
     pub backoff: Duration,
     pub backoff_max: Duration,
@@ -79,17 +92,22 @@ pub struct ClientOptions {
     pub offline_after: Duration,
     /// How many input events are kept to send in order after a resume. 0 discards input while not connected.
     pub queue_limit: usize,
+    /// The largest font, image or frame taken from the server or a URL, in bytes.
+    pub max_asset_bytes: usize,
 }
 
 impl Default for ClientOptions {
     fn default() -> Self {
         Self {
             heartbeat: Heartbeat::default(),
+            dead_after: Duration::from_secs(30),
             attempt_timeout: Duration::from_secs(5),
+            start_timeout: Duration::from_secs(120),
             backoff: Duration::from_millis(250),
             backoff_max: Duration::from_secs(5),
             offline_after: Duration::from_secs(10),
             queue_limit: 0,
+            max_asset_bytes: DEFAULT_MAX_ASSET_BYTES,
         }
     }
 }
@@ -142,6 +160,9 @@ pub struct Client {
     next_attempt: Instant,
     wait: Duration,
     mirror: Mirror,
+    /// The pieces of what the server sends in more than one message, and the bytes of the pieces of the incomplete message.
+    assembler: Assembler,
+    chunked: usize,
     /// Where the app's files come from (see `Assets`), and the fetcher that reads the URL ones from the listed hosts.
     assets: Assets,
     fetcher: Arc<Fetcher>,
@@ -152,6 +173,9 @@ pub struct Client {
     /// The digests the client has asked of the server, or failed to get, on this connection. They are not tried again until the
     /// next connection, so a file that cannot be had is not read or fetched over and over.
     settled: HashSet<Digest>,
+    /// The files to ask the server for, and those asked and not yet answered (at most `MAX_PENDING_WANTS`).
+    to_want: VecDeque<Digest>,
+    wanted: HashSet<Digest>,
     seq: u64,
     /// Input that the session may not have run yet, bounded by `queue_limit`. After a resume the ones the session already ran
     /// are dropped, and the rest go out again.
@@ -214,12 +238,16 @@ impl Client {
             next_attempt: now,
             wait: options.backoff,
             mirror: Mirror::default(),
+            assembler: Assembler::new(options.max_asset_bytes),
+            chunked: 0,
             assets: Assets::default(),
-            fetcher: Arc::new(Fetcher::new(Vec::new())),
+            fetcher: Arc::new(Fetcher::new(Vec::new(), options.max_asset_bytes)),
             fetching: HashSet::new(),
             fetched_tx,
             fetched_rx,
             settled: HashSet::new(),
+            to_want: VecDeque::new(),
+            wanted: HashSet::new(),
             seq: 0,
             pending: VecDeque::new(),
             pointer: None,
@@ -238,7 +266,7 @@ impl Client {
     /// Sets where the app's files come from: the folder that files from the server's `Via::Local` are read from, and the hosts
     /// that `Via::Url` files may be fetched from. Call it before the first poll. A host that cannot be read is an error.
     pub fn set_assets(&mut self, assets: Assets) -> Result<(), String> {
-        self.fetcher = Arc::new(Fetcher::new(parse_hosts(&assets.hosts)?));
+        self.fetcher = Arc::new(Fetcher::new(parse_hosts(&assets.hosts)?, self.options.max_asset_bytes));
         self.assets = assets;
         Ok(())
     }
@@ -256,7 +284,8 @@ impl Client {
         while client.state != ConnState::Online {
             let got = client.poll()?;
             client.unreported.add(got);
-            if Instant::now() >= deadline {
+            // An attempt still in progress is a server that is there and starting the app: it has its own deadlines.
+            if Instant::now() >= deadline && client.attempt.is_none() {
                 return Err(format!("no connection to {addr} within {} s", CONNECT_WAIT.as_secs()));
             }
             thread::sleep(Duration::from_millis(1));
@@ -579,6 +608,8 @@ impl Client {
                 continue;
             }
             match need.via {
+                // Asked for rather than pushed, so that a file the client has is not sent again when it reconnects.
+                Via::Server => self.want(need.digest),
                 Via::Local => {
                     let bytes = self.assets.dir.as_deref().and_then(|dir| read_local(dir, &need.path));
                     if !bytes.is_some_and(|bytes| self.mirror.provide(need.digest, bytes).is_ok()) {
@@ -592,13 +623,21 @@ impl Client {
                         self.want(need.digest);
                         continue;
                     }
+                    if self.fetching.len() >= MAX_FETCHES {
+                        continue;
+                    }
                     self.fetching.insert(need.digest);
                     let fetcher = Arc::clone(&self.fetcher);
                     let fetched = self.fetched_tx.clone();
                     let digest = need.digest;
-                    thread::spawn(move || {
+                    let spawned = thread::Builder::new().name("ract-fetch".to_string()).spawn(move || {
                         let _ = fetched.send((digest, fetcher.get(&url)));
                     });
+                    if let Err(e) = spawned {
+                        eprintln!("ract-client: no thread to fetch a file ({e}); the server sends it");
+                        self.fetching.remove(&digest);
+                        self.want(digest);
+                    }
                 }
             }
         }
@@ -608,9 +647,22 @@ impl Client {
     /// per connection, and a connection that is not up yet sends it when it comes.
     fn want(&mut self, digest: Digest) {
         self.settled.insert(digest);
-        if let Some(link) = self.link.as_mut() {
+        self.to_want.push_back(digest);
+        self.send_wants();
+    }
+
+    /// Sends the requests that wait, as far as `MAX_PENDING_WANTS` allows. Each answer makes room for the next.
+    fn send_wants(&mut self) {
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        while self.wanted.len() < MAX_PENDING_WANTS {
+            let Some(digest) = self.to_want.pop_front() else {
+                break;
+            };
             if let Ok(bytes) = encode(&ClientMsg::Want { digest }) {
                 link.queue(bytes);
+                self.wanted.insert(digest);
             }
         }
         self.flush();
@@ -645,6 +697,7 @@ impl Client {
     /// Applies what the server sent on the connection, and checks it is alive.
     fn pump(&mut self, got: &mut Received) -> Result<(), String> {
         let mut dropped = false;
+        let mut unanswered = false;
         let mut first_frame = false;
         // The acks that came in, applied once the link is no longer borrowed.
         let mut acks = Vec::new();
@@ -655,8 +708,30 @@ impl Client {
             while !dropped {
                 match link.recv() {
                     Ok(Some(bytes)) => {
-                        let len = bytes.len();
+                        let mut len = bytes.len();
                         let msg: ServerMsg = decode(&bytes).map_err(|e| e.to_string())?;
+                        // A piece is counted with what it completes. The pieces of a file are all the file's.
+                        match &msg {
+                            ServerMsg::Chunk { of: ChunkOf::Message, .. } => self.chunked += len,
+                            ServerMsg::Chunk { of: ChunkOf::Asset(_), .. } => got.asset_bytes += len,
+                            _ => {}
+                        }
+                        // A file is taken only when it was asked for: checked on its first piece, before anything is kept.
+                        if let ServerMsg::AssetBytes { digest, .. } | ServerMsg::Chunk { of: ChunkOf::Asset(digest), .. } = &msg {
+                            if !self.wanted.contains(digest) {
+                                return Err("the server sent a file that was not asked for".to_string());
+                            }
+                        }
+                        let pieced = matches!(msg, ServerMsg::Chunk { .. });
+                        let Some(msg) = self.assembler.take(msg).map_err(|e| e.to_string())? else {
+                            continue;
+                        };
+                        if pieced {
+                            len = match msg {
+                                ServerMsg::AssetBytes { .. } => 0,
+                                _ => std::mem::take(&mut self.chunked),
+                            };
+                        }
                         match &msg {
                             ServerMsg::Frame(_) => {
                                 got.frame_bytes += len;
@@ -665,7 +740,15 @@ impl Client {
                             }
                             ServerMsg::Image(_) | ServerMsg::ImageRef { .. } => got.image_bytes += len,
                             ServerMsg::Font { .. } | ServerMsg::FontRef { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
-                            ServerMsg::AssetBytes { .. } => got.asset_bytes += len,
+                            ServerMsg::AssetBytes { digest, .. } => {
+                                got.asset_bytes += len;
+                                self.wanted.remove(digest);
+                            }
+                            ServerMsg::AssetUnavailable { digest, .. } => {
+                                self.wanted.remove(digest);
+                            }
+                            // The assembler gives no piece back.
+                            ServerMsg::Chunk { .. } => {}
                             ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
                             ServerMsg::Ack { seq } => acks.push(*seq),
                         }
@@ -673,22 +756,34 @@ impl Client {
                     }
                     Ok(None) => break,
                     Err(NetError::Protocol(e)) => return Err(e),
+                    // The server ends the session with a reason, so there is nothing to come back to.
+                    Err(NetError::Refused(reason)) => {
+                        let message = refusal_message(&reason);
+                        self.refused = Some(message.clone());
+                        return Err(message);
+                    }
                     Err(_) => dropped = true,
                 }
             }
             if !dropped {
-                let silent = link.silent_for() >= self.options.heartbeat.silence;
-                if silent || link.keep_alive(self.options.heartbeat).is_err() {
+                let silent_for = link.silent_for();
+                if silent_for >= self.options.dead_after || link.keep_alive(self.options.heartbeat).is_err() {
                     dropped = true;
                 }
+                unanswered = silent_for >= self.options.heartbeat.silence;
             }
         }
         for seq in acks {
             self.acked(seq)?;
         }
+        self.send_wants();
         if dropped {
             self.lost();
         } else if first_frame && self.state == ConnState::Expired {
+            self.set_state(ConnState::Online);
+        } else if unanswered && self.state == ConnState::Online {
+            self.set_state(ConnState::Unanswered);
+        } else if !unanswered && self.state == ConnState::Unanswered {
             self.set_state(ConnState::Online);
         }
         Ok(())
@@ -697,7 +792,7 @@ impl Client {
     /// The connection is gone. The client reconnects from the start of its backoff.
     fn lost(&mut self) {
         self.link = None;
-        if self.had_session && matches!(self.state, ConnState::Online | ConnState::Expired) {
+        if self.had_session && matches!(self.state, ConnState::Online | ConnState::Unanswered | ConnState::Expired) {
             self.since = Instant::now();
             self.set_state(ConnState::Reconnecting);
         }
@@ -727,15 +822,16 @@ impl Client {
             return;
         }
         let (width, height, scale) = self.size;
-        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width, height, scale, resume: self.token.clone() };
+        let max_asset_bytes = self.options.max_asset_bytes as u64;
+        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width, height, scale, resume: self.token.clone(), max_asset_bytes };
         let Ok(hello) = encode(&hello) else {
             return;
         };
         let (tx, rx) = mpsc::channel();
         let addr = self.addr;
-        let timeout = self.options.attempt_timeout;
+        let (silence, timeout) = (self.options.attempt_timeout, self.options.start_timeout);
         let spawned = thread::Builder::new().name("ract-connect".to_string()).spawn(move || {
-            let _ = tx.send(attempt(addr, hello, timeout));
+            let _ = tx.send(attempt(addr, hello, silence, timeout));
         });
         match spawned {
             Ok(_) => self.attempt = Some(rx),
@@ -791,6 +887,10 @@ impl Client {
         self.pointer_end = None;
         // A new connection may name the files again, and the server may have them now.
         self.settled.clear();
+        self.to_want.clear();
+        self.wanted.clear();
+        self.assembler = Assembler::new(self.options.max_asset_bytes);
+        self.chunked = 0;
         self.wait = self.options.backoff;
         match resume {
             Resume::New => self.mirror.begin(false),
@@ -850,7 +950,7 @@ fn refusal_message(reason: &str) -> String {
 }
 
 /// One attempt: the TCP connection, the handshake, the hello, and the welcome. It runs on its own thread.
-fn attempt(addr: SocketAddr, hello: Vec<u8>, timeout: Duration) -> Result<(Link, ServerMsg), Failed> {
+fn attempt(addr: SocketAddr, hello: Vec<u8>, silence: Duration, timeout: Duration) -> Result<(Link, ServerMsg), Failed> {
     let mut link = Link::connect(addr).map_err(|_| Failed::Retry)?;
     link.queue(hello);
     let deadline = Instant::now() + timeout;
@@ -868,7 +968,7 @@ fn attempt(addr: SocketAddr, hello: Vec<u8>, timeout: Duration) -> Result<(Link,
             Err(NetError::Refused(reason)) => return Err(Failed::Refused(refusal_message(&reason))),
             Err(_) => return Err(Failed::Retry),
         }
-        if Instant::now() >= deadline {
+        if link.silent_for() >= silence || Instant::now() >= deadline {
             return Err(Failed::Retry);
         }
         thread::sleep(Duration::from_millis(1));

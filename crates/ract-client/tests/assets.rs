@@ -252,3 +252,16 @@ fn a_font_in_the_client_folder_is_registered_from_there() {
     }
     assert_eq!(asset_bytes, 0, "the server sent no font file: the client read its own");
 }
+
+#[test]
+fn a_picture_the_server_serves_travels_as_its_file_not_as_pixels() {
+    let addr = start("", IMAGE_APP, AssetPolicy::default());
+    let mut client = connect(addr, client_folder("file-bytes", &[]), &[]);
+    let asset_bytes = poll_until(&mut client, has_image);
+    assert!(asset_bytes >= PNG.len(), "the server sent the file: {asset_bytes} bytes");
+    let pixels = client.mirror_mut().display().iter().find_map(|command| match command {
+        DisplayCommand::Image { width, height, rgba, .. } => Some((*width, *height, rgba.len())),
+        _ => None,
+    });
+    assert_eq!(pixels, Some((2, 2, 16)), "the client decoded it");
+}

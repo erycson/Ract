@@ -15,7 +15,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 
 /// Opens the window and runs it until it is closed. The app's files come from `assets` (see `Assets`).
-pub fn run(addr: SocketAddr, assets: Assets) -> Result<(), String> {
+pub fn run(addr: SocketAddr, assets: Assets, options: ClientOptions) -> Result<(), String> {
     let config = WindowConfig {
         title: "Ract Remote".to_string(),
         width: 1280,
@@ -28,7 +28,7 @@ pub fn run(addr: SocketAddr, assets: Assets) -> Result<(), String> {
         let (mut width, mut height) = window.inner_size();
         let mut scale = window.scale_factor();
         let hwnd = window.inner_hwnd();
-        let mut client = Client::start(addr, width, height, scale, ClientOptions::default());
+        let mut client = Client::start(addr, width, height, scale, options);
         client.set_assets(assets).unwrap_or_else(|e| fatal(&e));
         let mut renderer = Renderer::new(window).unwrap_or_else(|e| fatal(&format!("the renderer: {e}")));
 
