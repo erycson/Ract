@@ -145,6 +145,8 @@ pub enum WireError {
     DigestMismatch { digest: Digest },
     /// A display list of more commands than `MAX_FRAME_COMMANDS`.
     TooManyCommands { count: usize },
+    /// A screen tree, or an update of one, that breaks a rule of `tree`.
+    BadTree(&'static str),
 }
 
 impl std::fmt::Display for WireError {
@@ -167,6 +169,7 @@ impl std::fmt::Display for WireError {
             WireError::TooManyCommands { count } => {
                 write!(f, "a display list of {count} commands is over the {MAX_FRAME_COMMANDS} limit")
             }
+            WireError::BadTree(why) => write!(f, "a bad screen tree: {why}"),
         }
     }
 }

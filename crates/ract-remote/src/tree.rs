@@ -6,7 +6,7 @@
 //! once each, in a table of the connection (`StyleId`); a node's hash takes the content of its styles, not their ids, so it
 //! is the same on every connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use aura_layout::Style;
 use aura_render::content_digest;
@@ -22,6 +22,20 @@ pub const MAX_CHILDREN: usize = 65_536;
 pub const MAX_CHANGE_BYTES: usize = 60 * 1024;
 /// The longest key name a `KeyDown` carries, in bytes.
 pub const MAX_KEY_BYTES: usize = 64;
+/// How many of the last roots both ends keep the nodes of. A screen that goes back to one of them costs no node.
+pub const RETAINED_ROOTS: usize = 8;
+/// The most levels of a tree. The client builds and walks its elements by recursion.
+pub const MAX_TREE_DEPTH: u32 = 512;
+/// The most nodes, runs and options of a built tree, and the most bytes of their texts and image URLs. A repeated subtree
+/// counts each time, so a few shared nodes cannot stand for a tree too large to build.
+pub const MAX_TREE_ITEMS: u64 = 200_000;
+pub const MAX_TREE_BYTES: u64 = 64 * 1024 * 1024;
+/// The most nodes and styles of one update.
+pub const MAX_UPDATE_NODES: usize = MAX_TREE_ITEMS as usize;
+pub const MAX_UPDATE_STYLES: usize = 65_536;
+/// The largest encoding of a style without its image URLs, and the most `before_style` levels of one.
+pub const MAX_STYLE_BYTES: usize = 4096;
+pub const MAX_STYLE_LEVELS: usize = 64;
 
 /// The address of a node: the first 128 bits of the SHA-256 of its content. SHA-256 is the digest this crate already uses
 /// (`Digest`), it gives the same value in every process and on every machine, and the CPU computes it where it can.
@@ -377,9 +391,491 @@ fn finite_sides<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f32; 4], 
     sides.iter().all(|v| v.is_finite()).then_some(sides).ok_or_else(|| D::Error::custom("a number that is not finite"))
 }
 
+/// An update of the client's screen tree: what it lacks of the tree under `root`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TreeUpdate {
+    /// The number of this screen, one more each time, which an `Act` names as its `frame`.
+    pub seq: u64,
+    /// The client forgets every node and style it holds before it takes this update, and takes any `seq`.
+    pub reset: bool,
+    pub root: NodeHash,
+    /// The styles the nodes below use and the client lacks, in rising order of id.
+    #[serde(with = "wire_styles")]
+    pub styles: Vec<(StyleId, Style)>,
+    /// The nodes the client lacks, each after its children.
+    #[serde(deserialize_with = "bounded::<_, _, MAX_UPDATE_NODES>")]
+    pub nodes: Vec<(NodeHash, Node)>,
+}
+
+/// `Style` holds a `Box<Style>` (`before_style`), so decoding one recurses as deep as its bytes say. Each style therefore
+/// goes as bytes of its own, at most `MAX_STYLE_BYTES` of them, which bounds that depth. Its image URLs, which may be long
+/// `data:` ones, go outside those bytes.
+mod wire_styles {
+    use aura_layout::Style;
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{StyleId, MAX_STYLE_BYTES, MAX_STYLE_LEVELS, MAX_UPDATE_STYLES};
+    use crate::frame::bounded;
+
+    #[derive(Serialize, Deserialize)]
+    struct WireStyle {
+        id: StyleId,
+        #[serde(deserialize_with = "bounded::<_, _, MAX_STYLE_BYTES>")]
+        bytes: Vec<u8>,
+        /// The `background_image` of the style, then of each `before_style` below it.
+        #[serde(deserialize_with = "bounded::<_, _, MAX_STYLE_LEVELS>")]
+        images: Vec<Option<String>>,
+    }
+
+    /// The style without its image URLs, and the URLs by level.
+    pub(super) fn strip(style: &Style) -> (Style, Vec<Option<String>>) {
+        let mut bare = style.clone();
+        let mut images = Vec::new();
+        let mut level = Some(&mut bare);
+        while let Some(style) = level {
+            images.push(style.background_image.take());
+            level = style.before_style.as_deref_mut();
+        }
+        (bare, images)
+    }
+
+    pub(super) fn serialize<S: Serializer>(styles: &[(StyleId, Style)], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(styles.iter().map(|(id, style)| {
+            let (bare, images) = strip(style);
+            let bytes = postcard::to_allocvec(&bare).expect("a style always encodes");
+            WireStyle { id: *id, bytes, images }
+        }))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<(StyleId, Style)>, D::Error> {
+        let wire: Vec<WireStyle> = bounded::<_, _, MAX_UPDATE_STYLES>(deserializer)?;
+        wire.into_iter()
+            .map(|WireStyle { id, bytes, images }| {
+                let (mut style, rest): (Style, _) = postcard::take_from_bytes(&bytes).map_err(D::Error::custom)?;
+                if !rest.is_empty() {
+                    return Err(D::Error::custom("bytes after a style"));
+                }
+                let mut images = images.into_iter();
+                let mut level = Some(&mut style);
+                while let Some(style) = level {
+                    style.background_image = images.next().ok_or_else(|| D::Error::custom("a style with too few images"))?;
+                    level = style.before_style.as_deref_mut();
+                }
+                if images.next().is_some() {
+                    return Err(D::Error::custom("a style with too many images"));
+                }
+                Ok((id, style))
+            })
+            .collect()
+    }
+}
+
+/// What the limits and the eviction need to know of a held node.
+trait Shape {
+    fn children(&self) -> &[NodeHash];
+    fn styles(&self, f: &mut dyn FnMut(StyleId));
+    /// The node, its runs and its options: what a client builds one value for.
+    fn items(&self) -> u64;
+    /// The bytes of its texts.
+    fn bytes(&self) -> u64;
+}
+
+impl Shape for Node {
+    fn children(&self) -> &[NodeHash] {
+        Node::children(self)
+    }
+
+    fn styles(&self, f: &mut dyn FnMut(StyleId)) {
+        self.for_each_style(f);
+    }
+
+    fn items(&self) -> u64 {
+        1 + match self {
+            Node::Paragraph { runs, .. } => runs.len() as u64,
+            Node::Button { select: Some(select), .. } => select.options.len() as u64,
+            _ => 0,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        (match self {
+            Node::Span { text, .. } => text.len(),
+            Node::Paragraph { runs, .. } => runs.iter().map(|r| r.text.len()).sum(),
+            Node::Button { select: Some(select), .. } => select.options.iter().map(|(v, l)| v.len() + l.len()).sum(),
+            Node::ScrollView { id, .. } => id.len(),
+            Node::TextInput { id, value, placeholder, .. } => id.len() + value.len() + placeholder.len(),
+            _ => 0,
+        }) as u64
+    }
+}
+
+/// A held style: the bytes of it that each node using it copies beyond a fixed size.
+trait Heft {
+    fn heft(&self) -> u64;
+}
+
+impl Heft for Style {
+    fn heft(&self) -> u64 {
+        let mut heft = 0;
+        let mut level = Some(self);
+        while let Some(style) = level {
+            heft += style.background_image.as_ref().map_or(0, String::len) as u64;
+            level = style.before_style.as_deref();
+        }
+        heft
+    }
+}
+
+#[derive(Debug)]
+struct Entry<N> {
+    node: N,
+    /// The nodes and roots that name this one.
+    refs: u32,
+    /// The levels of the tree under it, and its items and bytes once built: a repeated subtree counts each time.
+    depth: u32,
+    items: u64,
+    bytes: u64,
+}
+
+/// What both ends hold: the nodes under the last `RETAINED_ROOTS` roots, and the styles those nodes use. The sender and the
+/// store change theirs only through `admit`, with the same roots, nodes and styles in the same order, so they never differ.
+/// A node is added after its children, so there is no cycle, and counting references drops exactly what no held root
+/// reaches.
+#[derive(Debug)]
+struct Retained<N, S> {
+    nodes: HashMap<NodeHash, Entry<N>>,
+    styles: HashMap<StyleId, (S, u32)>,
+    roots: VecDeque<NodeHash>,
+    last_style: u32,
+}
+
+impl<N, S> Default for Retained<N, S> {
+    fn default() -> Self {
+        Self { nodes: HashMap::new(), styles: HashMap::new(), roots: VecDeque::new(), last_style: 0 }
+    }
+}
+
+impl<N: Shape, S: Heft> Retained<N, S> {
+    /// Adds the styles and nodes of one update, makes `root` the current root, and drops what the oldest root leaves
+    /// behind. Everything is checked first: an error changes nothing.
+    fn admit(&mut self, root: NodeHash, styles: Vec<(StyleId, S)>, nodes: Vec<(NodeHash, N)>) -> Result<(), &'static str> {
+        // Each new style, with whether a new node uses it.
+        let mut new_styles: HashMap<StyleId, (u64, bool)> = HashMap::with_capacity(styles.len());
+        let mut last_style = self.last_style;
+        for (id, style) in &styles {
+            if id.0 <= last_style {
+                return Err("style ids that do not rise");
+            }
+            last_style = id.0;
+            new_styles.insert(*id, (style.heft(), false));
+        }
+        // Each new node: its depth, items and bytes, and whether a later one holds it.
+        let mut staged: HashMap<NodeHash, (u32, u64, u64, bool)> = HashMap::with_capacity(nodes.len());
+        for (hash, node) in &nodes {
+            if self.nodes.contains_key(hash) || staged.contains_key(hash) {
+                return Err("a node that is already held");
+            }
+            let (mut depth, mut items, mut bytes) = (1, node.items(), node.bytes());
+            for child in node.children() {
+                let (d, i, b) = if let Some(new) = staged.get_mut(child) {
+                    new.3 = true;
+                    (new.0, new.1, new.2)
+                } else {
+                    let held = self.nodes.get(child).ok_or("a child that is not held")?;
+                    (held.depth, held.items, held.bytes)
+                };
+                depth = depth.max(d + 1);
+                items = items.saturating_add(i);
+                bytes = bytes.saturating_add(b);
+            }
+            let mut unknown = false;
+            node.styles(&mut |id| {
+                let heft = if let Some(new) = new_styles.get_mut(&id) {
+                    new.1 = true;
+                    new.0
+                } else if let Some((style, _)) = self.styles.get(&id) {
+                    style.heft()
+                } else {
+                    unknown = true;
+                    0
+                };
+                bytes = bytes.saturating_add(heft);
+            });
+            if unknown {
+                return Err("a style that is not held");
+            }
+            if depth > MAX_TREE_DEPTH {
+                return Err("a tree too deep");
+            }
+            if items > MAX_TREE_ITEMS || bytes > MAX_TREE_BYTES {
+                return Err("a tree too large");
+            }
+            staged.insert(*hash, (depth, items, bytes, false));
+        }
+        if !staged.contains_key(&root) && !self.nodes.contains_key(&root) {
+            return Err("a root that is not held");
+        }
+        if staged.iter().any(|(hash, new)| !new.3 && *hash != root) || new_styles.values().any(|new| !new.1) {
+            return Err("a node or style that nothing uses");
+        }
+
+        self.last_style = last_style;
+        self.styles.extend(styles.into_iter().map(|(id, style)| (id, (style, 0))));
+        for (hash, node) in nodes {
+            for child in node.children() {
+                self.nodes.get_mut(child).expect("checked above").refs += 1;
+            }
+            node.styles(&mut |id| self.styles.get_mut(&id).expect("checked above").1 += 1);
+            let (depth, items, bytes, _) = staged[&hash];
+            self.nodes.insert(hash, Entry { node, refs: 0, depth, items, bytes });
+        }
+        self.nodes.get_mut(&root).expect("checked above").refs += 1;
+        self.roots.push_back(root);
+        if self.roots.len() > RETAINED_ROOTS {
+            let oldest = self.roots.pop_front().expect("more than none");
+            self.release(oldest);
+        }
+        Ok(())
+    }
+
+    /// Takes one reference from `root`, and drops it and what only it held.
+    fn release(&mut self, root: NodeHash) {
+        let mut pending = vec![root];
+        while let Some(hash) = pending.pop() {
+            let entry = self.nodes.get_mut(&hash).expect("a referenced node is held");
+            entry.refs -= 1;
+            if entry.refs > 0 {
+                continue;
+            }
+            let entry = self.nodes.remove(&hash).expect("just found");
+            pending.extend_from_slice(entry.node.children());
+            entry.node.styles(&mut |id| {
+                let style = self.styles.get_mut(&id).expect("a used style is held");
+                style.1 -= 1;
+                if style.1 == 0 {
+                    self.styles.remove(&id);
+                }
+            });
+        }
+    }
+}
+
+/// What the sender keeps of a node the client holds: enough to apply the limits and the eviction.
+#[derive(Debug)]
+struct Outline {
+    children: Box<[NodeHash]>,
+    styles: Box<[StyleId]>,
+    items: u64,
+    bytes: u64,
+}
+
+impl Shape for Outline {
+    fn children(&self) -> &[NodeHash] {
+        &self.children
+    }
+
+    fn styles(&self, f: &mut dyn FnMut(StyleId)) {
+        self.styles.iter().copied().for_each(f);
+    }
+
+    fn items(&self) -> u64 {
+        self.items
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+#[derive(Debug)]
+struct SentStyle {
+    hash: NodeHash,
+    heft: u64,
+}
+
+impl Heft for SentStyle {
+    fn heft(&self) -> u64 {
+        self.heft
+    }
+}
+
+/// Server side, one per connection: turns each `Tree` into the update the client needs.
+#[derive(Debug, Default)]
+pub struct TreeSender {
+    held: Retained<Outline, SentStyle>,
+    /// The id of each held style, by the hash of its content.
+    ids: HashMap<NodeHash, StyleId>,
+    seq: u64,
+    next_style: u32,
+    reset: bool,
+}
+
+impl TreeSender {
+    /// Forgets what the client holds, for a client that has nothing: the next update carries the whole tree and tells the
+    /// client to drop what it has. The numbers of the screens go on.
+    pub fn reset(&mut self) {
+        self.held = Retained::default();
+        self.ids.clear();
+        self.next_style = 0;
+        self.reset = true;
+    }
+
+    /// The update that takes the client to `tree`, or None when the client's current screen is that tree already. The client
+    /// must get every update returned, in order: an update that cannot be sent is followed by `reset`. A tree that breaks a
+    /// limit is an error and changes nothing.
+    pub fn update(&mut self, tree: &Tree) -> Result<Option<TreeUpdate>, WireError> {
+        if !self.reset && self.held.roots.back() == Some(&tree.root) {
+            return Ok(None);
+        }
+        // A tree adds at most as many styles as it has: ids that would run out start again.
+        if u64::from(self.next_style) + tree.styles.len() as u64 >= u64::from(u32::MAX) {
+            self.reset();
+        }
+        let mut next_style = self.next_style;
+        let mut new_styles = Vec::new();
+        let mut sent_styles = Vec::new();
+        let mut new_ids: HashMap<NodeHash, StyleId> = HashMap::new();
+        let mut nodes: Vec<(NodeHash, Node)> = Vec::new();
+        let mut outlines = Vec::new();
+
+        // Depth first without recursion, each node after its children. A held node has its whole subtree held.
+        let mut seen = HashSet::new();
+        let mut pending = vec![(tree.root, false)];
+        while let Some((hash, ready)) = pending.pop() {
+            if !ready {
+                if !self.held.nodes.contains_key(&hash) && seen.insert(hash) {
+                    let node = tree.nodes.get(&hash).ok_or(WireError::BadTree("a node the builder did not make"))?;
+                    pending.push((hash, true));
+                    pending.extend(node.children().iter().rev().map(|child| (*child, false)));
+                }
+                continue;
+            }
+            if nodes.len() == MAX_UPDATE_NODES {
+                return Err(WireError::BadTree("a tree too large"));
+            }
+            let mut node = tree.nodes[&hash].clone();
+            let mut styles = Vec::new();
+            let mut too_big = false;
+            node.for_each_style_mut(|id| {
+                let style = &tree.styles[id.0 as usize];
+                let held = self.ids.get(&style.hash).or_else(|| new_ids.get(&style.hash));
+                *id = match held {
+                    Some(held) => *held,
+                    None => {
+                        next_style += 1;
+                        let new = StyleId(next_style);
+                        new_ids.insert(style.hash, new);
+                        let (bare, images) = wire_styles::strip(&style.style);
+                        too_big |= images.len() > MAX_STYLE_LEVELS
+                            || postcard::to_allocvec(&bare).map_or(true, |bytes| bytes.len() > MAX_STYLE_BYTES);
+                        new_styles.push((new, style.style.clone()));
+                        sent_styles.push((new, SentStyle { hash: style.hash, heft: style.style.heft() }));
+                        new
+                    }
+                };
+                styles.push(*id);
+            });
+            if too_big {
+                return Err(WireError::BadTree("a style too large"));
+            }
+            if node.children().len() > MAX_CHILDREN || node.items() > MAX_CHILDREN as u64 + 1 {
+                return Err(WireError::BadTree("a node with too many children"));
+            }
+            let outline = Outline {
+                children: node.children().into(),
+                styles: styles.into(),
+                items: node.items(),
+                bytes: node.bytes(),
+            };
+            outlines.push((hash, outline));
+            nodes.push((hash, node));
+        }
+        if new_styles.len() > MAX_UPDATE_STYLES {
+            return Err(WireError::BadTree("too many styles"));
+        }
+
+        self.held.admit(tree.root, sent_styles, outlines).map_err(WireError::BadTree)?;
+        self.next_style = next_style;
+        self.ids.extend(new_ids);
+        self.ids.retain(|_, id| self.held.styles.contains_key(id));
+        debug_assert!(self.ids.iter().all(|(hash, id)| self.held.styles[id].0.hash == *hash));
+        self.seq += 1;
+        let reset = std::mem::take(&mut self.reset);
+        Ok(Some(TreeUpdate { seq: self.seq, reset, root: tree.root, styles: new_styles, nodes }))
+    }
+
+    /// How many nodes the client holds.
+    pub fn len(&self) -> usize {
+        self.held.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.nodes.is_empty()
+    }
+}
+
+/// Client side: the nodes and styles received, and the root of the current screen. Every node under the root is held, the
+/// tree has no cycle, and it is within the limits, so a walk from the root ends.
+#[derive(Debug, Default)]
+pub struct TreeStore {
+    held: Retained<Node, Style>,
+    seq: u64,
+}
+
+impl TreeStore {
+    /// Takes the next update. A refused update changes nothing.
+    pub fn apply(&mut self, update: TreeUpdate) -> Result<(), WireError> {
+        let TreeUpdate { seq, reset, root, styles, nodes } = update;
+        if reset {
+            let mut fresh = Retained::default();
+            fresh.admit(root, styles, nodes).map_err(WireError::BadTree)?;
+            self.held = fresh;
+        } else {
+            let expected = self.seq.saturating_add(1);
+            if seq != expected {
+                return Err(WireError::OutOfOrder { expected, got: seq });
+            }
+            if self.held.roots.back() == Some(&root) {
+                return Err(WireError::BadTree("an update that changes nothing"));
+            }
+            self.held.admit(root, styles, nodes).map_err(WireError::BadTree)?;
+        }
+        self.seq = seq;
+        Ok(())
+    }
+
+    /// The number of the current screen, for `Act::frame`.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The root of the current screen, None before the first update.
+    pub fn root(&self) -> Option<NodeHash> {
+        self.held.roots.back().copied()
+    }
+
+    pub fn node(&self, hash: &NodeHash) -> Option<&Node> {
+        self.held.nodes.get(hash).map(|entry| &entry.node)
+    }
+
+    pub fn style(&self, id: StyleId) -> Option<&Style> {
+        self.held.styles.get(&id).map(|(style, _)| style)
+    }
+
+    /// How many nodes are held.
+    pub fn len(&self) -> usize {
+        self.held.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.nodes.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::BTreeMap;
 
     use aura_layout::Color;
 
@@ -620,6 +1116,374 @@ mod tests {
         for kind in bad {
             let bytes = encode(&Act { target: T, frame: 0, seq: 0, kind }).unwrap();
             assert!(decode::<Act>(&bytes).is_err());
+        }
+    }
+
+    /// The set of nodes and styles of one end, with their reference counts.
+    fn contents<N: Shape, S: Heft>(held: &Retained<N, S>) -> (BTreeMap<NodeHash, u32>, BTreeMap<u32, u32>) {
+        (
+            held.nodes.iter().map(|(hash, entry)| (*hash, entry.refs)).collect(),
+            held.styles.iter().map(|(id, (_, refs))| (id.0, *refs)).collect(),
+        )
+    }
+
+    fn reachable(tree: &Tree) -> HashSet<NodeHash> {
+        let mut seen = HashSet::new();
+        let mut pending = vec![tree.root];
+        while let Some(hash) = pending.pop() {
+            if seen.insert(hash) {
+                pending.extend_from_slice(tree.nodes[&hash].children());
+            }
+        }
+        seen
+    }
+
+    /// Checks that the store's screen is `tree`: the same root, and under it the same nodes with the same styles.
+    fn assert_shows(store: &TreeStore, tree: &Tree) {
+        assert_eq!(store.root(), Some(tree.root));
+        for hash in reachable(tree) {
+            let (mut held, mut built) = (store.node(&hash).expect("a node of the screen").clone(), tree.nodes[&hash].clone());
+            let (mut held_styles, mut built_styles) = (Vec::new(), Vec::new());
+            held.for_each_style_mut(|id| held_styles.push(store.style(std::mem::replace(id, StyleId(0))).unwrap().clone()));
+            built.for_each_style_mut(|id| built_styles.push(tree.style(std::mem::replace(id, StyleId(0))).unwrap().clone()));
+            assert_eq!((held, held_styles), (built, built_styles));
+        }
+    }
+
+    /// Sends `tree` through the wire format, if there is anything to send.
+    fn send(sender: &mut TreeSender, store: &mut TreeStore, tree: &Tree) -> Option<TreeUpdate> {
+        let update = sender.update(tree).unwrap()?;
+        let back: TreeUpdate = decode(&encode(&update).unwrap()).unwrap();
+        assert_eq!(back, update);
+        store.apply(back).unwrap();
+        Some(update)
+    }
+
+    /// A column of `rows` rows of a span each, the span of row `i` saying `text(i)`.
+    fn rows_tree(rows: usize, text: impl Fn(usize) -> String) -> Tree {
+        let mut b = TreeBuilder::new();
+        let (outer, row, label) = (b.style(&Style::default()), b.style(&red()), b.style(&Style { gap: 2.0, ..Style::default() }));
+        let rows = (0..rows)
+            .map(|i| {
+                let span = b.node(Node::Span { style: label, text: text(i) });
+                div(&mut b, row, vec![span])
+            })
+            .collect();
+        let root = div(&mut b, outer, rows);
+        b.finish(root)
+    }
+
+    fn div(b: &mut TreeBuilder, style: StyleId, children: Vec<NodeHash>) -> NodeHash {
+        b.node(Node::Div { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, click: None, children })
+    }
+
+    #[test]
+    fn a_changed_leaf_sends_itself_and_its_ancestors() {
+        let (mut sender, mut store) = (TreeSender::default(), TreeStore::default());
+        let first = rows_tree(3000, |i| format!("row {i}"));
+        assert_eq!(send(&mut sender, &mut store, &first).unwrap().nodes.len(), 6001);
+        let second = rows_tree(3000, |i| if i == 1500 { "changed".into() } else { format!("row {i}") });
+        let update = send(&mut sender, &mut store, &second).unwrap();
+        assert_eq!((update.nodes.len(), update.styles.len()), (3, 0));
+        assert_shows(&store, &second);
+        assert!(sender.update(&second).unwrap().is_none(), "the same screen is not sent again");
+        // The first screen is one of the last roots, so going back to it sends no node.
+        let back = send(&mut sender, &mut store, &first).unwrap();
+        assert!(back.nodes.is_empty());
+        assert_shows(&store, &first);
+    }
+
+    #[test]
+    fn a_repeated_subtree_travels_once() {
+        let (mut sender, mut store) = (TreeSender::default(), TreeStore::default());
+        let tree = rows_tree(1000, |_| "same".into());
+        let update = send(&mut sender, &mut store, &tree).unwrap();
+        assert_eq!((update.nodes.len(), update.styles.len()), (3, 3));
+        assert_shows(&store, &tree);
+    }
+
+    #[test]
+    fn what_no_held_root_reaches_is_dropped_on_both_ends() {
+        let (mut sender, mut store) = (TreeSender::default(), TreeStore::default());
+        let screen = |n: usize| {
+            let mut b = TreeBuilder::new();
+            // A style of each screen, as an animation makes one each frame.
+            let style = b.style(&Style { gap: n as f32, ..Style::default() });
+            let root = b.node(Node::Span { style, text: n.to_string() });
+            b.finish(root)
+        };
+        for n in 0..100 {
+            send(&mut sender, &mut store, &screen(n)).unwrap();
+            assert_eq!(store.len(), (n + 1).min(RETAINED_ROOTS));
+            assert_eq!(store.held.styles.len(), store.len());
+            assert_eq!(sender.ids.len(), store.len());
+            assert_eq!(contents(&sender.held), contents(&store.held));
+        }
+        // A screen dropped since comes again in full.
+        assert_eq!(send(&mut sender, &mut store, &screen(0)).unwrap().nodes.len(), 1);
+    }
+
+    #[test]
+    fn a_reset_sends_everything_again_to_a_new_or_old_client() {
+        let (mut sender, mut old) = (TreeSender::default(), TreeStore::default());
+        let tree = rows_tree(5, |i| i.to_string());
+        send(&mut sender, &mut old, &tree).unwrap();
+        for mut store in [TreeStore::default(), old] {
+            sender.reset();
+            let update = send(&mut sender, &mut store, &tree).unwrap();
+            assert!(update.reset);
+            assert_eq!((update.nodes.len(), update.styles.len()), (11, 3));
+            assert_shows(&store, &tree);
+            assert_eq!(contents(&sender.held), contents(&store.held));
+        }
+    }
+
+    /// xorshift64*: the same numbers on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        }
+    }
+
+    #[derive(Clone)]
+    enum Model {
+        Leaf { style: usize, text: usize },
+        Box { style: usize, hover: Option<usize>, children: Vec<Model> },
+    }
+
+    impl Model {
+        fn random(rng: &mut Rng, depth: usize) -> Model {
+            if depth == 0 || rng.below(4) == 0 {
+                return Model::Leaf { style: rng.below(6), text: rng.below(20) };
+            }
+            let children = (0..rng.below(5)).map(|_| Model::random(rng, depth - 1)).collect();
+            Model::Box { style: rng.below(6), hover: (rng.below(3) == 0).then(|| rng.below(40)), children }
+        }
+
+        fn mutate(&mut self, rng: &mut Rng) {
+            match self {
+                Model::Box { children, .. } if !children.is_empty() && rng.below(4) != 0 => {
+                    let at = rng.below(children.len());
+                    match rng.below(10) {
+                        0 => {
+                            children.remove(at);
+                        }
+                        1 => children.insert(at, children[at].clone()),
+                        _ => children[at].mutate(rng),
+                    }
+                }
+                _ if rng.below(2) == 0 => *self = Model::random(rng, 3),
+                Model::Leaf { style, .. } => *style = rng.below(40),
+                Model::Box { children, .. } => children.push(Model::random(rng, 2)),
+            }
+        }
+
+        fn build(&self, b: &mut TreeBuilder) -> NodeHash {
+            let style = |b: &mut TreeBuilder, n: usize| {
+                let background_image = (n % 5 == 0).then(|| format!("{n}.png"));
+                let before_style = (n % 7 == 0)
+                    .then(|| Box::new(Style { background_image: Some("before.png".into()), ..red() }));
+                b.style(&Style { gap: n as f32, background_image, before_style, ..Style::default() })
+            };
+            match self {
+                Model::Leaf { style: s, text } => {
+                    let style = style(b, *s);
+                    b.node(Node::Span { style, text: text.to_string() })
+                }
+                Model::Box { style: s, hover, children } => {
+                    let children = children.iter().map(|c| c.build(b)).collect();
+                    let (style, hover_style) = (style(b, *s), hover.map(|h| style(b, h)));
+                    b.node(Node::Div {
+                        style,
+                        hover_style,
+                        ancestor_hover_style: None,
+                        hover_anchor: false,
+                        click: None,
+                        children,
+                    })
+                }
+            }
+        }
+
+        fn tree(&self) -> Tree {
+            let mut b = TreeBuilder::new();
+            let root = self.build(&mut b);
+            b.finish(root)
+        }
+    }
+
+    #[test]
+    fn a_store_follows_hundreds_of_changing_screens() {
+        for seed in 1..=4 {
+            let mut rng = Rng(seed);
+            let (mut sender, mut store) = (TreeSender::default(), TreeStore::default());
+            let mut models = vec![Model::random(&mut rng, 6)];
+            // The reachable nodes of the last screens sent, the newest last.
+            let mut sent: VecDeque<HashSet<NodeHash>> = VecDeque::new();
+            for step in 0..400 {
+                let mut model = models.last().unwrap().clone();
+                match rng.below(12) {
+                    // An earlier screen, held or not any more.
+                    0 => model = models[models.len() - 1 - rng.below(models.len().min(20))].clone(),
+                    1 => {}
+                    _ => (0..=rng.below(3)).for_each(|_| model.mutate(&mut rng)),
+                }
+                if step % 97 == 96 {
+                    sender.reset();
+                    store = TreeStore::default();
+                    sent.clear();
+                }
+                let tree = model.tree();
+                if send(&mut sender, &mut store, &tree).is_some() {
+                    sent.push_back(reachable(&tree));
+                    if sent.len() > RETAINED_ROOTS {
+                        sent.pop_front();
+                    }
+                }
+                models.push(model);
+                assert_shows(&store, &tree);
+                assert_eq!(contents(&sender.held), contents(&store.held), "seed {seed}, step {step}");
+                let expected: HashSet<NodeHash> = sent.iter().flatten().copied().collect();
+                assert_eq!(store.held.nodes.keys().copied().collect::<HashSet<_>>(), expected, "seed {seed}, step {step}");
+            }
+        }
+    }
+
+    fn span(n: u8) -> (NodeHash, Node) {
+        (NodeHash([n; 16]), Node::Span { style: StyleId(1), text: String::new() })
+    }
+
+    fn fragment(n: u8, children: &[u8]) -> (NodeHash, Node) {
+        (NodeHash([n; 16]), Node::Fragment(children.iter().map(|c| NodeHash([*c; 16])).collect()))
+    }
+
+    fn update(root: u8, styles: &[u32], nodes: Vec<(NodeHash, Node)>) -> TreeUpdate {
+        let styles = styles.iter().map(|id| (StyleId(*id), Style::default())).collect();
+        TreeUpdate { seq: 2, reset: false, root: NodeHash([root; 16]), styles, nodes }
+    }
+
+    #[test]
+    fn a_bad_update_is_refused_and_changes_nothing() {
+        let mut store = TreeStore::default();
+        store.apply(TreeUpdate { seq: 1, ..update(1, &[1], vec![span(1)]) }).unwrap();
+        let before = contents(&store.held);
+        // A chain one level over the limit, and 40 nodes that would build 2^40.
+        let chain = |levels: usize, width: usize| {
+            let mut nodes = Vec::new();
+            let mut below = NodeHash([1; 16]);
+            for level in 0..levels {
+                let hash = NodeHash((level as u128 + 1000).to_le_bytes());
+                nodes.push((hash, Node::Fragment(vec![below; width])));
+                below = hash;
+            }
+            TreeUpdate { root: below, ..update(0, &[], nodes) }
+        };
+        let cases = [
+            ("missing child", update(2, &[], vec![fragment(2, &[9])])),
+            ("child after its parent", update(2, &[], vec![fragment(2, &[3]), fragment(3, &[])])),
+            ("a node in itself", update(2, &[], vec![fragment(2, &[2])])),
+            ("missing root", update(9, &[], vec![])),
+            ("unused node", update(1, &[], vec![fragment(2, &[])])),
+            ("unused style", update(2, &[2], vec![fragment(2, &[])])),
+            ("unknown style", update(2, &[], vec![(NodeHash([2; 16]), Node::Span { style: StyleId(7), text: String::new() })])),
+            ("style id reused", update(2, &[1], vec![span(2)])),
+            ("node sent twice", update(1, &[], vec![span(1)])),
+            ("nothing new", update(1, &[], vec![])),
+            ("too deep", chain(MAX_TREE_DEPTH as usize, 1)),
+            ("too large", chain(40, 2)),
+        ];
+        for (name, bad) in cases {
+            assert!(matches!(store.apply(bad.clone()), Err(WireError::BadTree(_))), "{name}");
+            let fresh = TreeUpdate { reset: true, ..bad };
+            // After a reset nothing is held, so an id or an update that was taken before is new again.
+            assert!(name == "style id reused" || store.apply(fresh).is_err(), "{name} with a reset");
+            assert_eq!((contents(&store.held), store.seq()), (before.clone(), 1), "{name}");
+        }
+        let skipped = TreeUpdate { seq: 3, ..update(2, &[], vec![fragment(2, &[1])]) };
+        assert_eq!(store.apply(skipped), Err(WireError::OutOfOrder { expected: 2, got: 3 }));
+        store.apply(chain(MAX_TREE_DEPTH as usize - 1, 1)).unwrap();
+    }
+
+    #[test]
+    fn a_tree_over_the_limits_is_not_sent() {
+        let (mut sender, mut store) = (TreeSender::default(), TreeStore::default());
+        send(&mut sender, &mut store, &rows_tree(2, |i| i.to_string())).unwrap();
+        let before = contents(&sender.held);
+        let nested = |levels: usize| {
+            let mut b = TreeBuilder::new();
+            let style = b.style(&Style::default());
+            let mut root = b.node(Node::Span { style, text: "x".into() });
+            for _ in 1..levels {
+                root = div(&mut b, style, vec![root]);
+            }
+            b.finish(root)
+        };
+        let huge_style = {
+            let mut b = TreeBuilder::new();
+            let style = b.style(&Style { grid_template_areas: vec![vec!["a".repeat(MAX_STYLE_BYTES)]], ..red() });
+            let root = div(&mut b, style, vec![]);
+            b.finish(root)
+        };
+        let unknown_root = TreeBuilder::new().finish(H);
+        for tree in [nested(MAX_TREE_DEPTH as usize + 1), huge_style, unknown_root] {
+            assert!(matches!(sender.update(&tree), Err(WireError::BadTree(_))));
+            assert_eq!(contents(&sender.held), before);
+        }
+        let deepest = nested(MAX_TREE_DEPTH as usize);
+        send(&mut sender, &mut store, &deepest).unwrap();
+        assert_shows(&store, &deepest);
+    }
+
+    /// A style with `levels` of `before_style`, the innermost one included.
+    fn nested_style(levels: usize) -> Style {
+        let mut style = Style { background_image: Some("data:x".repeat(2000)), ..Style::default() };
+        for _ in 1..levels {
+            style = Style { before_style: Some(Box::new(style)), ..Style::default() };
+        }
+        style
+    }
+
+    #[test]
+    fn hostile_bytes_are_errors_and_never_a_crash() {
+        let deep = |levels| {
+            let styles = vec![(StyleId(1), nested_style(levels))];
+            encode(&TreeUpdate { styles, ..update(1, &[], vec![span(1)]) }).unwrap()
+        };
+        // The deepest style the byte limit lets through decodes on a test thread; a deeper one is refused by its size.
+        let one = wire_styles::strip(&Style::default()).0;
+        let fits = MAX_STYLE_BYTES / postcard::to_allocvec(&one).unwrap().len();
+        assert!(fits > 2);
+        assert_eq!(decode::<TreeUpdate>(&deep(fits)).unwrap().styles[0].1, nested_style(fits));
+        assert!(decode::<TreeUpdate>(&deep(500)).is_err());
+
+        let many = TreeUpdate { nodes: vec![span(1); MAX_UPDATE_NODES + 1], ..update(1, &[], vec![]) };
+        assert!(decode::<TreeUpdate>(&encode(&many).unwrap()).is_err());
+        let wide = Node::Fragment(vec![H; MAX_CHILDREN + 1]);
+        assert!(decode::<Node>(&encode(&wide).unwrap()).is_err());
+        // A count of 2^32 - 1 children with none behind it.
+        assert!(decode::<Node>(&[7, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]).is_err());
+
+        let tree = Model::random(&mut Rng(7), 5).tree();
+        let update = TreeSender::default().update(&tree).unwrap().unwrap();
+        let bytes = encode(&update).unwrap();
+        for end in 0..bytes.len() {
+            assert!(decode::<TreeUpdate>(&bytes[..end]).is_err(), "cut at {end}");
+        }
+        let mut rng = Rng(11);
+        for _ in 0..20_000 {
+            let mut bad = bytes.clone();
+            for _ in 0..=rng.below(3) {
+                let at = rng.below(bad.len());
+                bad[at] = rng.below(256) as u8;
+            }
+            if let Ok(update) = decode::<TreeUpdate>(&bad) {
+                let _ = TreeStore::default().apply(update);
+            }
         }
     }
 }
