@@ -8,6 +8,9 @@ use crate::WireError;
 const MAX_SIDE: u32 = 16_384;
 /// The largest scale factor of a resize accepted.
 const MAX_SCALE: f32 = 8.0;
+/// The most points a pointer path may carry. A client cuts a path that waits for an ack to its own 32, but sends a path that
+/// goes out at once whole, so this bound is above the client's.
+pub const MAX_PATH: usize = 256;
 
 /// A mouse button, as `aura_pal::MouseButton`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +71,28 @@ pub fn check_resize(width: u32, height: u32, scale: f32) -> Result<(), WireError
     Ok(())
 }
 
+/// Checks the values of a pointer event against what a client may send: a path carries at most `MAX_PATH` points, and every
+/// coordinate and wheel delta is a finite number.
+fn check_pointer(event: &Event) -> Result<(), WireError> {
+    if let Event::PointerPath { via, .. } = event {
+        if via.len() > MAX_PATH {
+            return Err(WireError::Codec(format!("a pointer path of {} points is over the {MAX_PATH} point limit", via.len())));
+        }
+    }
+    let point = |x: &f32, y: &f32| x.is_finite() && y.is_finite();
+    let finite = match event {
+        Event::PointerMove { x, y } | Event::PointerDown { x, y, .. } | Event::PointerUp { x, y, .. } => point(x, y),
+        Event::Choose { x, y, .. } => point(x, y),
+        Event::Wheel { x, y, dx, dy } => point(x, y) && dx.is_finite() && dy.is_finite(),
+        Event::PointerPath { x, y, via } => point(x, y) && via.iter().all(|(vx, vy)| point(vx, vy)),
+        _ => true,
+    };
+    if !finite {
+        return Err(WireError::Codec("a pointer coordinate or wheel delta is not a finite number".to_string()));
+    }
+    Ok(())
+}
+
 impl InputGate {
     /// The highest number run so far, 0 if none. A resumed session tells its client this, so the client resends only what
     /// came after it.
@@ -84,6 +109,7 @@ impl InputGate {
         if let Event::Resize { width, height, scale } = input.event {
             check_resize(width, height, scale)?;
         }
+        check_pointer(&input.event)?;
         self.last = input.seq;
         Ok(true)
     }
@@ -146,6 +172,35 @@ mod tests {
         }
         // Number 1 was never run, so a valid event with it runs.
         assert_eq!(gate.admit(&input(1, Event::Resize { width: 800, height: 600, scale: 2.0 })), Ok(true));
+    }
+
+    #[test]
+    fn a_pointer_path_over_the_limit_is_refused_and_does_not_count_as_seen() {
+        let mut gate = InputGate::default();
+        let over = Event::PointerPath { x: 2.0, y: 2.0, via: vec![(1.0, 1.0); MAX_PATH + 1] };
+        assert!(matches!(gate.admit(&input(1, over)), Err(WireError::Codec(_))), "a path longer than the limit is refused");
+        let at_limit = Event::PointerPath { x: 2.0, y: 2.0, via: vec![(1.0, 1.0); MAX_PATH] };
+        assert_eq!(gate.admit(&input(1, at_limit)), Ok(true), "a path at the limit is admitted, and number 1 was not used up by the refusal");
+    }
+
+    #[test]
+    fn a_pointer_value_that_is_not_finite_is_refused_and_does_not_count_as_seen() {
+        let mut gate = InputGate::default();
+        let bad = [
+            Event::PointerMove { x: f32::NAN, y: 1.0 },
+            Event::PointerDown { button: Button::Left, x: 1.0, y: f32::INFINITY },
+            Event::PointerUp { button: Button::Right, x: f32::NEG_INFINITY, y: 1.0 },
+            Event::Wheel { x: 1.0, y: 1.0, dx: 0.0, dy: f32::NAN },
+            Event::Wheel { x: f32::INFINITY, y: 1.0, dx: 0.0, dy: 120.0 },
+            Event::Choose { select: 7, index: 0, value: "a".into(), x: f32::NAN, y: 1.0 },
+            Event::PointerPath { x: 1.0, y: 1.0, via: vec![(2.0, 2.0), (f32::NAN, 3.0)] },
+            Event::PointerPath { x: f32::INFINITY, y: 1.0, via: vec![] },
+        ];
+        for event in bad {
+            assert!(matches!(gate.admit(&input(1, event.clone())), Err(WireError::Codec(_))), "refused: {event:?}");
+        }
+        // Number 1 was never run, so a finite event with it runs.
+        assert_eq!(gate.admit(&input(1, Event::PointerMove { x: -3.0, y: 4.5 })), Ok(true));
     }
 
     #[test]

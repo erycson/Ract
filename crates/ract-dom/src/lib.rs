@@ -343,17 +343,30 @@ fn asset_roots() -> Vec<std::path::PathBuf> {
     roots
 }
 
-/// The bytes of the file at `path` under the app's folders, if they hash to `digest`. A path that leaves those folders is
-/// no file of the app, and a file that differs from the digest the client was given is not the one it asked for, so
-/// nothing is returned for either.
-pub fn read_asset(path: &str, digest: &[u8; 32]) -> Option<Vec<u8>> {
+/// The file at `path` under the app's folders whose bytes hash to `digest`, with those bytes. A path that leaves those
+/// folders is no file of the app, and a file that differs from the digest the client was given is not the one it asked
+/// for, so nothing is found for either.
+pub fn find_asset(path: &str, digest: &[u8; 32]) -> Option<(std::path::PathBuf, Vec<u8>)> {
     if !ract_remote::is_safe_path(path) {
         return None;
     }
     asset_roots().into_iter().find_map(|root| {
-        let bytes = std::fs::read(root.join(path)).ok()?;
-        (aura_core::AssetFile::of(path.to_string(), &bytes).digest == *digest).then_some(bytes)
+        let file = root.join(path);
+        let bytes = std::fs::read(&file).ok()?;
+        (aura_core::AssetFile::of(path.to_string(), &bytes).digest == *digest).then_some((file, bytes))
     })
+}
+
+/// The bytes of `file`, if they hash to `digest` under `path`, the name the digest was referenced by. The file must be one
+/// that `find_asset` found for the same digest: this reads it again, so a file changed since then is not returned.
+pub fn read_asset_at(file: &std::path::Path, path: &str, digest: &[u8; 32]) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(file).ok()?;
+    (aura_core::AssetFile::of(path.to_string(), &bytes).digest == *digest).then_some(bytes)
+}
+
+/// The bytes of the file at `path` under the app's folders, if they hash to `digest` (see `find_asset`).
+pub fn read_asset(path: &str, digest: &[u8; 32]) -> Option<Vec<u8>> {
+    find_asset(path, digest).map(|(_, bytes)| bytes)
 }
 
 /// The text of each `<style>` block in `html`, in document order. The page's own styles come before the bundle's
