@@ -43,10 +43,13 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev
 
-      - name: Run workspace unit tests
+      - name: Run workspace tests
         env:
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C link-arg=/STACK:16777216' || '' }}
-        run: cargo test --workspace --lib
+          RACT_OFFSCREEN: ${{ runner.os == 'Windows' && '1' || '' }}
+        run: |
+          cargo test --workspace --exclude ract-dom
+          cargo test -p ract-dom --lib
 
       - name: Build ract CLI (release)
         env:
