@@ -211,6 +211,8 @@ pub struct Mirror {
     fonts_total: usize,
     /// Font files of a resumed session that the client already has, to be skipped as the server replays them.
     fonts_to_skip: usize,
+    /// The fonts given up as unavailable, by digest. They are counted in `fonts_total` but the client does not have them.
+    lost_fonts: HashSet<Digest>,
     sans: Option<String>,
     /// The images whose file the client has not got yet. A resumed connection sends them again.
     image_waits: Vec<ImageWait>,
@@ -239,7 +241,13 @@ impl Mirror {
         self.image_waits.clear();
         self.unavailable.clear();
         self.screen = Screen::default();
-        self.fonts_to_skip = if resumed { self.fonts_total } else { 0 };
+        if !resumed {
+            // A new session sends its own fonts, and nothing of the old one is waited for.
+            self.fonts_total = 0;
+            self.lost_fonts.clear();
+            self.fonts.retain(|font| matches!(font, Font::Ready(_)));
+        }
+        self.fonts_to_skip = self.fonts_total;
         // A press or a key from the old connection has no release or key up to pair with on this one.
         self.popup.reset_input();
         // A sent offset may never have arrived, so it is sent again if the view still differs; a new connection starts its
@@ -289,7 +297,8 @@ impl Mirror {
                 Ok(())
             }
             ServerMsg::FontRef { path, digest, via } => {
-                if !self.skip_font() {
+                // One that was unavailable is taken when the replay names it again.
+                if !self.skip_font() || self.lost_fonts.remove(&digest) {
                     match self.cache.get(&digest) {
                         Some(bytes) => {
                             if self.held_bytes.take_font(bytes.len()) {
@@ -374,6 +383,9 @@ impl Mirror {
         let paths: Vec<String> = self.needs().into_iter().filter(|need| need.digest == digest).map(|need| need.path).collect();
         eprintln!("ract-client: asset {} is unavailable ({reason}); drawing without it", paths.join(", "));
         self.unavailable.insert(digest);
+        if self.fonts.iter().any(|font| matches!(font, Font::Wait(need) if need.digest == digest)) {
+            self.lost_fonts.insert(digest);
+        }
         self.fonts.retain(|font| !matches!(font, Font::Wait(need) if need.digest == digest));
         self.image_waits.retain(|wait| wait.need.digest != digest);
         // The fonts behind it are ready to be taken now.
@@ -1171,6 +1183,35 @@ mod tests {
         mirror.apply(ServerMsg::Font { data: vec![2] }).unwrap();
         mirror.apply(ServerMsg::Font { data: vec![3] }).unwrap();
         assert_eq!(mirror.take_fonts(), vec![vec![3]], "only the new font is registered");
+    }
+
+    #[test]
+    fn a_font_whose_file_was_unavailable_is_taken_on_a_resumed_connection() {
+        let file = vec![9; 8];
+        let digest = content_digest(&file);
+        let reference = || ServerMsg::FontRef { path: "f.ttf".to_string(), digest, via: Via::Local };
+        let mut mirror = Mirror::default();
+        mirror.apply(reference()).unwrap();
+        mirror.apply(ServerMsg::AssetUnavailable { digest, reason: "busy".to_string() }).unwrap();
+        mirror.begin(true);
+        mirror.apply(reference()).unwrap();
+        mirror.provide(digest, file.clone()).unwrap();
+        assert_eq!(mirror.take_fonts(), vec![file]);
+    }
+
+    #[test]
+    fn a_new_session_counts_its_fonts_from_the_start() {
+        let mut mirror = Mirror::default();
+        mirror.apply(ServerMsg::Font { data: vec![1] }).unwrap();
+        mirror.take_fonts();
+        // The session expired, and the new one sends its own font.
+        mirror.begin(false);
+        mirror.apply(ServerMsg::Font { data: vec![2] }).unwrap();
+        mirror.take_fonts();
+        mirror.begin(true);
+        mirror.apply(ServerMsg::Font { data: vec![2] }).unwrap();
+        mirror.apply(ServerMsg::Font { data: vec![3] }).unwrap();
+        assert_eq!(mirror.take_fonts(), vec![vec![3]]);
     }
 
     #[test]
