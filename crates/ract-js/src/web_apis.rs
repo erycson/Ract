@@ -704,7 +704,7 @@ fn http_agent() -> &'static ureq::Agent {
         // The ring provider is passed explicitly: ureq would otherwise need aws-lc-rs for its default.
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .unversioned_rustls_crypto_provider(Arc::new({ #[allow(deprecated)] let p = rustls::crypto::ring::default_provider(); p }))
             .build();
         ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
