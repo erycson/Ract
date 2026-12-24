@@ -62,13 +62,20 @@ struct Server {
 
 impl Server {
     fn start(name: &str, args: &[&str]) -> Self {
+        Self::start_app(name, APP, args, &[])
+    }
+
+    /// As `start`, serving `app`, with `envs` in the server's environment. The app's folder also gets `WORKER`.
+    fn start_app(name: &str, app: &str, args: &[&str], envs: &[(&str, &str)]) -> Self {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("process-{name}"));
         std::fs::create_dir_all(&dir).expect("the app's folder");
         std::fs::write(dir.join("bundle.css"), "").expect("the app's CSS");
-        std::fs::write(dir.join("bundle.js"), APP).expect("the app's JS");
+        std::fs::write(dir.join("bundle.js"), app).expect("the app's JS");
+        std::fs::write(dir.join("worker.js"), WORKER).expect("the app's worker");
         let profiles = dir.join("profiles");
         let mut process = Command::new(env!("CARGO_BIN_EXE_ract-server"))
             .arg(&dir)
+            .envs(envs.iter().copied())
             .args(["--addr", "127.0.0.1:0", "--profile-dir"])
             .arg(&profiles)
             .args(args)
@@ -239,7 +246,8 @@ fn no_session_process_outlives_the_server() {
 
 #[test]
 fn an_app_that_takes_too_much_memory_is_ended_and_its_client_is_told() {
-    let server = Server::start("memory", &["--session-memory-mib", "512"]);
+    // With no limit on the JavaScript heap, it is the system that ends the process.
+    let server = Server::start("memory", &["--session-memory-mib", "512", "--js-memory-mib", "0"]);
     let (mut other, _) = server.connect();
     other.wait_for_text("Count 0");
     let (mut greedy, _) = server.connect();
@@ -307,7 +315,8 @@ fn wait_for_the_end(pid: u32) {
 
 #[test]
 fn an_app_that_never_returns_is_ended_with_its_client_connected_or_not() {
-    let server = Server::start("loops", &["--app-stall-secs", "3"]);
+    // With no limit on a turn of JavaScript, it is the watchdog that ends the session.
+    let server = Server::start("loops", &["--app-stall-secs", "3", "--js-turn-secs", "0"]);
     // Another session, idle all along: its client goes away, as one that reads nothing does, and comes back at the end.
     let (mut other, welcome) = server.connect();
     other.wait_for_text("Count 0");
@@ -347,4 +356,203 @@ fn an_app_that_is_only_idle_outlasts_the_stall_time_with_its_client_and_without_
     let (mut again, back) = reconnect(server.addr, &welcome.token);
     assert_eq!(back.resume, Resume::Resumed);
     again.wait_for_text("Count 1");
+}
+
+/// `Hoard` keeps up to 1 GiB of arrays (bounded, so that it ends without a limit too), `Wasm` calls a WebAssembly loop and
+/// `Loop` never returns, both inside `try`. `Work` and `Fill` have a worker do as `Loop` and `Hoard`. `Heavy` renders many
+/// rows, hidden so that the frame stays small.
+const LIMITS_APP: &str = r#"
+    const kept = [];
+    function App() {
+        const [count, setCount] = React.useState(0);
+        const [said, say] = React.useState("Idle");
+        const [rows, setRows] = React.useState(0);
+        const env = typeof process === "undefined" ? "" : ["RACT_TEST_SHOWN", "ASKED_FOR", "NOT_ASKED_FOR"]
+            .map((name) => process.env[name] || "-").join(" ");
+        const hoard = () => {
+            try { for (let i = 0; i < 256; i++) kept.push(new Uint8Array(1 << 22)); } catch (e) { say("Caught"); }
+        };
+        const loop = () => {
+            try { for (;;) {} } catch (e) { say("Caught"); }
+        };
+        // (module (func (export "f") (loop (br 0))))
+        const wasm = () => {
+            const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
+                7, 5, 1, 1, 102, 0, 0, 10, 9, 1, 7, 0, 3, 64, 12, 0, 11, 11]);
+            try { new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f(); } catch (e) { say("Caught"); }
+        };
+        const work = (what) => () => {
+
+            const worker = new Worker("worker.js");
+            worker.onerror = (e) => { e.preventDefault(); say(e.message); };
+            worker.postMessage(what);
+        };
+        const e = React.createElement;
+        const button = (label, onClick) => e("button", { onClick }, label);
+        return e("div", null,
+            e("span", null, "Count " + count),
+            e("span", null, said),
+            e("span", null, "Env " + env),
+            button("Click", () => setCount(count + 1)),
+            button("Hoard", hoard),
+            button("Loop", loop),
+            button("Wasm", wasm),
+            button("Work", work("loop")),
+            button("Fill", work("hoard")),
+            button("Heavy", () => setRows(8000)),
+            e("span", null, "Rows " + rows),
+            e("div", { style: { display: "none" } },
+                Array.from({ length: rows }, (_, i) => e("div", { key: i }, e("span", null, "row " + i)))));
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+"#;
+
+const WORKER: &str = r#"
+    const kept = [];
+    onmessage = (event) => {
+        if (event.data === "loop") for (;;) {}
+        for (let i = 0; i < 256; i++) kept.push(new Uint8Array(1 << 22));
+    };
+"#;
+
+const MODES: [&str; 2] = ["process", "thread"];
+
+fn limited(test: &str, mode: &str, args: &[&str]) -> Server {
+    let args: Vec<&str> = ["--isolation", mode].into_iter().chain(args.iter().copied()).collect();
+    Server::start_app(&format!("{test}-{mode}"), LIMITS_APP, &args, &[])
+}
+
+/// Clicks `button` in one session, and expects it to be ended for `reason` while another goes on.
+fn ends_alone(server: &Server, button: &str, reason: &str) -> Duration {
+    let (mut other, _) = server.connect();
+    other.wait_for_text("Count 0");
+    let (mut greedy, _) = server.connect();
+    greedy.wait_for_text("Count 0");
+    let started = Instant::now();
+    greedy.click(1, button);
+    let told = refusal(&mut greedy);
+    let took = started.elapsed();
+    assert!(told.contains("refused") && told.contains(reason), "{told}");
+    other.click(1, "Click");
+    other.wait_for_text("Count 1");
+    let (mut next, _) = server.connect();
+    next.wait_for_text("Count 0");
+    took
+}
+
+#[test]
+fn an_app_that_passes_its_javascript_memory_is_ended_with_that_reason() {
+    for mode in MODES {
+        let server = limited("heap", mode, &["--js-memory-mib", "128"]);
+        ends_alone(&server, "Hoard", "the app ran out of memory");
+    }
+}
+
+#[test]
+fn an_app_that_does_not_yield_is_ended_after_the_turn_limit() {
+    for mode in MODES {
+        let server = limited("turn", mode, &["--js-turn-secs", "2"]);
+        let took = ends_alone(&server, "Loop", "the app ran too long without yielding");
+        assert!(took >= Duration::from_millis(1800) && took < Duration::from_secs(8), "{mode}: {took:?}");
+    }
+}
+
+#[test]
+fn a_webassembly_loop_is_ended_after_the_turn_limit() {
+    for mode in MODES {
+        let server = limited("wasm", mode, &["--js-turn-secs", "2"]);
+        let took = ends_alone(&server, "Wasm", "the app ran too long without yielding");
+        assert!(took >= Duration::from_millis(1800) && took < Duration::from_secs(8), "{mode}: {took:?}");
+    }
+}
+
+#[test]
+fn an_app_that_passes_a_limit_while_it_starts_says_which() {
+
+    let apps = [
+        ("for (;;) {}", "the app ran too long without yielding"),
+        ("const kept = []; for (let i = 0; i < 256; i++) kept.push(new Uint8Array(1 << 22));", "the app ran out of memory"),
+        ("setTimeout(() => {}, 0); Promise.resolve().then(function again() { for (;;) {} });", "the app ran too long"),
+    ];
+    for mode in MODES {
+        for (index, (app, reason)) in apps.iter().enumerate() {
+            let args = ["--isolation", mode, "--js-turn-secs", "2", "--js-memory-mib", "128"];
+            let server = Server::start_app(&format!("startup-{index}-{mode}"), app, &args, &[]);
+            let told = match Peer::connect(server.addr, None) {
+                Ok((mut peer, _)) => refusal(&mut peer),
+                Err(e) => e,
+            };
+            assert!(told.contains(reason), "{mode}: {told}");
+        }
+    }
+}
+
+#[test]
+fn a_worker_that_passes_a_limit_ends_alone_and_the_app_goes_on() {
+    for mode in MODES {
+        let server = limited("worker", mode, &["--js-turn-secs", "2", "--js-memory-mib", "128"]);
+        let (mut peer, _) = server.connect();
+        peer.wait_for_text("Count 0");
+        peer.click(1, "Work");
+        peer.wait_for_text("the worker ran too long without yielding");
+        peer.click(2, "Fill");
+        peer.wait_for_text("the worker ran out of memory");
+        peer.click(3, "Click");
+        peer.wait_for_text("Count 1");
+    }
+}
+
+#[test]
+fn a_heavy_render_within_the_limits_is_not_interrupted() {
+    for mode in MODES {
+        let server = limited("heavy", mode, &[]);
+        let (mut peer, _) = server.connect();
+        peer.wait_for_text("Count 0");
+        peer.click(1, "Heavy");
+        peer.wait_for_text("Rows 8000");
+        peer.click(2, "Click");
+        peer.wait_for_text("Count 1");
+    }
+}
+
+#[test]
+fn a_session_process_is_given_only_the_variables_asked_for() {
+    let envs = [("RACT_NODE_COMPAT", "1"), ("RACT_TEST_SHOWN", "ract"), ("ASKED_FOR", "asked"), ("NOT_ASKED_FOR", "kept")];
+    let server = Server::start_app("env", LIMITS_APP, &["--pass-env", "ASKED_FOR"], &envs);
+    let (mut peer, _) = server.connect();
+    peer.wait_for_text("Env ract asked -");
+}
+
+#[test]
+fn options_that_cannot_be_used_stop_the_server_before_it_serves() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("process-options");
+    std::fs::create_dir_all(&dir).expect("the app's folder");
+    std::fs::write(dir.join("bundle.css"), "").expect("the app's CSS");
+    std::fs::write(dir.join("bundle.js"), APP).expect("the app's JS");
+    for (args, said) in [
+        (["--pass-env", "AWS_*"], "not the name of one environment variable"),
+        (["--js-turn-secs", "30"], "must be under the app stall time"),
+    ] {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_ract-server"))
+            .arg(&dir)
+            .args(["--addr", "127.0.0.1:0"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("the server");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while server.try_wait().expect("the server's state").is_none() {
+            if Instant::now() >= deadline {
+                let _ = server.kill();
+                panic!("a server with {args:?} went on serving");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ended = server.wait_with_output().expect("the server's log");
+        let log = String::from_utf8_lossy(&ended.stderr);
+        assert!(!ended.status.success() && log.contains(said), "{log}");
+    }
 }

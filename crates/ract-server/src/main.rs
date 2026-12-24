@@ -17,7 +17,7 @@ ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
-                   [--profile-dir DIR]
+                   [--js-memory-mib N] [--js-turn-secs S] [--pass-env NAME]... [--profile-dir DIR]
 
 The folder holds bundle.css and bundle.js, as ract-runner loads them. index.html styles and the file named by RACT_PRELOAD
 are read as the runner reads them.
@@ -49,6 +49,15 @@ Options:
                         limit. Windows only.
   --app-stall-secs S    seconds the app of a session may run without returning, as in a loop that does not end, before the
                         session is ended (default 30, at least 3; 2 minutes at least while it starts). 0 sets no limit.
+  --js-memory-mib N     the memory the JavaScript of a session may hold, in MiB, and that of each of its Web Workers
+                        (default three quarters of --session-memory-mib, or 768 when that is 0). An app that asks for more
+                        is ended and its client is told. Images, audio, canvas, layout, WebAssembly memory and
+                        SharedArrayBuffers are not counted. 0 sets no limit.
+  --js-turn-secs S      seconds one turn of JavaScript (an event, a tick of timers, a render) may run before it is
+                        interrupted and the session ends (default 10, or less under a short --app-stall-secs, which a
+                        given S must be under). A Web Worker that overruns ends alone. 0 sets no limit.
+  --pass-env NAME       also give this environment variable to the process of each session, by its exact name.
+                        Repeatable. With --isolation thread the app sees the whole environment of the server.
   --profile-dir DIR     holds the profile of each session, deleted with it (default RACT_PROFILE_DIR, or a folder in the
                         temporary one).
   -h, --help            show this help
@@ -177,6 +186,22 @@ fn run() -> Result<(), String> {
                 let value = rest.next().ok_or("--app-stall-secs needs a number of seconds")?;
                 options.app_stall = seconds("--app-stall-secs", &value)?;
             }
+            "--js-memory-mib" => {
+                let value = rest.next().ok_or("--js-memory-mib needs a number")?;
+                options.js_memory_bytes = value
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(1 << 20))
+                    .map(Some)
+                    .ok_or(format!("--js-memory-mib {value}: expected a number"))?;
+            }
+            "--js-turn-secs" => {
+                let value = rest.next().ok_or("--js-turn-secs needs a number of seconds")?;
+                options.js_turn = Some(seconds("--js-turn-secs", &value)?);
+            }
+            "--pass-env" => {
+                options.pass_env.push(rest.next().ok_or("--pass-env needs the name of a variable")?);
+            }
             "--profile-dir" => {
                 options.profile_root = PathBuf::from(rest.next().ok_or("--profile-dir needs a folder")?);
             }
@@ -195,6 +220,7 @@ fn run() -> Result<(), String> {
         assets = assets.with_rule(&prefix, source)?;
     }
     options.assets = assets;
+    options.js_limits()?;
     // The app's files are also looked for beside the folder the first arguments name (see `ract_dom::find_asset`).
     options.worker.args = vec![OsString::from(WORKER), folder.clone().into_os_string()];
 

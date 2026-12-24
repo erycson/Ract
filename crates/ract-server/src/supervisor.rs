@@ -36,15 +36,16 @@ const WORKER_ENV: &[&str] = &[
     "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "RUST_BACKTRACE",
 ];
 
-/// The part of the server's environment that a worker is started with.
-fn worker_env() -> impl Iterator<Item = (OsString, OsString)> {
-    std::env::vars_os().filter(|(name, _)| {
+/// The part of the server's environment that a worker is started with: the fixed list, and the names the operator gave.
+fn worker_env(pass: &[String]) -> impl Iterator<Item = (OsString, OsString)> + '_ {
+    std::env::vars_os().filter(move |(name, _)| {
         let Some(name) = name.to_str() else {
             return false;
         };
         // Windows does not tell names apart by case.
         let name_is = |known: &str| if cfg!(windows) { name.eq_ignore_ascii_case(known) } else { name == known };
         name.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("RACT_")) || WORKER_ENV.iter().any(|known| name_is(known))
+            || pass.iter().any(|passed| name_is(passed))
     })
 }
 
@@ -60,7 +61,7 @@ const RELAY_BURST: usize = 64;
 /// How often a parked worker is looked at, for its end and for what it still had to say.
 const PARKED_LOOK: Duration = Duration::from_millis(50);
 /// The least `Options::app_stall` is taken as: a few of a worker's signs of life.
-const MIN_APP_STALL: Duration = Duration::from_secs(3);
+pub(crate) const MIN_APP_STALL: Duration = Duration::from_secs(3);
 /// The least time an app has to start: as long as `ract-client` waits for the welcome of a new session.
 const APP_START: Duration = Duration::from_secs(120);
 /// The messages of a parked worker taken before its deadline and its client are looked for again.
@@ -97,12 +98,15 @@ impl Pool {
                  program that `Options::worker` names has to call `run_worker` in place of serving"
             )));
         }
+        let limits = options.js_limits().map_err(io::Error::other)?;
         let init = pipe::frame(&ToWorker::Init(Init {
             css: app.css.clone(),
             source: app.source.clone(),
             filename: app.filename.clone(),
             pointer: options.pointer,
             assets: options.assets.clone(),
+            js_memory_bytes: limits.memory_bytes,
+            js_turn: limits.turn,
         }))?;
         let profiles = Profiles::create(&options.profile_root)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", options.profile_root.display())))?;
@@ -163,7 +167,7 @@ impl Starter {
         process
             .args(&command.args)
             .env_clear()
-            .envs(worker_env())
+            .envs(worker_env(&self.options.pass_env))
             .env("RACT_PROFILE_DIR", profile.path())
             .env(WORKER_MARK, "1")
             .stdin(Stdio::piped())

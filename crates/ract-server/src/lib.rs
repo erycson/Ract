@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use pipe::Start;
 use ract_dom::session::Session;
+use ract_dom::{Fault, JsLimits};
 use ract_net::{Heartbeat, Link, NetError};
 use ract_remote::{
     check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
@@ -97,6 +98,10 @@ pub const DEFAULT_SPARE_WORKERS: usize = 1;
 pub const DEFAULT_SESSION_MEMORY_BYTES: usize = 1 << 30;
 /// How long the app of a session's process may keep its thread before the session ends, when no time is given.
 pub const DEFAULT_APP_STALL: Duration = Duration::from_secs(30);
+/// The memory the JavaScript of a session may hold when neither it nor the session's memory is given.
+pub const DEFAULT_JS_MEMORY_BYTES: u64 = 768 << 20;
+/// How long one turn of JavaScript may run, when no time is given.
+pub const DEFAULT_JS_TURN: Duration = Duration::from_secs(10);
 
 /// Where the sessions run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -168,6 +173,19 @@ pub struct Options {
     /// ends and its client is told. It counts while the session waits for its client too. Under 3 s is taken as 3 s, and
     /// an app that is starting has at least 2 minutes, as long as `ract-client` waits for it. 0 sets no limit.
     pub app_stall: Duration,
+    /// The memory the QuickJS heap of a session may hold, in bytes, and that of each Web Worker it starts. The session of an
+    /// app that asks for more ends with that reason. `None` is three quarters of `session_memory_bytes`, or
+    /// `DEFAULT_JS_MEMORY_BYTES` with no session limit; 0 sets no limit. What Rust allocates for the app (images, audio,
+    /// canvas, fetch bodies, layout), WebAssembly memory and SharedArrayBuffer memory are not counted. For both isolations.
+    pub js_memory_bytes: Option<u64>,
+    /// How long one turn of JavaScript (an event, a tick of timers, a render) may run before it is interrupted and the
+    /// session ends with that reason. A Web Worker has turns of its own, and only the worker ends. `None` is
+    /// `DEFAULT_JS_TURN`, or less when `app_stall` is as short; 0 sets no limit. A given time must be under `app_stall`.
+    /// For both isolations.
+    pub js_turn: Option<Duration>,
+    /// Environment variables of the server that a session's process is given too, by their exact names. With
+    /// `Isolation::Thread` the app sees the server's environment as it is.
+    pub pass_env: Vec<String>,
     /// The folder that holds the profile of each session (its `localStorage` and IndexedDB), which is deleted with it.
     pub profile_root: PathBuf,
 }
@@ -189,8 +207,42 @@ impl Default for Options {
             spare_workers: DEFAULT_SPARE_WORKERS,
             session_memory_bytes: DEFAULT_SESSION_MEMORY_BYTES,
             app_stall: DEFAULT_APP_STALL,
+            js_memory_bytes: None,
+            js_turn: None,
+            pass_env: Vec::new(),
             profile_root: profile::default_root(),
         }
+    }
+}
+
+impl Options {
+    /// The limits of each session's JavaScript, or why the options cannot be used.
+    pub fn js_limits(&self) -> Result<JsLimits, String> {
+        for name in &self.pass_env {
+            if name.is_empty() || name.contains(['=', '*', '?', '\0']) {
+                return Err(format!("`{name}` is not the name of one environment variable"));
+            }
+        }
+        let memory_bytes = self.js_memory_bytes.unwrap_or(match self.session_memory_bytes as u64 {
+            0 => DEFAULT_JS_MEMORY_BYTES,
+            session => session / 4 * 3,
+        });
+        // Only a session's process has the watchdog, which must not end it before the app is told.
+        let stall = (self.isolation == Isolation::Process && !self.app_stall.is_zero())
+            .then(|| self.app_stall.max(supervisor::MIN_APP_STALL));
+        let turn = match (self.js_turn, stall) {
+            (Some(turn), Some(stall)) if turn >= stall => {
+                return Err(format!(
+                    "the JavaScript turn limit ({} s) must be under the app stall time ({} s)",
+                    turn.as_secs(),
+                    stall.as_secs()
+                ));
+            }
+            (Some(turn), _) => turn,
+            (None, Some(stall)) => DEFAULT_JS_TURN.min(stall - Duration::from_secs(1)),
+            (None, None) => DEFAULT_JS_TURN,
+        };
+        Ok(JsLimits { memory_bytes, turn })
     }
 }
 
@@ -243,6 +295,7 @@ fn serve_from(
     app: AppSpec,
     options: Options,
 ) -> io::Result<()> {
+    options.js_limits().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let limit = options.max_connections;
     let stack = match options.isolation {
         Isolation::Process => RELAY_STACK,
@@ -494,15 +547,24 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
     eprintln!("ract-server: a session starts in process {}", std::process::id());
     // The app starts and draws its first frame before the welcome, which may take long.
     let started = while_starting(&mut link, shared.options.heartbeat, thread::Builder::new(), || -> Result<_, String> {
-        let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
+        let limits = shared.options.js_limits()?;
+        let mut session = Session::with_limits(&app.css, &app.source, &app.filename, width, height, scale, limits)?;
         session.set_pointer_mode(shared.options.pointer);
         session.set_assets(shared.options.assets.clone());
         let first = session.next_frame();
-        Ok((session, first))
+        match session.fault() {
+            Some(fault) => Err(fault.message().to_string()),
+            None => Ok((session, first)),
+        }
     });
     // A client that left while the app started never got a token, so its session could not be resumed: it ends here.
     let (session, first) = match started {
-        (value, None) => value?,
+        (value, None) => value.inspect_err(|error| {
+            // Why it did not start is told only when it is the app's limit: other errors may name the server's files.
+            if Fault::from_message(error).is_some() {
+                refuse_and_drain(&mut link, error);
+            }
+        })?,
         (_, Some(why)) => return Err(format!("the client left while the app started: {why}")),
     };
     shared.insert_live(&token);
@@ -720,6 +782,15 @@ impl Transport for Client {
     }
 }
 
+/// Ends the session of an app that passed a limit, and tells its client which.
+fn within_limits(client: &mut impl Transport, session: &Session) -> Result<(), Stop> {
+    let Some(fault) = session.fault() else {
+        return Ok(());
+    };
+    client.refuse(fault.message());
+    Err(Stop::Failed(fault.message().to_string()))
+}
+
 /// The session loop, on one connection. Input is always read and run, whatever the client's backlog. Timers run every
 /// `TICK`. A frame is made only when one is due and the last frame has gone out, so a client that lags receives the newest
 /// state and never a queue of stale frames, and an idle app sends nothing.
@@ -768,6 +839,9 @@ fn serve_session(
                 Ok(ClientMsg::Input(input)) => {
                     let pointer = matches!(input.event, Event::PointerMove { .. } | Event::PointerPath { .. });
                     let applied = session.apply(&input);
+                    if let Err(stop) = within_limits(client, session) {
+                        return stop;
+                    }
                     // A pointer move is acknowledged once it has run, whether or not it changed anything, so that the client
                     // can send the next one. The ack goes out before any frame this input makes, on the same connection.
                     if pointer {
@@ -809,6 +883,9 @@ fn serve_session(
             if session.pump() {
                 due = true;
             }
+            if let Err(stop) = within_limits(client, session) {
+                return stop;
+            }
         }
         if client.is_idle() {
             if let Some(seq) = ack.take() {
@@ -819,7 +896,11 @@ fn serve_session(
                 busy = true;
             }
             if due && ordered.is_empty() {
-                if let Err(stop) = queue_messages(client, session.next_frame(), limit, named, &mut ordered) {
+                let frame = session.next_frame();
+                if let Err(stop) = within_limits(client, session) {
+                    return stop;
+                }
+                if let Err(stop) = queue_messages(client, frame, limit, named, &mut ordered) {
                     return stop;
                 }
                 due = false;

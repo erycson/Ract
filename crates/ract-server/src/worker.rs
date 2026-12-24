@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Instant;
 
 use ract_dom::session::Session;
+use ract_dom::{Fault, JsLimits};
 use ract_remote::Resume;
 
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, ALIVE_EVERY};
@@ -71,13 +72,24 @@ fn own(client: &mut PipeEnd) -> Result<std::convert::Infallible, String> {
     };
     let mut limit = to_usize(limit);
     let Start { token, resume: mut kind, width, height, scale } = start;
-    let Init { css, source, filename, pointer, assets } = app;
-    let mut session = Session::new(&css, &source, &filename, width, height, scale)?;
+    let Init { css, source, filename, pointer, assets, js_memory_bytes, js_turn } = app;
+    let limits = JsLimits { memory_bytes: js_memory_bytes, turn: js_turn };
+    let started = Session::with_limits(&css, &source, &filename, width, height, scale, limits).and_then(|mut session| {
+        session.set_pointer_mode(pointer);
+        session.set_assets(assets);
+        // The first frame is drawn before the welcome, as it is in the server's own process.
+        let first = session.next_frame();
+        match session.fault() {
+            Some(fault) => Err(fault.message().to_string()),
+            None => Ok((session, first)),
+        }
+    });
+    let (mut session, mut first) = started.inspect_err(|error| {
+        if Fault::from_message(error).is_some() {
+            client.refuse(error);
+        }
+    })?;
     drop((css, source));
-    session.set_pointer_mode(pointer);
-    session.set_assets(assets);
-    // The first frame is drawn before the welcome, as it is in the server's own process.
-    let mut first = session.next_frame();
     // The files the session has named to its client. It outlives a connection, as the session does.
     let mut named = HashSet::new();
     loop {

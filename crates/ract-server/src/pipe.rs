@@ -41,6 +41,9 @@ pub struct Init {
     pub filename: String,
     pub pointer: PointerMode,
     pub assets: AssetPolicy,
+    /// See `ract_dom::JsLimits`.
+    pub js_memory_bytes: u64,
+    pub js_turn: Duration,
 }
 
 /// The session a worker is to run, for its first client.
