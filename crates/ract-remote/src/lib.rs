@@ -332,8 +332,8 @@ mod tests {
     fn truncated_bytes_an_unknown_variant_and_trailing_bytes_are_errors() {
         let bytes = encode(&frame_with(text("hello".to_string()))).unwrap();
         assert!(matches!(decode::<ServerMsg>(&bytes[..bytes.len() - 1]), Err(WireError::Codec(_))), "truncated");
-        // Variant index 9 does not exist in ServerMsg.
-        assert!(matches!(decode::<ServerMsg>(&[9]), Err(WireError::Codec(_))), "unknown variant");
+        // ServerMsg has no variant of index 127, the last that takes one byte.
+        assert!(matches!(decode::<ServerMsg>(&[127]), Err(WireError::Codec(_))), "unknown variant");
         let mut extra = bytes.clone();
         extra.push(0);
         assert!(matches!(decode::<ServerMsg>(&extra), Err(WireError::Codec(_))), "trailing byte");
