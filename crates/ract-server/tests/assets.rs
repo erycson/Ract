@@ -27,7 +27,7 @@ fn start(options: Options) -> SocketAddr {
 
 fn connect(addr: SocketAddr) -> Link {
     let mut link = Link::connect(addr).expect("a connection");
-    let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None };
+    let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None, max_asset_bytes: u64::MAX };
     link.queue(encode(&hello).expect("a hello"));
     link
 }

@@ -25,7 +25,7 @@ fn a_flood_of_messages_ends_the_connection_with_the_reason() {
     });
 
     let mut link = Link::connect(addr).expect("a connection");
-    let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None };
+    let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None, max_asset_bytes: u64::MAX };
     link.queue(encode(&hello).expect("a hello"));
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut welcomed = false;

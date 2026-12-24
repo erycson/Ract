@@ -6,7 +6,7 @@ use std::sync::Once;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ract_client::{Assets, Client};
+use ract_client::{Assets, Client, ClientOptions};
 use ract_remote::{AssetPolicy, Source, MAX_MESSAGE_BYTES};
 use ract_server::{serve, AppSpec, Options};
 
@@ -77,6 +77,22 @@ fn a_requested_file_larger_than_one_message_arrives_whole() {
 fn a_requested_file_over_the_limit_is_given_up_and_the_session_goes_on() {
     let options = Options { assets: AssetPolicy::new(Source::Local), max_asset_bytes: 1 << 20, ..Options::default() };
     let mut client = connect(start(FONT_CSS, FONT_APP, options));
+    client.wait_frame(Duration::from_secs(30)).expect("the first frame");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !client.mirror().needs().is_empty() {
+        client.poll().expect("the session goes on");
+        assert!(Instant::now() < deadline, "the client still waits");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_file_over_the_clients_limit_is_unavailable_and_the_session_goes_on() {
+    let options = Options { assets: AssetPolicy::new(Source::Local), ..Options::default() };
+    let addr = start(FONT_CSS, FONT_APP, options);
+    // The client takes less than the server sends by default.
+    let limit = ClientOptions { max_asset_bytes: 1 << 20, ..ClientOptions::default() };
+    let mut client = Client::start(addr, 400, 300, 1.0, limit);
     client.wait_frame(Duration::from_secs(30)).expect("the first frame");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !client.mirror().needs().is_empty() {

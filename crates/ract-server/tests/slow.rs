@@ -56,7 +56,7 @@ fn kept_open(mut stream: TcpStream, request: &[u8], gap: Duration, max: Duration
 /// Connects, says hello, and returns the server's first message.
 fn welcome(addr: SocketAddr) -> Result<ServerMsg, String> {
     let mut link = Link::connect(addr).map_err(|e| e.to_string())?;
-    let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None };
+    let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None, max_asset_bytes: u64::MAX };
     link.queue(encode(&hello).map_err(|e| e.to_string())?);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

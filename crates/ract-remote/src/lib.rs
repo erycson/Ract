@@ -109,8 +109,9 @@ pub enum ServerMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
     /// The protocol version the client speaks, the window's size in device pixels, its scale factor, and the token of the
-    /// session to resume, if the client has one.
-    Hello { version: u32, width: u32, height: u32, scale: f32, resume: Option<Token> },
+    /// session to resume, if the client has one. `max_asset_bytes` is the largest file or message the client takes: the server
+    /// sends nothing over it, or over its own limit if that is smaller.
+    Hello { version: u32, width: u32, height: u32, scale: f32, resume: Option<Token>, max_asset_bytes: u64 },
     Input(InputEvent),
     /// The client could not get the file with this digest from its own source, so the server sends its bytes. Appended
     /// after `Input`.
@@ -279,7 +280,7 @@ mod tests {
             assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
         }
         for resume in [None, Some(Token(vec![1; TOKEN_BYTES]))] {
-            let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 1600, height: 1000, scale: 1.25, resume };
+            let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 1600, height: 1000, scale: 1.25, resume, max_asset_bytes: 1 };
             assert_eq!(decode::<ClientMsg>(&encode(&hello).unwrap()).unwrap(), hello);
         }
     }

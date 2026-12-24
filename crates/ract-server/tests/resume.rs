@@ -70,7 +70,7 @@ impl Peer {
     fn connect(addr: SocketAddr, resume: Option<Token>) -> Result<(Peer, Welcome), String> {
         let link = Link::connect(addr).map_err(|e| e.to_string())?;
         let mut peer = Peer { link, mirror: Mirror::default(), heartbeat: Heartbeat::default() };
-        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume };
+        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume, max_asset_bytes: u64::MAX };
         peer.link.queue(encode(&hello).map_err(|e| e.to_string())?);
         let deadline = Instant::now() + Duration::from_secs(10);
         let msg = peer.next(deadline)?.ok_or_else(|| "no welcome in time".to_string())?;

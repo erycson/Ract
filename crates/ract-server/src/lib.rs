@@ -183,8 +183,9 @@ impl Drop for Slot {
     }
 }
 
-/// A connection handed to the parked session it resumes: the link, and the slot it holds.
-type Handoff = (Link, Slot);
+/// A connection handed to the parked session it resumes: the link, the slot it holds, and the largest file or message its
+/// client takes.
+type Handoff = (Link, Slot, usize);
 
 /// What a session's token is in the table.
 enum Entry {
@@ -330,14 +331,16 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
     // The handshake and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
     let deadline = Instant::now() + HELLO_TIMEOUT;
     let mut link = Link::accept_by(stream, deadline).map_err(|e| e.to_string())?;
-    let (width, height, scale, resume) = match first_message(&mut link, deadline)? {
-        ClientMsg::Hello { version, width, height, scale, resume } => {
+    let (width, height, scale, resume, limit) = match first_message(&mut link, deadline)? {
+        ClientMsg::Hello { version, width, height, scale, resume, max_asset_bytes } => {
             if version != PROTOCOL_VERSION {
                 // The client is told this server's version, so it can say which two versions met. Then the connection ends.
                 let _ = link.refuse(&version_refusal(PROTOCOL_VERSION));
                 return Err(format!("protocol version {version}, this server speaks {PROTOCOL_VERSION}"));
             }
-            (width, height, scale, resume)
+            // What goes to this client is within both limits.
+            let limit = usize::try_from(max_asset_bytes).unwrap_or(usize::MAX).min(shared.options.max_asset_bytes);
+            (width, height, scale, resume, limit)
         }
         ClientMsg::Input(_) => return Err("input before the Hello".to_string()),
         ClientMsg::Want { .. } => return Err("an asset request before the Hello".to_string()),
@@ -350,11 +353,11 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
         // A token that does not resume is an expired session, which the client is told of and gets a new one for.
         kind = Resume::Expired;
         if token.len() == TOKEN_BYTES {
-            match shared.resume(&token, (link, slot)) {
+            match shared.resume(&token, (link, slot, limit)) {
                 Ok(()) => return Ok(()),
                 // The connection is dropped here, which closes it: the client tries again after a while.
                 Err((_, Found::Live)) => return Err("the session is in use by another connection".to_string()),
-                Err(((back_link, back_slot), Found::Unknown)) => {
+                Err(((back_link, back_slot, _), Found::Unknown)) => {
                     link = back_link;
                     slot = back_slot;
                 }
@@ -377,7 +380,7 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
         (_, Some(why)) => return Err(format!("the client left while the app started: {why}")),
     };
     shared.insert_live(&token);
-    own(link, Some(slot), session, first, token, kind, shared)
+    own((link, slot, limit), session, first, token, kind, shared)
 }
 
 /// Runs `start` on this thread, which a session is pinned to, while another tends the connection: it pings, so that the
@@ -421,14 +424,15 @@ fn while_starting<T>(link: &mut Link, heartbeat: Heartbeat, start: impl FnOnce()
 /// Runs a session on this thread for as long as it has a connection or a client that may come back. `link` is its first
 /// connection. Returns when the session ends for good.
 fn own(
-    mut link: Link,
-    mut slot: Option<Slot>,
+    connection: Handoff,
     mut session: Session,
     mut first: Vec<ServerMsg>,
     token: Vec<u8>,
     mut kind: Resume,
     shared: &Shared,
 ) -> Result<(), String> {
+    let (mut link, slot, mut limit) = connection;
+    let mut slot = Some(slot);
     // The files the session has named to its client, which are the only ones it may ask for. It outlives a connection, as the
     // session does.
     let mut named = HashSet::new();
@@ -443,7 +447,7 @@ fn own(
         if kind == Resume::Resumed {
             session.resync();
         }
-        if let Stop::Failed(e) = serve_session(&mut link, &mut session, &mut named, std::mem::take(&mut first), &shared.options) {
+        if let Stop::Failed(e) = serve_session(&mut link, &mut session, &mut named, std::mem::take(&mut first), limit, &shared.options) {
             shared.forget(&token);
             return Err(e);
         }
@@ -464,6 +468,7 @@ fn own(
         };
         link = handoff.0;
         slot = Some(handoff.1);
+        limit = handoff.2;
         kind = Resume::Resumed;
     }
 }
@@ -498,10 +503,10 @@ fn serve_session(
     session: &mut Session,
     named: &mut HashSet<Digest>,
     first: Vec<ServerMsg>,
+    limit: usize,
     options: &Options,
 ) -> Stop {
     let heartbeat = options.heartbeat;
-    let limit = options.max_asset_bytes;
     let mut ordered: VecDeque<Outgoing> = VecDeque::new();
     let mut requested: VecDeque<Digest> = VecDeque::new();
     // The digests in `requested`, so that a file asked for twice waits once.
@@ -723,7 +728,7 @@ fn queue_messages(
 fn asset_of(session: &Session, digest: Digest, limit: usize) -> Result<Outgoing, String> {
     let data = session.asset(&digest).ok_or("the server cannot read it")?;
     if data.len() > limit {
-        return Err(format!("{} bytes, over the server's limit of {limit}", data.len()));
+        return Err(format!("{} bytes, over the limit of {limit}", data.len()));
     }
     Ok(Outgoing::asset(digest, data))
 }
@@ -757,7 +762,7 @@ mod tests {
         });
 
         let mut link = Link::connect(addr).expect("the handshake after the failed accept");
-        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None };
+        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume: None, max_asset_bytes: u64::MAX };
         link.queue(encode(&hello).unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

@@ -19,7 +19,7 @@ const APP: &str = r#"
 
 fn hello(addr: SocketAddr, resume: Option<Token>) -> Link {
     let mut link = Link::connect(addr).expect("a connection");
-    let msg = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume };
+    let msg = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume, max_asset_bytes: u64::MAX };
     link.queue(encode(&msg).expect("a hello"));
     link.service().expect("the hello goes out");
     link

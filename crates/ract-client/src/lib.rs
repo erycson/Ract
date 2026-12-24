@@ -805,7 +805,8 @@ impl Client {
             return;
         }
         let (width, height, scale) = self.size;
-        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width, height, scale, resume: self.token.clone() };
+        let max_asset_bytes = self.options.max_asset_bytes as u64;
+        let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width, height, scale, resume: self.token.clone(), max_asset_bytes };
         let Ok(hello) = encode(&hello) else {
             return;
         };
