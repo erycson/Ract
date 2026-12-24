@@ -179,7 +179,6 @@ fn typing_shows_at_once_while_the_answers_are_held_and_the_app_gets_all_of_it() 
     proxy.set(Mode::Freeze);
     for (typed, so_far) in [("a", "a"), ("bc", "abc"), ("d", "abcd")] {
         window.typed(typed);
-        window.poll_for(Duration::from_millis(50));
         assert!(window.shows(so_far), "{:?}", texts(&window.draw()));
         assert!(window.shows("Hello ."), "the app has not heard any of it");
     }
@@ -298,11 +297,11 @@ fn a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once() {
 
     proxy.set(Mode::Forward);
     window.until("the resume", |w| w.client.state() == ConnState::Online && w.shows("Count 1") && w.shows("Hello ab."));
-    window.poll_for(Duration::from_millis(300));
-    assert!(window.shows("Count 1"), "the click ran once: {:?}", texts(&window.draw()));
     assert_eq!(window.centre("Row 1"), place, "the list stands where it was");
+    // Acts run in order, so a second run of the click would show before the answer to this one.
     window.click("Measure");
     window.until_shown(&format!("Top {}", -moved.round()));
+    assert!(window.shows("Count 1"), "the click ran once: {:?}", texts(&window.draw()));
 }
 
 /// A field whose Enter sends its text and empties it, and a counter whose click adds to the count of its own render.
@@ -366,7 +365,7 @@ fn a_long_text_typed_while_away_drops_no_click() {
 }
 
 fn a_session_that_expired_is_replaced_by_a_new_screen_that_works() {
-    let proxy = Proxy::start(start(APP, Options { park_for: Duration::from_millis(300), ..common::options() }));
+    let proxy = Proxy::start(start(APP, Options { park_for: Duration::from_millis(50), ..common::options() }));
     let mut window = Window::open(proxy.addr);
     let states = record_states(&mut window.client);
     window.until_shown("Count 0");
@@ -377,7 +376,8 @@ fn a_session_that_expired_is_replaced_by_a_new_screen_that_works() {
 
     drop_connection(&proxy, &mut window);
     window.click("Click");
-    window.poll_for(Duration::from_millis(1000));
+    // Nothing tells the client that the server let the session go, so this gives it many times what it takes.
+    window.poll_for(Duration::from_secs(3));
     proxy.set(Mode::Forward);
     // The click was for the session that is gone.
     window.until_shown("Count 0");
@@ -417,20 +417,26 @@ fn a_client_that_stops_reading_gets_one_screen_for_all_it_missed() {
     let mut window = Window::open(start(TICKER, common::options()));
     window.until("the first screen", |w| tick(&w.client).is_some());
     let before = tick(&window.client).expect("a tick");
-    // The client reads nothing. What does not fit on the connection is never made.
-    thread::sleep(Duration::from_secs(3));
+    // While the client reads nothing the connection fills up, and what does not fit on it is never made: a jump in the ticks.
+    // How long that takes is the machine's business, so each round waits longer than the last.
     // Each update is checked against the ones before it, so one that was dropped would be an error here.
     let mut at = before;
     let mut screens = 0;
-    let end = Instant::now() + Duration::from_secs(60);
     let mut largest = 0;
-    while largest < 20 {
-        assert!(Instant::now() < end, "no jump: tick {at} after {screens} screens from {before}");
-        screens += window.client.poll().expect("a whole tree each time").frames;
-        let now = tick(&window.client).expect("a tick");
-        largest = largest.max(now - at);
-        at = now;
+    for pause in [1, 2, 4, 8, 16, 32] {
+        thread::sleep(Duration::from_secs(pause));
+        let end = Instant::now() + Duration::from_secs(10);
+        while largest < 20 && Instant::now() < end {
+            screens += window.client.poll().expect("a whole tree each time").frames;
+            let now = tick(&window.client).expect("a tick");
+            largest = largest.max(now - at);
+            at = now;
+        }
+        if largest >= 20 {
+            break;
+        }
     }
+    assert!(largest >= 20, "no jump: tick {at} after {screens} screens from {before}");
     assert!(at - before > screens as u32, "{} ticks in {screens} screens", at - before);
     // The connection keeps up again afterwards.
     window.until("another tick", |w| tick(&w.client).is_some_and(|now| now > at + 3));

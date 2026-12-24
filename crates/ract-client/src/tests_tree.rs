@@ -875,6 +875,59 @@ fn the_deepest_tree_a_server_may_send_draws_on_the_windows_stack() {
     std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(run).unwrap().join().unwrap();
 }
 
+/// The same with every kind of box that takes other code to lay out and paint, each with a style of nested `before_style`s.
+#[test]
+fn the_deepest_tree_of_mixed_boxes_draws_on_the_windows_stack() {
+    use aura_layout::{DisplayMode, Style, TableRole};
+    let run = || {
+        let mut builder = TreeBuilder::new();
+        let mut before = Style::default();
+        for _ in 0..8 {
+            before = Style { before_style: Some(Box::new(before)), ..Style::default() };
+        }
+        let role = DisplayMode::TableRole;
+        let styles = [
+            DisplayMode::Table,
+            role(TableRole::RowGroup),
+            role(TableRole::Row),
+            role(TableRole::Cell),
+            DisplayMode::Grid,
+            DisplayMode::Block,
+            DisplayMode::Flex,
+        ]
+        .map(|display| builder.style(&Style { display, before_style: Some(Box::new(before.clone())), ..Style::default() }));
+        let mut node = builder.node(Node::Span { style: styles[5], text: "Deep".into() });
+        for level in (0..ract_remote::tree::MAX_TREE_DEPTH as usize - 1).rev() {
+            let (style, children) = (styles[level % styles.len()], vec![node]);
+            node = builder.node(match level % styles.len() {
+                5 => Node::ScrollView { id: format!("view-{level}"), style, children },
+                6 => Node::Button {
+                    style,
+                    hover_style: Some(styles[4]),
+                    ancestor_hover_style: None,
+                    hover_anchor: false,
+                    click: Some(Target(level as u64 + 1)),
+                    children,
+                    select: None,
+                },
+                _ => Node::Div {
+                    style,
+                    hover_style: Some(styles[4]),
+                    ancestor_hover_style: None,
+                    hover_anchor: false,
+                    click: Some(Target(level as u64 + 1)),
+                    children,
+                },
+            });
+        }
+        let mut screen = TreeScreen::new();
+        screen.apply(first_update(&builder.finish(node))).unwrap();
+        let commands = screen.draw(&mut Mirror::default(), &mut TextFonts::new(), SIZE, 1.0).unwrap();
+        assert_eq!(texts(&commands), ["Deep"]);
+    };
+    std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(run).unwrap().join().unwrap();
+}
+
 /// A client with no connection, which keeps its input, as it is while one drops.
 fn away() -> Client {
     let mut client =
