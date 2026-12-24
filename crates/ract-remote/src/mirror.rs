@@ -598,8 +598,9 @@ impl Mirror {
                     touched = true;
                     // The middle of the part of the path inside the box lies inside it; the clamp keeps rounding inside too.
                     let t = (t0 + t1) / 2.0;
-                    let x = (from.0 + (to.0 - from.0) * t).clamp(region.x, region.x + region.width);
-                    let y = (from.1 + (to.1 - from.1) * t).clamp(region.y, region.y + region.height);
+                    // Not `clamp`, which panics on a box the server gave a negative or undefined size.
+                    let x = (from.0 + (to.0 - from.0) * t).max(region.x).min(region.x + region.width);
+                    let y = (from.1 + (to.1 - from.1) * t).max(region.y).min(region.y + region.height);
                     crossed.push((t, (x, y)));
                 }
             }
@@ -789,7 +790,9 @@ impl Mirror {
                     let clip = clip_at(&views, at);
                     slots.push(Slot { slot: *slot, quad, clip });
                 }
-                DisplayCommand::Select(slot) => selects.push(*slot),
+                // A popup of rows with no height cannot be scrolled, so such a select is left to the server.
+                DisplayCommand::Select(slot) if slot.look.font_size > 0.0 => selects.push(*slot),
+                DisplayCommand::Select(_) => {}
                 DisplayCommand::Pointer(rect) => regions.push(rect),
                 cmd => display.push(cmd),
             }
@@ -1234,6 +1237,31 @@ mod tests {
         mirror.apply(ServerMsg::Frame(FrameSender::default().update(&list))).unwrap();
         assert!(mirror.display().is_empty(), "a pointer marker draws nothing");
         mirror
+    }
+
+    #[test]
+    fn a_pointer_box_turned_inside_out_does_not_panic() {
+        let rect = ComputedRect { x: 10.0, y: 10.0, width: -5.0, height: -5.0 };
+        let mirror = pointer_frame(&[rect]);
+        assert!(mirror.pointer_path(Some((0.0, 0.0)), (20.0, 20.0)).is_some());
+    }
+
+    #[test]
+    fn a_select_whose_rows_would_have_no_height_is_not_opened() {
+        let mut frame = select_frame(20, 15);
+        if let DisplayCommand::Select(slot) = &mut frame[0] {
+            slot.look.font_size = -6.5;
+        }
+        let mut mirror = Mirror::default();
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&frame))).unwrap();
+        mirror.route(Event::PointerDown { button: Button::Left, x: 20.0, y: 20.0 });
+        mirror.route(Event::PointerUp { button: Button::Left, x: 20.0, y: 20.0 });
+        // With the popup open, a wheel turn over rows of no height overflows.
+        if mirror.popup_open() {
+            let lay = select::layout(&mirror.selects()[0]);
+            mirror.route(Event::Wheel { x: lay.box_rect.x + 5.0, y: lay.box_rect.y + 1.0, dx: 0.0, dy: -100.0 });
+        }
+        assert!(!mirror.popup_open());
     }
 
     #[test]
