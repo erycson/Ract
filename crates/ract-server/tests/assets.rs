@@ -1,11 +1,12 @@
 //! What the server answers when a client asks for the bytes of a file.
 
 use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_net::Link;
-use ract_remote::{decode, encode, ClientMsg, ServerMsg, PROTOCOL_VERSION};
+use ract_remote::{decode, encode, AssetPolicy, ClientMsg, Digest, ServerMsg, Source, PROTOCOL_VERSION};
 use ract_server::{serve, AppSpec, Options};
 
 const APP: &str = r#"
@@ -76,4 +77,69 @@ fn a_client_that_asks_for_more_files_than_the_app_has_is_answered_and_kept() {
         answered += u32::from(matches!(msg, ServerMsg::AssetUnavailable { .. }));
         (answered == 1500).then_some(())
     });
+}
+
+/// Starts an app with one font file of `len` bytes, which the client is told of by reference. Returns the connection and the
+/// file's digest and path.
+fn with_font(name: &str, len: usize, max_asset_bytes: usize) -> (Link, Digest, PathBuf) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("server-assets-public");
+    std::fs::create_dir_all(dir.join("fonts")).expect("the public folder");
+    let file = dir.join(format!("fonts/{name}.woff2"));
+    std::fs::write(&file, vec![name.len() as u8; len]).expect("the font");
+    // Every test here names the same folder.
+    std::env::set_var("RACT_PUBLIC_DIR", &dir);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
+    let addr = listener.local_addr().expect("the listener's address");
+    let css = format!(r#"@font-face {{ font-family: "Ract Test"; src: url("/fonts/{name}.woff2"); }}"#);
+    let app = AppSpec { css, source: APP.to_string(), filename: "App.tsx".to_string() };
+    let options = Options { assets: AssetPolicy::new(Source::Local), max_asset_bytes, ..Options::default() };
+    thread::spawn(move || {
+        let _ = serve(listener, app, options);
+    });
+    let mut link = connect(addr);
+    let digest = wait_for(&mut link, |msg| match msg {
+        ServerMsg::FontRef { digest, .. } => Some(digest),
+        _ => None,
+    });
+    (link, digest, file)
+}
+
+/// The answers about files that arrive in the next half second.
+fn answers(link: &mut Link) -> Vec<ServerMsg> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut found = Vec::new();
+    while Instant::now() < deadline {
+        link.service().expect("the connection");
+        while let Some(bytes) = link.recv().expect("the connection") {
+            let msg: ServerMsg = decode(&bytes).expect("a message");
+            if matches!(msg, ServerMsg::AssetBytes { .. } | ServerMsg::AssetUnavailable { .. }) {
+                found.push(msg);
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    found
+}
+
+fn want(link: &mut Link, digest: Digest) -> Vec<ServerMsg> {
+    link.queue(encode(&ClientMsg::Want { digest }).expect("a request"));
+    answers(link)
+}
+
+#[test]
+fn a_file_is_sent_once_on_a_connection() {
+    let (mut link, digest, _) = with_font("once", 1000, 1 << 20);
+    assert_eq!(want(&mut link, digest).len(), 1, "the file was not sent");
+    assert_eq!(want(&mut link, digest), Vec::new(), "the file was read and sent again");
+}
+
+#[test]
+fn a_file_that_cannot_be_sent_is_not_read_again() {
+    let (mut link, digest, file) = with_font("large", 2000, 1000);
+    let first = want(&mut link, digest);
+    assert!(matches!(&first[..], [ServerMsg::AssetUnavailable { reason, .. }] if reason.contains("limit")), "{first:?}");
+    // Reading it again would give another reason.
+    std::fs::remove_file(file).expect("the font");
+    assert_eq!(want(&mut link, digest), first);
 }

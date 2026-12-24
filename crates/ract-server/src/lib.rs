@@ -38,9 +38,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_millis(1);
 /// How long the accept loop waits after an error from `accept`, before it tries again.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
-/// The requests for files the session never named that wait for their answer at once. Only a client that makes digests up
-/// sends them, so past this they are dropped with no answer.
-const MAX_UNKNOWN_REQUESTS: usize = 4096;
+/// The refusals of requests that wait to go out at once. Only a client that makes digests up, or repeats itself, sends such
+/// requests, so past this they are dropped with no answer.
+const MAX_REFUSALS: usize = 4096;
 
 /// How long a refused client is read after the reason was sent, so that it gets the reason: a socket closed with bytes
 /// still unread is reset, and the reset may overtake it.
@@ -511,8 +511,10 @@ fn serve_session(
     let mut requested: VecDeque<Digest> = VecDeque::new();
     // The digests in `requested`, so that a file asked for twice waits once.
     let mut waiting: HashSet<Digest> = HashSet::new();
-    // The requests for files the session never named, which are only told so.
-    let mut unknown: VecDeque<Digest> = VecDeque::new();
+    // What became of each file asked for on this connection: sent (None), or why it cannot be. A file is read once.
+    let mut answered: HashMap<Digest, Option<String>> = HashMap::new();
+    // The requests answered with a reason alone: for a file the session never named, or one that could not be sent before.
+    let mut refusals: VecDeque<(Digest, String)> = VecDeque::new();
     let mut file: Option<(Digest, Outgoing)> = None;
     // The acknowledgement waiting for the link to be free. Only the latest is kept: a client waits for the ack of the last
     // pointer message it sent, so a client that reads slowly does not make a queue of them.
@@ -557,12 +559,19 @@ fn serve_session(
                 // The bytes of a file the client could not get from its own folder or a URL. They go when their turn comes.
                 Ok(ClientMsg::Want { digest }) => {
                     let sending = file.as_ref().is_some_and(|(current, _)| *current == digest);
-                    if !named.contains(&digest) {
-                        if unknown.len() < MAX_UNKNOWN_REQUESTS {
-                            unknown.push_back(digest);
+                    let refusal = match answered.get(&digest) {
+                        _ if !named.contains(&digest) => Some("the app has not named this file".to_string()),
+                        Some(Some(reason)) => Some(reason.clone()),
+                        Some(None) => None,
+                        None => {
+                            if !sending && waiting.insert(digest) {
+                                requested.push_back(digest);
+                            }
+                            None
                         }
-                    } else if !sending && waiting.insert(digest) {
-                        requested.push_back(digest);
+                    };
+                    if let Some(reason) = refusal.filter(|_| refusals.len() < MAX_REFUSALS) {
+                        refusals.push_back((digest, reason));
                     }
                 }
                 Ok(ClientMsg::Hello { .. }) => return Stop::Failed("a second Hello".to_string()),
@@ -607,8 +616,7 @@ fn serve_session(
                 ordered.pop_front();
             }
             if ordered.is_empty() {
-                while let Some(digest) = unknown.pop_front() {
-                    let reason = "the app has not named this file".to_string();
+                while let Some((digest, reason)) = refusals.pop_front() {
                     match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
                         Ok(bytes) => link.queue(bytes),
                         Err(e) => return Stop::Failed(e.to_string()),
@@ -619,11 +627,17 @@ fn serve_session(
                     if let Some(digest) = requested.pop_front() {
                         waiting.remove(&digest);
                         match asset_of(session, digest, limit) {
-                            Ok(out) => file = Some((digest, out)),
-                            Err(reason) => match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
-                                Ok(bytes) => link.queue(bytes),
-                                Err(e) => return Stop::Failed(e.to_string()),
-                            },
+                            Ok(out) => {
+                                answered.insert(digest, None);
+                                file = Some((digest, out));
+                            }
+                            Err(reason) => {
+                                answered.insert(digest, Some(reason.clone()));
+                                match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
+                                    Ok(bytes) => link.queue(bytes),
+                                    Err(e) => return Stop::Failed(e.to_string()),
+                                }
+                            }
                         }
                         busy = true;
                     }
