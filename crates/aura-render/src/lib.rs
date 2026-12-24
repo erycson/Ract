@@ -117,6 +117,7 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, img.into_raw()))
 }
 
+#[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
 pub(crate) fn decode_font_bytes(data: Vec<u8>) -> Option<Vec<u8>> {
     if data.starts_with(b"wOF2") {
         wuff::decompress_woff2(&data).ok()
@@ -205,6 +206,7 @@ fn rasterize_tree(tree: &resvg::usvg::Tree, target_w: u32, target_h: u32) -> Opt
     Some((target_w.max(1), target_h.max(1), data))
 }
 
+#[cfg_attr(not(feature = "backend-wgpu"), allow(dead_code))]
 pub(crate) fn resize_rgba_lanczos3(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     if let Some(img) = image::RgbaImage::from_raw(sw, sh, src.to_vec()) {
         let resized =
