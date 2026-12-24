@@ -88,7 +88,10 @@ impl RenderState {
         let resolve_dim = |s_val: aura_core::Val, p_val: Option<f32>, fallback_px: f32, vp_px: f32| -> (f32, Option<aura_core::Val>) {
             match s_val {
                 aura_core::Val::Px(v) if v > 0.0 => (v, None),
-                aura_core::Val::Percent(pct) if pct > 0.0 => ((vp_px * pct / 100.0).max(16.0), None),
+                // The box sizes a percentage. The bitmap takes the attribute's size, and the viewport's share without one.
+                aura_core::Val::Percent(pct) if pct > 0.0 => {
+                    (p_val.map_or_else(|| (vp_px * pct / 100.0).max(16.0), |pv| pv.clamp(1.0, 4096.0)), None)
+                }
                 aura_core::Val::Viewport { vw, vh, px } => {
                     let v = (1280.0 * vw / 100.0 + 800.0 * vh / 100.0 + px).max(16.0);
                     (v, None)
@@ -124,7 +127,11 @@ impl RenderState {
 
         let default_w = prop_w.unwrap_or(if props.and_then(|p| get_str(p, "viewBox")).is_some() { 18.0 } else { 18.0 });
         let (w_px, layout_w) = resolve_dim(eff_w_val, prop_w, default_w, 1280.0);
-        let (h_px, layout_h) = resolve_dim(eff_h_val, prop_h, w_px * (vb_h / vb_w), 800.0);
+        let (mut h_px, layout_h) = resolve_dim(eff_h_val, prop_h, w_px * (vb_h / vb_w), 800.0);
+        // With no size of its own the bitmap keeps the viewBox's shape, so the icon is not stretched into its box.
+        if prop_h.is_none() && matches!(eff_h_val, aura_core::Val::Percent(_)) {
+            h_px = w_px * (vb_h / vb_w);
+        }
 
         let preserve_aspect = props
             .and_then(|p| get_str(p, "preserveAspectRatio"))

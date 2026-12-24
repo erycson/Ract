@@ -3629,6 +3629,38 @@ mod tests {
         assert!(inked * 10 < (image.width * image.height) as usize, "a chevron covers under a tenth of its box: {inked} pixels");
     }
 
+    #[test]
+    fn a_percentage_sized_svg_takes_its_box_and_does_not_size_it() {
+        // Bruno's button icon: a 14px span whose 14px svg is set to fill it.
+        let css = ".icon { display: flex; width: 14px; height: 14px; } .icon svg { width: 100%; height: 100%; }";
+        let engine = Rc::new(RefCell::new(JsEngine::new(css).unwrap()));
+        engine
+            .borrow_mut()
+            .eval_script(
+                r#"
+                __ract_set_root(function Icon() {
+                    return Ract.createElement("span", { className: "icon" },
+                        Ract.createElement("svg", { viewBox: "0 0 24 24", width: 14, height: 14 },
+                            Ract.createElement("path", { d: "M4 12h16M12 4v16" })));
+                });
+                "#,
+            )
+            .unwrap();
+        render_until(&engine, "the icon", |el| find_image(el).is_some());
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        fn find_box(el: &Element) -> Option<&aura_core::Style> {
+            match el {
+                Element::Div { style, children, .. } if matches!(children.as_slice(), [Element::Image(_)]) => Some(style),
+                Element::Div { children, .. } | Element::Fragment(children) => children.iter().find_map(find_box),
+                _ => None,
+            }
+        }
+        let style = find_box(&el).expect("the span holds the image");
+        assert_eq!((style.width, style.min_width), (aura_core::Val::Px(14.0), aura_core::Val::Auto));
+        let image = find_image(&el).unwrap();
+        assert_eq!(image.width, image.height, "the bitmap has the icon's shape, not the viewport's");
+    }
+
     /// The style of the first text run that reads `text` in a render tree.
     fn text_style(el: &Element, text: &str) -> Option<aura_core::Style> {
         match el {

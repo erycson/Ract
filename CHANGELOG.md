@@ -91,6 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   / `go`, `location.assign` / `replace` and setters, `popstate` and `hashchange` events.
 
 ### Fixed
+- An `<svg>` sized in percentages takes the size of its box. In a `<span>` or another text element it used to force that
+  box to the viewport's width, which pushed its siblings and squeezed the rest of the page (Bruno's sidebar and Quick
+  Actions buttons), and an icon without a pixel size was rasterized in the viewport's shape and stretched into its box.
 - Escapes in CSS strings (`content`, `url()`, font family names) are decoded; `'\2022'` showed as text.
 - The GDI backend draws a shrunk image the way Chromium does: the mip level not below the destination, sampled
   bilinearly at the exact geometry. A cover background was resampled twice and came out blurred.

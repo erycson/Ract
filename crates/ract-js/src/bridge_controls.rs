@@ -260,20 +260,22 @@ impl RenderState {
         }
         if children.len() == 1 {
             if let Element::Image(ref img) = children[0] {
-                let iw = match img.style.width {
-                    aura_core::Val::Px(v) => v,
-                    _ => img.width as f32,
+                // A percentage side follows the box, so it says nothing about the box's own size.
+                let side = |val: aura_core::Val, natural: u32| match val {
+                    aura_core::Val::Px(v) => Some(v),
+                    aura_core::Val::Auto => Some(natural as f32),
+                    _ => None,
                 };
-                let ih = match img.style.height {
-                    aura_core::Val::Px(v) => v,
-                    _ => img.height as f32,
-                };
-                s.min_width = aura_core::Val::Px(iw);
-                if matches!(s.width, aura_core::Val::Auto) {
-                    s.width = aura_core::Val::Px(iw);
+                if let Some(iw) = side(img.style.width, img.width) {
+                    s.min_width = aura_core::Val::Px(iw);
+                    if matches!(s.width, aura_core::Val::Auto) {
+                        s.width = aura_core::Val::Px(iw);
+                    }
                 }
-                if matches!(s.height, aura_core::Val::Auto) {
-                    s.height = aura_core::Val::Px(ih);
+                if let Some(ih) = side(img.style.height, img.height) {
+                    if matches!(s.height, aura_core::Val::Auto) {
+                        s.height = aura_core::Val::Px(ih);
+                    }
                 }
                 s.flex_shrink = 0.0;
             }
