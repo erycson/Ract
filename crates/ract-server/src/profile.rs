@@ -35,8 +35,11 @@ impl Profiles {
         getrandom::getrandom(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
         let dir = root.join(format!("server-{:016x}", u64::from_le_bytes(random)));
         fs::create_dir(&dir)?;
-        let lock = File::create_new(dir.join(LOCK))?;
+        // Locked before it has the name another server looks for, which would take this folder for an abandoned one.
+        let unnamed = dir.join("new.lock");
+        let lock = File::create_new(&unnamed)?;
         lock.lock()?;
+        fs::rename(&unnamed, dir.join(LOCK))?;
         Ok(Self { dir, made: AtomicU64::new(0), _lock: lock })
     }
 
