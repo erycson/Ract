@@ -54,7 +54,7 @@ impl Endpoint {
     /// The host as others know it: a zone names an interface of this machine.
     fn host_without_zone(&self) -> &str {
         match self.host.split_once('%') {
-            Some((ip, zone)) if ip.parse::<Ipv6Addr>().is_ok() && is_zone(zone) => ip,
+            Some((ip, _)) if is_ipv6(&self.host) => ip,
             _ => &self.host,
         }
     }
@@ -69,6 +69,12 @@ impl Endpoint {
 /// Whether `zone` may be what follows the `%` of an IPv6 address: the number of an interface, or its name.
 fn is_zone(zone: &str) -> bool {
     !zone.is_empty() && zone.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Whether `host` is an IPv6 address, with or without a zone.
+fn is_ipv6(host: &str) -> bool {
+    let (ip, zone) = host.split_once('%').map_or((host, None), |(ip, zone)| (ip, Some(zone)));
+    ip.parse::<Ipv6Addr>().is_ok() && zone.is_none_or(is_zone)
 }
 
 /// The address that `host` is, if it is one whose zone, if any, is a number.
@@ -116,6 +122,9 @@ impl FromStr for Endpoint {
         let (host, port) = match rest.strip_prefix('[') {
             Some(rest) => {
                 let (host, after) = rest.split_once(']').ok_or_else(|| wrong("a [ with no ]"))?;
+                if !is_ipv6(host) {
+                    return Err(wrong("something other than an IPv6 address in [ ]"));
+                }
                 match after.strip_prefix(':') {
                     Some(port) => (host, Some(port)),
                     None if after.is_empty() => (host, None),
@@ -128,7 +137,11 @@ impl FromStr for Endpoint {
             },
         };
         let port = match port {
-            Some(port) => port.parse().map_err(|_| wrong("the port is not a number from 0 to 65535"))?,
+            // `parse` alone would take a sign.
+            Some(port) => Some(port)
+                .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|port| port.parse().ok())
+                .ok_or_else(|| wrong("the port is not a number from 0 to 65535"))?,
             None => default_port.ok_or_else(|| wrong("no port"))?,
         };
         let endpoint = Self { host: host.to_string(), port, secure, addr: literal(host, port) };
@@ -193,6 +206,14 @@ mod tests {
             "::1:7878",
             "[::1:7878",
             "[::1]7878",
+            "host:+80",
+            "host:-0",
+            "host:",
+            "[example.com]:1",
+            "[127.0.0.1]:1",
+            "[::1%]:1",
+            "[::1% 3]:1",
+            "host%3:1",
         ] {
             assert!(text.parse::<Endpoint>().is_err(), "{text:?} was taken");
         }
