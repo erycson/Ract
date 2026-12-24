@@ -269,6 +269,8 @@ impl Mirror {
             ServerMsg::Welcome { .. } | ServerMsg::Ack { .. } => Ok(()),
             // The pieces are put together before they reach the mirror (see `Assembler`).
             ServerMsg::Chunk { .. } => Err(WireError::BadChunk),
+            // A mirror draws the display list of the other modes.
+            ServerMsg::Tree(_) => Err(WireError::BadTree("a tree on a connection that draws commands")),
             ServerMsg::Image(image) => {
                 let bytes = image.rgba.len();
                 if !self.held_bytes.fits(bytes) {

@@ -8,6 +8,10 @@
 //! the protocol version it speaks (`PROTOCOL_VERSION`) and its window size, then `InputEvent`s, which the server runs through
 //! an `InputGate`. A server of another version refuses the connection with a close frame (`version_refusal`).
 //!
+//! A server in `PointerMode::Tree` sends the screen's tree in place of its display list: `Tree`, one `TreeUpdate` per
+//! screen that changed (`tree`). The client lays it out, draws it and resolves its interaction itself, and sends an `Act`
+//! only for what the app's code has to run. Images and fonts travel as they do with a display list.
+//!
 //! An asset file the developer keeps on the client, or at a URL, goes as a reference instead: `FontRef` and `ImageRef`
 //! name the file's path and digest and where to get it (`asset`). The client takes the bytes from there, checks the
 //! digest, and asks the server with `ClientMsg::Want` only if it cannot; the server answers with `AssetBytes`.
@@ -30,6 +34,7 @@ pub use frame::{FrameSender, FrameUpdate, Screen, MAX_FRAME_COMMANDS};
 pub use input::{check_resize, Button, Event, InputEvent, InputGate};
 pub use mirror::{Mirror, Need};
 pub use transfer::{Assembler, ChunkOf, Outgoing, CHUNK_BYTES, DEFAULT_MAX_ASSET_BYTES};
+pub use tree::{Act, TreeUpdate};
 
 use std::fmt;
 
@@ -45,7 +50,7 @@ pub const TOKEN_BYTES: usize = 32;
 
 /// The version of this wire protocol, which the client sends in its `Hello`. It changes whenever a message's encoding or
 /// meaning changes. A server with another version refuses the connection (see `version_refusal`).
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The secret that lets a client resume its session after its connection drops. It is never printed: `Debug` hides it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,12 +74,15 @@ pub enum Resume {
 
 /// How the input reaches the server, as the server is set up (`ract-server --pointer`). `Events` is the default: the client
 /// resolves the hover states and the selects it can, and sends the server the pointer only where a box takes it. `Stream`
-/// sends every input as it happens, and the server paints every state: the client resolves nothing itself.
+/// sends every input as it happens, and the server paints every state: the client resolves nothing itself. `Tree` sends the
+/// screen's tree, not a display list: the client runs the engine on it, and sends an `Act` where the app has a handler.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PointerMode {
     #[default]
     Events,
     Stream,
+    /// Last in the enum, so the earlier modes keep their numbers on the wire.
+    Tree,
 }
 
 /// A message from the server to the client.
@@ -106,6 +114,10 @@ pub enum ServerMsg {
     /// A piece of a file or of a message too large for one (see `transfer`). `total` is the length of the whole, and the
     /// pieces of one come in order.
     Chunk { of: ChunkOf, total: u64, data: Vec<u8> },
+    /// A screen, in `PointerMode::Tree`: what the client lacks of its tree. The images and fonts it uses go before it. An
+    /// input or act that left the screen as it was has no update, so an `Ack` with its number answers it. Appended after
+    /// `Chunk`.
+    Tree(TreeUpdate),
 }
 
 /// A message from the client to the server. The first one must be `Hello`, which gives the window the session lays out.
@@ -119,6 +131,9 @@ pub enum ClientMsg {
     /// The client could not get the file with this digest from its own source, so the server sends its bytes. Appended
     /// after `Input`.
     Want { digest: Digest },
+    /// What the user did where the app has a handler, in `PointerMode::Tree`. It shares the numbers of the `InputEvent`s,
+    /// so `Welcome::input_seq` covers both. Appended after `Want`.
+    Act(Act),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -281,6 +296,12 @@ mod tests {
                 input_seq: 0,
                 pointer: PointerMode::Stream,
             },
+            ServerMsg::Welcome {
+                token: Token(vec![7; TOKEN_BYTES]),
+                resume: Resume::New,
+                input_seq: 0,
+                pointer: PointerMode::Tree,
+            },
         ];
         for msg in msgs {
             assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
@@ -319,6 +340,27 @@ mod tests {
         }
         let want = ClientMsg::Want { digest };
         assert_eq!(decode::<ClientMsg>(&encode(&want).unwrap()).unwrap(), want);
+    }
+
+    #[test]
+    fn a_tree_and_an_act_round_trip_and_keep_their_place_in_the_enums() {
+        let mut builder = tree::TreeBuilder::new();
+        let style = builder.style(&aura_layout::Style::default());
+        let root = builder.node(tree::Node::Span { style, text: "hi".to_string() });
+        let update = tree::TreeSender::default().update(&builder.finish(root), 5).unwrap().unwrap();
+        let msg = ServerMsg::Tree(update);
+        let bytes = encode(&msg).unwrap();
+        assert_eq!(bytes[0], 11, "appended after Chunk");
+        assert_eq!(decode::<ServerMsg>(&bytes).unwrap(), msg);
+        let chunk = ServerMsg::Chunk { of: ChunkOf::Message, total: 1, data: vec![0] };
+        assert_eq!(encode(&chunk).unwrap()[0], 10, "the earlier messages keep their numbers");
+
+        let act = ClientMsg::Act(Act { target: tree::Target(1), frame: 2, seq: 3, kind: tree::ActKind::Choose(4) });
+        let bytes = encode(&act).unwrap();
+        assert_eq!(bytes[0], 3, "appended after Want");
+        assert_eq!(decode::<ClientMsg>(&bytes).unwrap(), act);
+        assert_eq!(encode(&ClientMsg::Want { digest: [0; 32] }).unwrap()[0], 2);
+        assert_eq!(encode(&[PointerMode::Events, PointerMode::Stream, PointerMode::Tree]).unwrap(), [0, 1, 2]);
     }
 
     #[test]

@@ -751,6 +751,8 @@ impl Client {
                             ServerMsg::Chunk { .. } => {}
                             ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
                             ServerMsg::Ack { seq } => acks.push(*seq),
+                            // shortcut: this client draws commands only, so a tree ends the connection with a clear error; upgrade in phase 2c, which rebuilds the elements and runs the engine here.
+                            ServerMsg::Tree(_) => return Err("the server sends screen trees, which this client does not draw yet".to_string()),
                         }
                         self.mirror.apply(msg).map_err(|e| e.to_string())?;
                     }

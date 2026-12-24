@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::WireError;
+use crate::{Act, WireError};
 
 /// The widest and tallest resize accepted, in pixels.
 const MAX_SIDE: u32 = 16_384;
@@ -54,7 +54,7 @@ pub struct InputEvent {
     pub event: Event,
 }
 
-/// Server side, one per connection: decides which input events to run. A number that is not above the last one run is a
+/// Server side, one per connection: decides which input events and acts to run. A number that is not above the last one run is a
 /// repeat (the client resends what it has not seen acknowledged), and it is ignored.
 #[derive(Debug, Default)]
 pub struct InputGate {
@@ -113,6 +113,14 @@ impl InputGate {
         self.last = input.seq;
         Ok(true)
     }
+
+    /// Whether `act` should run: false if it is a repeat. Acts and events share one run of numbers. The values of an act
+    /// were checked as it was decoded.
+    pub fn admit_act(&mut self, act: &Act) -> bool {
+        let new = act.seq > self.last;
+        self.last = self.last.max(act.seq);
+        new
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +163,19 @@ mod tests {
         assert_eq!(gate.admit(&input(2, Event::Char { ch: 'c' })), Ok(false), "an older number is ignored");
         assert_eq!(gate.admit(&input(3, Event::Char { ch: 'd' })), Ok(false), "a repeat after a skip is ignored");
         assert_eq!(gate.admit(&input(0, Event::Char { ch: 'e' })), Ok(false), "numbers start at 1");
+    }
+
+    #[test]
+    fn acts_and_events_share_their_numbers() {
+        use crate::tree::{ActKind, Target};
+        let act = |seq| Act { target: Target(1), frame: 1, seq, kind: ActKind::Choose(0) };
+        let mut gate = InputGate::default();
+        assert_eq!(gate.admit(&input(1, Event::Char { ch: 'a' })), Ok(true));
+        assert!(!gate.admit_act(&act(1)), "an event had that number");
+        assert!(gate.admit_act(&act(2)));
+        assert!(!gate.admit_act(&act(2)), "a repeat is ignored");
+        assert_eq!(gate.admit(&input(2, Event::Char { ch: 'b' })), Ok(false), "an act had that number");
+        assert_eq!(gate.last(), 2);
     }
 
     #[test]

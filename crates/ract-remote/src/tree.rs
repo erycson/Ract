@@ -333,14 +333,25 @@ pub struct Act {
     pub target: Target,
     /// The `TreeUpdate::seq` of the screen the client saw the node in.
     pub frame: u64,
-    /// The number of this action, so that the server runs it once.
+    /// The number of this action, so that the server runs it once. It shares the numbers of `InputEvent::seq`.
     pub seq: u64,
     pub kind: ActKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ActKind {
-    Click,
+    /// A click, or a press that a click stands for. The box is the one clicked, in window CSS pixels, which the app reads as
+    /// the bounds of the event's target.
+    Click {
+        #[serde(deserialize_with = "finite")]
+        x: f32,
+        #[serde(deserialize_with = "finite")]
+        y: f32,
+        #[serde(deserialize_with = "finite")]
+        width: f32,
+        #[serde(deserialize_with = "finite")]
+        height: f32,
+    },
     /// The whole value of a text input after an edit.
     Change(#[serde(deserialize_with = "text::<_, MAX_CHANGE_BYTES>")] String),
     /// The name of a key pressed in a focused text input ("Enter", "ArrowUp"), as `on_key_down` takes it.
@@ -398,6 +409,9 @@ pub struct TreeUpdate {
     pub seq: u64,
     /// The client forgets every node and style it holds before it takes this update, and takes any `seq`.
     pub reset: bool,
+    /// The highest input or act number the server had run when it rendered this screen. A client that edited a text input
+    /// ahead of the server keeps its own text until this, or a `ServerMsg::Ack`, reaches the number of its last edit.
+    pub acked: u64,
     pub root: NodeHash,
     /// The styles the nodes below use and the client lacks, in rising order of id.
     #[serde(with = "wire_styles")]
@@ -723,8 +737,8 @@ impl TreeSender {
 
     /// The update that takes the client to `tree`, or None when the client's current screen is that tree already. The client
     /// must get every update returned, in order: an update that cannot be sent is followed by `reset`. A tree that breaks a
-    /// limit is an error and changes nothing.
-    pub fn update(&mut self, tree: &Tree) -> Result<Option<TreeUpdate>, WireError> {
+    /// limit is an error and changes nothing. `acked` goes in the update as it is.
+    pub fn update(&mut self, tree: &Tree, acked: u64) -> Result<Option<TreeUpdate>, WireError> {
         if !self.reset && self.held.roots.back() == Some(&tree.root) {
             return Ok(None);
         }
@@ -802,7 +816,7 @@ impl TreeSender {
         debug_assert!(self.ids.iter().all(|(hash, id)| self.held.styles[id].0.hash == *hash));
         self.seq += 1;
         let reset = std::mem::take(&mut self.reset);
-        Ok(Some(TreeUpdate { seq: self.seq, reset, root: tree.root, styles: new_styles, nodes }))
+        Ok(Some(TreeUpdate { seq: self.seq, reset, acked, root: tree.root, styles: new_styles, nodes }))
     }
 
     /// How many nodes the client holds.
@@ -826,7 +840,7 @@ pub struct TreeStore {
 impl TreeStore {
     /// Takes the next update. A refused update changes nothing.
     pub fn apply(&mut self, update: TreeUpdate) -> Result<(), WireError> {
-        let TreeUpdate { seq, reset, root, styles, nodes } = update;
+        let TreeUpdate { seq, reset, acked: _, root, styles, nodes } = update;
         if reset {
             let mut fresh = Retained::default();
             fresh.admit(root, styles, nodes).map_err(WireError::BadTree)?;
@@ -1094,7 +1108,7 @@ mod tests {
     #[test]
     fn acts_round_trip_and_keep_their_limits() {
         let kinds = [
-            ActKind::Click,
+            ActKind::Click { x: 1.0, y: 2.0, width: 3.0, height: 4.0 },
             ActKind::Change("a".repeat(MAX_CHANGE_BYTES)),
             ActKind::KeyDown("Enter".into()),
             ActKind::Choose(3),
@@ -1152,7 +1166,7 @@ mod tests {
 
     /// Sends `tree` through the wire format, if there is anything to send.
     fn send(sender: &mut TreeSender, store: &mut TreeStore, tree: &Tree) -> Option<TreeUpdate> {
-        let update = sender.update(tree).unwrap()?;
+        let update = sender.update(tree, 0).unwrap()?;
         let back: TreeUpdate = decode(&encode(&update).unwrap()).unwrap();
         assert_eq!(back, update);
         store.apply(back).unwrap();
@@ -1186,7 +1200,7 @@ mod tests {
         let update = send(&mut sender, &mut store, &second).unwrap();
         assert_eq!((update.nodes.len(), update.styles.len()), (3, 0));
         assert_shows(&store, &second);
-        assert!(sender.update(&second).unwrap().is_none(), "the same screen is not sent again");
+        assert!(sender.update(&second, 0).unwrap().is_none(), "the same screen is not sent again");
         // The first screen is one of the last roots, so going back to it sends no node.
         let back = send(&mut sender, &mut store, &first).unwrap();
         assert!(back.nodes.is_empty());
@@ -1364,7 +1378,7 @@ mod tests {
 
     fn update(root: u8, styles: &[u32], nodes: Vec<(NodeHash, Node)>) -> TreeUpdate {
         let styles = styles.iter().map(|id| (StyleId(*id), Style::default())).collect();
-        TreeUpdate { seq: 2, reset: false, root: NodeHash([root; 16]), styles, nodes }
+        TreeUpdate { seq: 2, reset: false, acked: 0, root: NodeHash([root; 16]), styles, nodes }
     }
 
     #[test]
@@ -1431,7 +1445,7 @@ mod tests {
         };
         let unknown_root = TreeBuilder::new().finish(H);
         for tree in [nested(MAX_TREE_DEPTH as usize + 1), huge_style, unknown_root] {
-            assert!(matches!(sender.update(&tree), Err(WireError::BadTree(_))));
+            assert!(matches!(sender.update(&tree, 0), Err(WireError::BadTree(_))));
             assert_eq!(contents(&sender.held), before);
         }
         let deepest = nested(MAX_TREE_DEPTH as usize);
@@ -1469,7 +1483,7 @@ mod tests {
         assert!(decode::<Node>(&[7, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]).is_err());
 
         let tree = Model::random(&mut Rng(7), 5).tree();
-        let update = TreeSender::default().update(&tree).unwrap().unwrap();
+        let update = TreeSender::default().update(&tree, 0).unwrap().unwrap();
         let bytes = encode(&update).unwrap();
         for end in 0..bytes.len() {
             assert!(decode::<TreeUpdate>(&bytes[..end]).is_err(), "cut at {end}");
@@ -1560,12 +1574,12 @@ mod tests {
                 let tree = black_box(build(rows, usize::MAX));
                 builds.push(start.elapsed());
                 let start = Instant::now();
-                let first = sender.update(&tree).unwrap().unwrap();
+                let first = sender.update(&tree, 0).unwrap().unwrap();
                 firsts.push(start.elapsed());
                 first_len = encode(&first).unwrap().len();
                 let changed = build(rows, round);
                 let start = Instant::now();
-                let next = sender.update(&changed).unwrap().unwrap();
+                let next = sender.update(&changed, 0).unwrap().unwrap();
                 nexts.push(start.elapsed());
                 next_len = encode(&next).unwrap().len();
                 assert_eq!(next.nodes.len(), 3);
