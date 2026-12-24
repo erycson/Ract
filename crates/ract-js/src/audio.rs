@@ -687,14 +687,29 @@ fn build_stream(
     Some(stream)
 }
 
+/// The clock of the driver without a device: each call waits one period and returns the seconds
+/// that passed since the previous one (since the call itself, the first time).
+fn wall_clock() -> impl FnMut() -> f64 + Send + 'static {
+    let mut last = None;
+    move || {
+        let from = last.unwrap_or_else(Instant::now);
+        std::thread::sleep(Duration::from_millis(5));
+        let now = Instant::now();
+        last = Some(now);
+        now.duration_since(from).as_secs_f64()
+    }
+}
+
 /// Starts the driver thread for a realtime context. With a config it owns the cpal stream;
-/// without one (or if the stream fails) it renders on a clock and discards the output.
+/// without one (or if the stream fails) it renders on `tick`, which waits and returns the seconds
+/// that passed, and discards the output.
 fn spawn_driver(
     graph: Arc<Mutex<Graph>>,
     running: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     config: Option<cpal::SupportedStreamConfig>,
-) {
+    mut tick: impl FnMut() -> f64 + Send + 'static,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         // The stream is created and dropped on this thread, which keeps non-Send stream types
         // away from the JS thread.
@@ -706,14 +721,10 @@ fn spawn_driver(
             return;
         }
         let rate = graph.lock().unwrap_or_else(|e| e.into_inner()).sample_rate;
-        let mut last = Instant::now();
         let mut owed = 0.0f64;
         let mut scratch: Vec<f32> = Vec::new();
         while alive.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(5));
-            let now = Instant::now();
-            let elapsed = now.duration_since(last).as_secs_f64();
-            last = now;
+            let elapsed = tick();
             if !running.load(Ordering::Relaxed) {
                 continue;
             }
@@ -726,7 +737,7 @@ fn spawn_driver(
             scratch.resize(frames * 2, 0.0);
             graph.lock().unwrap_or_else(|e| e.into_inner()).render(&mut scratch);
         }
-    });
+    })
 }
 
 fn decode_audio(bytes: Vec<u8>, target_rate: f64) -> Result<Vec<Vec<f32>>, String> {
@@ -847,7 +858,7 @@ fn native_context_create<'js>(
     let alive = Arc::new(AtomicBool::new(true));
     let graph = Arc::new(Mutex::new(graph));
     if !offline {
-        spawn_driver(graph.clone(), running.clone(), alive.clone(), config);
+        spawn_driver(graph.clone(), running.clone(), alive.clone(), config, wall_clock());
     }
     CONTEXTS.with(|contexts| {
         contexts.borrow_mut().insert(
@@ -1288,17 +1299,31 @@ pub(crate) fn live_contexts_for_test() -> usize {
     CONTEXTS.with(|contexts| contexts.borrow().len())
 }
 
-/// Runs a realtime graph on the clock driver (no device) and reports how many frames it
-/// processed in about 120 ms. Used by the lib.rs test so the fallback path runs even on
-/// machines that have an audio device.
+/// Runs a realtime graph on the clock driver (no device) for `ticks` ticks of `step` seconds each,
+/// on a clock the test controls, and reports how many frames it processed. Used by the lib.rs test
+/// so the fallback path runs even on machines that have an audio device.
 #[cfg(test)]
-pub(crate) fn clock_driver_frames_for_test() -> u64 {
+pub(crate) fn clock_driver_frames_for_test(ticks: u32, step: f64) -> u64 {
     let graph = Arc::new(Mutex::new(Graph::new(44_100.0, 2)));
     let running = Arc::new(AtomicBool::new(true));
     let alive = Arc::new(AtomicBool::new(true));
-    spawn_driver(graph.clone(), running, alive.clone(), None);
-    std::thread::sleep(Duration::from_millis(120));
-    alive.store(false, Ordering::Relaxed);
+    let stop = alive.clone();
+    let mut left = ticks;
+    let driver = spawn_driver(graph.clone(), running, alive, None, move || {
+        left -= 1;
+        if left == 0 {
+            stop.store(false, Ordering::Relaxed);
+        }
+        step
+    });
+    driver.join().expect("the clock driver panicked");
     let frames = graph.lock().unwrap_or_else(|e| e.into_inner()).frame;
     frames
+}
+
+/// Seconds the real clock of the driver reports for its first two ticks.
+#[cfg(test)]
+pub(crate) fn wall_clock_ticks_for_test() -> [f64; 2] {
+    let mut tick = wall_clock();
+    [tick(), tick()]
 }

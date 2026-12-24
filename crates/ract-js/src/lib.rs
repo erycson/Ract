@@ -2445,8 +2445,11 @@ mod tests {
 
     #[test]
     fn audio_clock_driver_advances_without_device() {
-        let frames = crate::audio::clock_driver_frames_for_test();
-        assert!(frames > 1000, "clock driver rendered only {frames} frames");
+        // 16 ticks of 1/128 s are 5512.5 frames: the driver owes 5512, rendered as 44 blocks of 128.
+        assert_eq!(crate::audio::clock_driver_frames_for_test(16, 1.0 / 128.0), 44 * 128);
+        // The clock a context really runs on reports at least the period it waited.
+        let ticks = crate::audio::wall_clock_ticks_for_test();
+        assert!(ticks.iter().all(|&seconds| seconds >= 0.005), "wall clock ticks: {ticks:?}");
     }
 
     /// A mono 16-bit WAV of `seconds` of silence at 44.1 kHz. It is the Rust twin of the JS `wav()`
