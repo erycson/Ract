@@ -2438,7 +2438,7 @@ mod tests {
     #[test]
     fn audio_device_stream_pulls_frames_when_device_present() {
         // Skips on machines without an output device, such as CI runners.
-        if let Some(frames) = crate::audio::device_stream_pulls_for_test() {
+        if let Some(frames) = crate::audio::device_stream_pulls_for_test(1000) {
             assert!(frames > 1000, "device callback pulled only {frames} frames");
         }
     }

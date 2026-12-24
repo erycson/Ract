@@ -1275,10 +1275,13 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         .map_err(|e| format!("Failed to load audio.js: {}", format_error(ctx, e)))
 }
 
-/// Opens the default output device directly and reports how many frames its callback pulled in
-/// about 300 ms. Returns None when the machine has no usable f32 output device.
+/// Opens the default output device directly, waits until its callback has pulled more than
+/// `frames_wanted` frames and reports how many it pulled. A device takes from tens to hundreds of
+/// milliseconds to start on a loaded machine, so the wait ends on the frames, not on a fixed time;
+/// a callback that stays silent gives up after 10 s. Returns None when the machine has no usable f32
+/// output device.
 #[cfg(test)]
-pub(crate) fn device_stream_pulls_for_test() -> Option<u64> {
+pub(crate) fn device_stream_pulls_for_test(frames_wanted: u64) -> Option<u64> {
     let config = device_config(None)?;
     let graph = Arc::new(Mutex::new(Graph::new(f64::from(config.sample_rate()), 2)));
     let Some(stream) = build_stream(graph.clone(), Arc::new(AtomicBool::new(true)), config) else {
@@ -1287,8 +1290,14 @@ pub(crate) fn device_stream_pulls_for_test() -> Option<u64> {
         eprintln!("[ract:audio] device test skipped: default output device did not start a stream");
         return None;
     };
-    std::thread::sleep(Duration::from_millis(300));
-    let frames = graph.lock().unwrap_or_else(|e| e.into_inner()).frame;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let frames = loop {
+        let frames = graph.lock().unwrap_or_else(|e| e.into_inner()).frame;
+        if frames > frames_wanted || Instant::now() >= deadline {
+            break frames;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     drop(stream);
     Some(frames)
 }
