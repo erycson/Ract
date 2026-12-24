@@ -587,6 +587,8 @@ impl Client {
                 continue;
             }
             match need.via {
+                // Asked for rather than pushed, so that a file the client has is not sent again when it reconnects.
+                Via::Server => self.want(need.digest),
                 Via::Local => {
                     let bytes = self.assets.dir.as_deref().and_then(|dir| read_local(dir, &need.path));
                     if !bytes.is_some_and(|bytes| self.mirror.provide(need.digest, bytes).is_ok()) {

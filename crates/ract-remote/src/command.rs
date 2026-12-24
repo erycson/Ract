@@ -207,8 +207,8 @@ pub struct ImageSender {
 
 impl ImageSender {
     /// The messages for the images in `list` that this connection has not had yet. They are marked as sent, so the messages
-    /// must go out before the frame that uses them. An image whose file the policy places on the client is a reference
-    /// (`ImageRef`); any other image, or one with no file in the app's folder, carries its pixels (`Image`).
+    /// must go out before the frame that uses them. An image with a file in the app's folder is a reference to the file
+    /// (`ImageRef`), which the client decodes; one with no file (an SVG, a canvas, a data URL) carries its pixels (`Image`).
     pub fn take_new(&mut self, list: &[DisplayCommand], assets: &AssetPolicy) -> Vec<ServerMsg> {
         let mut out = Vec::new();
         for cmd in list {
@@ -216,7 +216,7 @@ impl ImageSender {
                 if !self.sent.insert(*key) {
                     continue;
                 }
-                let reference = file.as_deref().and_then(|file| assets.via(&file.path).map(|via| (file, via)));
+                let reference = file.as_deref().map(|file| (file, assets.via(&file.path).unwrap_or(crate::Via::Server)));
                 out.push(match reference {
                     Some((file, via)) => ServerMsg::ImageRef {
                         key: *key,
@@ -541,9 +541,9 @@ mod tests {
                 via: crate::Via::Local,
             }]
         );
-        // Under the default policy the server sends the pixels, and so does an image with no file (an SVG rasterized).
+        // Under the default policy the file comes from the server. An image with no file (an SVG rasterized) carries pixels.
         let server = ImageSender::default().take_new(&[file_image(5, 2)], &AssetPolicy::default());
-        assert!(matches!(server.as_slice(), [ServerMsg::Image(_)]));
+        assert!(matches!(server.as_slice(), [ServerMsg::ImageRef { via: crate::Via::Server, .. }]));
         let svg = ImageSender::default().take_new(&[image(6, 2)], &local);
         assert!(matches!(svg.as_slice(), [ServerMsg::Image(_)]));
     }

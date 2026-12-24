@@ -14,6 +14,9 @@ pub type Digest = [u8; 32];
 pub enum Via {
     Local,
     Url(String),
+    /// From the server, which the client asks for it (`ClientMsg::Want`). Only images are named this way: the file as it is
+    /// stored, which is far smaller than its pixels.
+    Server,
 }
 
 /// Where the developer says an asset comes from.
