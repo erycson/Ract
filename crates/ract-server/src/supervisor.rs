@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::job::Job;
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, MAX_FROM_WORKER};
 use crate::profile::{Profile, Profiles};
-use crate::{AppSpec, Client, Forget, Handoff, Options, Shared, Stop, Transport, IDLE, TICK};
+use crate::{clip, AppSpec, Client, Forget, Handoff, Options, Shared, Stop, Transport, IDLE, TICK};
 
 /// The messages of a worker read ahead of the client that takes them. A worker sends no more until these are gone.
 const READ_AHEAD: usize = 4;
@@ -182,6 +182,22 @@ fn read_from(pipe: impl Read + Send + 'static) -> io::Result<mpsc::Receiver<From
     Ok(rx)
 }
 
+/// The most bytes of a worker's own words that go to the log or to a client.
+const MAX_SAID: usize = 512;
+
+/// A worker's own words as they are passed on: cut short, and with nothing that could begin a line of its own.
+fn one_line(said: &str) -> String {
+    let mut line = String::new();
+    for c in clip(said, MAX_SAID).chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
 /// The stack of the threads that only move bytes.
 const PIPE_STACK: usize = 256 << 10;
 
@@ -300,7 +316,7 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
         // blocked on it.
         let ended = loop {
             match worker.from.try_recv() {
-                Ok(FromWorker::End { reason, .. }) => break Some(reason),
+                Ok(FromWorker::End { reason, .. }) => break Some(one_line(&reason)),
                 // One of an earlier connection may still be on its way; no other has been opened.
                 Ok(FromWorker::Attached(number)) if number > connection => break Some(unexpected(number)),
                 Ok(_) => {}
@@ -408,9 +424,9 @@ impl Relay {
                 }
                 Ok(FromWorker::End { reason, refusal }) => {
                     if let Some(refusal) = refusal {
-                        client.refuse(&refusal);
+                        client.refuse(&one_line(&refusal));
                     }
-                    return Err(Stop::Failed(reason));
+                    return Err(Stop::Failed(one_line(&reason)));
                 }
                 // For a connection that is gone.
                 Ok(FromWorker::Message(_)) if !self.attached => {}

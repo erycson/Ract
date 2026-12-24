@@ -133,6 +133,12 @@ fn worker(mode: &str) {
             thread::sleep(Duration::from_millis(300));
             write(&FromWorker::Attached(connection + 98));
         }
+        "huge-end" => {
+            welcome(connection, start);
+            thread::sleep(Duration::from_millis(300));
+            let reason = format!("boom\nract-server: a line the worker forged\r\n{}", "x".repeat(1 << 20));
+            write(&FromWorker::End { reason, refusal: Some("\u{e9}".repeat(1 << 16)) });
+        }
         _ => panic!("unknown mode {mode}"),
     }
     until_the_end(&mut from)

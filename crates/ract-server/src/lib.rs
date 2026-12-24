@@ -59,6 +59,8 @@ const MAX_REFUSALS: usize = 4096;
 /// How long a refused client is read after the reason was sent, so that it gets the reason: a socket closed with bytes
 /// still unread is reset, and the reset may overtake it.
 const REFUSAL_DRAIN: Duration = Duration::from_millis(500);
+/// The most bytes of a reason that a close frame holds: a control frame has 125, and the code takes two.
+const MAX_REFUSAL_BYTES: usize = 123;
 
 /// The messages a client may send per second, when no other limit is given. A person at the keyboard and mouse stays far
 /// below it.
@@ -892,7 +894,7 @@ impl MessageAllowance {
 
 /// Refuses the client with `reason`, then reads what it still sends for a moment (see `REFUSAL_DRAIN`).
 fn refuse_and_drain(link: &mut Link, reason: &str) {
-    if link.refuse(reason).is_err() {
+    if link.refuse(clip(reason, MAX_REFUSAL_BYTES)).is_err() {
         return;
     }
     let deadline = Instant::now() + REFUSAL_DRAIN;
@@ -903,6 +905,15 @@ fn refuse_and_drain(link: &mut Link, reason: &str) {
             Err(_) => return,
         }
     }
+}
+
+/// The start of `text`, at most `max` bytes of it, cut between two characters.
+fn clip(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Puts the messages of a frame in the order they go out, and notes the files they name. A frame over `limit` ends the

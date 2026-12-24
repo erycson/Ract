@@ -106,3 +106,17 @@ fn a_worker_that_says_it_is_attached_to_another_connection_ends_its_session() {
     let (_again, back) = reconnect(server.addr, &welcome.token);
     assert_eq!(back.resume, Resume::Expired);
 }
+
+#[test]
+fn a_worker_cannot_flood_the_log_or_the_close_of_its_client() {
+    let server = Server::start("huge-end", &[]);
+    let (mut peer, _) = Peer::connect(server.addr, None).expect("a session");
+    let told = closed(&mut peer, Duration::from_secs(10));
+    // A close frame holds 123 bytes of reason: 61 of these characters, and no half of one.
+    assert_eq!(told, format!("refused: {}", "\u{e9}".repeat(61)));
+    server.wait_log("the session of process ");
+    let lines = server.lines();
+    assert!(!lines.iter().any(|line| line.starts_with("ract-server: a line the worker forged")), "a forged line");
+    let longest = lines.iter().map(String::len).max().unwrap_or(0);
+    assert!(longest < 1024, "a line of {longest} bytes in the log");
+}
