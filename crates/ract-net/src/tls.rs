@@ -3,11 +3,13 @@
 //! There is no way to trust any certificate. A client trusts what the operating system trusts, and the authorities of one
 //! more file if it is given one, or else exactly one certificate, by its fingerprint.
 
+use std::cell::Cell;
 use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::Resumption;
@@ -16,7 +18,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::NoServerSessionStorage;
 use rustls::{
-    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig, ServerConnection, SignatureScheme,
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, ServerConfig, ServerConnection,
+    SignatureScheme,
 };
 use rustls_platform_verifier::Verifier;
 
@@ -230,7 +233,7 @@ impl TlsConnector {
     /// The system's own verifier decides (`rustls-platform-verifier`), not a copy of its list of roots: Windows fetches a root
     /// only when a certificate first needs it, so the list on disk is not whole, and a copy knows of no revocation or policy. The
     /// verifier may use the network for that, for at most a few times its limit of 10 seconds, which the deadline of the
-    /// handshake does not cut short.
+    /// handshake does not count (see `Link::connect_to`).
     pub fn new(extra_authorities: Option<&Path>) -> Result<Self, NetError> {
         match extra_authorities {
             None => Self::trusting(Vec::new()),
@@ -260,12 +263,12 @@ impl TlsConnector {
         Self::verified_by(Arc::new(PinVerifier { fingerprint, provider: provider() }))
     }
 
-    fn verified_by(verifier: Arc<dyn ServerCertVerifier>) -> Result<Self, NetError> {
+    pub(crate) fn verified_by(verifier: Arc<dyn ServerCertVerifier>) -> Result<Self, NetError> {
         let mut config = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(config_error)?
             .dangerous()
-            .with_custom_certificate_verifier(verifier)
+            .with_custom_certificate_verifier(Arc::new(Timed(verifier)))
             .with_no_client_auth();
         // A resumed connection would skip the verification.
         config.resumption = Resumption::disabled();
@@ -274,6 +277,66 @@ impl TlsConnector {
 
     pub(crate) fn connection(&self, name: ServerName<'static>) -> Result<ClientConnection, NetError> {
         ClientConnection::new(Arc::clone(&self.config), name).map_err(|e| NetError::Tls(e.to_string()))
+    }
+}
+
+thread_local! {
+    /// The time that this thread has spent verifying certificates since `take_verification_time`. A verifier is called by
+    /// the thread that reads the connection, which finds here how long of that was its own.
+    static VERIFYING: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+pub(crate) fn take_verification_time() -> Duration {
+    VERIFYING.take()
+}
+
+/// A verifier that keeps the time it takes, and is otherwise the one it wraps.
+#[derive(Debug)]
+struct Timed(Arc<dyn ServerCertVerifier>);
+
+impl ServerCertVerifier for Timed {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let started = Instant::now();
+        let verified = self.0.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+        VERIFYING.set(VERIFYING.get() + started.elapsed());
+        verified
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.0.requires_raw_public_keys()
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[DistinguishedName]> {
+        self.0.root_hint_subjects()
     }
 }
 

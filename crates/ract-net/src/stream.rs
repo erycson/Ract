@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use rustls::Connection;
 
+use crate::tls;
+
 /// How long a handshake that waits for the peer sleeps between two looks at the socket.
 pub(crate) const HANDSHAKE_POLL: Duration = Duration::from_millis(1);
 
@@ -71,8 +73,14 @@ pub(crate) enum Unfinished {
 
 impl TlsStream {
     /// Does the handshake on a nonblocking socket. It must be done by `deadline`, which is total: it is looked at after every
-    /// read, so a peer that sends a byte at a time does not extend it.
-    pub(crate) fn handshake(mut sock: TcpStream, conn: impl Into<Connection>, deadline: Instant) -> Result<Self, Unfinished> {
+    /// read, so a peer that sends a byte at a time does not extend it. Only the time that the certificate is being verified
+    /// puts it off, by at most `verifying` in all, since that is not the peer's time.
+    pub(crate) fn handshake(
+        mut sock: TcpStream,
+        conn: impl Into<Connection>,
+        deadline: &mut Instant,
+        mut verifying: Duration,
+    ) -> Result<Self, Unfinished> {
         let mut conn = conn.into();
         conn.set_buffer_limit(Some(WRITE_AHEAD));
         let mut heard = false;
@@ -86,7 +94,7 @@ impl TlsStream {
             if !conn.is_handshaking() && !conn.wants_write() {
                 return Ok(Self { sock, conn, failed: None });
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= *deadline {
                 return Err(Unfinished::Late);
             }
             if !conn.is_handshaking() {
@@ -98,7 +106,12 @@ impl TlsStream {
                 Ok(0) => return Err(Unfinished::Socket { error: ErrorKind::UnexpectedEof.into(), heard }),
                 Ok(_) => {
                     heard = true;
-                    if let Err(error) = conn.process_new_packets() {
+                    tls::take_verification_time();
+                    let processed = conn.process_new_packets();
+                    let left_out = tls::take_verification_time().min(verifying);
+                    verifying -= left_out;
+                    *deadline += left_out;
+                    if let Err(error) = processed {
                         // The peer is told why, if the socket takes it.
                         let _ = drain(&mut conn, &mut sock);
                         return Err(Unfinished::Tls(error));

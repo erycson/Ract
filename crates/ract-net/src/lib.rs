@@ -13,6 +13,10 @@
 //! connection, and reading may have to write (an alert, the answer to a key update). Nothing here blocks once the handshake
 //! is done, so one thread is enough: a full socket stops the writes and the reads go on, over TLS too (see `stream`).
 
+/// The certificates of the tests in `tests/`, for those here too.
+#[cfg(test)]
+#[path = "../tests/certs/mod.rs"]
+mod certs;
 mod endpoint;
 mod stream;
 mod tls;
@@ -41,6 +45,11 @@ pub use tls::{CertificateFault, Fingerprint, TlsAcceptor, TlsConnector};
 
 /// How long a handshake may take before it is abandoned.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most that a client's deadline is put off for the time spent verifying the server's certificate, which the system may
+/// use the network for. So a client's handshakes take at most `HANDSHAKE_TIMEOUT` and this, unless the verifier itself takes
+/// longer: it cannot be interrupted, and the handshake fails when it returns.
+const MAX_VERIFICATION_TIME: Duration = Duration::from_secs(30);
 
 /// How long a peer that was answered in the wrong protocol is read after the answer, so that it gets it: a socket closed with
 /// bytes still unread is reset, and the reset may overtake the answer.
@@ -192,8 +201,19 @@ impl Link {
 
     /// Connects to `endpoint` and does the handshakes. A `wss://` endpoint needs `tls`, and never falls back to a connection
     /// without it; for `ws://` it is not used. The connection has `HANDSHAKE_TIMEOUT` to open, and the handshakes, TLS and
-    /// WebSocket together, have as long again. Neither counts the system's lookup of the host name.
+    /// WebSocket together, have as long again. Neither counts the system's lookup of the host name, and the second does not
+    /// count the time that the verification of the certificate takes, up to `MAX_VERIFICATION_TIME`.
     pub fn connect_to(endpoint: &Endpoint, tls: Option<&TlsConnector>) -> Result<Self, NetError> {
+        Self::connect_within(endpoint, tls, HANDSHAKE_TIMEOUT, MAX_VERIFICATION_TIME)
+    }
+
+    /// `connect_to`, with `timeout` for the handshakes, put off by at most `verifying` for the verification.
+    fn connect_within(
+        endpoint: &Endpoint,
+        tls: Option<&TlsConnector>,
+        timeout: Duration,
+        verifying: Duration,
+    ) -> Result<Self, NetError> {
         let secure = if endpoint.is_secure() {
             let tls = tls.ok_or_else(|| NetError::TlsConfig(format!("{endpoint} needs to know whom to trust")))?;
             Some(tls.connection(endpoint.server_name()?)?)
@@ -203,9 +223,12 @@ impl Link {
         let stream = open(endpoint)?;
         stream.set_nodelay(true)?;
         stream.set_nonblocking(true)?;
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let mut deadline = Instant::now() + timeout;
         let stream = match secure {
-            Some(conn) => Stream::Tls(Box::new(TlsStream::handshake(stream, conn, deadline).map_err(unfinished)?)),
+            Some(conn) => {
+                let secure = TlsStream::handshake(stream, conn, &mut deadline, verifying).map_err(unfinished)?;
+                Stream::Tls(Box::new(secure))
+            }
             None => Stream::Plain(stream),
         };
         let started = tungstenite::client::client_with_config(format!("{endpoint}/"), stream, Some(config()));
@@ -225,7 +248,10 @@ impl Link {
 
     /// Does the server's side of the handshakes on an accepted connection: TLS if `tls` is given, then the WebSocket. Both must be
     /// done by `deadline`, which is total: a peer that sends its bytes one at a time is dropped at it, as one that sends
-    /// nothing is. With TLS a client without it is turned away, and so is one with it when there is none here. A handshake
+    /// nothing is. A client with TLS may be silent for up to `MAX_VERIFICATION_TIME` while its system verifies the
+    /// certificate, over the network in the worst case, and it does not count that time against its own deadline: a server
+    /// should give the handshakes, and what it expects right after them (as `ract-server` does the client's hello), room
+    /// for that. With TLS a client without it is turned away, and so is one with it when there is none here. A handshake
     /// with an `Origin` header is refused with 403: a browser always sends one, and a web page must not reach the app through
     /// a socket on this machine.
     pub fn accept_with(mut stream: TcpStream, tls: Option<&TlsAcceptor>, deadline: Instant) -> Result<Self, NetError> {
@@ -239,7 +265,10 @@ impl Link {
                 return Err(NetError::PeerSpeaksPlain);
             }
             Some(tls) => {
-                let secure = TlsStream::handshake(stream, tls.connection()?, deadline).map_err(unfinished)?;
+                // Nothing is verified on this side, so the deadline stays as it is.
+                let mut tls_deadline = deadline;
+                let secure = TlsStream::handshake(stream, tls.connection()?, &mut tls_deadline, Duration::ZERO)
+                    .map_err(unfinished)?;
                 Stream::Tls(Box::new(secure))
             }
             None if first == Some(TLS_HANDSHAKE) => {
@@ -489,9 +518,87 @@ fn turn_away(stream: &mut TcpStream, answer: &str, deadline: Instant) {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::thread;
 
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
     use super::*;
+    use crate::certs;
+
+    /// A verifier that takes its time, as the system's does when it goes to the network, and then accepts.
+    #[derive(Debug)]
+    struct Slow(Duration);
+
+    impl ServerCertVerifier for Slow {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            thread::sleep(self.0);
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _signature: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _signature: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ECDSA_NISTP384_SHA384]
+        }
+    }
+
+    /// Connects to a server with TLS, through a verifier that takes `verifying`, with `timeout` and `limit` as in
+    /// `connect_within`.
+    fn connect_slowly(verifying: Duration, timeout: Duration, limit: Duration) -> Result<Link, NetError> {
+        let identity = certs::Authority::new("ract test authority").issue("127.0.0.1");
+        let acceptor = TlsAcceptor::from_pem(identity.certificate.as_bytes(), identity.key.as_bytes()).unwrap();
+        let connector = TlsConnector::verified_by(Arc::new(Slow(verifying))).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint: Endpoint = format!("wss://{}", listener.local_addr().unwrap()).parse().unwrap();
+        thread::scope(|scope| {
+            let client = scope.spawn(|| Link::connect_within(&endpoint, Some(&connector), timeout, limit));
+            let (stream, _) = listener.accept().unwrap();
+            // The client may give up, so what the server gets is not looked at.
+            let server = Link::accept_with(stream, Some(&acceptor), Instant::now() + Duration::from_secs(30));
+            let client = client.join().unwrap();
+            drop(server);
+            client
+        })
+    }
+
+    #[test]
+    fn the_time_the_verifier_takes_is_not_part_of_the_deadline() {
+        let long = Duration::from_secs(30);
+        connect_slowly(Duration::from_secs(3), Duration::from_secs(2), long).map(|_| ()).unwrap();
+    }
+
+    #[test]
+    fn a_verification_is_left_out_of_the_deadline_only_up_to_a_limit() {
+        let (verifying, timeout, limit) = (Duration::from_secs(3), Duration::from_secs(1), Duration::from_millis(500));
+        let given_up = connect_slowly(verifying, timeout, limit).map(|_| ()).expect_err("the limit was not kept");
+        assert!(given_up.to_string().contains("not done in time"), "{given_up}");
+    }
 
     /// Polls until `recv` yields a message, or fails after a few seconds.
     fn recv_wait(link: &mut Link) -> Vec<u8> {
