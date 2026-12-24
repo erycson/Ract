@@ -6,7 +6,7 @@
 //! cover what else Rust allocates for the app (decoded images, audio, canvas pixels, fetch bodies, fonts, layout and the
 //! frame), WebAssembly memory, or SharedArrayBuffer memory. Not covered by the turn limit while it lasts: a native call
 //! that does not return (a blocking read). One that returns late faults the runtime then. Time spent blocked in a wait
-//! (`Atomics.wait` in a worker) is not counted.
+//! (`Atomics.wait` in a worker, a file dialog) is not counted.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};

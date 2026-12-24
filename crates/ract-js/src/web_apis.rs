@@ -620,7 +620,12 @@ fn open_image_file_dialog() -> Option<String> {
 }
 
 fn native_pick_image_file<'js>(ctx: Ctx<'js>) -> QjsResult<Value<'js>> {
-    let Some(path) = open_image_file_dialog() else {
+    // The dialog waits for the user, which is not the script running long.
+    let picked = match crate::limits::of(&ctx) {
+        Some(watch) => watch.blocked(open_image_file_dialog),
+        None => open_image_file_dialog(),
+    };
+    let Some(path) = picked else {
         return Ok(Value::new_null(ctx));
     };
     let path = std::path::Path::new(&path);
