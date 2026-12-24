@@ -223,6 +223,17 @@ impl Options {
                 return Err(format!("`{name}` is not the name of one environment variable"));
             }
         }
+        // A process at its limit is ended without a word, so the heap's limit must be under it to say anything.
+        let session = self.session_memory_bytes as u64;
+        if let Some(js) = self.js_memory_bytes {
+            if self.isolation == Isolation::Process && session != 0 && js >= session {
+                return Err(format!(
+                    "the JavaScript memory limit ({} MiB) must be under the session memory limit ({} MiB)",
+                    js >> 20,
+                    session >> 20
+                ));
+            }
+        }
         let memory_bytes = self.js_memory_bytes.unwrap_or(match self.session_memory_bytes as u64 {
             0 => DEFAULT_JS_MEMORY_BYTES,
             session => session / 4 * 3,
@@ -296,6 +307,9 @@ fn serve_from(
     options: Options,
 ) -> io::Result<()> {
     options.js_limits().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    for name in options.pass_env.iter().filter(|name| std::env::var_os(name).is_none()) {
+        eprintln!("ract-server: --pass-env {name}: the server's environment has no such variable");
+    }
     let limit = options.max_connections;
     let stack = match options.isolation {
         Isolation::Process => RELAY_STACK,

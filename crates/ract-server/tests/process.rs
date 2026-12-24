@@ -557,6 +557,7 @@ fn options_that_cannot_be_used_stop_the_server_before_it_serves() {
     for (args, said) in [
         (["--pass-env", "AWS_*"], "not the name of one environment variable"),
         (["--js-turn-secs", "30"], "must be under the app stall time"),
+        (["--js-memory-mib", "1024"], "must be under the session memory limit"),
     ] {
         let mut server = Command::new(env!("CARGO_BIN_EXE_ract-server"))
             .arg(&dir)

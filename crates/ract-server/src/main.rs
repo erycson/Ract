@@ -51,8 +51,10 @@ Options:
                         session is ended (default 30, at least 3; 2 minutes at least while it starts). 0 sets no limit.
   --js-memory-mib N     the memory the JavaScript of a session may hold, in MiB, and that of each of its Web Workers
                         (default three quarters of --session-memory-mib, or 768 when that is 0). An app that asks for more
-                        is ended and its client is told. Images, audio, canvas, layout, WebAssembly memory and
-                        SharedArrayBuffers are not counted. 0 sets no limit.
+                        is ended and its client is told.
+                        Images, audio, canvas, layout, WebAssembly memory and SharedArrayBuffers are not counted. 0 sets
+                        no limit; at least 4 is used otherwise. With process isolation it must be under
+                        --session-memory-mib, when that is not 0.
   --js-turn-secs S      seconds one turn of JavaScript (an event, a tick of timers, a render) may run before it is
                         interrupted and the session ends (default 10, or less under a short --app-stall-secs, which a
                         given S must be under). A Web Worker that overruns ends alone. 0 sets no limit.
