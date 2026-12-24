@@ -91,6 +91,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   / `go`, `location.assign` / `replace` and setters, `popstate` and `hashchange` events.
 
 ### Fixed
+- `border-bottom-color` and the other side colours, and the colour in `border-bottom` and its siblings, paint their own
+  side only. They used to recolour the whole border, so Bruno's active tab, white along the bottom, lost its outline.
 - An `<svg>` sized in percentages takes the size of its box. In a `<span>` or another text element it used to force that
   box to the viewport's width, which pushed its siblings and squeezed the rest of the page (Bruno's sidebar and Quick
   Actions buttons), and an icon without a pixel size was rasterized in the viewport's shape and stretched into its box.

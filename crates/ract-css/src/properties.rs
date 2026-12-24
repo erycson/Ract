@@ -480,13 +480,15 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
                 style.border_width = px;
             }
         }
-        "border-color"
-        | "border-top-color"
-        | "border-right-color"
-        | "border-bottom-color"
-        | "border-left-color" => {
+        "border-color" => {
             if let Some(c) = parse_color(val) {
                 style.border_color = c;
+                style.border_side_colors = [None; 4];
+            }
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            if let Some(c) = parse_color(val) {
+                style.border_side_colors[border_side_idx(prop)] = Some(c);
             }
         }
         "border" => {
@@ -499,8 +501,10 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
                         style.border_width = px;
                     } else if part.eq_ignore_ascii_case("currentcolor") {
                         style.border_color = style.color;
+                        style.border_side_colors = [None; 4];
                     } else if let Some(c) = parse_color(part) {
                         style.border_color = c;
+                        style.border_side_colors = [None; 4];
                     }
                 }
             }
@@ -514,7 +518,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
                     if let Some(px) = parse_px(part) {
                         style.border_widths[idx] = px;
                     } else if let Some(c) = parse_color(part) {
-                        style.border_color = c;
+                        style.border_side_colors[idx] = Some(c);
                     }
                 }
             }
@@ -525,9 +529,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
                 style.border_widths[idx] = px;
             }
         }
-        // Logical borders in horizontal-tb ltr map onto the physical sides. Style keeps one border colour for all sides,
-        // so a logical colour sets it the way the physical colour arms do.
-        // shortcut: Style has one border_color, so per-side logical colours are not kept apart, upgrade when Style stores a colour per side.
+        // Logical borders in horizontal-tb ltr map onto the physical sides.
         "border-inline-start" => apply_property(style, "border-left", val),
         "border-inline-end" => apply_property(style, "border-right", val),
         "border-block-start" => apply_property(style, "border-top", val),

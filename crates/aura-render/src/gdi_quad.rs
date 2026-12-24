@@ -247,9 +247,9 @@ impl Renderer {
     ) {
         let has_bg = style.background_color.a > 0.002;
         let has_grads = !style.gradients.is_empty();
-        let has_border = style.border_width > 0.0 && style.border_color.a > 0.002;
+        let has_border = style.border_width > 0.0 && (0..4).any(|i| style.side_color(i).a > 0.002);
         let has_side_borders =
-            style.border_widths.iter().any(|&w| w > 0.0) && style.border_color.a > 0.002;
+            (0..4).any(|i| style.border_widths[i] > 0.0 && style.side_color(i).a > 0.002);
         if !has_bg && !has_grads && !has_border && !has_side_borders {
             return;
         }
@@ -320,7 +320,10 @@ impl Renderer {
                             let mut col = style.background_color;
                             if has_border {
                                 let border_t = smoothstep(-0.75, 0.75, dist + bw);
-                                col = mix_color(col, style.border_color, border_t);
+                                // The nearest side paints the pixel, so two colours meet on the corner's diagonal.
+                                let edges = [ly + hh, hw - lx, hh - ly, lx + hw];
+                                let side = (1..4).fold(0, |near, i| if edges[i] < edges[near] { i } else { near });
+                                col = mix_color(col, style.side_color(side), border_t);
                             }
                             col.a *= fill_alpha * style.opacity;
                             self.blend_pixel_clipped(px, py, col, rounded_clip);
@@ -335,7 +338,6 @@ impl Renderer {
             }
 
             if has_side_borders {
-                let bcol = Color { a: style.border_color.a * style.opacity, ..style.border_color };
                 let [bt, br, bb, bl] = style.border_widths;
                 let sides = [
                     (bt > 0.0, rx, ry, rw, bt * s),
@@ -343,10 +345,12 @@ impl Renderer {
                     (bb > 0.0, rx, ry + rh - bb * s, rw, bb * s),
                     (bl > 0.0, rx, ry, bl * s, rh),
                 ];
-                for (active, sx, sy, sw, sh) in sides {
+                for (side, (active, sx, sy, sw, sh)) in sides.into_iter().enumerate() {
                     if !active {
                         continue;
                     }
+                    let color = style.side_color(side);
+                    let bcol = Color { a: color.a * style.opacity, ..color };
                     let sx0 = (sx.floor() as i32).max(clip.left);
                     let sy0 = (sy.floor() as i32).max(clip.top);
                     let sx1 = ((sx + sw).ceil() as i32).min(clip.right);

@@ -300,3 +300,24 @@ fn a_string_value_has_its_escapes_decoded() {
     assert_eq!(sheet.primary_font_family.as_deref(), Some("Icon s, serif"));
     assert_eq!((sheet.font_faces[0].family.as_str(), sheet.font_faces[0].src.as_str()), ("Icon s", "a b.woff2"));
 }
+
+#[test]
+fn a_side_colour_leaves_the_other_sides_theirs() {
+    let sheet = CssStylesheet::parse(
+        ".tab { border: 1px solid red; border-bottom-color: blue; }
+         .line { border-bottom: 1px solid blue; }
+         .reset { border-top-color: blue; border-color: red; }",
+    );
+    let sides = |class: &str| {
+        let style = sheet.resolve("div", Some(class), None);
+        [0, 1, 2, 3].map(|side| style.side_color(side))
+    };
+    let (red, blue, none) = (
+        crate::values::parse_color("red").unwrap(),
+        crate::values::parse_color("blue").unwrap(),
+        Color::TRANSPARENT,
+    );
+    assert_eq!(sides("tab"), [red, red, blue, red]);
+    assert_eq!(sides("line"), [none, none, blue, none]);
+    assert_eq!(sides("reset"), [red; 4]);
+}

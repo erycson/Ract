@@ -204,20 +204,21 @@ fn push_quad(
             uv_rect: [0.0; 4],
         });
     }
-    if has_side_borders && style.border_width == 0.0 && style.border_color.a > 0.0 {
+    // shortcut: a box with one width all round is drawn in `border_color` alone, upgrade when the quad shader takes a colour per side.
+    if has_side_borders && style.border_width == 0.0 {
         let [bt, br, bb, bl] = style.border_widths;
-        let bc = style.border_color.to_array();
         let side_rects = [
             (bt, [rect.x, rect.y, rect.width, bt]),
             (br, [rect.x + rect.width - br, rect.y, br, rect.height]),
             (bb, [rect.x, rect.y + rect.height - bb, rect.width, bb]),
             (bl, [rect.x, rect.y, bl, rect.height]),
         ];
-        for (w, r) in side_rects {
-            if w > 0.0 {
+        for (side, (w, r)) in side_rects.into_iter().enumerate() {
+            let color = style.side_color(side);
+            if w > 0.0 && color.a > 0.0 {
                 instances.push(QuadInstance {
                     rect: r,
-                    bg_color: bc,
+                    bg_color: color.to_array(),
                     border_color: [0.0; 4],
                     params: [0.0; 4],
                     uv_rect: [0.0; 4],
