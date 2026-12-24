@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -351,11 +351,59 @@ fn run_connection(stream: TcpStream, app: &AppSpec, shared: &Shared, slot: Slot)
     }
 
     let token = new_token()?;
-    let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
-    session.set_pointer_mode(shared.options.pointer);
-    session.set_assets(shared.options.assets.clone());
+    // The app starts and draws its first frame before the welcome, which may take long.
+    let started = while_starting(&mut link, shared.options.heartbeat, || -> Result<_, String> {
+        let mut session = Session::new(&app.css, &app.source, &app.filename, width, height, scale)?;
+        session.set_pointer_mode(shared.options.pointer);
+        session.set_assets(shared.options.assets.clone());
+        let first = session.next_frame();
+        Ok((session, first))
+    });
+    // A client that left while the app started never got a token, so its session could not be resumed: it ends here.
+    let (session, first) = match started {
+        (value, None) => value?,
+        (_, Some(why)) => return Err(format!("the client left while the app started: {why}")),
+    };
     shared.insert_live(&token);
-    own(link, Some(slot), session, token, kind, shared)
+    own(link, Some(slot), session, first, token, kind, shared)
+}
+
+/// Runs `start` on this thread, which a session is pinned to, while another tends the connection: it pings, so that the
+/// client knows the server is alive, and it notices a client that gives up. Returns why it did, if it did. A client says
+/// nothing between its Hello and the welcome.
+fn while_starting<T>(link: &mut Link, heartbeat: Heartbeat, start: impl FnOnce() -> T) -> (T, Option<String>) {
+    /// Ends the keeper however `start` ends, a panic included.
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let keeper = scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                match link.recv() {
+                    Ok(Some(_)) => return Some("a message before the welcome".to_string()),
+                    Ok(None) => {}
+                    Err(e) => return Some(e.to_string()),
+                }
+                if let Err(e) = link.service().and_then(|()| link.keep_alive(heartbeat)) {
+                    return Some(e.to_string());
+                }
+                if link.silent_for() >= heartbeat.silence {
+                    return Some("no answer".to_string());
+                }
+                thread::sleep(IDLE);
+            }
+            None
+        });
+        let finish = Done(&done);
+        let value = start();
+        drop(finish);
+        (value, keeper.join().unwrap_or_else(|_| Some("the connection's keeper failed".to_string())))
+    })
 }
 
 /// Runs a session on this thread for as long as it has a connection or a client that may come back. `link` is its first
@@ -364,6 +412,7 @@ fn own(
     mut link: Link,
     mut slot: Option<Slot>,
     mut session: Session,
+    mut first: Vec<ServerMsg>,
     token: Vec<u8>,
     mut kind: Resume,
     shared: &Shared,
@@ -379,7 +428,7 @@ fn own(
         if kind == Resume::Resumed {
             session.resync();
         }
-        if let Stop::Failed(e) = serve_session(&mut link, &mut session, &shared.options) {
+        if let Stop::Failed(e) = serve_session(&mut link, &mut session, std::mem::take(&mut first), &shared.options) {
             shared.forget(&token);
             return Err(e);
         }
@@ -429,13 +478,17 @@ fn first_message(link: &mut Link, deadline: Instant) -> Result<ClientMsg, String
 ///
 /// What is large goes one piece each time the link is free. The messages of a frame go in order; the files the client asked
 /// for go between frames, and each is read only when its turn comes, so at most one is held.
-fn serve_session(link: &mut Link, session: &mut Session, options: &Options) -> Stop {
+fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, options: &Options) -> Stop {
     let heartbeat = options.heartbeat;
     let limit = options.max_asset_bytes;
     let mut ordered: VecDeque<Outgoing> = VecDeque::new();
     let mut requested: VecDeque<Digest> = VecDeque::new();
     let mut file: Option<(Digest, Outgoing)> = None;
-    let mut due = true;
+    // A new session comes with its first frame drawn.
+    let mut due = first.is_empty();
+    if let Err(stop) = queue_messages(link, first, limit, &mut ordered) {
+        return stop;
+    }
     let mut last_tick = Instant::now();
     loop {
         let mut busy = false;
@@ -490,17 +543,8 @@ fn serve_session(link: &mut Link, session: &mut Session, options: &Options) -> S
         }
         if link.is_idle() {
             if due && ordered.is_empty() {
-                for msg in session.next_frame() {
-                    match encode_within(&msg, limit) {
-                        Ok(bytes) => ordered.push_back(Outgoing::message(bytes)),
-                        Err(e) if matches!(msg, ServerMsg::Frame(_)) => {
-                            // The client cannot go on without the frame, so it is told why, and the session ends.
-                            let reason = format!("a frame is over the {limit} byte limit");
-                            let _ = link.refuse(&reason);
-                            return Stop::Failed(format!("{reason} ({e:?})"));
-                        }
-                        Err(e) => eprintln!("ract-server: a font or image is not sent, over the {limit} byte limit ({e:?})"),
-                    }
+                if let Err(stop) = queue_messages(link, session.next_frame(), limit, &mut ordered) {
+                    return stop;
                 }
                 due = false;
                 busy = true;
@@ -552,6 +596,28 @@ fn serve_session(link: &mut Link, session: &mut Session, options: &Options) -> S
             thread::sleep(IDLE);
         }
     }
+}
+
+/// Puts the messages of a frame in the order they go out. A frame over `limit` ends the session.
+fn queue_messages(
+    link: &mut Link,
+    msgs: Vec<ServerMsg>,
+    limit: usize,
+    ordered: &mut VecDeque<Outgoing>,
+) -> Result<(), Stop> {
+    for msg in msgs {
+        match encode_within(&msg, limit) {
+            Ok(bytes) => ordered.push_back(Outgoing::message(bytes)),
+            Err(e) if matches!(msg, ServerMsg::Frame(_)) => {
+                // The client cannot go on without the frame, so it is told why, and the session ends.
+                let reason = format!("a frame is over the {limit} byte limit");
+                let _ = link.refuse(&reason);
+                return Err(Stop::Failed(format!("{reason} ({e:?})")));
+            }
+            Err(e) => eprintln!("ract-server: a font or image is not sent, over the {limit} byte limit ({e:?})"),
+        }
+    }
+    Ok(())
 }
 
 /// The file with `digest`, ready to be sent, or why it is not.

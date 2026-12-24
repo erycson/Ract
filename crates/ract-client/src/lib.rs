@@ -34,7 +34,7 @@ pub use assets::Assets;
 use assets::{parse_hosts, read_local, Fetcher};
 pub use banner::banner;
 
-/// How long `Client::connect` waits for the first connection.
+/// How long `Client::connect` waits for a server to answer. An app that is starting is waited for longer (`start_timeout`).
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// The most points of one pointer path that wait for an ack. Past it the oldest are dropped.
 const MAX_PATH: usize = 32;
@@ -70,8 +70,11 @@ pub enum Delivery {
 pub struct ClientOptions {
     /// How often the client pings, and how long a silent server is waited for before the connection counts as dropped.
     pub heartbeat: Heartbeat,
-    /// How long one attempt may take, from the start of the connection to the server's welcome.
+    /// How long the server may be silent during one attempt. A server starting the app pings while it does.
     pub attempt_timeout: Duration,
+    /// How long one attempt may take, from the start of the connection to the server's welcome, which comes once the app has
+    /// started.
+    pub start_timeout: Duration,
     /// The first wait between two attempts. It doubles after each failure, up to `backoff_max`.
     pub backoff: Duration,
     pub backoff_max: Duration,
@@ -88,6 +91,7 @@ impl Default for ClientOptions {
         Self {
             heartbeat: Heartbeat::default(),
             attempt_timeout: Duration::from_secs(5),
+            start_timeout: Duration::from_secs(120),
             backoff: Duration::from_millis(250),
             backoff_max: Duration::from_secs(5),
             offline_after: Duration::from_secs(10),
@@ -264,7 +268,8 @@ impl Client {
         while client.state != ConnState::Online {
             let got = client.poll()?;
             client.unreported.add(got);
-            if Instant::now() >= deadline {
+            // An attempt still in progress is a server that is there and starting the app: it has its own deadlines.
+            if Instant::now() >= deadline && client.attempt.is_none() {
                 return Err(format!("no connection to {addr} within {} s", CONNECT_WAIT.as_secs()));
             }
             thread::sleep(Duration::from_millis(1));
@@ -768,9 +773,9 @@ impl Client {
         };
         let (tx, rx) = mpsc::channel();
         let addr = self.addr;
-        let timeout = self.options.attempt_timeout;
+        let (silence, timeout) = (self.options.attempt_timeout, self.options.start_timeout);
         let spawned = thread::Builder::new().name("ract-connect".to_string()).spawn(move || {
-            let _ = tx.send(attempt(addr, hello, timeout));
+            let _ = tx.send(attempt(addr, hello, silence, timeout));
         });
         match spawned {
             Ok(_) => self.attempt = Some(rx),
@@ -887,7 +892,7 @@ fn refusal_message(reason: &str) -> String {
 }
 
 /// One attempt: the TCP connection, the handshake, the hello, and the welcome. It runs on its own thread.
-fn attempt(addr: SocketAddr, hello: Vec<u8>, timeout: Duration) -> Result<(Link, ServerMsg), Failed> {
+fn attempt(addr: SocketAddr, hello: Vec<u8>, silence: Duration, timeout: Duration) -> Result<(Link, ServerMsg), Failed> {
     let mut link = Link::connect(addr).map_err(|_| Failed::Retry)?;
     link.queue(hello);
     let deadline = Instant::now() + timeout;
@@ -905,7 +910,7 @@ fn attempt(addr: SocketAddr, hello: Vec<u8>, timeout: Duration) -> Result<(Link,
             Err(NetError::Refused(reason)) => return Err(Failed::Refused(refusal_message(&reason))),
             Err(_) => return Err(Failed::Retry),
         }
-        if Instant::now() >= deadline {
+        if link.silent_for() >= silence || Instant::now() >= deadline {
             return Err(Failed::Retry);
         }
         thread::sleep(Duration::from_millis(1));

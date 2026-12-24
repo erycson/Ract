@@ -50,6 +50,8 @@ fn wait_for<T>(link: &mut Link, mut wanted: impl FnMut(ServerMsg) -> Option<T>) 
 #[test]
 fn a_file_the_server_cannot_send_is_answered_with_why() {
     let mut link = connect(start(Options::default()));
+    // A client says nothing before the welcome.
+    wait_for(&mut link, |msg| matches!(msg, ServerMsg::Welcome { .. }).then_some(()));
     link.queue(encode(&ClientMsg::Want { digest: [7; 32] }).expect("a request"));
     let (digest, reason) = wait_for(&mut link, |msg| match msg {
         ServerMsg::AssetUnavailable { digest, reason } => Some((digest, reason)),
