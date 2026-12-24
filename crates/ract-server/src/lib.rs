@@ -11,7 +11,7 @@
 //! There is no authentication and no TLS yet. `serve` binds the listener it is given; the binary binds 127.0.0.1 unless
 //! told otherwise.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -23,9 +23,11 @@ use std::time::{Duration, Instant};
 use ract_dom::session::Session;
 use ract_net::{Heartbeat, Link, NetError};
 use ract_remote::{
-    check_resize, decode, encode, version_refusal, AssetPolicy, ClientMsg, Event, PointerMode, Resume, ServerMsg, Token,
-    MAX_MESSAGE_BYTES, PROTOCOL_VERSION, TOKEN_BYTES,
+    check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
+    PointerMode, Resume, ServerMsg, Token, PROTOCOL_VERSION, TOKEN_BYTES,
 };
+
+pub use ract_remote::DEFAULT_MAX_ASSET_BYTES;
 
 /// How often the app's timers and jobs are run, as the runner's window ticks.
 const TICK: Duration = Duration::from_millis(16);
@@ -36,8 +38,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_millis(1);
 /// How long the accept loop waits after an error from `accept`, before it tries again.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
-/// The bytes a message takes beyond the file itself: its tag, digest and length.
-const ASSET_MESSAGE_OVERHEAD: usize = 64;
+/// The files a client may have waiting to be sent at once. A client asks for each file of the app once, so only one that
+/// makes digests up reaches this.
+const MAX_ASSET_REQUESTS: usize = 1024;
 /// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
 /// recurses deeply when it runs a real app.
 const CONNECTION_STACK: usize = 16 << 20;
@@ -65,6 +68,9 @@ pub struct Options {
     pub pointer: PointerMode,
     /// Where each client gets the files of the app: the server (the default), its own folder, or a URL (see `AssetPolicy`).
     pub assets: AssetPolicy,
+    /// The largest file or message sent to a client, in pieces when it does not fit in one. A file over it is answered as
+    /// unavailable; a frame over it ends the session with that reason.
+    pub max_asset_bytes: usize,
 }
 
 impl Default for Options {
@@ -76,6 +82,7 @@ impl Default for Options {
             heartbeat: Heartbeat::default(),
             pointer: PointerMode::default(),
             assets: AssetPolicy::default(),
+            max_asset_bytes: DEFAULT_MAX_ASSET_BYTES,
         }
     }
 }
@@ -372,7 +379,7 @@ fn own(
         if kind == Resume::Resumed {
             session.resync();
         }
-        if let Stop::Failed(e) = serve_session(&mut link, &mut session, shared.options.heartbeat) {
+        if let Stop::Failed(e) = serve_session(&mut link, &mut session, &shared.options) {
             shared.forget(&token);
             return Err(e);
         }
@@ -419,7 +426,15 @@ fn first_message(link: &mut Link, deadline: Instant) -> Result<ClientMsg, String
 /// `TICK`. A frame is made only when one is due and the last frame has gone out, so a client that lags receives the newest
 /// state and never a queue of stale frames, and an idle app sends nothing. The heartbeat pings the client, and a client that
 /// stays silent for `silence` counts as dropped.
-fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -> Stop {
+///
+/// What is large goes one piece each time the link is free. The messages of a frame go in order; the files the client asked
+/// for go between frames, and each is read only when its turn comes, so at most one is held.
+fn serve_session(link: &mut Link, session: &mut Session, options: &Options) -> Stop {
+    let heartbeat = options.heartbeat;
+    let limit = options.max_asset_bytes;
+    let mut ordered: VecDeque<Outgoing> = VecDeque::new();
+    let mut requested: VecDeque<Digest> = VecDeque::new();
+    let mut file: Option<(Digest, Outgoing)> = None;
     let mut due = true;
     let mut last_tick = Instant::now();
     loop {
@@ -450,22 +465,14 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
                         Err(e) => return Stop::Failed(e.to_string()),
                     }
                 }
-                // The bytes of a file the client could not get from its own folder or a URL. A file that cannot be sent is
-                // answered with why, so that the client stops waiting for it.
+                // The bytes of a file the client could not get from its own folder or a URL. They go when their turn comes.
                 Ok(ClientMsg::Want { digest }) => {
-                    let reply = match session.asset(&digest) {
-                        Some(data) if data.len() + ASSET_MESSAGE_OVERHEAD <= MAX_MESSAGE_BYTES => {
-                            ServerMsg::AssetBytes { digest, data }
+                    let sending = file.as_ref().is_some_and(|(current, _)| *current == digest);
+                    if !sending && !requested.contains(&digest) {
+                        if requested.len() >= MAX_ASSET_REQUESTS {
+                            return Stop::Failed("too many asset requests".to_string());
                         }
-                        Some(data) => {
-                            let reason = format!("{} bytes, too large for one message", data.len());
-                            ServerMsg::AssetUnavailable { digest, reason }
-                        }
-                        None => ServerMsg::AssetUnavailable { digest, reason: "the server cannot read it".to_string() },
-                    };
-                    match encode(&reply) {
-                        Ok(bytes) => link.queue(bytes),
-                        Err(e) => return Stop::Failed(e.to_string()),
+                        requested.push_back(digest);
                     }
                 }
                 Ok(ClientMsg::Hello { .. }) => return Stop::Failed("a second Hello".to_string()),
@@ -481,15 +488,62 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
                 due = true;
             }
         }
-        if due && link.is_idle() {
-            for msg in session.next_frame() {
-                match encode(&msg) {
-                    Ok(bytes) => link.queue(bytes),
+        if link.is_idle() {
+            if due && ordered.is_empty() {
+                for msg in session.next_frame() {
+                    match encode_within(&msg, limit) {
+                        Ok(bytes) => ordered.push_back(Outgoing::message(bytes)),
+                        Err(e) if matches!(msg, ServerMsg::Frame(_)) => {
+                            // The client cannot go on without the frame, so it is told why, and the session ends.
+                            let reason = format!("a frame is over the {limit} byte limit");
+                            let _ = link.refuse(&reason);
+                            return Stop::Failed(format!("{reason} ({e:?})"));
+                        }
+                        Err(e) => eprintln!("ract-server: a font or image is not sent, over the {limit} byte limit ({e:?})"),
+                    }
+                }
+                due = false;
+                busy = true;
+            }
+            // Every message that goes whole, or the next piece of one that does not.
+            while let Some(out) = ordered.front_mut() {
+                let (bytes, last) = match out.next_wire() {
+                    Ok(next) => next,
                     Err(e) => return Stop::Failed(e.to_string()),
+                };
+                link.queue(bytes);
+                busy = true;
+                if !last {
+                    break;
+                }
+                ordered.pop_front();
+            }
+            if ordered.is_empty() {
+                if file.is_none() {
+                    if let Some(digest) = requested.pop_front() {
+                        match asset_of(session, digest, limit) {
+                            Ok(out) => file = Some((digest, out)),
+                            Err(reason) => match encode(&ServerMsg::AssetUnavailable { digest, reason }) {
+                                Ok(bytes) => link.queue(bytes),
+                                Err(e) => return Stop::Failed(e.to_string()),
+                            },
+                        }
+                        busy = true;
+                    }
+                }
+                if let Some((_, out)) = file.as_mut() {
+                    match out.next_wire() {
+                        Ok((bytes, last)) => {
+                            link.queue(bytes);
+                            if last {
+                                file = None;
+                            }
+                        }
+                        Err(e) => return Stop::Failed(e.to_string()),
+                    }
+                    busy = true;
                 }
             }
-            due = false;
-            busy = true;
         }
         if link.service().is_err() {
             return Stop::Dropped;
@@ -498,6 +552,15 @@ fn serve_session(link: &mut Link, session: &mut Session, heartbeat: Heartbeat) -
             thread::sleep(IDLE);
         }
     }
+}
+
+/// The file with `digest`, ready to be sent, or why it is not.
+fn asset_of(session: &Session, digest: Digest, limit: usize) -> Result<Outgoing, String> {
+    let data = session.asset(&digest).ok_or("the server cannot read it")?;
+    if data.len() > limit {
+        return Err(format!("{} bytes, over the server's limit of {limit}", data.len()));
+    }
+    Ok(Outgoing::asset(digest, data))
 }
 
 #[cfg(test)]

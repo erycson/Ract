@@ -46,6 +46,7 @@ fn options() -> Options {
         heartbeat: Heartbeat::default(),
         pointer: PointerMode::Events,
         assets: AssetPolicy::default(),
+        ..Options::default()
     }
 }
 

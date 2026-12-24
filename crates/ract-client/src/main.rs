@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ract_client::measure::{self, Options};
-use ract_client::Assets;
+use ract_client::{Assets, ClientOptions};
 
 const HELP: &str = "\
 ract-client: shows an app that a ract-server runs, in a window, or measures it with no window.
@@ -29,6 +29,9 @@ Asset options, for fonts and images that the server names as local or as a URL (
   --asset-dir DIR       the folder that local files are read from (default: the folder of this program)
   --asset-host HOST[:PORT]  a host that URL files may be fetched from. Repeatable; none by default.
 
+Window option:
+  --max-asset-mib N     the largest font, image or frame taken, in MiB (default 64)
+
 The server has no authentication and no TLS yet: connect only to a server on this machine.
 ";
 
@@ -49,7 +52,12 @@ fn run() -> Result<(), String> {
     let addr: SocketAddr = args[0].parse().map_err(|e| format!("{}: {e}", args[0]))?;
 
     if !args.iter().any(|a| a == "--headless") {
-        return open_window(addr, asset_options(&args)?);
+        let mut options = ClientOptions::default();
+        if let Some(at) = args.iter().position(|a| a == "--max-asset-mib") {
+            let value = args.get(at + 1).ok_or("--max-asset-mib needs a number")?;
+            options.max_asset_bytes = positive(value, "--max-asset-mib")?.saturating_mul(1 << 20);
+        }
+        return open_window(addr, asset_options(&args)?, options);
     }
 
     let mut opts = Options {
@@ -114,11 +122,11 @@ fn asset_options(args: &[String]) -> Result<Assets, String> {
 }
 
 #[cfg(windows)]
-fn open_window(addr: SocketAddr, assets: Assets) -> Result<(), String> {
-    window::run(addr, assets)
+fn open_window(addr: SocketAddr, assets: Assets, options: ClientOptions) -> Result<(), String> {
+    window::run(addr, assets, options)
 }
 
 #[cfg(not(windows))]
-fn open_window(_addr: SocketAddr, _assets: Assets) -> Result<(), String> {
+fn open_window(_addr: SocketAddr, _assets: Assets, _options: ClientOptions) -> Result<(), String> {
     Err("the window needs Windows; use --headless to measure without one".to_string())
 }

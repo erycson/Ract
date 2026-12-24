@@ -209,6 +209,8 @@ impl Mirror {
         match msg {
             // The client reads the welcome and the acks itself, so neither changes what is drawn.
             ServerMsg::Welcome { .. } | ServerMsg::Ack { .. } => Ok(()),
+            // The pieces are put together before they reach the mirror (see `Assembler`).
+            ServerMsg::Chunk { .. } => Err(WireError::BadChunk),
             ServerMsg::Image(image) => self.images.insert(image),
             ServerMsg::Frame(update) => {
                 self.screen.apply(&update)?;

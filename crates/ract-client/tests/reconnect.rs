@@ -131,6 +131,7 @@ fn options(queue_limit: usize) -> ClientOptions {
         backoff_max: Duration::from_millis(100),
         offline_after: Duration::from_secs(60),
         queue_limit,
+        ..ClientOptions::default()
     }
 }
 

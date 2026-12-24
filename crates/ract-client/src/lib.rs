@@ -26,8 +26,8 @@ use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link, NetError};
 pub use ract_remote::{PointerMode, Resume};
 use ract_remote::{
-    asset_url, decode, encode, refused_version, ClientMsg, Digest, Event, InputEvent, Mirror, ServerMsg, Token, Via,
-    PROTOCOL_VERSION,
+    asset_url, decode, encode, refused_version, Assembler, ChunkOf, ClientMsg, Digest, Event, InputEvent, Mirror,
+    ServerMsg, Token, Via, DEFAULT_MAX_ASSET_BYTES, PROTOCOL_VERSION,
 };
 
 pub use assets::Assets;
@@ -79,6 +79,8 @@ pub struct ClientOptions {
     pub offline_after: Duration,
     /// How many input events are kept to send in order after a resume. 0 discards input while not connected.
     pub queue_limit: usize,
+    /// The largest font, image or frame taken from the server or a URL, in bytes.
+    pub max_asset_bytes: usize,
 }
 
 impl Default for ClientOptions {
@@ -90,6 +92,7 @@ impl Default for ClientOptions {
             backoff_max: Duration::from_secs(5),
             offline_after: Duration::from_secs(10),
             queue_limit: 0,
+            max_asset_bytes: DEFAULT_MAX_ASSET_BYTES,
         }
     }
 }
@@ -142,6 +145,9 @@ pub struct Client {
     next_attempt: Instant,
     wait: Duration,
     mirror: Mirror,
+    /// The pieces of what the server sends in more than one message, and the bytes of the pieces of the incomplete message.
+    assembler: Assembler,
+    chunked: usize,
     /// Where the app's files come from (see `Assets`), and the fetcher that reads the URL ones from the listed hosts.
     assets: Assets,
     fetcher: Arc<Fetcher>,
@@ -214,8 +220,10 @@ impl Client {
             next_attempt: now,
             wait: options.backoff,
             mirror: Mirror::default(),
+            assembler: Assembler::new(options.max_asset_bytes),
+            chunked: 0,
             assets: Assets::default(),
-            fetcher: Arc::new(Fetcher::new(Vec::new())),
+            fetcher: Arc::new(Fetcher::new(Vec::new(), options.max_asset_bytes)),
             fetching: HashSet::new(),
             fetched_tx,
             fetched_rx,
@@ -238,7 +246,7 @@ impl Client {
     /// Sets where the app's files come from: the folder that files from the server's `Via::Local` are read from, and the hosts
     /// that `Via::Url` files may be fetched from. Call it before the first poll. A host that cannot be read is an error.
     pub fn set_assets(&mut self, assets: Assets) -> Result<(), String> {
-        self.fetcher = Arc::new(Fetcher::new(parse_hosts(&assets.hosts)?));
+        self.fetcher = Arc::new(Fetcher::new(parse_hosts(&assets.hosts)?, self.options.max_asset_bytes));
         self.assets = assets;
         Ok(())
     }
@@ -655,8 +663,24 @@ impl Client {
             while !dropped {
                 match link.recv() {
                     Ok(Some(bytes)) => {
-                        let len = bytes.len();
+                        let mut len = bytes.len();
                         let msg: ServerMsg = decode(&bytes).map_err(|e| e.to_string())?;
+                        // A piece is counted with what it completes. The pieces of a file are all the file's.
+                        match &msg {
+                            ServerMsg::Chunk { of: ChunkOf::Message, .. } => self.chunked += len,
+                            ServerMsg::Chunk { of: ChunkOf::Asset(_), .. } => got.asset_bytes += len,
+                            _ => {}
+                        }
+                        let pieced = matches!(msg, ServerMsg::Chunk { .. });
+                        let Some(msg) = self.assembler.take(msg).map_err(|e| e.to_string())? else {
+                            continue;
+                        };
+                        if pieced {
+                            len = match msg {
+                                ServerMsg::AssetBytes { .. } => 0,
+                                _ => std::mem::take(&mut self.chunked),
+                            };
+                        }
                         match &msg {
                             ServerMsg::Frame(_) => {
                                 got.frame_bytes += len;
@@ -667,6 +691,8 @@ impl Client {
                             ServerMsg::Font { .. } | ServerMsg::FontRef { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
                             ServerMsg::AssetBytes { .. } => got.asset_bytes += len,
                             ServerMsg::AssetUnavailable { .. } => {}
+                            // The assembler gives no piece back.
+                            ServerMsg::Chunk { .. } => {}
                             ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
                             ServerMsg::Ack { seq } => acks.push(*seq),
                         }
@@ -674,6 +700,12 @@ impl Client {
                     }
                     Ok(None) => break,
                     Err(NetError::Protocol(e)) => return Err(e),
+                    // The server ends the session with a reason, so there is nothing to come back to.
+                    Err(NetError::Refused(reason)) => {
+                        let message = refusal_message(&reason);
+                        self.refused = Some(message.clone());
+                        return Err(message);
+                    }
                     Err(_) => dropped = true,
                 }
             }
@@ -792,6 +824,8 @@ impl Client {
         self.pointer_end = None;
         // A new connection may name the files again, and the server may have them now.
         self.settled.clear();
+        self.assembler = Assembler::new(self.options.max_asset_bytes);
+        self.chunked = 0;
         self.wait = self.options.backoff;
         match resume {
             Resume::New => self.mirror.begin(false),
