@@ -55,6 +55,9 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// The refusals of requests that wait to go out at once. Only a client that makes digests up, or repeats itself, sends such
 /// requests, so past this they are dropped with no answer.
 const MAX_REFUSALS: usize = 4096;
+/// The messages of a client run before the session loop does the rest of its turn. It also does after `TICK` of running
+/// them, so a client that sends them faster than the app runs them does not keep the timers, the acks and the frames waiting.
+const INPUT_BATCH: usize = 64;
 
 /// How long a refused client is read after the reason was sent, so that it gets the reason: a socket closed with bytes
 /// still unread is reset, and the reset may overtake it.
@@ -728,7 +731,8 @@ fn serve_session(
     let mut last_tick = Instant::now();
     loop {
         let mut busy = false;
-        loop {
+        let turn = Instant::now();
+        for _ in 0..INPUT_BATCH {
             let bytes = match client.recv() {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
@@ -770,6 +774,9 @@ fn serve_session(
                 }
                 Ok(ClientMsg::Hello { .. }) => return Stop::Failed("a second Hello".to_string()),
                 Err(e) => return Stop::Failed(e.to_string()),
+            }
+            if turn.elapsed() >= TICK {
+                break;
             }
         }
         if last_tick.elapsed() >= TICK {
@@ -982,6 +989,43 @@ mod tests {
         assert_eq!(value, 7);
         assert!(left.as_deref().is_some_and(|reason| reason.starts_with("no thread")), "{left:?}");
         drop(client.join());
+    }
+
+    /// A client that always has one more message, and counts those taken from it before the session first serves it.
+    struct Endless {
+        taken: usize,
+    }
+
+    impl Transport for Endless {
+        fn recv(&mut self) -> Result<Option<Vec<u8>>, Stop> {
+            self.taken += 1;
+            if self.taken > 100 * INPUT_BATCH {
+                return Err(Stop::Failed("the session loop never left its input".to_string()));
+            }
+            Ok(Some(encode(&ClientMsg::Want { digest: [0; 32] }).expect("a message")))
+        }
+
+        fn queue(&mut self, _bytes: Vec<u8>) {}
+
+        fn is_idle(&self) -> bool {
+            true
+        }
+
+        fn service(&mut self) -> Result<(), Stop> {
+            Err(Stop::Dropped)
+        }
+
+        fn refuse(&mut self, _reason: &str) {}
+    }
+
+    #[test]
+    fn a_client_that_never_stops_sending_does_not_keep_the_session_from_its_turn() {
+        let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).expect("a session");
+        let mut client = Endless { taken: 0 };
+        let first = session.next_frame();
+        let stop = serve_session(&mut client, &mut session, &mut HashSet::new(), first, usize::MAX);
+        assert!(matches!(stop, Stop::Dropped), "the session was not served");
+        assert!(client.taken <= INPUT_BATCH, "{} messages before the session was served", client.taken);
     }
 
     #[test]
