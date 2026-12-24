@@ -3157,6 +3157,7 @@ dependencies = [
  "aura-core",
  "aura-render",
  "getrandom 0.2.17",
+ "image",
  "ract-dom",
  "ract-net",
  "ract-remote",
