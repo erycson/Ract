@@ -49,6 +49,10 @@ const REFUSAL_DRAIN: Duration = Duration::from_millis(500);
 /// The messages a client may send per second, when no other limit is given. A person at the keyboard and mouse stays far
 /// below it.
 pub const DEFAULT_MAX_MESSAGE_RATE: u32 = 2000;
+/// How long a client may keep sending over its rate before it is disconnected, when no other time is given.
+pub const DEFAULT_FLOOD_PATIENCE: Duration = Duration::from_secs(10);
+/// A client that has stayed within its rate for this long has stopped flooding.
+const FLOOD_OVER_AFTER: Duration = Duration::from_secs(1);
 /// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
 /// recurses deeply when it runs a real app.
 const CONNECTION_STACK: usize = 16 << 20;
@@ -79,9 +83,11 @@ pub struct Options {
     /// The largest file or message sent to a client, in pieces when it does not fit in one. A file over it is answered as
     /// unavailable; a frame over it ends the session with that reason.
     pub max_asset_bytes: usize,
-    /// The messages per second a client may send on one connection, with bursts of twice that. One that sends more is
-    /// disconnected with that reason.
+    /// The messages per second read from a client on one connection, with bursts of twice that. What is over the rate waits
+    /// in the socket, which slows the client down.
     pub max_message_rate: u32,
+    /// How long a client may keep its allowance used up before it is disconnected with that reason.
+    pub flood_patience: Duration,
 }
 
 impl Default for Options {
@@ -95,6 +101,7 @@ impl Default for Options {
             assets: AssetPolicy::default(),
             max_asset_bytes: DEFAULT_MAX_ASSET_BYTES,
             max_message_rate: DEFAULT_MAX_MESSAGE_RATE,
+            flood_patience: DEFAULT_FLOOD_PATIENCE,
         }
     }
 }
@@ -528,7 +535,18 @@ fn serve_session(
     let mut last_tick = Instant::now();
     loop {
         let mut busy = false;
+        // Whether the client is over its rate, so that what it sent is left unread.
+        let mut held = false;
         loop {
+            if let Some(over_for) = allowance.over() {
+                if over_for >= options.flood_patience {
+                    let reason = format!("too many messages, over {} a second", options.max_message_rate);
+                    refuse_and_drain(link, &reason);
+                    return Stop::Failed(reason);
+                }
+                held = true;
+                break;
+            }
             let bytes = match link.recv() {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
@@ -536,11 +554,7 @@ fn serve_session(
                 Err(_) => return Stop::Dropped,
             };
             busy = true;
-            if !allowance.take() {
-                let reason = format!("too many messages, over {} a second", options.max_message_rate);
-                refuse_and_drain(link, &reason);
-                return Stop::Failed(reason);
-            }
+            allowance.take();
             match decode::<ClientMsg>(&bytes) {
                 Ok(ClientMsg::Input(input)) => {
                     let pointer = matches!(input.event, Event::PointerMove { .. } | Event::PointerPath { .. });
@@ -578,7 +592,8 @@ fn serve_session(
                 Err(e) => return Stop::Failed(e.to_string()),
             }
         }
-        if link.silent_for() >= heartbeat.silence || link.keep_alive(heartbeat).is_err() {
+        // A client held back is not silent: what it sent is still to be read.
+        if (!held && link.silent_for() >= heartbeat.silence) || link.keep_alive(heartbeat).is_err() {
             return Stop::Dropped;
         }
         if last_tick.elapsed() >= TICK {
@@ -670,23 +685,35 @@ struct MessageAllowance {
     rate: f64,
     left: f64,
     at: Instant,
+    /// When the client began to use up its allowance, and when it last had it used up.
+    over: Option<(Instant, Instant)>,
 }
 
 impl MessageAllowance {
     fn new(rate: u32) -> Self {
-        Self { rate: f64::from(rate), left: f64::from(rate) * 2.0, at: Instant::now() }
+        Self { rate: f64::from(rate), left: f64::from(rate) * 2.0, at: Instant::now(), over: None }
     }
 
-    /// Takes one message from the allowance. False: there was none left.
-    fn take(&mut self) -> bool {
+    /// None when a message may be read. Otherwise how long the client has been over its rate, with no pause of
+    /// `FLOOD_OVER_AFTER`.
+    fn over(&mut self) -> Option<Duration> {
         let now = Instant::now();
         self.left = (self.left + now.duration_since(self.at).as_secs_f64() * self.rate).min(self.rate * 2.0);
         self.at = now;
-        let allowed = self.left >= 1.0;
-        if allowed {
-            self.left -= 1.0;
+        if self.left >= 1.0 {
+            return None;
         }
-        allowed
+        let since = match self.over {
+            Some((since, last)) if now.duration_since(last) < FLOOD_OVER_AFTER => since,
+            _ => now,
+        };
+        self.over = Some((since, now));
+        Some(now.duration_since(since))
+    }
+
+    /// Takes one message from the allowance, once `over` has said it may be read.
+    fn take(&mut self) {
+        self.left -= 1.0;
     }
 }
 

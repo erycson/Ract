@@ -13,7 +13,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ract_remote::MAX_MESSAGE_BYTES;
+use ract_remote::{MAX_CLIENT_MESSAGE_BYTES, MAX_MESSAGE_BYTES};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::http::header::ORIGIN;
 use tungstenite::http::StatusCode;
@@ -86,6 +86,8 @@ impl From<tungstenite::Error> for NetError {
     fn from(e: tungstenite::Error) -> Self {
         match e {
             tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => NetError::Closed,
+            // A message over the size limit: the peer's doing, not the network's.
+            tungstenite::Error::Capacity(e) => NetError::Protocol(e.to_string()),
             other => NetError::WebSocket(other),
         }
     }
@@ -139,7 +141,9 @@ impl Link {
             }
             Ok(response)
         };
-        let mut result = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(config()));
+        // A client's messages are small, so one is not buffered past that.
+        let taken = config().max_message_size(Some(MAX_CLIENT_MESSAGE_BYTES)).max_frame_size(Some(MAX_CLIENT_MESSAGE_BYTES));
+        let mut result = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(taken));
         loop {
             match result {
                 Ok(ws) => return Self::finish(ws),
@@ -452,6 +456,32 @@ mod tests {
             assert!(Instant::now() < deadline, "{got} of {sent} messages arrived");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn a_server_takes_no_message_over_the_limit_of_a_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut link = Link::connect(addr).unwrap();
+            link.queue(vec![1; 100 * 1024]);
+            while link.service().is_ok() && link.recv().is_ok() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = Link::accept(stream).unwrap();
+        let mut result = Ok(None);
+        for _ in 0..5000 {
+            result = server.recv();
+            if !matches!(result, Ok(None)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(result, Err(NetError::Protocol(_))), "got {:?}", result.map(|m| m.map(|m| m.len())));
+        drop(server);
+        client.join().unwrap();
     }
 
     #[test]

@@ -36,6 +36,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// The largest encoded message `encode` produces and `decode` reads, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// The largest message a server takes from a client. What a client says is input and requests, all far smaller.
+pub const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// The length of a session token, in bytes: 256 random bits.
 pub const TOKEN_BYTES: usize = 32;

@@ -28,7 +28,8 @@ Options:
                         url:BASE: downloaded from BASE/path by the client, checked by digest, server as fallback.
   --asset PREFIX=SOURCE the same, for the files under PREFIX (the longest prefix that names a file decides). Repeatable.
   --max-asset-mib N     the largest font, image or frame sent to a client, in MiB (default 64).
-  --max-message-rate N  the messages a second a client may send before it is disconnected (default 2000).
+  --max-message-rate N  the messages a second read from a client (default 2000). More than that waits, and a
+                        client that stays over it for 10 s is disconnected.
   -h, --help            show this help
 
 Security: there is no authentication and no TLS yet. Anyone who can reach the address can run the app and send it input.
