@@ -51,6 +51,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// longer: it cannot be interrupted, and the handshake fails when it returns.
 const MAX_VERIFICATION_TIME: Duration = Duration::from_secs(30);
 
+/// The least time an attempt to open a connection to one of a host's addresses is given, if that much is left: enough for
+/// the system to send its first packet again.
+const MIN_ATTEMPT: Duration = Duration::from_secs(2);
+
 /// How long a peer that was answered in the wrong protocol is read after the answer, so that it gets it: a socket closed with
 /// bytes still unread is reset, and the reset may overtake the answer.
 const TURN_AWAY_DRAIN: Duration = Duration::from_millis(500);
@@ -408,19 +412,33 @@ impl Link {
 
 /// Opens the TCP connection to the first address of the host that takes it.
 fn open(endpoint: &Endpoint) -> Result<TcpStream, NetError> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let addresses: Vec<SocketAddr> = (endpoint.host(), endpoint.port()).to_socket_addrs()?.collect();
+    let opened = connect_any(&addresses, HANDSHAKE_TIMEOUT, TcpStream::connect_timeout)?;
+    opened.ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{}: no address", endpoint.host())).into())
+}
+
+/// Tries `addresses` in turn, with `connect`, for `timeout` in all. Each has an equal share of the time that is left, and at
+/// least `MIN_ATTEMPT`, so that one that never answers (an IPv6 address with no route to it, say) does not keep the client
+/// from the next. `None` if there is no address.
+fn connect_any<T>(
+    addresses: &[SocketAddr],
+    timeout: Duration,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let deadline = Instant::now() + timeout;
     let mut last = None;
-    for addr in (endpoint.host(), endpoint.port()).to_socket_addrs()? {
+    for (tried, addr) in addresses.iter().enumerate() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(&addr, left) {
-            Ok(stream) => return Ok(stream),
+        let to_try = u32::try_from(addresses.len() - tried).unwrap_or(u32::MAX);
+        match connect(addr, (left / to_try).max(MIN_ATTEMPT).min(left)) {
+            Ok(stream) => return Ok(Some(stream)),
             Err(e) => last = Some(e),
         }
     }
-    Err(last.unwrap_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{}: no address", endpoint.host()))).into())
+    last.map_or(Ok(None), Err)
 }
 
 /// Goes on with a WebSocket handshake on a nonblocking stream until it is done, or `deadline` passes.
@@ -609,6 +627,35 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         panic!("no message arrived");
+    }
+
+    #[test]
+    fn an_address_that_does_not_answer_leaves_time_for_the_next() {
+        let addresses: Vec<SocketAddr> = ["[2001:db8::1]:1", "192.0.2.1:1"].map(|a| a.parse().unwrap()).into();
+        // The first is like an address with no route: the attempt ends only when its time does.
+        let connected = connect_any(&addresses, Duration::from_secs(3), |addr, time| {
+            if addr.is_ipv6() {
+                thread::sleep(time);
+                return Err(ErrorKind::TimedOut.into());
+            }
+            Ok(*addr)
+        });
+        assert_eq!(connected.unwrap(), Some(addresses[1]));
+    }
+
+    #[test]
+    fn every_attempt_has_a_time_worth_making_it_with() {
+        let addresses = vec!["192.0.2.1:1".parse::<SocketAddr>().unwrap(); 100];
+        let mut times = Vec::new();
+        let failed = connect_any::<()>(&addresses, Duration::from_secs(10), |_, time| {
+            times.push(time);
+            Err(ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::ConnectionRefused);
+        // Attempts that are refused at once take no time, so every address is tried.
+        assert_eq!(times.len(), 100);
+        assert!(times.iter().all(|time| *time >= Duration::from_secs(1)), "{times:?}");
+        assert!(connect_any::<()>(&[], Duration::from_secs(1), |_, _| unreachable!()).unwrap().is_none());
     }
 
     #[test]
