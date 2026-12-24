@@ -25,4 +25,5 @@ windows.workspace = true
 
 [dev-dependencies]
 ract-dom = { path = "../ract-dom" }
-ract-server = { path = "../ract-server" }
+# With its default features off, the backend of the package under test is the only one built.
+ract-server = { path = "../ract-server", default-features = false }

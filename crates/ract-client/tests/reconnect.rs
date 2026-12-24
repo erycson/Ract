@@ -1,16 +1,16 @@
-//! The client through a TCP proxy that the test can break: `Freeze` holds the bytes both ways (the connection stays open and
-//! silent), `Refuse` closes each new connection at once, and `cut` closes the live ones. The server and the client are the
-//! real ones, with no window.
+//! The client through a TCP proxy that the test can break (see `proxy`). The server and the client are the real ones, with no
+//! window.
 
 #[path = "../../ract-server/tests/common/mod.rs"]
 mod common;
+mod proxy;
 
-use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use proxy::{Mode, Proxy};
 use ract_client::{text_centre, texts, Client, ClientOptions, ConnState, Delivery};
 use ract_net::Heartbeat;
 use ract_remote::{Button, Event, PointerMode};
@@ -28,86 +28,6 @@ const APP: &str = r#"
     }
     ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 "#;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Forward,
-    Freeze,
-    Refuse,
-}
-
-/// A TCP relay between the client and the server.
-struct Proxy {
-    addr: SocketAddr,
-    mode: Arc<Mutex<Mode>>,
-    /// The client's side of every live connection, so that `cut` can close them.
-    live: Arc<Mutex<Vec<TcpStream>>>,
-}
-
-impl Proxy {
-    fn start(upstream: SocketAddr) -> Proxy {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
-        let addr = listener.local_addr().expect("the listener's address");
-        let mode = Arc::new(Mutex::new(Mode::Forward));
-        let live = Arc::new(Mutex::new(Vec::new()));
-        let (mode_for_accept, live_for_accept) = (Arc::clone(&mode), Arc::clone(&live));
-        thread::spawn(move || {
-            for client in listener.incoming().flatten() {
-                if current(&mode_for_accept) == Mode::Refuse {
-                    // Closed at once: the client's handshake fails.
-                    continue;
-                }
-                let Ok(server) = TcpStream::connect(upstream) else {
-                    continue;
-                };
-                let (Ok(keep), Ok(to_client), Ok(to_server)) = (client.try_clone(), client.try_clone(), server.try_clone())
-                else {
-                    continue;
-                };
-                live_for_accept.lock().unwrap_or_else(|e| e.into_inner()).push(keep);
-                let up = Arc::clone(&mode_for_accept);
-                thread::spawn(move || pump(client, to_server, up));
-                let down = Arc::clone(&mode_for_accept);
-                thread::spawn(move || pump(server, to_client, down));
-            }
-        });
-        Proxy { addr, mode, live }
-    }
-
-    fn set(&self, mode: Mode) {
-        *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
-    }
-
-    /// Closes every live connection, as a cable pulled out would.
-    fn cut(&self) {
-        for stream in self.live.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-    }
-}
-
-fn current(mode: &Mutex<Mode>) -> Mode {
-    *mode.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Copies bytes from one socket to the other, holding them while the mode is `Freeze`. When either side ends, both close.
-fn pump(mut from: TcpStream, mut to: TcpStream, mode: Arc<Mutex<Mode>>) {
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-        let n = match from.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        while current(&mode) == Mode::Freeze {
-            thread::sleep(Duration::from_millis(5));
-        }
-        if to.write_all(&buf[..n]).is_err() {
-            break;
-        }
-    }
-    let _ = from.shutdown(Shutdown::Both);
-    let _ = to.shutdown(Shutdown::Both);
-}
 
 /// Starts a server that keeps a dropped session for `park_for`, and returns its address.
 fn start_server(park_for: Duration) -> SocketAddr {

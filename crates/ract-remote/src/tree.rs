@@ -133,6 +133,10 @@ pub enum Node {
         children: Vec<NodeHash>,
         select: Option<Select>,
     },
+    /// The client owns where a view stands, and tells the server with `Event::Scroll`.
+    /// shortcut: a scroll the app writes (`scrollTop`, `scrollIntoView`) does nothing in the engine, in a local window too, so
+    /// none is sent. When the engine has it, send the offset here with the number of the write, and have the client apply each
+    /// number once: a later screen with the same number then leaves the user's own scrolling alone.
     ScrollView {
         id: String,
         style: StyleId,

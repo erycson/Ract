@@ -250,7 +250,31 @@ fn compare_screens(name: &str, session: &mut Session, label: &str, load: Duratio
     check("scaled", session, &mut remote, wide, dense);
 
     time_the_client(name, &remote.log[..loaded], &remote.log[loaded..after]);
+    time_the_server(name, session, remote.seq);
     wrong
+}
+
+/// Prints how long the session takes to make a screen: again as it is, with the layout it has, and at a new size, which lays
+/// it out again if the app measures a node. The first is the cost of a changed screen past the app's own render and layout.
+fn time_the_server(name: &str, session: &mut Session, mut seq: u64) {
+    let (mut again, mut resized) = (Vec::new(), Vec::new());
+    let laid_out = session.layouts();
+    for n in 0..RUNS * 3 {
+        seq += 1;
+        let event = Event::Resize { width: 1280 + n as u32 % 2, height: 800, scale: 1.0 };
+        session.apply(&InputEvent { seq, event }).unwrap();
+        let start = Instant::now();
+        session.next_tree().unwrap();
+        resized.push(start.elapsed());
+        session.resync();
+        let start = Instant::now();
+        session.next_tree().unwrap();
+        again.push(start.elapsed());
+    }
+    println!(
+        "TIME {name} server: a screen {:.2} ms, at a new size {:.2} ms, {} layouts in {} sizes",
+        median(again), median(resized), session.layouts() - laid_out, RUNS * 3
+    );
 }
 
 /// Replays what the server sent on new clients, and prints the time of each part of the first screen and of the updates

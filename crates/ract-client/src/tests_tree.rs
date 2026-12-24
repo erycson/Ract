@@ -484,6 +484,44 @@ fn acts_past_the_limit_wait_for_an_answer() {
 }
 
 #[test]
+fn a_view_that_comes_back_is_told_to_the_server_again() {
+    let mut screen = TreeScreen::new();
+    let mut mirror = Mirror::default();
+    let mut text = TextFonts::new();
+    let mut sender = TreeSender::default();
+    let with_list = {
+        let mut builder = TreeBuilder::new();
+        let small = aura_core::Style { height: aura_core::Val::Px(20.0), ..Default::default() };
+        let style = builder.style(&small);
+        let children = ["One", "Two", "Three"].map(|n| builder.node(Node::Span { style, text: n.into() })).to_vec();
+        let root = builder.node(Node::ScrollView { id: "list".into(), style, children });
+        builder.finish(root)
+    };
+    let mut show = |screen: &mut TreeScreen, tree: &Tree| {
+        screen.apply(sender.update(tree, 0).unwrap().unwrap()).unwrap();
+        screen.draw(&mut mirror, &mut text, SIZE, 1.0).unwrap();
+    };
+    show(&mut screen, &with_list);
+    screen.input(&WindowEvent::CursorMoved { x: 5.0, y: 5.0 });
+    screen.input(&WindowEvent::MouseWheel { delta_x: 0.0, delta_y: -10.0 });
+    let mut seq = 0;
+    let first = screen.take_messages(&mut seq, true);
+    assert_eq!(first.len(), 1, "{first:?}");
+    screen.acked(seq);
+    assert!(screen.take_messages(&mut seq, true).is_empty());
+
+    // The server drops the offset of a view its screen lacks.
+    show(&mut screen, &button_tree(""));
+    show(&mut screen, &with_list);
+    let again = screen.take_messages(&mut seq, true);
+    let place = |msgs: &[ClientMsg]| match &msgs[0] {
+        ClientMsg::Input(input) => input.event.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(place(&again), place(&first));
+}
+
+#[test]
 fn an_update_that_breaks_the_tree_is_an_error_and_the_screen_stays() {
     let mut screen = TreeScreen::new();
     let mut mirror = Mirror::default();

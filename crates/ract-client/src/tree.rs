@@ -126,6 +126,13 @@ impl TreeScreen {
     pub fn apply(&mut self, update: TreeUpdate) -> Result<(), WireError> {
         let acked = update.acked;
         self.store.apply(update)?;
+        // The server forgets where a view stood once a screen lacks it. The client keeps the place, so it tells it again if
+        // the view comes back.
+        if !self.told.is_empty() {
+            let mut views = HashSet::new();
+            self.store.root().iter().for_each(|root| scroll_views(&self.store, root, &mut views));
+            self.told.retain(|id, _| views.contains(id.as_str()));
+        }
         self.stale = true;
         self.acked(acked);
         Ok(())
@@ -342,6 +349,15 @@ impl TreeScreen {
         self.frame.render(&mut root, text, size, scale);
         self.frame.lay_out(&self.root, text, size, scale)
     }
+}
+
+/// Adds the id of each scroll view of the screen under `hash` to `views`.
+fn scroll_views<'a>(store: &'a TreeStore, hash: &NodeHash, views: &mut HashSet<&'a str>) {
+    let Some(node) = store.node(hash) else { return };
+    if let Node::ScrollView { id, .. } = node {
+        views.insert(id);
+    }
+    node.children().iter().for_each(|child| scroll_views(store, child, views));
 }
 
 /// Whether the server takes `kind`: its numbers are finite and its text is not too long. An edit that does not fit is not

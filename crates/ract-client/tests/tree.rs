@@ -1,0 +1,389 @@
+//! A server in `PointerMode::Tree` and a client with no window, over loopback: the server sends the tree of each screen, and
+//! the client lays it out, runs its input and sends the acts back.
+
+#[path = "../../ract-server/tests/common/mod.rs"]
+mod common;
+mod proxy;
+
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Once};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use aura_core::TextFonts;
+use aura_render::DisplayCommand;
+use proxy::{Mode, Proxy};
+use ract_client::{text_centre, texts, Assets, Client, ClientOptions, ConnState, Delivery};
+use ract_net::Heartbeat;
+use ract_remote::{AssetPolicy, Button, Event, PointerMode, Source};
+use ract_server::{serve, AppSpec, Options};
+
+const CSS: &str = "
+    .list { height: 60px; overflow-y: auto; }
+    .row { height: 30px; }
+    input { width: 200px; height: 24px; }
+";
+
+const APP: &str = r#"
+    function App() {
+        const [count, setCount] = React.useState(0);
+        const [name, setName] = React.useState("");
+        const [pick, setPick] = React.useState("a");
+        const [top, setTop] = React.useState("?");
+        const row = React.useRef(null);
+        const list = React.useRef(null);
+        const jump = () => {
+            list.current.scrollTop = 45;
+            list.current.scrollTo(0, 45);
+            row.current.scrollIntoView();
+            setTop("jumped");
+        };
+        return (
+            <div>
+                <input value={name} onChange={(e) => setName(e.target.value)} />
+                <span>{`Hello ${name}.`}</span>
+                <span>{`Count ${count}`}</span>
+                <button onClick={() => setCount(count + 1)}>Click</button>
+                <select value={pick} onChange={(e) => setPick(e.target.value)}>
+                    <option value="a">First</option><option value="b">Second</option>
+                </select>
+                <span>{`Picked ${pick}`}</span>
+                <div className="list" ref={list}>
+                    {[1, 2, 3, 4, 5, 6].map((n) => <div className="row" key={n} ref={n === 1 ? row : null}>{`Row ${n}`}</div>)}
+                </div>
+                <button onClick={() => setTop(Math.round(row.current.getBoundingClientRect().top - list.current.getBoundingClientRect().top))}>Measure</button>
+                <button onClick={jump}>Jump</button>
+                <span>{`Top ${top}`}</span>
+            </div>
+        );
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+const SIZE: (u32, u32) = (400, 600);
+
+/// Starts a server that sends `source` as trees, with `options` for the rest, and returns its address.
+fn start(source: &str, options: Options) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
+    let addr = listener.local_addr().expect("the listener's address");
+    let app = AppSpec { css: CSS.to_string(), source: source.to_string(), filename: "App.tsx".to_string() };
+    let options = Options { pointer: PointerMode::Tree, ..options };
+    thread::spawn(move || {
+        let _ = serve(listener, app, options);
+    });
+    addr
+}
+
+/// The client's settings for these tests: quick retries, and input kept while the connection is down.
+fn options() -> ClientOptions {
+    ClientOptions {
+        heartbeat: Heartbeat { every: Duration::from_millis(100), silence: Duration::from_secs(2) },
+        attempt_timeout: Duration::from_secs(2),
+        backoff: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(100),
+        offline_after: Duration::from_secs(60),
+        queue_limit: 16,
+        ..ClientOptions::default()
+    }
+}
+
+/// A client and what its window would draw with.
+struct Window {
+    client: Client,
+    text: TextFonts,
+}
+
+impl Window {
+    fn open(addr: SocketAddr) -> Self {
+        Self::with(Client::start(addr, SIZE.0, SIZE.1, 1.0, options()))
+    }
+
+    fn with(client: Client) -> Self {
+        Self { client, text: TextFonts::new() }
+    }
+
+    fn draw(&mut self) -> Vec<DisplayCommand> {
+        self.client.draw_tree(&mut self.text).expect("a tree the client can draw").unwrap_or_default()
+    }
+
+    fn shows(&mut self, text: &str) -> bool {
+        texts(&self.draw()).iter().any(|t| t == text)
+    }
+
+    /// Polls and draws until `done` holds. Returns the screens that came in on the way. Fails after a minute.
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut screens = 0;
+        loop {
+            screens += self.client.poll().unwrap_or_else(|e| panic!("{what}: the client failed: {e}")).frames;
+            if done(self) {
+                return screens;
+            }
+            assert!(Instant::now() < deadline, "{what}: {:?}, on screen {:?}", self.client.state(), texts(&self.draw()));
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn until_shown(&mut self, text: &str) {
+        self.until(text, |w| w.client.state() == ConnState::Online && w.shows(text));
+    }
+
+    fn poll_for(&mut self, span: Duration) {
+        let end = Instant::now() + span;
+        while Instant::now() < end {
+            self.client.poll().expect("the client keeps polling");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn centre(&mut self, label: &str) -> (f32, f32) {
+        let commands = self.draw();
+        text_centre(&commands, label).unwrap_or_else(|| panic!("no {label:?} in {:?}", texts(&commands)))
+    }
+
+    /// Presses and releases the left button. Returns what became of the release, which is where a click runs.
+    fn press(&mut self, (x, y): (f32, f32)) -> Delivery {
+        self.client.send(Event::PointerDown { button: Button::Left, x, y }).expect("the press");
+        let up = self.client.send(Event::PointerUp { button: Button::Left, x, y }).expect("the release");
+        self.draw();
+        up
+    }
+
+    fn click(&mut self, label: &str) -> Delivery {
+        let at = self.centre(label);
+        self.press(at)
+    }
+
+    fn typed(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.client.send(Event::Char { ch }).expect("a character");
+        }
+    }
+}
+
+fn the_first_screen_comes_as_a_tree_and_a_click_changes_it() {
+    let mut window = Window::open(start(APP, common::options()));
+    window.until_shown("Count 0");
+    assert_eq!(window.client.pointer_mode(), PointerMode::Tree);
+    assert!(window.client.mirror().display().is_empty(), "no command of the server's");
+    assert!(matches!(window.click("Click"), Delivery::Sent(_)));
+    window.until_shown("Count 1");
+}
+
+fn typing_shows_at_once_while_the_answers_are_held_and_the_app_gets_all_of_it() {
+    let proxy = Proxy::start(start(APP, common::options()));
+    let mut window = Window::open(proxy.addr);
+    window.until_shown("Hello .");
+    window.press((20.0, 12.0));
+    proxy.set(Mode::Freeze);
+    for (typed, so_far) in [("a", "a"), ("bc", "abc"), ("d", "abcd")] {
+        window.typed(typed);
+        window.poll_for(Duration::from_millis(50));
+        assert!(window.shows(so_far), "{:?}", texts(&window.draw()));
+        assert!(window.shows("Hello ."), "the app has not heard any of it");
+    }
+    proxy.set(Mode::Forward);
+    // No answer on the way takes a character back.
+    window.until("the app's text", |w| {
+        assert!(w.shows("abcd"), "{:?}", texts(&w.draw()));
+        w.shows("Hello abcd.")
+    });
+}
+
+fn a_choice_in_a_select_opened_by_the_client_reaches_the_app() {
+    let mut window = Window::open(start(APP, common::options()));
+    window.until_shown("Picked a");
+    assert_eq!(window.click("First  v"), Delivery::Discarded, "the popup is the client's own");
+    assert!(window.shows("Second"), "{:?}", texts(&window.draw()));
+    let at = window.centre("Second");
+    window.press(at);
+    window.until_shown("Picked b");
+    assert!(window.shows("Second  v"));
+}
+
+/// Turns the wheel over the list and returns how far its first row went.
+fn wheel(window: &mut Window) -> f32 {
+    let (x, y) = window.centre("Row 1");
+    window.client.send(Event::Wheel { x, y, dx: 0.0, dy: -20.0 }).expect("a wheel turn");
+    let list = window.draw();
+    let after = text_centre(&list, "Row 1").expect("the row is drawn, clipped").1;
+    assert!(after < y, "the list moved before any answer");
+    y - after
+}
+
+fn a_scroll_moves_the_client_at_once_and_the_app_measures_it_there() {
+    let mut window = Window::open(start(APP, common::options()));
+    window.until_shown("Top ?");
+    let moved = wheel(&mut window);
+    let place = window.centre("Row 1");
+    window.click("Measure");
+    window.until_shown(&format!("Top {}", -moved.round()));
+    assert_eq!(window.centre("Row 1"), place, "the answer leaves the list where the user put it");
+}
+
+fn a_scroll_the_app_writes_does_nothing_as_in_a_local_window() {
+    let mut window = Window::open(start(APP, common::options()));
+    window.until_shown("Top ?");
+    wheel(&mut window);
+    let place = window.centre("Row 1");
+    window.click("Jump");
+    window.until_shown("Top jumped");
+    assert_eq!(window.centre("Row 1"), place, "the engine has no scrolling by the app, here or in a local window");
+}
+
+/// A 2x2 PNG.
+const PNG: [u8; 134] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xB6, 0x0D, 0x24, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47,
+    0x42, 0x00, 0xAE, 0xCE, 0x1C, 0xE9, 0x00, 0x00, 0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC,
+    0x61, 0x05, 0x00, 0x00, 0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x0E, 0xC3, 0x00, 0x00, 0x0E, 0xC3, 0x01, 0xC7,
+    0x6F, 0xA8, 0x64, 0x00, 0x00, 0x00, 0x1B, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x63, 0x38, 0x21, 0x27, 0xF7, 0x5F, 0xEE,
+    0x84, 0xDC, 0x7F, 0x06, 0x39, 0xB9, 0x13, 0xFF, 0x19, 0x18, 0x18, 0xFE, 0x03, 0x00, 0x41, 0x80, 0x07, 0x09, 0xCD, 0x84,
+    0xC7, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+static PUBLIC: Once = Once::new();
+
+fn an_image_the_client_has_no_file_of_is_asked_for_and_drawn() {
+    PUBLIC.call_once(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tree-public");
+        std::fs::create_dir_all(dir.join("img")).expect("the public folder");
+        std::fs::write(dir.join("img/a.png"), PNG).expect("the picture");
+        std::env::set_var("RACT_PUBLIC_DIR", &dir);
+    });
+    let app = r#"ReactDOM.createRoot(document.getElementById("root")).render(<div><img src="/img/a.png" /><p>After</p></div>);"#;
+    let addr = start(app, Options { assets: AssetPolicy::new(Source::Local), ..common::options() });
+    let mut client = Client::start(addr, SIZE.0, SIZE.1, 1.0, options());
+    // A folder with nothing in it, so the client has to ask.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tree-client");
+    std::fs::create_dir_all(&dir).expect("the client's folder");
+    client.set_assets(Assets { dir: Some(dir), hosts: Vec::new() }).expect("the client's files");
+    let mut window = Window::with(client);
+    // The client draws an image only once it has the pixels.
+    window.until("the picture", |w| {
+        w.draw().iter().any(|cmd| matches!(cmd, DisplayCommand::Image { rgba, .. } if rgba.len() == 16))
+    });
+    assert!(window.shows("After"));
+}
+
+/// Records every state the client moves to, in order.
+fn record_states(client: &mut Client) -> Arc<Mutex<Vec<ConnState>>> {
+    let states = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&states);
+    client.on_state(move |state| log.lock().unwrap_or_else(|e| e.into_inner()).push(state));
+    states
+}
+
+/// Drops the connection and holds the next ones off.
+fn drop_connection(proxy: &Proxy, window: &mut Window) {
+    proxy.set(Mode::Refuse);
+    proxy.cut();
+    window.until("the drop", |w| w.client.state() == ConnState::Reconnecting);
+}
+
+fn a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once() {
+    let proxy = Proxy::start(start(APP, Options { park_for: Duration::from_secs(30), ..common::options() }));
+    let mut window = Window::open(proxy.addr);
+    window.until_shown("Count 0");
+    let moved = wheel(&mut window);
+    let place = window.centre("Row 1");
+
+    drop_connection(&proxy, &mut window);
+    assert!(window.shows("Count 0"), "the last screen stays");
+    window.press((20.0, 12.0));
+    window.typed("ab");
+    assert!(window.shows("ab"), "{:?}", texts(&window.draw()));
+    assert!(matches!(window.click("Click"), Delivery::Queued(_)));
+
+    proxy.set(Mode::Forward);
+    window.until("the resume", |w| w.client.state() == ConnState::Online && w.shows("Count 1") && w.shows("Hello ab."));
+    window.poll_for(Duration::from_millis(300));
+    assert!(window.shows("Count 1"), "the click ran once: {:?}", texts(&window.draw()));
+    assert_eq!(window.centre("Row 1"), place, "the list stands where it was");
+    window.click("Measure");
+    window.until_shown(&format!("Top {}", -moved.round()));
+}
+
+fn a_session_that_expired_is_replaced_by_a_new_screen_that_works() {
+    let proxy = Proxy::start(start(APP, Options { park_for: Duration::from_millis(300), ..common::options() }));
+    let mut window = Window::open(proxy.addr);
+    let states = record_states(&mut window.client);
+    window.until_shown("Count 0");
+    let rest = window.centre("Row 1");
+    wheel(&mut window);
+    window.click("Click");
+    window.until_shown("Count 1");
+
+    drop_connection(&proxy, &mut window);
+    window.click("Click");
+    window.poll_for(Duration::from_millis(1000));
+    proxy.set(Mode::Forward);
+    // The click was for the session that is gone.
+    window.until_shown("Count 0");
+    assert_eq!(window.centre("Row 1"), rest, "nothing of the old session's place is left");
+    let seen = states.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(seen, [ConnState::Online, ConnState::Reconnecting, ConnState::Expired, ConnState::Online]);
+    window.click("Click");
+    window.until_shown("Count 1");
+}
+
+/// Changes a megabyte of its screen every few milliseconds, so the connection of a client that does not read is soon full.
+const TICKER: &str = r#"
+    function App() {
+        const [tick, setTick] = React.useState(0);
+        React.useEffect(() => { const id = setInterval(() => setTick((n) => n + 1), 10); return () => clearInterval(id); }, []);
+        return <div><p>{`Tick ${tick}`}</p><input value={"x".repeat(1000000) + tick} /></div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+fn tick(client: &Client) -> Option<u32> {
+    let store = client.tree()?.store();
+    let mut at = vec![store.root()?];
+    while let Some(hash) = at.pop() {
+        let node = store.node(&hash)?;
+        if let ract_remote::tree::Node::Span { text, .. } = node {
+            if let Some(n) = text.strip_prefix("Tick ") {
+                return n.parse().ok();
+            }
+        }
+        at.extend(node.children());
+    }
+    None
+}
+
+fn a_client_that_stops_reading_gets_one_screen_for_all_it_missed() {
+    let mut window = Window::open(start(TICKER, common::options()));
+    window.until("the first screen", |w| tick(&w.client).is_some());
+    let before = tick(&window.client).expect("a tick");
+    // The client reads nothing. What does not fit on the connection is never made.
+    thread::sleep(Duration::from_secs(3));
+    // Each update is checked against the ones before it, so one that was dropped would be an error here.
+    let mut at = before;
+    let mut screens = 0;
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut largest = 0;
+    while largest < 20 {
+        assert!(Instant::now() < end, "no jump: tick {at} after {screens} screens from {before}");
+        screens += window.client.poll().expect("a whole tree each time").frames;
+        let now = tick(&window.client).expect("a tick");
+        largest = largest.max(now - at);
+        at = now;
+    }
+    assert!(at - before > screens as u32, "{} ticks in {screens} screens", at - before);
+    // The connection keeps up again afterwards.
+    window.until("another tick", |w| tick(&w.client).is_some_and(|now| now > at + 3));
+}
+
+in_both_isolations!(
+    the_first_screen_comes_as_a_tree_and_a_click_changes_it,
+    typing_shows_at_once_while_the_answers_are_held_and_the_app_gets_all_of_it,
+    a_choice_in_a_select_opened_by_the_client_reaches_the_app,
+    a_scroll_moves_the_client_at_once_and_the_app_measures_it_there,
+    a_scroll_the_app_writes_does_nothing_as_in_a_local_window,
+    an_image_the_client_has_no_file_of_is_asked_for_and_drawn,
+    a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once,
+    a_session_that_expired_is_replaced_by_a_new_screen_that_works,
+    a_client_that_stops_reading_gets_one_screen_for_all_it_missed,
+);
