@@ -15,6 +15,45 @@ use crate::{Button, Digest, Event, ImageMsg, ImageStore, Screen, ServerMsg, Via,
 /// each takes 4 bytes once decoded. 8K video is 33 million.
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 
+/// The most bytes the client holds of what a server sent: the decoded images, the font files and the kept asset files,
+/// added up. What does not fit is left out. The kept files take at most a quarter of it.
+const MAX_HELD_BYTES: usize = 768 * 1024 * 1024;
+
+/// The bytes held, against `MAX_HELD_BYTES`.
+#[derive(Debug)]
+struct Held {
+    limit: usize,
+    /// The decoded images of this connection.
+    images: usize,
+    /// The font files handed to the renderer or waiting for it, on every connection: a registered font stays.
+    fonts: usize,
+    /// The asset files kept in the cache.
+    files: usize,
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        Self { limit: MAX_HELD_BYTES, images: 0, fonts: 0, files: 0 }
+    }
+}
+
+impl Held {
+    fn fits(&self, bytes: usize) -> bool {
+        (self.images + self.fonts + self.files).saturating_add(bytes) <= self.limit
+    }
+
+    /// Counts a font of `bytes`, if it fits.
+    fn take_font(&mut self, bytes: usize) -> bool {
+        let fits = self.fits(bytes);
+        if fits {
+            self.fonts += bytes;
+        } else {
+            eprintln!("ract-client: a font of {bytes} bytes is left out, the server's files are over {} bytes", self.limit);
+        }
+        fits
+    }
+}
+
 /// The size a picture's header declares, read without decoding it.
 fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
@@ -178,6 +217,7 @@ pub struct Mirror {
     /// The bytes of every asset the client has, by digest, so a file it has once is not fetched again. Each one was checked
     /// against its digest before it was kept.
     cache: HashMap<Digest, Arc<Vec<u8>>>,
+    held_bytes: Held,
     /// The assets the server said it cannot send on this connection. Nothing waits for them.
     unavailable: HashSet<Digest>,
     frame_changed: bool,
@@ -194,6 +234,7 @@ impl Mirror {
     /// and its images and frames start again from nothing. The last frame stays on screen until the first new one arrives.
     pub fn begin(&mut self, resumed: bool) {
         self.images.clear();
+        self.held_bytes.images = 0;
         // The server sends the references of the images again, so the ones waiting now are sent again with them.
         self.image_waits.clear();
         self.unavailable.clear();
@@ -220,7 +261,16 @@ impl Mirror {
             ServerMsg::Welcome { .. } | ServerMsg::Ack { .. } => Ok(()),
             // The pieces are put together before they reach the mirror (see `Assembler`).
             ServerMsg::Chunk { .. } => Err(WireError::BadChunk),
-            ServerMsg::Image(image) => self.images.insert(image),
+            ServerMsg::Image(image) => {
+                let bytes = image.rgba.len();
+                if !self.held_bytes.fits(bytes) {
+                    eprintln!("ract-client: an image of {bytes} bytes is left out, over {} held", self.held_bytes.limit);
+                    return Ok(());
+                }
+                self.images.insert(image)?;
+                self.held_bytes.images += bytes;
+                Ok(())
+            }
             ServerMsg::Frame(update) => {
                 self.screen.apply(&update)?;
                 // A frame the client cannot draw as the server painted it (see `rebuild`) keeps the last one on screen.
@@ -233,7 +283,7 @@ impl Mirror {
                 Ok(())
             }
             ServerMsg::Font { data } => {
-                if !self.skip_font() {
+                if !self.skip_font() && self.held_bytes.take_font(data.len()) {
                     self.fonts.push(Font::Ready(data));
                 }
                 Ok(())
@@ -241,7 +291,11 @@ impl Mirror {
             ServerMsg::FontRef { path, digest, via } => {
                 if !self.skip_font() {
                     match self.cache.get(&digest) {
-                        Some(bytes) => self.fonts.push(Font::Ready((**bytes).clone())),
+                        Some(bytes) => {
+                            if self.held_bytes.take_font(bytes.len()) {
+                                self.fonts.push(Font::Ready((**bytes).clone()));
+                            }
+                        }
                         None if self.unavailable.contains(&digest) => {}
                         None => self.fonts.push(Font::Wait(Need { path, digest, via })),
                     }
@@ -333,12 +387,19 @@ impl Mirror {
         if content_digest(&bytes) != digest {
             return Err(WireError::DigestMismatch { digest });
         }
-        for font in &mut self.fonts {
-            if matches!(font, Font::Wait(need) if need.digest == digest) {
-                *font = Font::Ready(bytes.clone());
-                self.frame_changed = true;
+        let (held, changed) = (&mut self.held_bytes, &mut self.frame_changed);
+        self.fonts.retain_mut(|font| {
+            if !matches!(font, Font::Wait(need) if need.digest == digest) {
+                return true;
             }
-        }
+            // Left out or filled, the fonts behind it may be ready now.
+            *changed = true;
+            let fits = held.take_font(bytes.len());
+            if fits {
+                *font = Font::Ready(bytes.clone());
+            }
+            fits
+        });
         let (waiting_now, still_waiting): (Vec<ImageWait>, Vec<ImageWait>) =
             std::mem::take(&mut self.image_waits).into_iter().partition(|wait| wait.need.digest == digest);
         self.image_waits = still_waiting;
@@ -347,7 +408,14 @@ impl Mirror {
         for wait in &waiting_now {
             drew |= self.add_image(wait, bytes.as_slice())?;
         }
-        self.cache.insert(digest, bytes);
+        let kept = bytes.len();
+        if !self.cache.contains_key(&digest)
+            && self.held_bytes.files.saturating_add(kept) <= self.held_bytes.limit / 4
+            && self.held_bytes.fits(kept)
+        {
+            self.held_bytes.files += kept;
+            self.cache.insert(digest, bytes);
+        }
         if drew && self.rebuild() {
             self.frame_changed = true;
         }
@@ -370,11 +438,17 @@ impl Mirror {
             eprintln!("ract-client: {path} is {width}x{height}, over {MAX_IMAGE_PIXELS} pixels; drawing without it");
             return Ok(false);
         }
+        if !self.held_bytes.fits(width as usize * height as usize * 4) {
+            eprintln!("ract-client: {path} is left out, over {} bytes held", self.held_bytes.limit);
+            return Ok(false);
+        }
         let Some((width, height, rgba)) = decode_image_bytes(bytes) else {
             eprintln!("ract-client: {} is not an image; drawing without it", wait.need.path);
             return Ok(false);
         };
+        let decoded = rgba.len();
         self.images.insert(ImageMsg { key: wait.key, width, height, rgba })?;
+        self.held_bytes.images += decoded;
         Ok(true)
     }
 
@@ -782,6 +856,20 @@ mod tests {
         mirror.apply(reference).unwrap();
         mirror.provide(digest, file).unwrap();
         assert!(mirror.images.get(1).is_none(), "a picture of {side}x{side} was decoded");
+    }
+
+    #[test]
+    fn what_the_server_sends_past_the_ceiling_is_left_out() {
+        let mut mirror = Mirror::default();
+        mirror.held_bytes.limit = 40;
+        for key in 1..=3 {
+            mirror.apply(ServerMsg::Image(ImageMsg { key, width: 2, height: 2, rgba: vec![0; 16] })).unwrap();
+        }
+        assert!(mirror.images.get(2).is_some(), "what fits is kept");
+        assert!(mirror.images.get(3).is_none(), "what does not fit is not");
+        mirror.apply(ServerMsg::Font { data: vec![1; 8] }).unwrap();
+        mirror.apply(ServerMsg::Font { data: vec![2] }).unwrap();
+        assert_eq!(mirror.take_fonts(), vec![vec![1; 8]]);
     }
 
     #[test]

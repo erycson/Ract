@@ -25,7 +25,7 @@ mod transfer;
 
 pub use asset::{asset_url, is_safe_path, parse_rule, parse_source, AssetPolicy, Digest, Source, Via};
 pub use command::{Cmd, ImageMsg, ImageSender, ImageStore, Rect, StoredImage};
-pub use frame::{FrameSender, FrameUpdate, Screen};
+pub use frame::{FrameSender, FrameUpdate, Screen, MAX_FRAME_COMMANDS};
 pub use input::{check_resize, Button, Event, InputEvent, InputGate};
 pub use mirror::{Mirror, Need};
 pub use transfer::{Assembler, ChunkOf, Outgoing, CHUNK_BYTES, DEFAULT_MAX_ASSET_BYTES};
@@ -139,6 +139,8 @@ pub enum WireError {
     BadChunk,
     /// The bytes of an asset do not hash to the digest they came with.
     DigestMismatch { digest: Digest },
+    /// A display list of more commands than `MAX_FRAME_COMMANDS`.
+    TooManyCommands { count: usize },
 }
 
 impl std::fmt::Display for WireError {
@@ -158,6 +160,9 @@ impl std::fmt::Display for WireError {
             WireError::OverLimit { len, limit } => write!(f, "{len} bytes are over the {limit} byte limit for one asset"),
             WireError::BadChunk => write!(f, "a piece that does not fit the ones before it"),
             WireError::DigestMismatch { .. } => write!(f, "the bytes of an asset do not match its digest"),
+            WireError::TooManyCommands { count } => {
+                write!(f, "a display list of {count} commands is over the {MAX_FRAME_COMMANDS} limit")
+            }
         }
     }
 }

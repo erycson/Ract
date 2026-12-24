@@ -24,7 +24,7 @@ use ract_dom::session::Session;
 use ract_net::{Heartbeat, Link, NetError};
 use ract_remote::{
     check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
-    PointerMode, Resume, ServerMsg, Token, PROTOCOL_VERSION, TOKEN_BYTES,
+    PointerMode, Resume, ServerMsg, Token, MAX_FRAME_COMMANDS, PROTOCOL_VERSION, TOKEN_BYTES,
 };
 
 pub use ract_remote::DEFAULT_MAX_ASSET_BYTES;
@@ -696,6 +696,12 @@ fn queue_messages(
     ordered: &mut VecDeque<Outgoing>,
 ) -> Result<(), Stop> {
     for msg in msgs {
+        if matches!(&msg, ServerMsg::Frame(update) if update.commands_after() > MAX_FRAME_COMMANDS) {
+            // The client would not read it.
+            let reason = format!("a frame has over {MAX_FRAME_COMMANDS} commands");
+            refuse_and_drain(link, &reason);
+            return Err(Stop::Failed(reason));
+        }
         if let ServerMsg::FontRef { digest, .. } | ServerMsg::ImageRef { digest, .. } = &msg {
             named.insert(*digest);
         }

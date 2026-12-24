@@ -704,6 +704,12 @@ impl Client {
                             ServerMsg::Chunk { of: ChunkOf::Asset(_), .. } => got.asset_bytes += len,
                             _ => {}
                         }
+                        // A file is taken only when it was asked for: checked on its first piece, before anything is kept.
+                        if let ServerMsg::AssetBytes { digest, .. } | ServerMsg::Chunk { of: ChunkOf::Asset(digest), .. } = &msg {
+                            if !self.wanted.contains(digest) {
+                                return Err("the server sent a file that was not asked for".to_string());
+                            }
+                        }
                         let pieced = matches!(msg, ServerMsg::Chunk { .. });
                         let Some(msg) = self.assembler.take(msg).map_err(|e| e.to_string())? else {
                             continue;

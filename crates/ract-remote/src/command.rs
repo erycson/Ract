@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AssetPolicy, ServerMsg, WireError};
 
+/// The most options of one select, and the most anchors of one hover slot, that a receiver reads.
+const MAX_CMD_ITEMS: usize = 65_536;
+
 /// A rectangle, compared bit for bit so that a diff can use `==`. Its wire form is that of `ComputedRect`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -73,6 +76,7 @@ pub enum Cmd {
     Hover {
         id: u64,
         region: Option<Rect>,
+        #[serde(deserialize_with = "crate::frame::bounded::<_, _, MAX_CMD_ITEMS>")]
         anchors: Vec<u64>,
         base: Style,
         hover: Option<Style>,
@@ -84,6 +88,7 @@ pub enum Cmd {
     Select {
         id: u64,
         rect: Rect,
+        #[serde(deserialize_with = "crate::frame::bounded::<_, _, MAX_CMD_ITEMS>")]
         options: Vec<(String, String)>,
         selected: u64,
         viewport: (f32, f32),
