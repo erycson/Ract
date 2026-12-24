@@ -74,6 +74,20 @@ pub struct Session {
     resolved: RefCell<HashMap<Digest, (String, PathBuf)>>,
 }
 
+/// A window drawn from the app of a session with no client between them, which is what a client's screen is compared with.
+/// Only tests and measurements use it.
+#[doc(hidden)]
+pub struct LocalWindow {
+    pub frame: FrameState,
+    fonts: usize,
+}
+
+impl Default for LocalWindow {
+    fn default() -> Self {
+        Self { frame: FrameState::new(), fonts: 0 }
+    }
+}
+
 /// The window's text handling, with each font and sans family it takes noted in `fonts`, so that the session can send
 /// them on to the client.
 struct Recording<'a> {
@@ -418,6 +432,30 @@ impl Session {
         }
         self.acked = ran;
         Ok(out)
+    }
+
+    /// Draws the app's last render in `window`, as a window of this process does: the same root, with the session's fonts on
+    /// the text of the window's own renderer. None when the app has to render again, so that `next_tree` goes first.
+    #[doc(hidden)]
+    pub fn draw_local<T: FrameText>(&mut self, window: &mut LocalWindow, text: &mut T) -> Option<Vec<aura_core::DisplayCommand>> {
+        let mut own = Recording { text: &mut self.text, fonts: &mut self.fonts };
+        let root = self.frame.render(&mut *self.root, &mut own, self.size, self.scale);
+        if !self.frame.cx.root_unchanged() {
+            return None;
+        }
+        for item in &self.fonts[window.fonts..] {
+            match item {
+                FontItem::Face(font) => window.frame.fonts.borrow_mut().faces.push(font.clone()),
+                FontItem::Sans(family) => window.frame.fonts.borrow_mut().sans_family = Some(family.clone()),
+            }
+        }
+        window.fonts = self.fonts.len();
+        let mut component = |_: &mut HookContext, _: f64, _: f64, _: f64| root.clone();
+        let (mut commands, refocus) = window.frame.draw(&mut component, text, self.size, self.scale);
+        if refocus {
+            commands = window.frame.draw(&mut component, text, self.size, self.scale).0;
+        }
+        Some(commands)
     }
 
     /// How many times the session has laid its app out for a frame.

@@ -291,6 +291,14 @@ impl FrameState {
         self.interaction.choose(id, index, value)
     }
 
+    /// Gives the text input `id` of the last frame the text `value`, so that the next character typed before another frame is
+    /// drawn edits that text and not the one the frame drew. A client that edits ahead of its app needs it.
+    pub fn set_input_value(&mut self, id: &str, value: &str) {
+        for input in self.inputs.iter_mut().filter(|input| input.id == id) {
+            input.value = value.to_string();
+        }
+    }
+
     /// Runs a pointer, wheel, text or key event against the last frame's targets. Returns whether the frame has to be
     /// drawn again, and the box that a hover or scroll changed, which is all that needs repainting when nothing else did.
     /// The popup of an open select sees the input first, as in a browser; what it leaves goes on to the page.
@@ -1045,7 +1053,7 @@ fn invalid_area() -> Option<aura_render::damage::Rect> {
 
 /// `rect`, a box in CSS pixels, as the device pixels that cover it at `scale`.
 #[cfg(target_os = "windows")]
-fn device_rect(rect: ComputedRect, scale: f32) -> windows::Win32::Foundation::RECT {
+pub fn device_rect(rect: ComputedRect, scale: f32) -> windows::Win32::Foundation::RECT {
     windows::Win32::Foundation::RECT {
         left: (rect.x * scale).floor() as i32,
         top: (rect.y * scale).floor() as i32,

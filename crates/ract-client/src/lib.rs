@@ -1,5 +1,6 @@
 //! The client of remote rendering (steps 3 and 4 of `core/docs/REMOTE.md`). It connects to a `ract-server`, keeps the display
-//! list the server sends, and sends back the input. It has no JS engine.
+//! list the server sends, and sends back the input. It has no JS engine. A server in `PointerMode::Tree` sends the tree of each
+//! screen instead, and the client lays it out, paints it and runs its input itself (see `TreeScreen`).
 //!
 //! A connection can drop. A closed socket is noticed at once. A server that only says nothing may be busy: after the
 //! heartbeat's silence the client says it is not answering, and after `ClientOptions::dead_after` it counts the connection
@@ -15,6 +16,9 @@
 mod assets;
 mod banner;
 pub mod measure;
+#[cfg(test)]
+mod tests_tree;
+mod tree;
 
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -23,17 +27,20 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aura_core::runner::FrameText;
+use aura_core::{ComputedRect, ElementState, MouseButton, WindowEvent};
 use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link, NetError};
 pub use ract_remote::{PointerMode, Resume};
 use ract_remote::{
-    asset_url, decode, encode, refused_version, Assembler, ChunkOf, ClientMsg, Digest, Event, InputEvent, Mirror,
+    asset_url, decode, encode, refused_version, Assembler, Button, ChunkOf, ClientMsg, Digest, Event, InputEvent, Mirror,
     ServerMsg, Token, Via, DEFAULT_MAX_ASSET_BYTES, PROTOCOL_VERSION,
 };
 
 pub use assets::Assets;
 use assets::{parse_hosts, read_local, Fetcher};
 pub use banner::banner;
+pub use tree::{TreeScreen, MAX_PENDING_ACTS};
 
 /// How long `Client::connect` waits for a server to answer. An app that is starting is waited for longer (`start_timeout`).
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
@@ -177,9 +184,11 @@ pub struct Client {
     to_want: VecDeque<Digest>,
     wanted: HashSet<Digest>,
     seq: u64,
-    /// Input that the session may not have run yet, bounded by `queue_limit`. After a resume the ones the session already ran
-    /// are dropped, and the rest go out again.
-    pending: VecDeque<InputEvent>,
+    /// Input and acts that the session may not have run yet, by number, bounded by `queue_limit`. After a resume the ones the
+    /// session already ran are dropped, and the rest go out again.
+    pending: VecDeque<(u64, ClientMsg)>,
+    /// The screen of a server in `PointerMode::Tree`. None in the other modes, whose screen is the mirror's.
+    tree: Option<TreeScreen>,
     /// Where the pointer is, in CSS pixels, as the last event that carried a position said.
     pointer: Option<(f32, f32)>,
     /// Where the server's pointer is once the pointer messages sent so far have run: the last point of them. None when the
@@ -250,6 +259,7 @@ impl Client {
             wanted: HashSet::new(),
             seq: 0,
             pending: VecDeque::new(),
+            tree: None,
             pointer: None,
             pointer_end: None,
             pointer_in_flight: None,
@@ -319,10 +329,14 @@ impl Client {
     }
 
     /// Sends one input event, with the next sequence number. While the client is not connected the event is queued or
-    /// discarded, as `ClientOptions::queue_limit` says.
+    /// discarded, as `ClientOptions::queue_limit` says. In `PointerMode::Tree` only a resize or a scroll goes up as it is:
+    /// any other event runs in the client's screen, and the delivery is that of the acts it made, or `Discarded` for none.
     pub fn send(&mut self, event: Event) -> Result<Delivery, String> {
         if let Event::Resize { width, height, scale } = event {
             self.size = (width, height, scale);
+        }
+        if self.tree.is_some() && !matches!(event, Event::Resize { .. } | Event::Scroll { .. }) {
+            return Ok(self.tree_input(&event)?.unwrap_or(Delivery::Discarded));
         }
         let prev = self.pointer;
         let at = position_of(&event);
@@ -363,15 +377,15 @@ impl Client {
         if !online && !kept {
             return Ok(Delivery::Discarded);
         }
-        let input = InputEvent { seq, event };
+        let input = ClientMsg::Input(InputEvent { seq, event });
         if online {
-            let bytes = encode(&ClientMsg::Input(input.clone())).map_err(|e| e.to_string())?;
+            let bytes = encode(&input).map_err(|e| e.to_string())?;
             if let Some(link) = self.link.as_mut() {
                 link.queue(bytes);
             }
         }
         if kept {
-            self.keep(input);
+            self.keep(seq, input);
         }
         if online {
             self.flush();
@@ -383,6 +397,9 @@ impl Client {
     /// Takes one input event of the window. An open select's popup takes what is its own, with no message, and a choice is
     /// the only thing it sends. Anything else is sent as `send` sends it. Returns the delivery when an event went up.
     pub fn input(&mut self, event: Event) -> Result<Option<Delivery>, String> {
+        if self.tree.is_some() {
+            return Ok(Some(self.send(event)?).filter(|delivery| *delivery != Delivery::Discarded));
+        }
         // In stream mode the client resolves nothing: the server takes every input, a select's popup included.
         if self.pointer_mode == PointerMode::Stream {
             return self.send(event).map(Some);
@@ -411,6 +428,9 @@ impl Client {
     /// needs it: then the move goes up with the points of the boxes it crosses, and at most one is unanswered at a time. In
     /// stream mode every move goes up as it happens. Returns the delivery when a message was sent now, None when none was.
     pub fn move_pointer(&mut self, x: f32, y: f32) -> Result<Option<Delivery>, String> {
+        if self.tree.is_some() {
+            return self.tree_input(&Event::PointerMove { x, y });
+        }
         let prev = self.pointer;
         self.locate(x, y);
         if self.pointer_mode == PointerMode::Stream {
@@ -444,6 +464,10 @@ impl Client {
 
     /// Sends the pointer to the server, if the server needs it and does not have it yet. Returns the delivery, if it sent one.
     fn sync_pointer(&mut self) -> Result<Option<Delivery>, String> {
+        // The acts say what the pointer did, so the server of a tree never hears where it is.
+        if self.pointer_mode == PointerMode::Tree {
+            return Ok(None);
+        }
         if self.pointer_mode == PointerMode::Stream {
             // Every move goes up as it happens, so the server only lacks the pointer after a resume, when the moves made while
             // away were not kept. Then the position goes up once.
@@ -532,6 +556,9 @@ impl Client {
 
     /// The server has run the pointer message `seq`. The path that waited for it goes up now, if one did.
     fn acked(&mut self, seq: u64) -> Result<(), String> {
+        if let Some(tree) = self.tree.as_mut() {
+            tree.acked(seq);
+        }
         if self.pointer_in_flight != Some(seq) {
             return Ok(());
         }
@@ -565,6 +592,8 @@ impl Client {
         self.collect_fetches();
         if self.link.is_some() {
             self.pump(&mut got)?;
+            // An answer makes room for the acts and the scrolls that waited for one.
+            self.send_tree()?;
             // A new frame may have brought a hover state that only the server can paint, which needs the pointer.
             if got.frames > 0 {
                 self.sync_pointer()?;
@@ -694,6 +723,106 @@ impl Client {
         &mut self.mirror
     }
 
+    /// The screen of a server in `PointerMode::Tree`, or None in the other modes.
+    pub fn tree(&self) -> Option<&TreeScreen> {
+        self.tree.as_ref()
+    }
+
+    /// Takes one event of the window in `PointerMode::Tree`. It runs in the client's screen as in a local window, and only the
+    /// calls of the app's closures go to the server. Returns whether to draw again, and the box to repaint when nothing
+    /// outside it changed. None in the other modes, whose events are `input` and `move_pointer`.
+    pub fn window_event(&mut self, event: &WindowEvent) -> Result<Option<(bool, Option<ComputedRect>)>, String> {
+        let Some(tree) = self.tree.as_mut() else {
+            return Ok(None);
+        };
+        if let WindowEvent::CursorMoved { x, y } = *event {
+            self.pointer = Some((x, y));
+        }
+        let answer = tree.input(event);
+        self.send_tree()?;
+        Ok(Some(answer))
+    }
+
+    /// Whether what the server sent since the last `draw_tree` changes the screen: a tree, the pixels of an image or a font.
+    pub fn take_tree_changed(&mut self) -> bool {
+        let assets = self.tree.is_some() && self.mirror.take_frame_changed();
+        self.tree.as_ref().is_some_and(|tree| tree.changed(&self.mirror)) || assets
+    }
+
+    /// Draws the screen of a server in `PointerMode::Tree` at the window's size, with `text` as the renderer's text. The fonts
+    /// that came in are registered on it first. None in the other modes, whose list is `mirror().display()`.
+    pub fn draw_tree<T: FrameText>(&mut self, text: &mut T) -> Result<Option<Vec<DisplayCommand>>, String> {
+        let (width, height, scale) = self.size;
+        let Some(tree) = self.tree.as_mut() else {
+            return Ok(None);
+        };
+        tree.draw(&mut self.mirror, text, (width, height), scale).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// Runs an input event as the window event it stands for. A choice is made by the pointer and the keys on the popup the
+    /// client opens itself, so `Event::Choose` has nothing to stand for.
+    fn tree_input(&mut self, event: &Event) -> Result<Option<Delivery>, String> {
+        let button = |button: Button| match button {
+            Button::Left => MouseButton::Left,
+            Button::Right => MouseButton::Right,
+            Button::Middle => MouseButton::Middle,
+        };
+        let state = |down: bool| if down { ElementState::Pressed } else { ElementState::Released };
+        let mut events = Vec::new();
+        if let Some((x, y)) = position_of(event).filter(|at| self.pointer != Some(*at)) {
+            events.push(WindowEvent::CursorMoved { x, y });
+        }
+        match *event {
+            Event::PointerDown { button: b, x, y } => {
+                events.push(WindowEvent::MouseInput { button: button(b), state: state(true), x, y });
+            }
+            Event::PointerUp { button: b, x, y } => {
+                events.push(WindowEvent::MouseInput { button: button(b), state: state(false), x, y });
+            }
+            Event::Wheel { dx, dy, .. } => events.push(WindowEvent::MouseWheel { delta_x: dx, delta_y: dy }),
+            Event::Key { virtual_key, down } => events.push(WindowEvent::KeyInput { virtual_key, state: state(down) }),
+            Event::Char { ch } => events.push(WindowEvent::CharInput(ch)),
+            _ => {}
+        }
+        let before = self.seq;
+        for event in &events {
+            self.window_event(event)?;
+        }
+        if self.seq == before {
+            return Ok(None);
+        }
+        Ok(Some(if self.link.is_some() { Delivery::Sent(self.seq) } else { Delivery::Queued(self.seq) }))
+    }
+
+    /// Sends what the client's screen has for the server. While the client is not connected the acts are kept to send after
+    /// the resume, or dropped, as `ClientOptions::queue_limit` says.
+    fn send_tree(&mut self) -> Result<(), String> {
+        let Some(tree) = self.tree.as_mut() else {
+            return Ok(());
+        };
+        let online = self.link.is_some();
+        let kept = self.options.queue_limit > 0;
+        if !online && !kept {
+            tree.discard();
+            return Ok(());
+        }
+        let msgs = tree.take_messages(&mut self.seq, online);
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        for msg in msgs {
+            if let Some(link) = self.link.as_mut() {
+                link.queue(encode(&msg).map_err(|e| e.to_string())?);
+            }
+            // The scrolls are not kept: a new connection is told where every view stands.
+            if let (ClientMsg::Act(act), true) = (&msg, kept) {
+                self.keep(act.seq, msg);
+            }
+        }
+        self.flush();
+        Ok(())
+    }
+
     /// Applies what the server sent on the connection, and checks it is alive.
     fn pump(&mut self, got: &mut Received) -> Result<(), String> {
         let mut dropped = false;
@@ -705,68 +834,23 @@ impl Client {
             if link.service().is_err() {
                 dropped = true;
             }
-            while !dropped {
-                match link.recv() {
-                    Ok(Some(bytes)) => {
-                        let mut len = bytes.len();
-                        let msg: ServerMsg = decode(&bytes).map_err(|e| e.to_string())?;
-                        // A piece is counted with what it completes. The pieces of a file are all the file's.
-                        match &msg {
-                            ServerMsg::Chunk { of: ChunkOf::Message, .. } => self.chunked += len,
-                            ServerMsg::Chunk { of: ChunkOf::Asset(_), .. } => got.asset_bytes += len,
-                            _ => {}
-                        }
-                        // A file is taken only when it was asked for: checked on its first piece, before anything is kept.
-                        if let ServerMsg::AssetBytes { digest, .. } | ServerMsg::Chunk { of: ChunkOf::Asset(digest), .. } = &msg {
-                            if !self.wanted.contains(digest) {
-                                return Err("the server sent a file that was not asked for".to_string());
-                            }
-                        }
-                        let pieced = matches!(msg, ServerMsg::Chunk { .. });
-                        let Some(msg) = self.assembler.take(msg).map_err(|e| e.to_string())? else {
-                            continue;
-                        };
-                        if pieced {
-                            len = match msg {
-                                ServerMsg::AssetBytes { .. } => 0,
-                                _ => std::mem::take(&mut self.chunked),
-                            };
-                        }
-                        match &msg {
-                            ServerMsg::Frame(_) => {
-                                got.frame_bytes += len;
-                                got.frames += 1;
-                                first_frame = true;
-                            }
-                            ServerMsg::Image(_) | ServerMsg::ImageRef { .. } => got.image_bytes += len,
-                            ServerMsg::Font { .. } | ServerMsg::FontRef { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
-                            ServerMsg::AssetBytes { digest, .. } => {
-                                got.asset_bytes += len;
-                                self.wanted.remove(digest);
-                            }
-                            ServerMsg::AssetUnavailable { digest, .. } => {
-                                self.wanted.remove(digest);
-                            }
-                            // The assembler gives no piece back.
-                            ServerMsg::Chunk { .. } => {}
-                            ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
-                            ServerMsg::Ack { seq } => acks.push(*seq),
-                            // shortcut: this client draws commands only, so a tree ends the connection with a clear error; upgrade in phase 2c, which rebuilds the elements and runs the engine here.
-                            ServerMsg::Tree(_) => return Err("the server sends screen trees, which this client does not draw yet".to_string()),
-                        }
-                        self.mirror.apply(msg).map_err(|e| e.to_string())?;
-                    }
-                    Ok(None) => break,
-                    Err(NetError::Protocol(e)) => return Err(e),
-                    // The server ends the session with a reason, so there is nothing to come back to.
-                    Err(NetError::Refused(reason)) => {
-                        let message = refusal_message(&reason);
-                        self.refused = Some(message.clone());
-                        return Err(message);
-                    }
-                    Err(_) => dropped = true,
+        }
+        while !dropped {
+            let Some(link) = self.link.as_mut() else { break };
+            match link.recv() {
+                Ok(Some(bytes)) => self.receive(&bytes, got, &mut acks, &mut first_frame)?,
+                Ok(None) => break,
+                Err(NetError::Protocol(e)) => return Err(e),
+                // The server ends the session with a reason, so there is nothing to come back to.
+                Err(NetError::Refused(reason)) => {
+                    let message = refusal_message(&reason);
+                    self.refused = Some(message.clone());
+                    return Err(message);
                 }
+                Err(_) => dropped = true,
             }
+        }
+        if let Some(link) = self.link.as_mut() {
             if !dropped {
                 let silent_for = link.silent_for();
                 if silent_for >= self.options.dead_after || link.keep_alive(self.options.heartbeat).is_err() {
@@ -791,6 +875,62 @@ impl Client {
         Ok(())
     }
 
+    /// Takes in one message of the connection. The number of an ack goes to `acks`, and `first_frame` is set by a screen.
+    fn receive(&mut self, bytes: &[u8], got: &mut Received, acks: &mut Vec<u64>, first_frame: &mut bool) -> Result<(), String> {
+        let mut len = bytes.len();
+        let msg: ServerMsg = decode(bytes).map_err(|e| e.to_string())?;
+        // A piece is counted with what it completes. The pieces of a file are all the file's.
+        match &msg {
+            ServerMsg::Chunk { of: ChunkOf::Message, .. } => self.chunked += len,
+            ServerMsg::Chunk { of: ChunkOf::Asset(_), .. } => got.asset_bytes += len,
+            _ => {}
+        }
+        // A file is taken only when it was asked for: checked on its first piece, before anything is kept.
+        if let ServerMsg::AssetBytes { digest, .. } | ServerMsg::Chunk { of: ChunkOf::Asset(digest), .. } = &msg {
+            if !self.wanted.contains(digest) {
+                return Err("the server sent a file that was not asked for".to_string());
+            }
+        }
+        let pieced = matches!(msg, ServerMsg::Chunk { .. });
+        let Some(msg) = self.assembler.take(msg).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        if pieced {
+            len = match msg {
+                ServerMsg::AssetBytes { .. } => 0,
+                _ => std::mem::take(&mut self.chunked),
+            };
+        }
+        match &msg {
+            ServerMsg::Frame(_) if self.pointer_mode == PointerMode::Tree => {
+                return Err("a frame of commands on a connection that sends screen trees".to_string());
+            }
+            ServerMsg::Frame(_) | ServerMsg::Tree(_) => {
+                got.frame_bytes += len;
+                got.frames += 1;
+                *first_frame = true;
+            }
+            ServerMsg::Image(_) | ServerMsg::ImageRef { .. } => got.image_bytes += len,
+            ServerMsg::Font { .. } | ServerMsg::FontRef { .. } | ServerMsg::Sans { .. } => got.font_bytes += len,
+            ServerMsg::AssetBytes { digest, .. } => {
+                got.asset_bytes += len;
+                self.wanted.remove(digest);
+            }
+            ServerMsg::AssetUnavailable { digest, .. } => {
+                self.wanted.remove(digest);
+            }
+            // The assembler gives no piece back.
+            ServerMsg::Chunk { .. } => {}
+            ServerMsg::Welcome { .. } => return Err("a second welcome on one connection".to_string()),
+            ServerMsg::Ack { seq } => acks.push(*seq),
+        }
+        match (msg, self.tree.as_mut()) {
+            (ServerMsg::Tree(update), Some(tree)) => tree.apply(update),
+            (msg, _) => self.mirror.apply(msg),
+        }
+        .map_err(|e| e.to_string())
+    }
+
     /// The connection is gone. The client reconnects from the start of its backoff.
     fn lost(&mut self) {
         self.link = None;
@@ -810,12 +950,12 @@ impl Client {
         }
     }
 
-    /// Keeps an event that the session may not have run yet, dropping the oldest past the limit.
-    fn keep(&mut self, input: InputEvent) {
+    /// Keeps an event or act that the session may not have run yet, dropping the oldest past the limit.
+    fn keep(&mut self, seq: u64, input: ClientMsg) {
         if self.pending.len() >= self.options.queue_limit {
             self.pending.pop_front();
         }
-        self.pending.push_back(input);
+        self.pending.push_back((seq, input));
     }
 
     /// Starts an attempt if one is due and none is in progress.
@@ -879,10 +1019,27 @@ impl Client {
         let ServerMsg::Welcome { token, resume, input_seq, pointer } = welcome else {
             return;
         };
+        self.link = Some(link);
+        self.start_session(token, resume, input_seq, pointer);
+        let kept: Vec<Vec<u8>> = self.pending.iter().filter_map(|(_, msg)| encode(msg).ok()).collect();
+        if let Some(link) = self.link.as_mut() {
+            for bytes in kept {
+                link.queue(bytes);
+            }
+        }
+        if resume == Resume::Resumed {
+            // The window may have been resized while the connection was down. The session takes the size now.
+            let (width, height, scale) = self.size;
+            let _ = self.send(Event::Resize { width, height, scale });
+        }
+        self.flush();
+    }
+
+    /// What a new connection means for the client's copy of the screen and for the input it kept.
+    fn start_session(&mut self, token: Token, resume: Resume, input_seq: u64, pointer: PointerMode) {
         self.pointer_mode = pointer;
         self.token = Some(token);
         self.had_session = true;
-        self.link = Some(link);
         // The pointer messages of the old connection may or may not have run, so none of them is waited for.
         self.pointer_in_flight = None;
         self.pointer_wait.clear();
@@ -906,22 +1063,16 @@ impl Client {
         self.set_state(if resume == Resume::Expired { ConnState::Expired } else { ConnState::Online });
 
         // The session ran the input up to `input_seq`, so only what came after goes out, in order.
-        self.pending.retain(|e| e.seq > input_seq);
+        self.pending.retain(|(seq, _)| *seq > input_seq);
+        if pointer == PointerMode::Tree {
+            let resent = self.pending.iter().map(|(seq, _)| *seq).collect();
+            self.tree.get_or_insert_with(TreeScreen::new).begin(resume == Resume::Resumed, input_seq, &resent);
+        } else {
+            self.tree = None;
+        }
         // A resumed session may still have its pointer where the old connection left it, and kept input may move it. Then the
         // pointer's position goes up first. A new session starts with no pointer, outside every box, and needs nothing.
         self.pointer_unknown = resume == Resume::Resumed || !self.pending.is_empty();
-        let kept: Vec<Vec<u8>> = self.pending.iter().filter_map(|e| encode(&ClientMsg::Input(e.clone())).ok()).collect();
-        if let Some(link) = self.link.as_mut() {
-            for bytes in kept {
-                link.queue(bytes);
-            }
-        }
-        if resume == Resume::Resumed {
-            // The window may have been resized while the connection was down. The session takes the size now.
-            let (width, height, scale) = self.size;
-            let _ = self.send(Event::Resize { width, height, scale });
-        }
-        self.flush();
     }
 
     fn set_state(&mut self, state: ConnState) {

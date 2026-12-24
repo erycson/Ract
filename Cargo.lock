@@ -3057,10 +3057,12 @@ dependencies = [
 name = "ract-client"
 version = "0.2.2"
 dependencies = [
+ "aura-core",
  "aura-layout",
  "aura-pal",
  "aura-pal-win32",
  "aura-render",
+ "ract-dom",
  "ract-net",
  "ract-remote",
  "ract-server",

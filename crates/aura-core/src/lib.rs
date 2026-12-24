@@ -15,7 +15,8 @@ pub use aura_layout::{
 };
 pub use aura_pal::{Backdrop, ElementState, MouseButton, WindowConfig, WindowEvent};
 pub use aura_render::{
-    content_digest, decode_image_bytes, perf, rasterize_svg, rasterize_svg_intrinsic, AssetFile, TextFonts, TextMeasurer,
+    content_digest, decode_image_bytes, perf, rasterize_svg, rasterize_svg_intrinsic, AssetFile, DisplayCommand, TextFonts,
+    TextMeasurer,
 };
 pub use element::{
     ClickHandler, Element, Handler, ImageProps, InlineRun, LayoutBox, LayoutHandler, PointerHandler, PointerKind, PointerSpec, ScrollViewProps, SelectInfo,

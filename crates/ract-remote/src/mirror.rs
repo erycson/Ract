@@ -9,7 +9,7 @@ use aura_render::select::{self, Outcome, PopupState, SelectPopup, SelectSlot};
 use aura_layout::ComputedRect;
 use aura_render::{content_digest, decode_image_bytes, DisplayCommand};
 
-use crate::{Button, Digest, Event, ImageMsg, ImageStore, Screen, ServerMsg, Via, WireError};
+use crate::{Button, Digest, Event, ImageMsg, ImageStore, Screen, ServerMsg, StoredImage, Via, WireError};
 
 /// The most pixels of a picture the client decodes from a file: a file of a few kilobytes can name billions of them, and
 /// each takes 4 bytes once decoded. 8K video is 33 million.
@@ -188,6 +188,8 @@ fn shift(cmd: &mut DisplayCommand, by: f32) -> bool {
 #[derive(Debug, Default)]
 pub struct Mirror {
     images: ImageStore,
+    /// How many images this client has taken in, on every connection so far (see `images_taken`).
+    images_taken: u64,
     screen: Screen,
     /// What is drawn: the frame's commands, then the open popup's, if any.
     display: Vec<DisplayCommand>,
@@ -278,6 +280,7 @@ impl Mirror {
                     return Ok(());
                 }
                 self.images.insert(image)?;
+                self.images_taken += 1;
                 self.held_bytes.images += bytes;
                 Ok(())
             }
@@ -462,8 +465,19 @@ impl Mirror {
         };
         let decoded = rgba.len();
         self.images.insert(ImageMsg { key: wait.key, width, height, rgba })?;
+        self.images_taken += 1;
         self.held_bytes.images += decoded;
         Ok(true)
+    }
+
+    /// The pixels the client has under `key`. A client of `PointerMode::Tree` draws the image nodes of its tree with them.
+    pub fn image(&self, key: u64) -> Option<&StoredImage> {
+        self.images.get(key)
+    }
+
+    /// How many images have come in. It rises with each one, so a screen drawn without some pixels knows when to look again.
+    pub fn images_taken(&self) -> u64 {
+        self.images_taken
     }
 
     /// The sans family received since the last call, if it changed.

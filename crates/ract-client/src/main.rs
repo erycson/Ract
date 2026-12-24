@@ -35,6 +35,10 @@ Window option:
 The server has no authentication and no TLS yet: connect only to a server on this machine.
 ";
 
+/// The stack of the window's thread, which only takes the memory that a deep screen uses.
+#[cfg(windows)]
+const WINDOW_STACK: usize = 64 * 1024 * 1024;
+
 fn main() {
     if let Err(message) = run() {
         eprintln!("ract-client: {message}");
@@ -123,7 +127,15 @@ fn asset_options(args: &[String]) -> Result<Assets, String> {
 
 #[cfg(windows)]
 fn open_window(addr: SocketAddr, assets: Assets, options: ClientOptions) -> Result<(), String> {
-    window::run(addr, assets, options)
+    // Layout and paint go as deep as the screen does, which is deeper than the main thread's stack takes. A thread owns the
+    // windows it makes, so the whole window lives on this one.
+    std::thread::Builder::new()
+        .name("ract-window".to_string())
+        .stack_size(WINDOW_STACK)
+        .spawn(move || window::run(addr, assets, options))
+        .map_err(|e| format!("no thread for the window: {e}"))?
+        .join()
+        .map_err(|_| "the window failed".to_string())?
 }
 
 #[cfg(not(windows))]

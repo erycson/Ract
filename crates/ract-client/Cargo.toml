@@ -5,10 +5,11 @@ edition.workspace = true
 
 [features]
 default = ["backend-wgpu"]
-backend-wgpu = ["aura-render/backend-wgpu"]
-backend-win32-gdi = ["aura-render/backend-win32-gdi"]
+backend-wgpu = ["aura-core/backend-wgpu", "aura-render/backend-wgpu"]
+backend-win32-gdi = ["aura-core/backend-win32-gdi", "aura-render/backend-win32-gdi"]
 
 [dependencies]
+aura-core = { path = "../aura-core", default-features = false }
 aura-layout = { path = "../aura-layout" }
 aura-pal = { path = "../aura-pal" }
 aura-render = { path = "../aura-render", default-features = false }
@@ -23,4 +24,5 @@ aura-pal-win32 = { path = "../aura-pal-win32" }
 windows.workspace = true
 
 [dev-dependencies]
+ract-dom = { path = "../ract-dom" }
 ract-server = { path = "../ract-server" }
