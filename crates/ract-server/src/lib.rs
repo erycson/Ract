@@ -41,6 +41,14 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// The files a client may have waiting to be sent at once. A client asks for each file of the app once, so only one that
 /// makes digests up reaches this.
 const MAX_ASSET_REQUESTS: usize = 1024;
+
+/// How long a refused client is read after the reason was sent, so that it gets the reason: a socket closed with bytes
+/// still unread is reset, and the reset may overtake it.
+const REFUSAL_DRAIN: Duration = Duration::from_millis(500);
+
+/// The messages a client may send per second, when no other limit is given. A person at the keyboard and mouse stays far
+/// below it.
+pub const DEFAULT_MAX_MESSAGE_RATE: u32 = 2000;
 /// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
 /// recurses deeply when it runs a real app.
 const CONNECTION_STACK: usize = 16 << 20;
@@ -71,6 +79,9 @@ pub struct Options {
     /// The largest file or message sent to a client, in pieces when it does not fit in one. A file over it is answered as
     /// unavailable; a frame over it ends the session with that reason.
     pub max_asset_bytes: usize,
+    /// The messages per second a client may send on one connection, with bursts of twice that. One that sends more is
+    /// disconnected with that reason.
+    pub max_message_rate: u32,
 }
 
 impl Default for Options {
@@ -83,6 +94,7 @@ impl Default for Options {
             pointer: PointerMode::default(),
             assets: AssetPolicy::default(),
             max_asset_bytes: DEFAULT_MAX_ASSET_BYTES,
+            max_message_rate: DEFAULT_MAX_MESSAGE_RATE,
         }
     }
 }
@@ -484,6 +496,10 @@ fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, 
     let mut ordered: VecDeque<Outgoing> = VecDeque::new();
     let mut requested: VecDeque<Digest> = VecDeque::new();
     let mut file: Option<(Digest, Outgoing)> = None;
+    // The acknowledgement waiting for the link to be free. Only the latest is kept: a client waits for the ack of the last
+    // pointer message it sent, so a client that reads slowly does not make a queue of them.
+    let mut ack = None;
+    let mut allowance = MessageAllowance::new(options.max_message_rate);
     // A new session comes with its first frame drawn.
     let mut due = first.is_empty();
     if let Err(stop) = queue_messages(link, first, limit, &mut ordered) {
@@ -500,6 +516,11 @@ fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, 
                 Err(_) => return Stop::Dropped,
             };
             busy = true;
+            if !allowance.take() {
+                let reason = format!("too many messages, over {} a second", options.max_message_rate);
+                refuse_and_drain(link, &reason);
+                return Stop::Failed(reason);
+            }
             match decode::<ClientMsg>(&bytes) {
                 Ok(ClientMsg::Input(input)) => {
                     let pointer = matches!(input.event, Event::PointerMove { .. } | Event::PointerPath { .. });
@@ -507,10 +528,7 @@ fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, 
                     // A pointer move is acknowledged once it has run, whether or not it changed anything, so that the client
                     // can send the next one. The ack goes out before any frame this input makes, on the same connection.
                     if pointer {
-                        match encode(&ServerMsg::Ack { seq: input.seq }) {
-                            Ok(bytes) => link.queue(bytes),
-                            Err(e) => return Stop::Failed(e.to_string()),
-                        }
+                        ack = Some(input.seq);
                     }
                     match applied {
                         Ok(true) => due = true,
@@ -542,6 +560,13 @@ fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, 
             }
         }
         if link.is_idle() {
+            if let Some(seq) = ack.take() {
+                match encode(&ServerMsg::Ack { seq }) {
+                    Ok(bytes) => link.queue(bytes),
+                    Err(e) => return Stop::Failed(e.to_string()),
+                }
+                busy = true;
+            }
             if due && ordered.is_empty() {
                 if let Err(stop) = queue_messages(link, session.next_frame(), limit, &mut ordered) {
                     return stop;
@@ -598,6 +623,46 @@ fn serve_session(link: &mut Link, session: &mut Session, first: Vec<ServerMsg>, 
     }
 }
 
+/// The messages a connection may still send: a bucket that holds two seconds' worth and fills at the rate.
+struct MessageAllowance {
+    rate: f64,
+    left: f64,
+    at: Instant,
+}
+
+impl MessageAllowance {
+    fn new(rate: u32) -> Self {
+        Self { rate: f64::from(rate), left: f64::from(rate) * 2.0, at: Instant::now() }
+    }
+
+    /// Takes one message from the allowance. False: there was none left.
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        self.left = (self.left + now.duration_since(self.at).as_secs_f64() * self.rate).min(self.rate * 2.0);
+        self.at = now;
+        let allowed = self.left >= 1.0;
+        if allowed {
+            self.left -= 1.0;
+        }
+        allowed
+    }
+}
+
+/// Refuses the client with `reason`, then reads what it still sends for a moment (see `REFUSAL_DRAIN`).
+fn refuse_and_drain(link: &mut Link, reason: &str) {
+    if link.refuse(reason).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + REFUSAL_DRAIN;
+    while Instant::now() < deadline {
+        match link.recv() {
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(1)),
+            Err(_) => return,
+        }
+    }
+}
+
 /// Puts the messages of a frame in the order they go out. A frame over `limit` ends the session.
 fn queue_messages(
     link: &mut Link,
@@ -611,7 +676,7 @@ fn queue_messages(
             Err(e) if matches!(msg, ServerMsg::Frame(_)) => {
                 // The client cannot go on without the frame, so it is told why, and the session ends.
                 let reason = format!("a frame is over the {limit} byte limit");
-                let _ = link.refuse(&reason);
+                refuse_and_drain(link, &reason);
                 return Err(Stop::Failed(format!("{reason} ({e:?})")));
             }
             Err(e) => eprintln!("ract-server: a font or image is not sent, over the {limit} byte limit ({e:?})"),

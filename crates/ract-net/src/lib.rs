@@ -242,28 +242,27 @@ impl Link {
         }
     }
 
-    /// The next binary message, or `None` if none has arrived yet. Pings are answered by the library. A close from the peer
+    /// The next binary message, or `None` if none has arrived yet. Pings are answered by the library, and one call takes no
+    /// more than one of them, so a peer that floods them does not keep the caller here. A close from the peer
     /// is `NetError::Closed`, a close with a refusal's reason is `NetError::Refused`, and any text message is a protocol error.
     pub fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
-        loop {
-            match self.ws.read() {
-                Ok(Message::Binary(bytes)) => {
-                    self.heard = Instant::now();
-                    return Ok(Some(bytes.into()));
-                }
-                Ok(Message::Text(_)) => return Err(NetError::Protocol("a text message".to_string())),
-                Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => {
-                    return Err(NetError::Refused(frame.reason.to_string()));
-                }
-                Ok(Message::Close(_)) => return Err(NetError::Closed),
-                Ok(_) => {
-                    // A ping, or a pong answering ours: the peer is there.
-                    self.heard = Instant::now();
-                    continue;
-                }
-                Err(e) if is_would_block(&e) => return Ok(None),
-                Err(e) => return Err(e.into()),
+        match self.ws.read() {
+            Ok(Message::Binary(bytes)) => {
+                self.heard = Instant::now();
+                return Ok(Some(bytes.into()));
             }
+            Ok(Message::Text(_)) => return Err(NetError::Protocol("a text message".to_string())),
+            Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => {
+                return Err(NetError::Refused(frame.reason.to_string()));
+            }
+            Ok(Message::Close(_)) => return Err(NetError::Closed),
+            Ok(_) => {
+                // A ping, or a pong answering ours: the peer is there.
+                self.heard = Instant::now();
+                return Ok(None);
+            }
+            Err(e) if is_would_block(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
     }
 }

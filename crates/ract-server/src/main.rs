@@ -9,7 +9,7 @@ const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream]
-                   [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N]
+                   [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
 
 The folder holds bundle.css and bundle.js, as ract-runner loads them. index.html styles and the file named by RACT_PRELOAD
 are read as the runner reads them.
@@ -28,6 +28,7 @@ Options:
                         url:BASE: downloaded from BASE/path by the client, checked by digest, server as fallback.
   --asset PREFIX=SOURCE the same, for the files under PREFIX (the longest prefix that names a file decides). Repeatable.
   --max-asset-mib N     the largest font, image or frame sent to a client, in MiB (default 64).
+  --max-message-rate N  the messages a second a client may send before it is disconnected (default 2000).
   -h, --help            show this help
 
 Security: there is no authentication and no TLS yet. Anyone who can reach the address can run the app and send it input.
@@ -107,6 +108,14 @@ fn run() -> Result<(), String> {
                     .filter(|n| *n >= 1)
                     .and_then(|n| n.checked_mul(1 << 20))
                     .ok_or(format!("--max-asset-mib {value}: expected a number of at least 1"))?;
+            }
+            "--max-message-rate" => {
+                let value = rest.next().ok_or("--max-message-rate needs a number")?;
+                options.max_message_rate = value
+                    .parse()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or(format!("--max-message-rate {value}: expected a number of at least 1"))?;
             }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             path => {
