@@ -36,6 +36,9 @@ pub use banner::banner;
 
 /// How long `Client::connect` waits for a server to answer. An app that is starting is waited for longer (`start_timeout`).
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
+
+/// The files fetched from URLs at one time, each on its own thread. The others wait for a later poll.
+const MAX_FETCHES: usize = 4;
 /// The most points of one pointer path that wait for an ack. Past it the oldest are dropped.
 const MAX_PATH: usize = 32;
 
@@ -605,6 +608,9 @@ impl Client {
                     if !self.fetcher.allows(&url) {
                         eprintln!("ract-client: {url} is not on a listed host; the server sends that file");
                         self.want(need.digest);
+                        continue;
+                    }
+                    if self.fetching.len() >= MAX_FETCHES {
                         continue;
                     }
                     self.fetching.insert(need.digest);
