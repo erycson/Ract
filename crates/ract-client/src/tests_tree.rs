@@ -804,6 +804,25 @@ fn an_update_that_breaks_the_tree_is_an_error_and_the_screen_stays() {
     assert_eq!(texts(&screen.draw(&mut mirror, &mut text, SIZE, 1.0).unwrap()), ["Press"]);
 }
 
+/// A size whose bytes do not fit in 64 bits, or that has no pixel at all, is never what the pixels held are.
+#[test]
+fn an_image_of_an_absurd_size_is_not_drawn() {
+    for (width, height) in [(1 << 31, 1 << 31), (0, 0), (0, 5), (5, 0), (u32::MAX, u32::MAX)] {
+        let mut builder = TreeBuilder::new();
+        let style = builder.style(&aura_core::Style::default());
+        let image = ract_remote::tree::Image { key: 5, width, height, style, click: None };
+        let child = builder.node(Node::Span { style, text: "After".into() });
+        let picture = builder.node(Node::Image(image.clone()));
+        let behind = builder.node(Node::Background { child, image });
+        let root = builder.node(Node::Fragment(vec![picture, behind]));
+        let mut screen = TreeScreen::new();
+        screen.apply(first_update(&builder.finish(root))).unwrap();
+        let commands = screen.draw(&mut Mirror::default(), &mut TextFonts::new(), SIZE, 1.0).unwrap();
+        assert!(!commands.iter().any(|cmd| matches!(cmd, DisplayCommand::Image { .. })), "{width}x{height}");
+        assert_eq!(texts(&commands), ["After"]);
+    }
+}
+
 #[test]
 fn an_image_keeps_its_box_until_its_pixels_come() {
     let mut builder = TreeBuilder::new();

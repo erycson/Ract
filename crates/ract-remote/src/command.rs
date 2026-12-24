@@ -286,7 +286,7 @@ impl Cmd {
             },
             Cmd::Image { rect, key, width, height, border_radius, opacity } => {
                 let stored = images.get(*key)?;
-                if stored.width != *width || stored.height != *height {
+                if stored.width != *width || stored.height != *height || stored.rgba.is_empty() {
                     return None;
                 }
                 DisplayCommand::Image {
@@ -608,6 +608,10 @@ mod tests {
         assert!(missing.to_display(&store).is_none());
         let wrong_size = Cmd::Image { rect: rect(0.0).into(), key: 7, width: 4, height: 4, border_radius: 0.0, opacity: 1.0 };
         assert!(wrong_size.to_display(&store).is_none());
+        // An empty image is stored, as an app may have one, and has nothing to draw.
+        store.insert(ImageMsg { key: 9, width: 0, height: 5, rgba: Vec::new() }).unwrap();
+        let empty = Cmd::Image { rect: rect(0.0).into(), key: 9, width: 0, height: 5, border_radius: 0.0, opacity: 1.0 };
+        assert!(empty.to_display(&store).is_none());
 
         assert!(matches!(Cmd::PopClip.to_display(&store), Some(DisplayCommand::PopClip)));
         assert!(matches!(

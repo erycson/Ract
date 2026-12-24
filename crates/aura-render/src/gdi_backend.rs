@@ -494,6 +494,9 @@ impl Renderer {
                         opacity,
                         ..
                     } => {
+                        if !crate::holds_pixels(*width, *height, rgba) {
+                            continue;
+                        }
                         let clip = clip_within(self.current_clip(&clip_stack), fill);
                         let level = crate::mip_level(*width, *height, rect.width * s, rect.height * s);
                         if level == 0 {

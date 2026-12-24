@@ -242,6 +242,13 @@ fn half_taps(len: usize, i: usize) -> [(usize, u32); 3] {
     }
 }
 
+/// Whether `rgba` holds the pixels of an image of `width`x`height`, and there is one to draw. A size from another process may
+/// be any two numbers, so their product is checked.
+pub fn holds_pixels(width: u32, height: u32, rgba: &[u8]) -> bool {
+    let bytes = (u64::from(width) * u64::from(height)).checked_mul(4);
+    !rgba.is_empty() && bytes == Some(rgba.len() as u64)
+}
+
 /// The next mip level of an RGBA bitmap, half its size rounded down. It averages premultiplied colour, so a transparent
 /// neighbour cannot darken an edge. `src` holds `w * h * 4` bytes and `w`, `h` are not zero.
 #[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]

@@ -452,10 +452,10 @@ impl TreeScreen {
             commands = self.lay_out(text, size, scale).0;
         }
         self.shown = self.built;
-        // An image whose pixels have not come keeps its box and draws nothing.
+        // An image whose pixels have not come, or that has none, keeps its box and draws nothing.
         commands.retain(|cmd| match cmd {
             DisplayCommand::Image { rgba, width, height, .. } => {
-                rgba.len() as u64 == u64::from(*width) * u64::from(*height) * 4
+                aura_render::holds_pixels(*width, *height, rgba)
             }
             _ => true,
         });
