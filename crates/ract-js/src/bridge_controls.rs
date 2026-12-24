@@ -200,17 +200,22 @@ impl RenderState {
             get_str(p, "className").or_else(|| get_str(p, "class"))
         });
         // A clickable text element must keep its handler, so it never collapses into a bare Span.
+        // A `display: none` run adds no text.
+        let shown = |cs: &Style| cs.display != aura_layout::DisplayMode::None;
         if on_click.is_none()
             && !children.is_empty()
             && children.iter().all(|c| match c {
                 // Plain text inherits the weight of its box, so a run in a bold box is plain too; a <strong> run is not.
-                Element::Span { style: cs, .. } => cs.font_weight == style.font_weight,
+                Element::Span { style: cs, .. } => !shown(cs) || cs.font_weight == style.font_weight,
                 _ => false,
             })
         {
             let mut joined = String::new();
             for c in &children {
-                if let Element::Span { text, .. } = c {
+                if let Element::Span { style: cs, text } = c {
+                    if !shown(cs) {
+                        continue;
+                    }
                     joined.push_str(text);
                 }
             }
@@ -238,7 +243,7 @@ impl RenderState {
                 || children.iter().any(|c| matches!(c, Element::Image(_))))
         {
             s.flex_direction = aura_layout::FlexDir::Row;
-            if tag == "p" {
+            if tag == "p" && s.display != aura_layout::DisplayMode::None {
                 s.display = aura_layout::DisplayMode::Flex;
                 s.justify_content = match s.text_align {
                     aura_layout::Align::Center => aura_layout::Justify::Center,

@@ -3345,3 +3345,63 @@ fn table_rows_read_their_offsets_synchronously() {
     "#);
     assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
 }
+
+/// The texts a frame paints for `el`, in paint order, with their boxes.
+fn painted_text_boxes(el: &Element) -> Vec<(String, aura_core::ComputedRect)> {
+    aura_core::runner::layout_text_boxes(el, 600.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max))
+}
+
+fn painted_string(el: &Element) -> String {
+    painted_text_boxes(el).into_iter().map(|(text, _)| text).collect()
+}
+
+#[test]
+fn display_none_inline_children_paint_nothing() {
+    let css = ".gone { display: none }";
+    let cases = [
+        r#"h("p", null, "Shown ", h("span", { className: "gone" }, "X"))"#,
+        r#"h("p", null, "Shown ", h("span", { style: { display: "none" } }, "X"))"#,
+        r#"h("p", null, "Shown ", h("span", { hidden: true }, "X"))"#,
+        r#"h("p", null, h("span", { className: "gone" }, "X"), "Shown ")"#,
+        r#"h("p", null, "Shown ", h("span", null, h("span", { className: "gone" }, "X")))"#,
+        r#"h("p", null, "Shown ", h("strong", { className: "gone" }, "X"))"#,
+        r#"h("p", null, h("b", null, "Shown "), h("span", { className: "gone" }, "X"), "too")"#,
+        r#"h("p", { className: "gone" }, "Shown ", h("span", null, "X"))"#,
+        r#"h("div", null, "Shown ", h("span", { className: "gone" }, "X"))"#,
+        r#"h("div", null, "Shown ", h("span", { className: "gone" }, "X"), h("div", null, "Block"))"#,
+        r#"h("button", null, "Shown ", h("span", { className: "gone" }, "X"))"#,
+        r#"h("span", null, "Shown ", h("em", { className: "gone" }, "X"))"#,
+        r#"h("div", null, "Shown ", h("input", { className: "gone", value: "X" }))"#,
+    ];
+    for case in cases {
+        let js = format!(
+            "function App() {{ const h = React.createElement; return {case}; }}
+             ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App));"
+        );
+        let engine = create_react_engine(css, &js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let painted = painted_string(&el);
+        assert!(!painted.contains('X'), "{case} painted {painted:?}");
+        assert_eq!(painted.contains("Shown"), !case.starts_with(r#"h("p", { className: "gone" }"#), "{case} painted {painted:?}");
+    }
+}
+
+#[test]
+fn a_class_change_shows_and_hides_an_inline_child() {
+    let js = r#"
+        function App() {
+            const [gone, setGone] = React.useState(true);
+            globalThis.setGone = setGone;
+            const h = React.createElement;
+            return h("p", null, "Shown ", h("span", { className: gone ? "gone" : "" }, "X"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine(".gone { display: none }", js).unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    for (gone, expected) in [(true, "Shown "), (false, "Shown X"), (true, "Shown ")] {
+        engine.borrow_mut().eval_script(&format!("globalThis.setGone({gone});")).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        assert_eq!(painted_string(&el), expected);
+    }
+}

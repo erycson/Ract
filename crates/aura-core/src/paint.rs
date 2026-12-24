@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use aura_layout::{Align, Color, ComputedRect, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
+use aura_layout::{Align, Color, ComputedRect, DisplayMode, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
 use aura_render::hover::{hover_variant, HoverSlot};
 use aura_render::scroll;
 use aura_render::select::{Look, SelectSlot};
@@ -175,6 +175,10 @@ pub(crate) fn collect_commands(
             padding: [layout.padding.top, layout.padding.right, layout.padding.bottom, layout.padding.left],
             border: [layout.border.top, layout.border.right, layout.border.bottom, layout.border.left],
         });
+    }
+    // A `display: none` leaf or view has an empty box, and its text must not be drawn there.
+    if built_style(&node.kind).display == DisplayMode::None && !matches!(node.kind, BuiltKind::Quad { .. }) {
+        return;
     }
     // A pointer box is the parent of what paint draws inside it, until the scope drops at the end of this box.
     let interaction = ctx.interaction;
