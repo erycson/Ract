@@ -2,7 +2,8 @@
 //! into JS). A runtime that passes a limit is faulted for good. Its running script is interrupted with an error that
 //! `try` cannot catch, and the host runs nothing more in it: an app that was stopped halfway is not continued.
 //!
-//! The memory limit covers the QuickJS heap. It does not cover what else Rust allocates for the app (decoded images, audio, canvas pixels, fetch bodies, fonts, layout and the
+//! The memory limit covers the QuickJS heap and the bytes of the ArrayBuffers a `postMessage` delivers. It does not
+//! cover what else Rust allocates for the app (decoded images, audio, canvas pixels, fetch bodies, fonts, layout and the
 //! frame), WebAssembly memory, or SharedArrayBuffer memory. Not covered by the turn limit while it lasts: a native call
 //! that does not return (a blocking read). One that returns late faults the runtime then. Time spent blocked in a wait
 //! (`Atomics.wait` in a worker) is not counted.
@@ -88,8 +89,9 @@ pub(crate) struct Watch {
     cancelled: Arc<AtomicBool>,
     /// Turns entered and not left.
     depth: AtomicU32,
-    /// Bytes of the QuickJS heap.
+    /// Bytes of the QuickJS heap, and of the buffers Rust holds for it.
     heap: AtomicUsize,
+    external: AtomicUsize,
     /// What may be held whatever the limit says, set by an interrupt.
     headroom: AtomicUsize,
     /// Bytes held past which the next new object starts a collection.
@@ -108,6 +110,7 @@ impl Watch {
             cancelled,
             depth: AtomicU32::new(0),
             heap: AtomicUsize::new(0),
+            external: AtomicUsize::new(0),
             headroom: AtomicUsize::new(0),
             collect_at: AtomicUsize::new(0),
             rt: AtomicPtr::new(std::ptr::null_mut()),
@@ -201,7 +204,7 @@ impl Watch {
     }
 
     fn held(&self) -> usize {
-        self.heap.load(Ordering::Relaxed)
+        self.heap.load(Ordering::Relaxed).saturating_add(self.external.load(Ordering::Relaxed))
     }
 
     /// Whether `more` bytes may be held. Refusing faults the runtime.
@@ -246,6 +249,25 @@ impl Watch {
         self.collect_at.fetch_min(next, Ordering::Relaxed);
     }
 
+    /// Counts `bytes` that Rust holds for a script, or refuses them.
+    pub(crate) fn hold(&self, bytes: usize) -> bool {
+        if self.memory_limit() == 0 {
+            return true;
+        }
+        if !self.admits(bytes) {
+            return false;
+        }
+        self.external.fetch_add(bytes, Ordering::Relaxed);
+        self.grew();
+        true
+    }
+
+    pub(crate) fn release(&self, bytes: usize) {
+        if self.memory_limit() != 0 {
+            self.external.fetch_sub(bytes, Ordering::Relaxed);
+            self.shrank();
+        }
+    }
 }
 
 pub(crate) struct Turn(Arc<Watch>);
@@ -417,8 +439,7 @@ mod tests {
             let watch = Watch::new(limits(8, 0), Default::default());
             assert!(watch.admits(8 * MIB));
             watch.trip(fault);
-            assert!(watch.admits(UNWIND_RESERVE), "the reserve after {fault:?}");
-            watch.heap.store(8 * MIB + UNWIND_RESERVE, Ordering::Relaxed);
+            assert!(watch.hold(8 * MIB + UNWIND_RESERVE), "the reserve after {fault:?}");
             assert!(!watch.admits(1), "the reserve is used up");
             assert!(watch.should_stop());
             assert!(watch.admits(INTERRUPT_HEADROOM), "room for the interrupt's error");
@@ -576,6 +597,32 @@ mod tests {
         )
         .expect("garbage is collected");
         assert_eq!(watch.fault(), None);
+    }
+
+    #[test]
+    fn delivered_bytes_count_until_the_buffer_lets_them_go() {
+        let watch = Watch::new(limits(32, 0), Default::default());
+        let (rt, ctx) = scripted(&watch);
+        ctx.with(|q| {
+            let keep = |name: &str| {
+                let buffer = crate::worker::delivered_buffer(&q, vec![7; 12 * MIB])?;
+                q.globals().set(name, buffer)
+            };
+            keep("a").expect("the first fits");
+            keep("b").expect("the second fits");
+            assert_eq!(watch.external.load(Ordering::Relaxed), 24 * MIB);
+        });
+        run(&ctx, "a.transfer(0); globalThis.c = b.transfer(13 * 1048576); if (new Uint8Array(c)[5] !== 7) throw 1;")
+            .expect("the buffers are ordinary ones");
+        assert_eq!(watch.external.load(Ordering::Relaxed), 13 * MIB);
+        ctx.with(|q| {
+            assert!(crate::worker::delivered_buffer(&q, vec![0; 30 * MIB]).is_err());
+            let _ = q.catch();
+        });
+        assert_eq!(watch.fault(), Some(Fault::Memory));
+        run(&ctx, "delete globalThis.a; delete globalThis.b; delete globalThis.c;").expect("they are dropped");
+        rt.run_gc();
+        assert_eq!(watch.external.load(Ordering::Relaxed), 0);
     }
 
     fn engine(limits: JsLimits) -> JsEngine {

@@ -224,12 +224,78 @@ fn outgoing<'js>(
     Ok(message)
 }
 
+/// The bytes of a delivered ArrayBuffer, which count against the runtime's memory limit while the buffer holds them.
+struct Delivered {
+    watch: Arc<Watch>,
+    bytes: Vec<u8>,
+}
+
+/// Resizes the bytes of a delivered buffer, or frees them when `size` is zero.
+unsafe extern "C" fn resize_delivered(
+    _rt: *mut qjs::JSRuntime,
+    opaque: *mut c_void,
+    _ptr: *mut c_void,
+    size: qjs::size_t,
+) -> *mut c_void {
+    let delivered = opaque.cast::<Delivered>();
+    // SAFETY: QuickJS passes the opaque of the buffer, and calls with a zero size once, the last time.
+    unsafe {
+        let size = size as usize;
+        if size == 0 {
+            let delivered = Box::from_raw(delivered);
+            delivered.watch.release(delivered.bytes.len());
+            return null_mut();
+        }
+        let delivered = &mut *delivered;
+        let old = delivered.bytes.len();
+        if size > old {
+            if !delivered.watch.hold(size - old) {
+                return null_mut();
+            }
+        } else {
+            delivered.watch.release(old - size);
+        }
+        delivered.bytes.resize(size, 0);
+        delivered.bytes.shrink_to_fit();
+        delivered.bytes.as_mut_ptr().cast()
+    }
+}
+
+/// An ArrayBuffer over `bytes`, refused when they do not fit in the memory limit.
+pub(crate) fn delivered_buffer<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> QjsResult<Value<'js>> {
+    let Some(watch) = crate::limits::of(ctx) else {
+        return ArrayBuffer::new(ctx.clone(), bytes).map(|buffer| buffer.into_value());
+    };
+    if !watch.hold(bytes.len()) {
+        return Err(script_error(ctx, Fault::Memory.message()));
+    }
+    let len = bytes.len();
+    let delivered = Box::into_raw(Box::new(Delivered { watch, bytes }));
+    // SAFETY: the buffer owns `delivered` from here, through `resize_delivered`, unless it could not be made.
+    unsafe {
+        let raw = qjs::JS_NewArrayBuffer(
+            ctx.as_raw().as_ptr(),
+            (*delivered).bytes.as_mut_ptr(),
+            len as qjs::size_t,
+            0,
+            Some(resize_delivered),
+            delivered.cast(),
+            false,
+        );
+        if qjs::JS_IsException(raw) {
+            resize_delivered(null_mut(), delivered.cast(), null_mut(), 0);
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(Value::from_raw(ctx.clone(), raw))
+    }
+}
+
 /// Creates the JS arguments for a received message inside `ctx`. Each shared reference becomes a new
 /// SharedArrayBuffer that holds its own reference, and the message's reference is released on drop.
 fn incoming<'js>(ctx: &Ctx<'js>, message: WorkerMessage) -> QjsResult<(String, Array<'js>, Array<'js>)> {
     let blobs = Array::new(ctx.clone())?;
     for (index, bytes) in message.blobs.into_iter().enumerate() {
-        blobs.set(index, ArrayBuffer::new(ctx.clone(), bytes)?)?;
+        blobs.set(index, delivered_buffer(ctx, bytes)?)?;
     }
     let shared = Array::new(ctx.clone())?;
     for (index, reference) in message.shared.iter().enumerate() {
