@@ -13,7 +13,9 @@ use ract_remote::{
     AssetPolicy, Button, Cmd, Digest, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError,
 };
 
-use crate::{engine_root, find_asset, read_asset_at, startup_fonts, tick_app, AppHost, AppSource, JsEngine};
+use crate::{
+    engine_root, find_asset, read_asset_at, startup_fonts, tick_app, AppHost, AppSource, Fault, JsEngine, JsLimits,
+};
 
 /// One font or sans family registered on the session. It is sent to a client as the message `font_message` makes of it.
 enum FontItem {
@@ -92,10 +94,26 @@ impl FrameText for Recording<'_> {
 impl Session {
     /// An app of `css` and `source` (named `filename`), laid out in a `width` x `height` window at `scale`.
     pub fn new(css: &str, source: &str, filename: &str, width: u32, height: u32, scale: f32) -> Result<Self, String> {
+        Self::with_limits(css, source, filename, width, height, scale, JsLimits::default())
+    }
+
+    /// As `new`, with the app's JavaScript held to `limits`. A session whose app passes one has a `fault` and is to be
+    /// ended; one that passes it while starting fails with `Fault::message`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_limits(
+        css: &str,
+        source: &str,
+        filename: &str,
+        width: u32,
+        height: u32,
+        scale: f32,
+        limits: JsLimits,
+    ) -> Result<Self, String> {
         let app = AppSource {
             css: css.to_string(),
             source: source.to_string(),
             filename: filename.to_string(),
+            limits,
             setup: Box::new(|_: &mut JsEngine| -> Result<(), String> { Ok(()) }),
         };
         let host = AppHost::start_at(app, (f64::from(width), f64::from(height), f64::from(scale)))?;
@@ -174,6 +192,11 @@ impl Session {
         self.frame.interaction.select_slots = events;
         self.frame.interaction.pointer_slots = events;
         self.stream = !events;
+    }
+
+    /// The limit the app passed, if any. Look after each call that runs the app: `apply`, `pump` and `next_frame`.
+    pub fn fault(&self) -> Option<Fault> {
+        self.host.fault()
     }
 
     /// The last input number run, 0 if none. A resumed connection tells its client this.

@@ -255,6 +255,7 @@ fn start_app(source: &str) -> Rc<AppHost> {
         css: String::new(),
         source: source.to_string(),
         filename: "app.js".to_string(),
+        limits: Default::default(),
         setup: Box::new(|_| Ok(())),
     };
     AppHost::start(app, &WindowConfig::default()).unwrap()

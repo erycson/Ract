@@ -6,18 +6,28 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::limits::{Fault, JsLimits, Watch};
 use crate::qjs::{eval_sloppy, format_error, throw_err};
 use rquickjs::qjs;
-use rquickjs::{Array, ArrayBuffer, Context, Ctx, Function, Result as QjsResult, Runtime, Value};
+use rquickjs::{Array, ArrayBuffer, Context, Ctx, Function, Result as QjsResult, Value};
 
 struct Worker {
     input: Sender<WorkerMessage>,
     output: Receiver<Result<WorkerMessage, String>>,
     native: bool,
+    /// Stops the worker's script once the page no longer has the worker.
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -249,6 +259,7 @@ fn worker_main(
     scope: Option<String>,
     input: Receiver<WorkerMessage>,
     output: Sender<Result<WorkerMessage, String>>,
+    watch: Arc<Watch>,
 ) {
     let result = (|| -> Result<(), String> {
         SCOPE.with(|state| {
@@ -258,12 +269,14 @@ fn worker_main(
                 output: output.clone(),
             });
         });
-        let rt = Runtime::new().map_err(|e| e.to_string())?;
+        let rt = crate::limits::runtime(&watch, true).map_err(|e| e.to_string())?;
         rt.set_max_stack_size(8 * 1024 * 1024);
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         ctx.with(|qctx| -> Result<(), String> {
             // Workers may block in Atomics.wait; the main thread may not (as in browsers).
             enable_shared_memory(&qctx);
+            crate::limits::store(&qctx, &watch)?;
+            let turn = watch.enter();
             unsafe { qjs::JS_SetCanBlock(qjs::JS_GetRuntime(qctx.as_raw().as_ptr()), true) };
             let debug = std::env::var_os("RACT_DEBUG").is_some();
             if debug {
@@ -281,12 +294,20 @@ fn worker_main(
             if debug {
                 eprintln!("[RACT_DEBUG][WORKER_READY] {}", script.display());
             }
+            drop(turn);
             loop {
-                crate::qjs::run_jobs(&qctx);
-                crate::web_apis::tick_timers(&qctx);
-                poll(&qctx);
+                if let Some(_turn) = watch.enter() {
+                    crate::qjs::run_jobs(&qctx);
+                    crate::web_apis::tick_timers(&qctx);
+                    poll(&qctx);
+                }
+                // A faulted worker ends here. The page is told and goes on.
+                if let Some(fault) = watch.fault() {
+                    break Err(fault.message().to_string());
+                }
                 match input.recv_timeout(Duration::from_millis(10)) {
                     Ok(message) => {
+                        let Some(_turn) = watch.enter() else { continue };
                         let (json, blobs, shared) =
                             incoming(&qctx, message).map_err(|e| format_error(&qctx, e))?;
                         call_global(&qctx, "__ract_worker_receive", (json, blobs, shared))
@@ -299,6 +320,15 @@ fn worker_main(
         })
     })();
     if let Err(error) = result {
+        // Whatever the script threw while it was being stopped, the reason is the limit.
+        let error = match watch.fault() {
+            Some(Fault::Memory) => "the worker ran out of memory".to_string(),
+            Some(Fault::Turn) => "the worker ran too long without yielding".to_string(),
+            None => error,
+        };
+        if watch.fault().is_some() {
+            eprintln!("Ract Worker ended: {error}");
+        }
         let _ = output.send(Err(error));
     }
 }
@@ -395,6 +425,10 @@ fn start_thread(ctx: &Ctx<'_>, path: String, url: String, scope: Option<String>)
         None
     };
     let native = host.is_some();
+    // A worker has the limits of the runtime that starts it, each its own.
+    let limits = crate::limits::of(ctx).map_or_else(JsLimits::default, |watch| watch.limits());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let watch = Watch::new(limits, Arc::clone(&cancelled));
     let (send, input) = mpsc::channel();
     let (output, receive) = mpsc::channel();
     std::thread::Builder::new()
@@ -402,7 +436,7 @@ fn start_thread(ctx: &Ctx<'_>, path: String, url: String, scope: Option<String>)
         .stack_size(16 * 1024 * 1024)
         .spawn(move || match host {
             Some(entry) => native_worker_main(entry, input, output),
-            None => worker_main(root, script, url, scope, input, output),
+            None => worker_main(root, script, url, scope, input, output, watch),
         })
         .map_err(|error| script_error(&ctx, error.to_string()))?;
     let id = WORKERS.with(|w| {
@@ -415,6 +449,7 @@ fn start_thread(ctx: &Ctx<'_>, path: String, url: String, scope: Option<String>)
                 input: send,
                 output: receive,
                 native,
+                cancelled,
             },
         );
         id
