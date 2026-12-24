@@ -6,7 +6,7 @@ use std::net::TcpStream;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustls::Connection;
+use rustls::{Connection, InvalidMessage};
 
 use crate::tls;
 
@@ -67,6 +67,8 @@ pub(crate) struct TlsStream {
 pub(crate) enum Unfinished {
     Late,
     Tls(rustls::Error),
+    /// The first that the server sent was no TLS record.
+    Plain,
     /// The socket failed or closed. `heard` is whether the peer had sent anything.
     Socket { error: io::Error, heard: bool },
 }
@@ -84,6 +86,8 @@ impl TlsStream {
         let mut conn = conn.into();
         conn.set_buffer_limit(Some(WRITE_AHEAD));
         let mut heard = false;
+        // Whether what the peer sent first starts as a TLS record does: with one of the four content types.
+        let mut record = true;
         loop {
             let sent = drain(&mut conn, &mut sock);
             if let Err(error) = sent {
@@ -102,6 +106,19 @@ impl TlsStream {
                 thread::sleep(HANDSHAKE_POLL);
                 continue;
             }
+            if !heard {
+                let mut first = [0];
+                match sock.peek(&mut first) {
+                    Ok(1..) => record = (20..=23).contains(&first[0]),
+                    // Looked at again before anything is read, so that no first byte goes by unseen.
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(HANDSHAKE_POLL);
+                        continue;
+                    }
+                    // The read says what is wrong.
+                    Ok(0) | Err(_) => {}
+                }
+            }
             match conn.read_tls(&mut sock) {
                 Ok(0) => return Err(Unfinished::Socket { error: ErrorKind::UnexpectedEof.into(), heard }),
                 Ok(_) => {
@@ -114,7 +131,11 @@ impl TlsStream {
                     if let Err(error) = processed {
                         // The peer is told why, if the socket takes it.
                         let _ = drain(&mut conn, &mut sock);
-                        return Err(Unfinished::Tls(error));
+                        let plain = !record && matches!(conn, Connection::Client(_));
+                        return Err(match error {
+                            rustls::Error::InvalidMessage(InvalidMessage::InvalidContentType) if plain => Unfinished::Plain,
+                            error => Unfinished::Tls(error),
+                        });
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(HANDSHAKE_POLL),

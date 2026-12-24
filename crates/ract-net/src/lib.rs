@@ -166,7 +166,6 @@ impl From<rustls::Error> for NetError {
     fn from(e: rustls::Error) -> Self {
         match e {
             rustls::Error::InvalidCertificate(why) => NetError::Certificate(why.into()),
-            rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType) => NetError::PeerSpeaksPlain,
             other => NetError::Tls(other.to_string()),
         }
     }
@@ -488,6 +487,7 @@ fn unfinished(why: Unfinished) -> NetError {
     match why {
         Unfinished::Late => late(),
         Unfinished::Tls(e) => e.into(),
+        Unfinished::Plain => NetError::PeerSpeaksPlain,
         Unfinished::Socket { error, heard: true } => NetError::Handshake(format!("TLS: {error}")),
         // A server with no TLS may do this, and so does one that is full.
         Unfinished::Socket { error, heard: false } => {

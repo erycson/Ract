@@ -13,8 +13,10 @@ use certs::{Authority, Identity};
 use ract_net::{CertificateFault, Endpoint, Heartbeat, Link, NetError, TlsAcceptor, TlsConnector};
 use ract_remote::MAX_MESSAGE_BYTES;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 const HOST: &str = "127.0.0.1";
 /// How long a test waits for what should come at once, on a loaded machine.
@@ -113,6 +115,70 @@ fn foreign(authority: &Authority, addr: SocketAddr, versions: &[&'static rustls:
         .with_no_client_auth();
     let conn = ClientConnection::new(Arc::new(config), ServerName::try_from(HOST).unwrap()).unwrap();
     StreamOwned::new(conn, TcpStream::connect(addr).unwrap())
+}
+
+/// A server's certificate chain with a key to sign with, whether or not they belong together.
+#[derive(Debug)]
+struct Presents(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for Presents {
+    fn resolve(&self, _: ClientHello) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// A server of another make, for one connection that the client opens to `listener`.
+fn foreign_server(
+    listener: &TcpListener,
+    certificate: &str,
+    key: &str,
+    version: &'static rustls::SupportedProtocolVersion,
+) -> StreamOwned<ServerConnection, TcpStream> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+    let key = provider.key_provider.load_private_key(key).unwrap();
+    let chain = vec![CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap()];
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[version])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Presents(Arc::new(CertifiedKey::new(chain, key)))));
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    StreamOwned::new(ServerConnection::new(Arc::new(config)).unwrap(), stream)
+}
+
+/// A `Link` of ours, the server's end, and the client of another make that it talks to, after both handshakes.
+fn with_foreign_client() -> (Link, tungstenite::WebSocket<StreamOwned<ClientConnection, TcpStream>>) {
+    let authority = Authority::new("ract test authority");
+    let acceptor = acceptor(&authority.issue(HOST));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::scope(|scope| {
+        let authority = &authority;
+        let client = scope.spawn(move || {
+            let stream = foreign(authority, addr, &[&rustls::version::TLS13]);
+            tungstenite::client(format!("wss://{addr}/"), stream).unwrap().0
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let server = Link::accept_with(stream, Some(&acceptor), Instant::now() + PATIENCE).unwrap();
+        (server, client.join().unwrap())
+    })
+}
+
+/// A `Link` of ours, the client's end, and the server of another make that it talks to, after both handshakes.
+fn with_foreign_server() -> (Link, tungstenite::WebSocket<StreamOwned<ServerConnection, TcpStream>>) {
+    let identity = Authority::new("ract test authority").issue(HOST);
+    let connector = TlsConnector::pinned(acceptor(&identity).fingerprint()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = endpoint("wss", listener.local_addr().unwrap());
+    thread::scope(|scope| {
+        let client = scope.spawn(|| Link::connect_to(&endpoint, Some(&connector)));
+        let stream = foreign_server(&listener, &identity.certificate, &identity.key, &rustls::version::TLS13);
+        let server = tungstenite::accept(stream).unwrap();
+        (client.join().unwrap().unwrap(), server)
+    })
 }
 
 /// A pattern that a lost, repeated or moved record would break.
@@ -249,6 +315,51 @@ fn a_side_without_tls_and_one_with_it_say_so_at_once() {
     assert!(matches!(server, NetError::PeerSpeaksTls), "{server}");
     assert!(matches!(client, NetError::PeerSpeaksPlain), "{client}");
     assert!(started.elapsed() < Duration::from_secs(5), "it took {:?}", started.elapsed());
+}
+
+#[test]
+fn what_is_no_tls_record_on_a_tls_connection_is_not_a_peer_without_tls() {
+    let junk = b"HTTP/1.1 200 OK\r\n\r\n";
+    let (mut server, mut client) = with_foreign_client();
+    client.get_mut().sock.write_all(junk).unwrap();
+    let ended = ending(&mut server);
+    assert!(matches!(ended, NetError::Tls(_)), "{ended}");
+
+    let (mut client, mut server) = with_foreign_server();
+    server.get_mut().sock.write_all(junk).unwrap();
+    let ended = ending(&mut client);
+    assert!(matches!(ended, NetError::Tls(_)), "{ended}");
+}
+
+#[test]
+fn a_handshake_that_goes_wrong_after_its_first_record_is_not_a_peer_without_tls() {
+    let authority = Authority::new("ract test authority");
+    let acceptor = acceptor(&authority.issue(HOST));
+    let connector = TlsConnector::pinned(acceptor.fingerprint()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // A handshake record that holds the first byte of a message, and then no record.
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(b"\x16\x03\x01\x00\x01\x01no record").unwrap();
+            wait_for_the_end(&mut stream);
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let refused = error(Link::accept_with(stream, Some(&acceptor), Instant::now() + PATIENCE));
+        assert!(matches!(refused, NetError::Tls(_)), "{refused}");
+    });
+    // The same from a server, after the record that a server may send for old middleboxes.
+    let endpoint = endpoint("wss", addr);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"\x14\x03\x03\x00\x01\x01no record").unwrap();
+            wait_for_the_end(&mut stream);
+        });
+        let refused = error(Link::connect_to(&endpoint, Some(&connector)));
+        assert!(matches!(refused, NetError::Tls(_)), "{refused}");
+    });
 }
 
 #[test]
