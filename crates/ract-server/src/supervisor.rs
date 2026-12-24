@@ -28,6 +28,10 @@ const HUNG_AFTER: Duration = Duration::from_secs(30);
 const RELAY_BURST: usize = 64;
 /// How often a parked worker is looked at, for its end and for what it still had to say.
 const PARKED_LOOK: Duration = Duration::from_millis(50);
+/// The least `Options::app_stall` is taken as: a few of a worker's signs of life.
+const MIN_APP_STALL: Duration = Duration::from_secs(3);
+/// The least time an app has to start: as long as `ract-client` waits for the welcome of a new session.
+const APP_START: Duration = Duration::from_secs(120);
 /// The messages of a parked worker taken before its deadline and its client are looked for again.
 const PARKED_BATCH: usize = 64;
 /// How long the end of a worker whose pipe has closed is waited for, to say how it ended.
@@ -156,17 +160,18 @@ impl Starter {
             };
             let untaken = Arc::new(AtomicUsize::new(0));
             let to = write_to(stdin, Arc::clone(&untaken))?;
-            let from = read_from(stdout)?;
-            Ok((job, untaken, to, from))
+            let pulse = Pulse::default();
+            let from = read_from(stdout, Arc::clone(&pulse))?;
+            Ok((job, untaken, to, from, pulse))
         };
-        let (job, untaken, to, from) = match set_up() {
+        let (job, untaken, to, from, pulse) = match set_up() {
             Ok(parts) => parts,
             Err(e) => {
                 end(&mut child);
                 return Err(e);
             }
         };
-        let worker = Worker { child, to, untaken, from, over_memory: false, job, _profile: profile };
+        let worker = Worker { child, to, untaken, from, pulse, over_memory: false, job, _profile: profile };
         eprintln!("ract-server: session process {} started", worker.child.id());
         worker.push(self.init.clone());
         Ok(worker)
@@ -244,14 +249,23 @@ fn relay_output(mut from: impl BufRead, mut now: impl FnMut() -> Instant, mut sa
     }
 }
 
-/// Reads a worker on a thread of its own. The channel is short, so a worker whose messages are not taken blocks.
-fn read_from(pipe: impl Read + Send + 'static) -> io::Result<mpsc::Receiver<FromWorker>> {
+/// Since when the thread that reads a worker has waited for its next message. None while it waits for the supervisor to
+/// take one, when a worker that says nothing may only be waiting to be read.
+type Pulse = Arc<Mutex<Option<Instant>>>;
+
+/// Reads a worker on a thread of its own. The channel is short, so a worker whose messages are not taken blocks. Its signs
+/// of life go to `pulse` and no further.
+fn read_from(pipe: impl Read + Send + 'static, pulse: Pulse) -> io::Result<mpsc::Receiver<FromWorker>> {
     let (tx, rx) = mpsc::sync_channel(READ_AHEAD);
     thread::Builder::new().name("ract-from-worker".to_string()).stack_size(PIPE_STACK).spawn(move || {
         let mut pipe = BufReader::new(pipe);
+        let waiting = |since| *pulse.lock().unwrap_or_else(PoisonError::into_inner) = since;
         loop {
+            waiting(Some(Instant::now()));
             match pipe::read(&mut pipe, MAX_FROM_WORKER) {
+                Ok(Some(FromWorker::Alive)) => {}
                 Ok(Some(msg)) => {
+                    waiting(None);
                     if tx.send(msg).is_err() {
                         return;
                     }
@@ -294,6 +308,7 @@ struct Worker {
     untaken: Arc<AtomicUsize>,
     /// Closed when the process ends.
     from: mpsc::Receiver<FromWorker>,
+    pulse: Pulse,
     /// Whether the process has asked for more memory than it may have.
     over_memory: bool,
     /// Dropped before the profile, whose files the processes in it may hold.
@@ -311,6 +326,12 @@ impl Worker {
         self.untaken.fetch_add(bytes.len(), Ordering::SeqCst);
         // The thread that writes is gone when the process is, which `from` reports.
         let _ = self.to.send(bytes);
+    }
+
+    /// Whether the worker has given no sign of life for `limit`, all of it after `since`. A limit of 0 is none.
+    fn stalled(&self, since: Instant, limit: Duration) -> bool {
+        let waiting = *self.pulse.lock().unwrap_or_else(PoisonError::into_inner);
+        !limit.is_zero() && waiting.is_some_and(|waiting| waiting.max(since).elapsed() >= limit)
     }
 
     fn over_memory(&mut self) -> bool {
@@ -389,6 +410,8 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
     let Some(waiting) = shared.park(token) else {
         return Ok(None);
     };
+    let parked = Instant::now();
+    let stall = stall_limit(shared.options.app_stall, true);
     // None for a time past what the clock counts to, which does not come.
     let deadline = Instant::now().checked_add(shared.options.park_for);
     loop {
@@ -400,7 +423,8 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         let ended = drain_parked(&worker.from, connection)
-            .or_else(|| worker.over_memory().then(|| "over its memory limit".to_string()));
+            .or_else(|| worker.over_memory().then(|| "over its memory limit".to_string()))
+            .or_else(|| worker.stalled(parked, stall).then(|| "its app stopped responding".to_string()));
         if ended.is_none() && deadline.map_or(true, |deadline| Instant::now() < deadline) {
             continue;
         }
@@ -413,6 +437,15 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
             }
             None => Ok(back),
         };
+    }
+}
+
+/// How long a worker may give no sign of life under `Options::app_stall`, before its app has started or after.
+fn stall_limit(app_stall: Duration, started: bool) -> Duration {
+    match app_stall {
+        Duration::ZERO => Duration::ZERO,
+        stall if started => stall.max(MIN_APP_STALL),
+        stall => stall.max(APP_START),
     }
 }
 
@@ -449,6 +482,7 @@ struct Relay {
 impl Relay {
     fn run(&mut self, client: &mut Client, worker: &mut Worker, token: &[u8], shared: &Shared) -> Stop {
         let mut looked = Instant::now();
+        let began = looked;
         loop {
             let busy = match self.up(client, worker).and_then(|up| Ok(self.down(client, worker, token, shared)? || up)) {
                 Ok(busy) => busy,
@@ -459,6 +493,12 @@ impl Relay {
                 // The app may go on after a refused allocation, but in no state anyone meant.
                 if worker.over_memory() {
                     return died(client, worker);
+                }
+                let started = self.attached || self.connection > 1;
+                if worker.stalled(began, stall_limit(shared.options.app_stall, started)) {
+                    let reason = "the app stopped responding";
+                    turn_away(client, worker, reason);
+                    return Stop::Failed(reason.to_string());
                 }
             }
             if let Err(stop) = client.service() {
@@ -505,6 +545,8 @@ impl Relay {
                 break;
             }
             match worker.from.try_recv() {
+                // The thread that reads the worker keeps these to itself.
+                Ok(FromWorker::Alive) => {}
                 Ok(FromWorker::Attached(connection)) => {
                     // The worker answers each connection once, in order: a lower number is for one that is gone.
                     if connection > self.connection || self.attached {
@@ -623,5 +665,15 @@ mod tests {
         }
         drop((taken, pool));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_app_has_longer_to_start_than_to_return_once_started() {
+        let secs = Duration::from_secs;
+        assert_eq!(stall_limit(secs(30), true), secs(30));
+        assert_eq!(stall_limit(secs(30), false), APP_START);
+        assert_eq!(stall_limit(secs(600), false), secs(600));
+        assert_eq!(stall_limit(secs(1), true), MIN_APP_STALL);
+        assert_eq!(stall_limit(Duration::ZERO, false), Duration::ZERO);
     }
 }

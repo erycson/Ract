@@ -4,13 +4,14 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::thread;
+use std::time::Instant;
 
 use ract_dom::session::Session;
 use ract_remote::Resume;
 
-use crate::pipe::{self, FromWorker, Init, Start, ToWorker};
+use crate::pipe::{self, FromWorker, Init, Start, ToWorker, ALIVE_EVERY};
 use crate::{serve_session, welcome, Stop, Transport, CONNECTION_STACK};
 
 /// The messages of the supervisor read ahead of the session. Past them they wait in the pipe, and then in the supervisor.
@@ -42,7 +43,15 @@ pub fn run_worker() -> Result<(), String> {
     spawned.map_err(|e| format!("no thread for the pipe: {e}"))?;
     let session = thread::Builder::new().name("ract-session".to_string()).stack_size(CONNECTION_STACK);
     let ran = session.spawn(move || {
-        let mut client = PipeEnd { from: rx, to: BufWriter::new(stdout), outbox: VecDeque::new(), sent: 0, taken: 0, refusal: None };
+        let mut client = PipeEnd {
+            from: rx,
+            to: BufWriter::new(stdout),
+            outbox: VecDeque::new(),
+            sent: 0,
+            taken: 0,
+            refusal: None,
+            said_alive: Instant::now(),
+        };
         let Err(reason) = own(&mut client);
         let end = FromWorker::End { reason, refusal: client.refusal.take() };
         pipe::write(&mut client.to, &end).map_err(|e| e.to_string())
@@ -79,10 +88,14 @@ fn own(client: &mut PipeEnd) -> Result<std::convert::Infallible, String> {
         }
         // The session stands still while it has no client. What is left for the connection that is gone is passed over.
         (connection, limit) = loop {
-            match client.next() {
-                Some(ToWorker::Resume { connection, limit }) => break (connection, to_usize(limit)),
-                Some(_) => {}
-                None => return Err("the server is gone".to_string()),
+            match client.from.recv_timeout(ALIVE_EVERY) {
+                Ok(ToWorker::Resume { connection, limit }) => break (connection, to_usize(limit)),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("the server is gone".to_string()),
+            }
+            if client.alive().is_err() {
+                return Err("the server is gone".to_string());
             }
         };
         kind = Resume::Resumed;
@@ -103,6 +116,8 @@ struct PipeEnd {
     taken: u64,
     /// What the client is to be told when the session ends.
     refusal: Option<String>,
+    /// When the supervisor was last told that the session's thread is running.
+    said_alive: Instant,
 }
 
 impl PipeEnd {
@@ -149,6 +164,14 @@ impl Transport for PipeEnd {
         while let Some(bytes) = self.outbox.pop_front() {
             pipe::write(&mut self.to, &FromWorker::Message(bytes)).map_err(|e| Stop::Failed(e.to_string()))?;
             self.sent += 1;
+        }
+        Ok(())
+    }
+
+    fn alive(&mut self) -> Result<(), Stop> {
+        if self.said_alive.elapsed() >= ALIVE_EVERY {
+            self.said_alive = Instant::now();
+            pipe::write(&mut self.to, &FromWorker::Alive).map_err(|e| Stop::Failed(e.to_string()))?;
         }
         Ok(())
     }

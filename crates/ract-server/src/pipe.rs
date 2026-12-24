@@ -15,10 +15,13 @@
 //!   before, and says so with `Sent`. The worker makes a frame only once all it sent is gone (`Transport::is_idle`), so a slow
 //!   client gets the newest state and no queue. A worker that ignores this fills the pipe and blocks. The other way, the
 //!   supervisor stops reading a client whose messages the worker does not take.
+//! - **Alive.** The session loop of a worker says `Alive` every `ALIVE_EVERY`, and so does a worker whose session waits for
+//!   a connection. One whose app never returns says nothing, and the supervisor ends it (`Options::app_stall`).
 //! - **End.** The worker sends `End` when the session cannot go on. The supervisor ends a worker by killing it, and a worker
 //!   whose stdin closes exits, since its supervisor is gone.
 
 use std::io::{self, ErrorKind, Read, Write};
+use std::time::Duration;
 
 use ract_remote::{decode_within, encode_within, AssetPolicy, PointerMode, Resume, MAX_MESSAGE_BYTES};
 use serde::de::DeserializeOwned;
@@ -26,6 +29,9 @@ use serde::{Deserialize, Serialize};
 
 /// The largest message taken from a worker: a message for the client, and what is around it.
 pub const MAX_FROM_WORKER: usize = MAX_MESSAGE_BYTES + 1024;
+
+/// How often a worker says it is alive.
+pub const ALIVE_EVERY: Duration = Duration::from_secs(1);
 
 /// What every session of the server has in common.
 #[derive(Serialize, Deserialize)]
@@ -67,6 +73,8 @@ pub enum FromWorker {
     Message(Vec<u8>),
     /// The session is over: why, for the log, and what the client is told, if it is.
     End { reason: String, refusal: Option<String> },
+    /// The session's thread has come round: its app has returned.
+    Alive,
 }
 
 /// The bytes of a message as they go on the pipe.

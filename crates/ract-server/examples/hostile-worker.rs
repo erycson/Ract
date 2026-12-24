@@ -49,6 +49,7 @@ enum FromWorker {
     Attached(u64),
     Message(Vec<u8>),
     End { reason: String, refusal: Option<String> },
+    Alive,
 }
 
 fn main() {

@@ -18,7 +18,8 @@ use ract_remote::Resume;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// `Spin` keeps the JS busy for longer than a silent peer is waited for. `Grow` takes 1 GiB and keeps it.
+/// `Spin` keeps the JS busy for longer than a silent peer is waited for. `Grow` takes 1 GiB and keeps it. `Loop` never
+/// returns.
 const APP: &str = r#"
     const visits = Number(localStorage.getItem("visits") || 0) + 1;
     localStorage.setItem("visits", String(visits));
@@ -35,6 +36,9 @@ const APP: &str = r#"
             for (let i = 0; i < 1024; i++) kept.push(new Uint8Array(1 << 20).fill(1));
             say("Grown");
         };
+        const loop = () => {
+            while (true) {}
+        };
         const e = React.createElement;
         return e("div", null,
             e("span", null, "Visits " + visits),
@@ -42,7 +46,8 @@ const APP: &str = r#"
             e("span", null, said),
             e("button", { onClick: () => setCount(count + 1) }, "Click"),
             e("button", { onClick: spin }, "Spin"),
-            e("button", { onClick: grow }, "Grow"));
+            e("button", { onClick: grow }, "Grow"),
+            e("button", { onClick: loop }, "Loop"));
     }
     ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
 "#;
@@ -292,4 +297,57 @@ fn sessions_do_not_share_local_storage_and_it_is_deleted_with_them() {
         assert!(Instant::now() < deadline, "the profile of a session is still there");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Waits until the process is gone.
+fn wait_for_the_end(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while is_running(pid) {
+        assert!(Instant::now() < deadline, "process {pid} is still running");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn an_app_that_never_returns_is_ended_with_its_client_connected_or_not() {
+    let server = Server::start("loops", &["--app-stall-secs", "3"]);
+    // Another session, idle all along: its client goes away, as one that reads nothing does, and comes back at the end.
+    let (mut other, welcome) = server.connect();
+    other.wait_for_text("Count 0");
+    drop(other);
+
+    let (mut looping, _) = server.connect();
+    looping.wait_for_text("Count 0");
+    looping.click(1, "Loop");
+    let told = refusal(&mut looping);
+    assert!(told.contains("refused") && told.contains("stopped responding"), "{told}");
+    assert!(!is_running(server.sessions(2)[1]), "the looping process is still running");
+
+    let (mut left, _) = server.connect();
+    left.wait_for_text("Count 0");
+    left.click(1, "Loop");
+    left.read_for(Duration::from_millis(500));
+    drop(left);
+    wait_for_the_end(server.sessions(3)[2]);
+
+    let (mut other, back) = reconnect(server.addr, &welcome.token);
+    assert_eq!(back.resume, Resume::Resumed);
+    other.wait_for_text("Count 0");
+    other.click(1, "Click");
+    other.wait_for_text("Count 1");
+}
+
+#[test]
+fn an_app_that_is_only_idle_outlasts_the_stall_time_with_its_client_and_without_it() {
+    let server = Server::start("idle", &["--app-stall-secs", "3"]);
+    let (mut peer, welcome) = server.connect();
+    peer.wait_for_text("Count 0");
+    peer.read_for(Duration::from_secs(5));
+    peer.click(1, "Click");
+    peer.wait_for_text("Count 1");
+    drop(peer);
+    thread::sleep(Duration::from_secs(5));
+    let (mut again, back) = reconnect(server.addr, &welcome.token);
+    assert_eq!(back.resume, Resume::Resumed);
+    again.wait_for_text("Count 1");
 }

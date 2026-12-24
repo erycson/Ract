@@ -90,6 +90,8 @@ pub const DEFAULT_SPARE_WORKERS: usize = 1;
 /// The memory a session's process may commit when no limit is given: over ten times what a real app takes, so that only
 /// one that runs away meets it.
 pub const DEFAULT_SESSION_MEMORY_BYTES: usize = 1 << 30;
+/// How long the app of a session's process may keep its thread before the session ends, when no time is given.
+pub const DEFAULT_APP_STALL: Duration = Duration::from_secs(30);
 
 /// Where the sessions run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -153,6 +155,10 @@ pub struct Options {
     /// The memory a session's process may commit, in bytes. The session of one that asks for more ends, and its client is
     /// told. 0 sets no limit. Enforced on Windows only.
     pub session_memory_bytes: usize,
+    /// How long the app of a session's process may run without returning, as in a loop that does not end, before the session
+    /// ends and its client is told. It counts while the session waits for its client too. Under 3 s is taken as 3 s, and
+    /// an app that is starting has at least 2 minutes, as long as `ract-client` waits for it. 0 sets no limit.
+    pub app_stall: Duration,
     /// The folder that holds the profile of each session (its `localStorage` and IndexedDB), which is deleted with it.
     pub profile_root: PathBuf,
 }
@@ -173,6 +179,7 @@ impl Default for Options {
             worker: WorkerCommand::default(),
             spare_workers: DEFAULT_SPARE_WORKERS,
             session_memory_bytes: DEFAULT_SESSION_MEMORY_BYTES,
+            app_stall: DEFAULT_APP_STALL,
             profile_root: profile::default_root(),
         }
     }
@@ -627,6 +634,10 @@ trait Transport {
     /// Whether the client's socket has taken everything queued.
     fn is_idle(&self) -> bool;
     fn service(&mut self) -> Result<(), Stop>;
+    /// Called on each turn of the session loop, for whoever watches that the app returns.
+    fn alive(&mut self) -> Result<(), Stop> {
+        Ok(())
+    }
     /// Closes the connection with a reason the client is told. What was queued and not yet sent does not go out.
     fn refuse(&mut self, reason: &str);
 }
@@ -730,6 +741,9 @@ fn serve_session(
     }
     let mut last_tick = Instant::now();
     loop {
+        if let Err(stop) = client.alive() {
+            return stop;
+        }
         let mut busy = false;
         let turn = Instant::now();
         for _ in 0..INPUT_BATCH {

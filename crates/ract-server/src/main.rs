@@ -16,7 +16,8 @@ ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
-                   [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--profile-dir DIR]
+                   [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
+                   [--profile-dir DIR]
 
 The folder holds bundle.css and bundle.js, as ract-runner loads them. index.html styles and the file named by RACT_PRELOAD
 are read as the runner reads them.
@@ -43,6 +44,8 @@ Options:
   --spare-workers N     session processes started ahead of their clients (default 1).
   --session-memory-mib N  the memory the process of a session may commit, in MiB (default 1024). A session that asks for more
                         is ended. 0 sets no limit. Windows only.
+  --app-stall-secs S    seconds the app of a session may run without returning, as in a loop that does not end, before the
+                        session is ended (default 30, at least 3; 2 minutes at least while it starts). 0 sets no limit.
   --profile-dir DIR     holds the profile of each session, deleted with it (default RACT_PROFILE_DIR, or a folder in the
                         temporary one).
   -h, --help            show this help
@@ -166,6 +169,10 @@ fn run() -> Result<(), String> {
                     .ok()
                     .and_then(|n| n.checked_mul(1 << 20))
                     .ok_or(format!("--session-memory-mib {value}: expected a number"))?;
+            }
+            "--app-stall-secs" => {
+                let value = rest.next().ok_or("--app-stall-secs needs a number of seconds")?;
+                options.app_stall = seconds("--app-stall-secs", &value)?;
             }
             "--profile-dir" => {
                 options.profile_root = PathBuf::from(rest.next().ok_or("--profile-dir needs a folder")?);
