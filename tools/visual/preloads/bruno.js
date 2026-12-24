@@ -1,3 +1,19 @@
+// Host side of Bruno's main process, only what an empty first run needs to leave "Loading..." (measurement harness):
+// the default workspace in answer to renderer:ready, and a directory for its scratch collection.
+Ract.electron.handle("renderer:ready", async () => {
+  // The renderer subscribes right after it invokes this channel, so the events go out after that.
+  await null;
+  Ract.electron.emit("main:workspace-opened", "C:/Temp/ract-visual/bruno/default-workspace", "default", {
+    opencollection: "1.0.0", name: "My Workspace", type: "default", collections: [], specs: [], docs: "",
+  });
+  Ract.electron.emit("main:workspaces-ready");
+});
+Ract.electron.handle("renderer:mount-workspace-scratch", () => "C:/Temp/ract-visual/bruno/scratch");
+Ract.electron.handle("renderer:load-workspace-collections", () => []);
+Ract.electron.handle("renderer:load-unopenable-workspace-collections", () => []);
+Ract.electron.handle("renderer:load-workspace-apispecs", () => []);
+Ract.electron.handle("renderer:mock-server-list-instances", () => ({ success: true, instances: [] }));
+
 (function (require, process) {
 (() => {
   var __getOwnPropNames = Object.getOwnPropertyNames;

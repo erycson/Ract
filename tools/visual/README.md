@@ -63,8 +63,9 @@ reference is missing or of another size. Commit `refs/` with the change, and say
 - **baseline**: a Ract capture accepted as correct, for apps with no web build (Heroic and Bruno need Electron; Notely
   has none). Its score is 0 when accepted, so any number later is what a change moved. Heroic and Notely are captured
   on their first-run screens (consent dialog, onboarding tour).
-  Bruno is not accepted: its capture stays on "Loading..." even after 90 seconds on this runner. Its reference is the
-  committed one, the 125% capture (1600x1000), so the check reports `SIZE` for it until Bruno gets past loading.
+  Bruno is captured on the empty default workspace, which its preload stub opens in place of Electron's main process.
+  That baseline only guards against movement, it is not a correct rendering: the sidebar is squeezed, the Quick Actions
+  row is smeared and CSS escapes in `content` show as text (`\2022`).
 
 Adding an app: add it to `apps.json`, make its reference (browser if it has a web build), run `-Accept`.
 
