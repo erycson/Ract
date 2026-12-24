@@ -8,7 +8,7 @@ use aura_core::{
     runner::{run_app_with_viewport, FontFile, FontInbox},
     Element, HookContext, Style, TextMeasurer, WindowConfig,
 };
-pub use ract_js::{JsEngine, NativeValue};
+pub use ract_js::{on_turn, Fault, JsEngine, JsLimits, NativeValue};
 
 mod screen_tree;
 pub mod session;
@@ -106,7 +106,7 @@ fn create_engine_with_setup(
     setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
 ) -> Result<Rc<RefCell<JsEngine>>, String> {
     let viewport = (f64::from(config.width), f64::from(config.height), 1.0);
-    build_engine(css_source, source, filename, viewport, None, setup)
+    build_engine(css_source, source, filename, viewport, None, JsLimits::default(), setup)
 }
 
 /// Builds an engine with the shim, the window's viewport and the app. `reloaded` is the session a reload handed
@@ -117,21 +117,26 @@ fn build_engine(
     filename: &str,
     viewport: (f64, f64, f64),
     reloaded: Option<&str>,
+    limits: JsLimits,
     setup: impl FnOnce(&mut JsEngine) -> Result<(), String>,
 ) -> Result<Rc<RefCell<JsEngine>>, String> {
     let css_cache = css_cache_path(css_source);
     let (mut engine, css_hit) =
-        JsEngine::new_with_css_cache(css_source, css_cache.as_deref(), (viewport.0, viewport.1))?;
+        JsEngine::new_with_limits(css_source, css_cache.as_deref(), (viewport.0, viewport.1), limits)?;
     aura_core::perf::milestone("js_engine");
     // The runner's CSS is applied already, so a link naming the same bytes must not inject it again.
     engine.ctx.with(|qctx| ract_js::web_apis::set_base_css_hash(&qctx, ract_js::fnv1a64(css_source.as_bytes())));
     if let Some(state) = reloaded {
-        engine.ctx.with(|qctx| ract_js::web_apis::seed_reload_state(&qctx, state))?;
+        engine
+            .ctx
+            .with(|qctx| ract_js::web_apis::seed_reload_state(&qctx, state))
+            .map_err(|e| engine.fault().map_or(e, |fault| fault.message().to_string()))?;
     }
-    engine.eval_script(include_str!("dom_shim.js"))?;
+    let faulted = |engine: &JsEngine, error: String| engine.fault().map_or(error, |fault| fault.message().to_string());
+    engine.eval_script(include_str!("dom_shim.js")).map_err(|e| faulted(&engine, e))?;
     // Before setup and the app script, so the first geometry read already sees the window's size.
-    engine.set_viewport(viewport.0, viewport.1, viewport.2)?;
-    setup(&mut engine)?;
+    engine.set_viewport(viewport.0, viewport.1, viewport.2).map_err(|e| faulted(&engine, e))?;
+    setup(&mut engine).map_err(|e| faulted(&engine, e))?;
     let debug = std::env::var_os("RACT_DEBUG").is_some();
     if debug {
         eprintln!(
@@ -141,7 +146,11 @@ fn build_engine(
         );
     }
     let cache_path = bytecode_cache_path(source, filename);
-    let hit = engine.eval_source_cached(source, filename, cache_path.as_deref())?;
+    let hit = engine.eval_source_cached(source, filename, cache_path.as_deref()).map_err(|e| faulted(&engine, e))?;
+    // A limit passed in a timer or a promise job fails no call above.
+    if let Some(fault) = engine.fault() {
+        return Err(fault.message().to_string());
+    }
     aura_core::perf::milestone("bundle_eval");
     let budget = cache_budget();
     for (path, written) in [(css_cache.as_deref(), !css_hit), (cache_path.as_deref(), !hit)] {
@@ -164,12 +173,13 @@ struct AppSource {
     css: String,
     source: String,
     filename: String,
+    limits: JsLimits,
     setup: Box<dyn Fn(&mut JsEngine) -> Result<(), String>>,
 }
 
 impl AppSource {
     fn build(&self, viewport: (f64, f64, f64), reloaded: Option<&str>) -> Result<Rc<RefCell<JsEngine>>, String> {
-        build_engine(&self.css, &self.source, &self.filename, viewport, reloaded, |engine| (self.setup)(engine))
+        build_engine(&self.css, &self.source, &self.filename, viewport, reloaded, self.limits, |engine| (self.setup)(engine))
     }
 }
 
@@ -189,6 +199,8 @@ struct AppHost {
     faces: RefCell<FontFaceLoader>,
     /// Bumped by each reload, so the frame cache from the old engine is not reused.
     generation: Cell<u64>,
+    /// The limit an engine passed while a reload built it.
+    reload_fault: Cell<Option<Fault>>,
 }
 
 impl AppHost {
@@ -207,11 +219,17 @@ impl AppHost {
             inbox: RefCell::new(None),
             faces: RefCell::new(FontFaceLoader::default()),
             generation: Cell::new(0),
+            reload_fault: Cell::new(None),
         }))
     }
 
     fn current(&self) -> Rc<RefCell<JsEngine>> {
         Rc::clone(&self.engine.borrow())
+    }
+
+    /// The limit the app passed, if any. It runs nothing more then.
+    fn fault(&self) -> Option<Fault> {
+        self.reload_fault.get().or_else(|| self.current().borrow().fault())
     }
 
     /// Hands the window's text measure, scroll offsets and font inbox to the live engine. Called once, before the first frame.
@@ -236,6 +254,9 @@ impl AppHost {
     /// left, keeps the window's size and text measure, and replaces the old engine, which is dropped. Returns true
     /// when it did. Runs between frames, never inside a script call.
     fn reload_if_requested(&self) -> bool {
+        if self.fault().is_some() {
+            return false;
+        }
         let Some(state) = pending_reload(&self.current()) else {
             return false;
         };
@@ -249,6 +270,7 @@ impl AppHost {
                 true
             }
             Err(err) => {
+                self.reload_fault.set(Fault::from_message(&err));
                 eprintln!("Ract reload failed; the page stays as it was: {err}");
                 false
             }
@@ -435,7 +457,13 @@ pub fn run_react_tsx_app_with_setup(
     setup: impl Fn(&mut JsEngine) -> Result<(), String> + 'static,
 ) -> Result<(), String> {
     aura_core::perf::milestone("entry");
-    let app = AppSource { css: css_source, source, filename: filename.to_string(), setup: Box::new(setup) };
+    let app = AppSource {
+        css: css_source,
+        source,
+        filename: filename.to_string(),
+        limits: JsLimits::default(),
+        setup: Box::new(setup),
+    };
     let host = AppHost::start(app, &config)?;
     aura_core::perf::milestone("engine_ready");
     compact_heap();

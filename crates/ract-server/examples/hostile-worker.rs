@@ -21,6 +21,8 @@ struct Init {
     filename: String,
     pointer: PointerMode,
     assets: AssetPolicy,
+    js_memory_bytes: u64,
+    js_turn: Duration,
 }
 
 #[derive(Deserialize)]

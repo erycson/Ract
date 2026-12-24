@@ -6,18 +6,28 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::limits::{Fault, JsLimits, Watch};
 use crate::qjs::{eval_sloppy, format_error, throw_err};
 use rquickjs::qjs;
-use rquickjs::{Array, ArrayBuffer, Context, Ctx, Function, Result as QjsResult, Runtime, Value};
+use rquickjs::{Array, ArrayBuffer, Context, Ctx, Function, Result as QjsResult, Value};
 
 struct Worker {
     input: Sender<WorkerMessage>,
     output: Receiver<Result<WorkerMessage, String>>,
     native: bool,
+    /// Stops the worker's script once the page no longer has the worker.
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -214,12 +224,78 @@ fn outgoing<'js>(
     Ok(message)
 }
 
+/// The bytes of a delivered ArrayBuffer, which count against the runtime's memory limit while the buffer holds them.
+struct Delivered {
+    watch: Arc<Watch>,
+    bytes: Vec<u8>,
+}
+
+/// Resizes the bytes of a delivered buffer, or frees them when `size` is zero.
+unsafe extern "C" fn resize_delivered(
+    _rt: *mut qjs::JSRuntime,
+    opaque: *mut c_void,
+    _ptr: *mut c_void,
+    size: qjs::size_t,
+) -> *mut c_void {
+    let delivered = opaque.cast::<Delivered>();
+    // SAFETY: QuickJS passes the opaque of the buffer, and calls with a zero size once, the last time.
+    unsafe {
+        let size = size as usize;
+        if size == 0 {
+            let delivered = Box::from_raw(delivered);
+            delivered.watch.release(delivered.bytes.len());
+            return null_mut();
+        }
+        let delivered = &mut *delivered;
+        let old = delivered.bytes.len();
+        if size > old {
+            if !delivered.watch.hold(size - old) {
+                return null_mut();
+            }
+        } else {
+            delivered.watch.release(old - size);
+        }
+        delivered.bytes.resize(size, 0);
+        delivered.bytes.shrink_to_fit();
+        delivered.bytes.as_mut_ptr().cast()
+    }
+}
+
+/// An ArrayBuffer over `bytes`, refused when they do not fit in the memory limit.
+pub(crate) fn delivered_buffer<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> QjsResult<Value<'js>> {
+    let Some(watch) = crate::limits::of(ctx) else {
+        return ArrayBuffer::new(ctx.clone(), bytes).map(|buffer| buffer.into_value());
+    };
+    if !watch.hold(bytes.len()) {
+        return Err(script_error(ctx, Fault::Memory.message()));
+    }
+    let len = bytes.len();
+    let delivered = Box::into_raw(Box::new(Delivered { watch, bytes }));
+    // SAFETY: the buffer owns `delivered` from here, through `resize_delivered`, unless it could not be made.
+    unsafe {
+        let raw = qjs::JS_NewArrayBuffer(
+            ctx.as_raw().as_ptr(),
+            (*delivered).bytes.as_mut_ptr(),
+            len as qjs::size_t,
+            0,
+            Some(resize_delivered),
+            delivered.cast(),
+            false,
+        );
+        if qjs::JS_IsException(raw) {
+            resize_delivered(null_mut(), delivered.cast(), null_mut(), 0);
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(Value::from_raw(ctx.clone(), raw))
+    }
+}
+
 /// Creates the JS arguments for a received message inside `ctx`. Each shared reference becomes a new
 /// SharedArrayBuffer that holds its own reference, and the message's reference is released on drop.
 fn incoming<'js>(ctx: &Ctx<'js>, message: WorkerMessage) -> QjsResult<(String, Array<'js>, Array<'js>)> {
     let blobs = Array::new(ctx.clone())?;
     for (index, bytes) in message.blobs.into_iter().enumerate() {
-        blobs.set(index, ArrayBuffer::new(ctx.clone(), bytes)?)?;
+        blobs.set(index, delivered_buffer(ctx, bytes)?)?;
     }
     let shared = Array::new(ctx.clone())?;
     for (index, reference) in message.shared.iter().enumerate() {
@@ -242,6 +318,41 @@ fn incoming<'js>(ctx: &Ctx<'js>, message: WorkerMessage) -> QjsResult<(String, A
     Ok((message.json, blobs, shared))
 }
 
+/// Takes the time a worker sleeps in `Atomics.wait` out of its turn. The arguments are converted first, since converting
+/// them may run code of the app.
+pub(crate) fn discount_waits(ctx: &Ctx<'_>) -> QjsResult<()> {
+    let wrap: Function<'_> = ctx.eval(
+        r#"(function (block) {
+            const wait = Atomics.wait;
+            const Int64 = BigInt64Array;
+            const asIntN = BigInt.asIntN;
+            Atomics.wait = {
+                wait(array, index, value, timeout) {
+                    index = +index;
+                    value = array instanceof Int64 ? asIntN(64, value) : +value;
+                    timeout = timeout === undefined ? Infinity : +timeout;
+                    return block(wait, array, index, value, timeout);
+                },
+            }.wait;
+        })"#,
+    )?;
+    wrap.call((Function::new(ctx.clone(), block)?,))
+}
+
+fn block<'js>(
+    ctx: Ctx<'js>,
+    wait: Function<'js>,
+    array: Value<'js>,
+    index: Value<'js>,
+    value: Value<'js>,
+    timeout: Value<'js>,
+) -> QjsResult<Value<'js>> {
+    match crate::limits::of(&ctx) {
+        Some(watch) => watch.blocked(|| wait.call((array, index, value, timeout))),
+        None => wait.call((array, index, value, timeout)),
+    }
+}
+
 fn worker_main(
     root: PathBuf,
     script: PathBuf,
@@ -249,6 +360,7 @@ fn worker_main(
     scope: Option<String>,
     input: Receiver<WorkerMessage>,
     output: Sender<Result<WorkerMessage, String>>,
+    watch: Arc<Watch>,
 ) {
     let result = (|| -> Result<(), String> {
         SCOPE.with(|state| {
@@ -258,12 +370,14 @@ fn worker_main(
                 output: output.clone(),
             });
         });
-        let rt = Runtime::new().map_err(|e| e.to_string())?;
+        let rt = crate::limits::runtime(&watch, true).map_err(|e| e.to_string())?;
         rt.set_max_stack_size(8 * 1024 * 1024);
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         ctx.with(|qctx| -> Result<(), String> {
             // Workers may block in Atomics.wait; the main thread may not (as in browsers).
             enable_shared_memory(&qctx);
+            crate::limits::store(&qctx, &watch)?;
+            let turn = watch.enter();
             unsafe { qjs::JS_SetCanBlock(qjs::JS_GetRuntime(qctx.as_raw().as_ptr()), true) };
             let debug = std::env::var_os("RACT_DEBUG").is_some();
             if debug {
@@ -271,6 +385,7 @@ fn worker_main(
                     .map_err(|e| format_error(&qctx, e))?;
             }
             crate::web_apis::install(&qctx)?;
+            discount_waits(&qctx).map_err(|e| format_error(&qctx, e))?;
             match scope {
                 Some(scope) => call_global(&qctx, "__ract_enter_service_worker", (url, scope)),
                 None => call_global(&qctx, "__ract_enter_worker", (url,)),
@@ -281,12 +396,20 @@ fn worker_main(
             if debug {
                 eprintln!("[RACT_DEBUG][WORKER_READY] {}", script.display());
             }
+            drop(turn);
             loop {
-                crate::qjs::run_jobs(&qctx);
-                crate::web_apis::tick_timers(&qctx);
-                poll(&qctx);
+                if let Some(_turn) = watch.enter() {
+                    crate::qjs::run_jobs(&qctx);
+                    crate::web_apis::tick_timers(&qctx);
+                    poll(&qctx);
+                }
+                // A faulted worker ends here. The page is told and goes on.
+                if let Some(fault) = watch.fault() {
+                    break Err(fault.message().to_string());
+                }
                 match input.recv_timeout(Duration::from_millis(10)) {
                     Ok(message) => {
+                        let Some(_turn) = watch.enter() else { continue };
                         let (json, blobs, shared) =
                             incoming(&qctx, message).map_err(|e| format_error(&qctx, e))?;
                         call_global(&qctx, "__ract_worker_receive", (json, blobs, shared))
@@ -299,6 +422,15 @@ fn worker_main(
         })
     })();
     if let Err(error) = result {
+        // Whatever the script threw while it was being stopped, the reason is the limit.
+        let error = match watch.fault() {
+            Some(Fault::Memory) => "the worker ran out of memory".to_string(),
+            Some(Fault::Turn) => "the worker ran too long without yielding".to_string(),
+            None => error,
+        };
+        if watch.fault().is_some() {
+            eprintln!("Ract Worker ended: {error}");
+        }
         let _ = output.send(Err(error));
     }
 }
@@ -395,6 +527,10 @@ fn start_thread(ctx: &Ctx<'_>, path: String, url: String, scope: Option<String>)
         None
     };
     let native = host.is_some();
+    // A worker has the limits of the runtime that starts it, each its own.
+    let limits = crate::limits::of(ctx).map_or_else(JsLimits::default, |watch| watch.limits());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let watch = Watch::new(limits, Arc::clone(&cancelled));
     let (send, input) = mpsc::channel();
     let (output, receive) = mpsc::channel();
     std::thread::Builder::new()
@@ -402,7 +538,7 @@ fn start_thread(ctx: &Ctx<'_>, path: String, url: String, scope: Option<String>)
         .stack_size(16 * 1024 * 1024)
         .spawn(move || match host {
             Some(entry) => native_worker_main(entry, input, output),
-            None => worker_main(root, script, url, scope, input, output),
+            None => worker_main(root, script, url, scope, input, output, watch),
         })
         .map_err(|error| script_error(&ctx, error.to_string()))?;
     let id = WORKERS.with(|w| {
@@ -415,6 +551,7 @@ fn start_thread(ctx: &Ctx<'_>, path: String, url: String, scope: Option<String>)
                 input: send,
                 output: receive,
                 native,
+                cancelled,
             },
         );
         id
@@ -526,6 +663,9 @@ pub(crate) fn poll(ctx: &Ctx<'_>) -> bool {
     });
     let fired = !messages.is_empty();
     for (id, message) in messages {
+        if crate::limits::stopped(ctx) {
+            break;
+        }
         let (message, is_error) = match message {
             Ok(message) => (message, false),
             Err(text) => (WorkerMessage::text(text), true),

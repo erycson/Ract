@@ -6,9 +6,10 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ract_dom::session::Session;
+use ract_dom::{Fault, JsLimits};
 use ract_remote::Resume;
 
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, ALIVE_EVERY};
@@ -16,6 +17,10 @@ use crate::{first_screen, serve_session, welcome, Stop, Transport, CONNECTION_ST
 
 /// The messages of the supervisor read ahead of the session. Past them they wait in the pipe, and then in the supervisor.
 const READ_AHEAD: usize = 64;
+
+/// The least between two messages sent because a turn began or ended. It is part of the margin between the turn limit
+/// and the supervisor's patience, so it is well under `ALIVE_EVERY`.
+const TURN_PULSE_EVERY: Duration = Duration::from_millis(100);
 
 /// Runs a session for the supervisor on the other end of stdin and stdout, until it ends. A program that `WorkerCommand`
 /// names calls this first, before it writes anything to stdout.
@@ -43,6 +48,17 @@ pub fn run_worker() -> Result<(), String> {
     spawned.map_err(|e| format!("no thread for the pipe: {e}"))?;
     let session = thread::Builder::new().name("ract-session".to_string()).stack_size(CONNECTION_STACK);
     let ran = session.spawn(move || {
+        // Each turn of the app's JavaScript is within its limit, which is below the supervisor's patience; several in
+        // one round of the session loop need not be. So the supervisor also hears of the thread between turns.
+        let mut pulse = stdout.try_clone().map_err(|e| e.to_string())?;
+        let mut said = Instant::now();
+        ract_dom::on_turn(move || {
+            if said.elapsed() >= TURN_PULSE_EVERY {
+                said = Instant::now();
+                // A pipe that fails here fails the session's next message.
+                let _ = pipe::write(&mut pulse, &FromWorker::Alive);
+            }
+        });
         let mut client = PipeEnd {
             from: rx,
             to: BufWriter::new(stdout),
@@ -71,13 +87,24 @@ fn own(client: &mut PipeEnd) -> Result<std::convert::Infallible, String> {
     };
     let mut limit = to_usize(limit);
     let Start { token, resume: mut kind, width, height, scale } = start;
-    let Init { css, source, filename, pointer, assets } = app;
-    let mut session = Session::new(&css, &source, &filename, width, height, scale)?;
+    let Init { css, source, filename, pointer, assets, js_memory_bytes, js_turn } = app;
+    let limits = JsLimits { memory_bytes: js_memory_bytes, turn: js_turn };
+    let started = Session::with_limits(&css, &source, &filename, width, height, scale, limits).and_then(|mut session| {
+        session.set_pointer_mode(pointer);
+        session.set_assets(assets);
+        // The first frame is drawn before the welcome, as it is in the server's own process.
+        let first = first_screen(&mut session);
+        match session.fault() {
+            Some(fault) => Err(fault.message().to_string()),
+            None => Ok((session, first)),
+        }
+    });
+    let (mut session, mut first) = started.inspect_err(|error| {
+        if Fault::from_message(error).is_some() {
+            client.refuse(error);
+        }
+    })?;
     drop((css, source));
-    session.set_pointer_mode(pointer);
-    session.set_assets(assets);
-    // The first frame is drawn before the welcome, as it is in the server's own process.
-    let mut first = first_screen(&mut session);
     // The files the session has named to its client. It outlives a connection, as the session does.
     let mut named = HashSet::new();
     loop {

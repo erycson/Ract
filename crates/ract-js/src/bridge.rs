@@ -4,6 +4,7 @@
 use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use aura_core::{Color, Element, Style, TextMeasurer};
 use rquickjs::context::EvalOptions;
@@ -14,6 +15,8 @@ use crate::bridge_arena::{build_value, NONE};
 use crate::bridge_media::{camel_to_kebab, parse_flat_json_str_map};
 use crate::qjs::{format_error, val_to_bool, val_to_f64, val_to_str};
 use crate::web_apis::CssOp;
+use crate::limits::{Turn, Watch};
+use crate::{Fault, JsLimits};
 
 pub struct JsEngine {
     pub ctx: Context,
@@ -21,6 +24,8 @@ pub struct JsEngine {
     /// The ctx userdata holds the other handle, so `__ract_layout_now` reaches it while the engine is borrowed.
     pub(crate) state: Rc<RefCell<RenderState>>,
     devtools: std::sync::Arc<crate::devtools::DevToolsState>,
+    /// The engine's limits and whether it passed one.
+    pub(crate) watch: Arc<Watch>,
 }
 
 /// What a render and a synchronous layout need: the stylesheet, the caches that conversion fills, the
@@ -84,7 +89,34 @@ impl JsEngine {
         css_cache_path: Option<&std::path::Path>,
         viewport: (f64, f64),
     ) -> Result<(Self, bool), String> {
-        let rt = Runtime::new().map_err(|e| format!("Failed to create QuickJS runtime: {e}"))?;
+        Self::new_with_limits(css_source, css_cache_path, viewport, JsLimits::default())
+    }
+
+    /// An engine held to `limits`. See [`JsLimits`]; [`JsEngine::fault`] says whether one was passed.
+    pub fn new_with_limits(
+        css_source: &str,
+        css_cache_path: Option<&std::path::Path>,
+        viewport: (f64, f64),
+        limits: JsLimits,
+    ) -> Result<(Self, bool), String> {
+        let watch = Watch::new(limits, Default::default());
+        Self::build(css_source, css_cache_path, viewport, &watch)
+            .map_err(|error| watch.fault().map_or(error, |fault| fault.message().to_string()))
+    }
+
+    /// The limit this engine passed, if any. A faulted engine runs nothing more.
+    pub fn fault(&self) -> Option<Fault> {
+        self.watch.fault()
+    }
+
+    fn build(
+        css_source: &str,
+        css_cache_path: Option<&std::path::Path>,
+        viewport: (f64, f64),
+        watch: &Arc<Watch>,
+    ) -> Result<(Self, bool), String> {
+        let _turn = watch.enter();
+        let rt = crate::limits::runtime(watch, false).map_err(|e| format!("Failed to create QuickJS runtime: {e}"))?;
         rt.set_max_stack_size(8 * 1024 * 1024);
         rt.set_gc_threshold(8 * 1024 * 1024);
         let devtools = crate::devtools::DevToolsState::new();
@@ -92,6 +124,7 @@ impl JsEngine {
         ctx.with(|qctx| -> Result<(), String> {
             // Before any script runs, so every SharedArrayBuffer in this runtime uses the shared allocator.
             crate::worker::enable_shared_memory(&qctx);
+            crate::limits::store(&qctx, watch)?;
             if std::env::var_os("RACT_DEBUG").is_some() {
                 let _ = qctx.eval::<(), _>("globalThis.__ract_debug = true;");
             }
@@ -147,7 +180,7 @@ impl JsEngine {
                 .set("__ract_selector_attrs", attrs)
                 .map_err(|e| format_error(&qctx, e))
         })?;
-        Ok((Self { ctx, rt, state, devtools }, css_hit))
+        Ok((Self { ctx, rt, state, devtools, watch: Arc::clone(watch) }, css_hit))
     }
 
     pub fn register_command<F>(&mut self, name: impl Into<String>, handler: F)
@@ -192,6 +225,8 @@ impl JsEngine {
     }
 
     pub fn is_dirty(&mut self) -> bool {
+        // Reading a global may run a getter of the app.
+        let Some(_turn) = self.watch.enter() else { return false };
         self.ctx.with(|qctx| {
             qctx.globals()
                 .get::<_, Value>("__ract_dirty")
@@ -202,6 +237,7 @@ impl JsEngine {
     }
 
     pub fn tick(&mut self) -> bool {
+        let Some(_turn) = self.watch.enter() else { return false };
         let fired = self.ctx.with(|qctx| {
             Self::run_jobs_in(&qctx);
             let f = crate::web_apis::tick_timers(&qctx);
@@ -227,7 +263,13 @@ impl JsEngine {
         fired.0 || self.is_dirty()
     }
 
+    /// Starts a turn, or says why the engine runs nothing more.
+    fn turn(&self) -> Result<Turn, String> {
+        self.watch.enter().ok_or_else(|| self.watch.fault().map_or_else(String::new, |fault| fault.message().to_string()))
+    }
+
     pub fn eval_script(&mut self, script: &str) -> Result<(), String> {
+        let _turn = self.turn()?;
         self.ctx.with(|qctx| -> Result<(), String> {
             qctx.eval::<(), _>(script)
                 .map_err(|e| format!("JS eval error: {}", format_error(&qctx, e)))?;
@@ -244,6 +286,7 @@ impl JsEngine {
 
     /// App bundles run as classic scripts: sloppy mode unless the code says "use strict".
     fn eval_app_script(&mut self, script: &str) -> Result<(), String> {
+        let _turn = self.turn()?;
         self.ctx.with(|qctx| -> Result<(), String> {
             eval_classic(&qctx, script)
                 .map_err(|e| format!("JS eval error: {}", format_error(&qctx, e)))?;
@@ -267,6 +310,7 @@ impl JsEngine {
     }
 
     pub fn eval_bytecode(&mut self, bytecode: &[u8]) -> Result<(), String> {
+        let _turn = self.turn()?;
         self.ctx.with(|qctx| -> Result<(), String> {
             crate::qjs::eval_script_bytecode(&qctx, bytecode)?;
             Self::run_jobs_in(&qctx);
@@ -298,6 +342,8 @@ impl JsEngine {
                     if self.eval_bytecode(&data[24..]).is_ok() {
                         return Ok(true);
                     }
+                    // The script was stopped, not rejected: do not run it a second time.
+                    self.turn()?;
                 }
             }
         }
@@ -318,6 +364,7 @@ impl JsEngine {
         };
         let js_code: &str = &transpiled;
 
+        let _turn = self.turn()?;
         let mut compiled_bytes: Option<Vec<u8>> = None;
         self.ctx.with(|qctx| -> Result<(), String> {
             match crate::qjs::compile_script_bytecode(&qctx, js_code, filename) {
@@ -326,6 +373,10 @@ impl JsEngine {
                     crate::qjs::eval_compiled_jsval(&qctx, val)?;
                 }
                 Err(_) => {
+                    // A compilation stopped by a limit is not tried again as a classic script.
+                    if let Some(fault) = self.watch.fault() {
+                        return Err(fault.message().to_string());
+                    }
                     eval_classic(&qctx, js_code)
                         .map_err(|e| format!("JS eval error: {}", format_error(&qctx, e)))?;
                 }
@@ -357,6 +408,7 @@ impl JsEngine {
         let state = Rc::clone(&self.state);
         let mut st = state.borrow_mut();
         st.engine = Rc::downgrade(engine_rc);
+        let _turn = self.turn()?;
         ctx.with(|qctx| st.render_root(&qctx))
     }
 
@@ -385,6 +437,7 @@ impl JsEngine {
 
     /// How many viewport or geometry reads the page has made (`__ract_viewport_reads`, see runtime.js).
     pub fn viewport_reads(&mut self) -> f64 {
+        let Some(_turn) = self.watch.enter() else { return 0.0 };
         self.ctx.with(|qctx| qctx.globals().get::<_, f64>("__ract_viewport_reads").unwrap_or(0.0))
     }
 
@@ -410,6 +463,7 @@ impl JsEngine {
     }
 
     pub fn invoke_callback_unit(&mut self, id: usize) {
+        let Some(_turn) = self.watch.enter() else { return };
         self.ctx.with(|qctx| {
             let v = Value::new_undefined(qctx.clone());
             self.dispatch_callback_in(&qctx, id, v, true);
@@ -417,6 +471,7 @@ impl JsEngine {
     }
 
     pub fn invoke_callback_str(&mut self, id: usize, s: &str) {
+        let Some(_turn) = self.watch.enter() else { return };
         self.ctx.with(|qctx| {
             let v = rquickjs::String::from_str(qctx.clone(), s)
                 .map(Value::from)
@@ -430,6 +485,7 @@ impl JsEngine {
     }
 
     pub fn dispatch_callback_f64_slice(&mut self, id: usize, nums: &[f64], redraw: bool) {
+        let Some(_turn) = self.watch.enter() else { return };
         self.ctx.with(|qctx| {
             let arg = if let Ok(arr) = Array::new(qctx.clone()) {
                 for (i, n) in nums.iter().enumerate() {

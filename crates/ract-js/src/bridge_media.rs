@@ -826,6 +826,9 @@ pub(crate) fn tick_images(ctx: &Ctx<'_>) -> bool {
     });
     let mut settled = false;
     for ImageReply { url, decoded } in replies {
+        if crate::limits::stopped(ctx) {
+            break;
+        }
         // The cache borrow ends before the hook runs, since the hook may call back into these natives.
         let size = with_images(ctx, |c| c.settle(url.clone(), decoded));
         settled |= size.is_some();
@@ -833,7 +836,7 @@ pub(crate) fn tick_images(ctx: &Ctx<'_>) -> bool {
         call_image_hook(ctx, "__ract_image_settled", (url, size.is_some(), width, height));
     }
     // Hooks above can queue events, so the flag is read after them.
-    if with_images(ctx, |c| std::mem::take(&mut c.flush)) {
+    if with_images(ctx, |c| std::mem::take(&mut c.flush)) && !crate::limits::stopped(ctx) {
         call_image_hook(ctx, "__ract_image_flush", ());
     }
     if settled {

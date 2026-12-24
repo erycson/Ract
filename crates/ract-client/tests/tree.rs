@@ -254,8 +254,8 @@ fn an_image_the_client_has_no_file_of_is_asked_for_and_drawn() {
     let app = r#"ReactDOM.createRoot(document.getElementById("root")).render(<div><img src="/img/a.png" /><p>After</p></div>);"#;
     let addr = start(app, Options { assets: AssetPolicy::new(Source::Local), ..common::options() });
     let mut client = Client::start(addr, SIZE.0, SIZE.1, 1.0, options());
-    // A folder with nothing in it, so the client has to ask.
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tree-client");
+    // A folder with nothing in it, so the client has to ask. Each isolation runs at the same time, in its own.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("tree-client-{:?}", common::options().isolation));
     std::fs::create_dir_all(&dir).expect("the client's folder");
     client.set_assets(Assets { dir: Some(dir), hosts: Vec::new() }).expect("the client's files");
     let mut window = Window::with(client);
@@ -442,7 +442,75 @@ fn a_client_that_stops_reading_gets_one_screen_for_all_it_missed() {
     window.until("another tick", |w| tick(&w.client).is_some_and(|now| now > at + 3));
 }
 
+/// Apps stopped by a limit in each place that runs their code: the closure of an act, the render before the next act, and
+/// the closure told of a layout.
+const GREEDY: &str = r#"
+    const kept = [];
+    const loop = () => { try { for (;;) {} } catch (e) {} };
+    const hoard = () => { try { for (let i = 0; i < 256; i++) kept.push(new Uint8Array(1 << 22)); } catch (e) {} };
+    function App() {
+        const [count, setCount] = React.useState(0);
+        const [mode, setMode] = React.useState("");
+        if (mode === "render") loop();
+        return <div>
+            <span>{`Count ${count}`}</span>
+            <button onClick={() => setCount(count + 1)}>Click</button>
+            <button onClick={loop}>Act</button>
+            <button onClick={hoard}>Memory</button>
+            <button onClick={() => setMode("render")}>Render</button>
+            <button onClick={() => setMode("layout")}>Layout</button>
+            {mode === "layout" && <div ref={(el) => { if (el) new ResizeObserver(loop).observe(el); }}>Measured</div>}
+        </div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+/// Presses `button`, then "Click" before any answer, and expects the session to be ended for `reason`, alone.
+fn is_ended_alone(button: &str, reason: &str) {
+    // To start is a turn too, and a debug build on a loaded machine must get through it.
+    let options = Options { js_turn: Some(Duration::from_secs(8)), js_memory_bytes: Some(128 << 20), ..common::options() };
+    let addr = start(GREEDY, options);
+    let mut other = Window::open(addr);
+    other.until_shown("Count 0");
+    let mut greedy = Window::open(addr);
+    greedy.until_shown("Count 0");
+    greedy.click(button);
+    greedy.click("Click");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let told = loop {
+        if let Err(e) = greedy.client.poll() {
+            break e;
+        }
+        other.client.poll().expect("the other session goes on");
+        assert!(Instant::now() < deadline, "{button}: the session goes on: {:?}", greedy.client.state());
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(told.contains(reason), "{button}: {told}");
+    other.click("Click");
+    other.until_shown("Count 1");
+}
+
+fn an_app_that_does_not_yield_in_the_closure_of_an_act_is_ended_with_that_reason() {
+    is_ended_alone("Act", "the app ran too long without yielding");
+}
+
+fn an_app_that_does_not_yield_in_a_render_between_two_acts_is_ended_with_that_reason() {
+    is_ended_alone("Render", "the app ran too long without yielding");
+}
+
+fn an_app_that_does_not_yield_when_it_is_measured_is_ended_with_that_reason() {
+    is_ended_alone("Layout", "the app ran too long without yielding");
+}
+
+fn an_app_that_passes_its_memory_in_an_act_is_ended_with_that_reason() {
+    is_ended_alone("Memory", "the app ran out of memory");
+}
+
 in_both_isolations!(
+    an_app_that_does_not_yield_in_the_closure_of_an_act_is_ended_with_that_reason,
+    an_app_that_does_not_yield_in_a_render_between_two_acts_is_ended_with_that_reason,
+    an_app_that_does_not_yield_when_it_is_measured_is_ended_with_that_reason,
+    an_app_that_passes_its_memory_in_an_act_is_ended_with_that_reason,
     the_first_screen_comes_as_a_tree_and_a_click_changes_it,
     typing_shows_at_once_while_the_answers_are_held_and_the_app_gets_all_of_it,
     a_choice_in_a_select_opened_by_the_client_reaches_the_app,

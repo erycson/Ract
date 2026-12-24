@@ -292,6 +292,9 @@ pub(crate) fn poll(ctx: &Ctx<'_>) -> bool {
         .get::<_, rquickjs::Function<'_>>("__ract_resolve_command")
     {
         for (id, res) in items {
+            if crate::limits::stopped(ctx) {
+                break;
+            }
             match res {
                 Ok(val) => {
                     if let Ok(js_val) = native_to_js(ctx, val) {

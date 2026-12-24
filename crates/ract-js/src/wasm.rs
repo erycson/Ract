@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
+use std::time::Duration;
 
 use rquickjs::prelude::{Func as QjsFunc, Opt};
 use rquickjs::{
@@ -11,7 +12,8 @@ use rquickjs::{
     Result as QjsResult, TypedArray, Value,
 };
 use wasmtime::{
-    Engine, ExternType, Func, Instance, Memory, MemoryType, Module, Ref, Store, Trap, Val, ValType,
+    UpdateDeadline,
+    Config, Engine, ExternType, Func, Instance, Memory, MemoryType, Module, Ref, Store, Trap, Val, ValType,
 };
 
 use crate::qjs::{throw_err, throw_range, throw_type, val_to_bool, val_to_f64, val_to_str};
@@ -98,7 +100,38 @@ fn realm_store<'js>(ctx: &Ctx<'js>) -> QjsResult<RealmStore> {
 
 fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
-    ENGINE.get_or_init(Engine::default)
+    ENGINE.get_or_init(|| {
+        // Wasm runs no QuickJS interrupt handler, so the turn limit reaches it through the engine's epoch.
+        let mut config = Config::new();
+        config.epoch_interruption(true);
+        Engine::new(&config).expect("the default Wasm engine with epoch interruption")
+    })
+}
+
+/// How often the epoch advances, which is how far past its turn Wasm may run.
+const EPOCH_TICK: Duration = Duration::from_millis(100);
+
+/// Holds the next run in `store` to the running turn.
+fn set_deadline(ctx: &Ctx<'_>, store: &mut Store<Option<HostCall>>) {
+    let Some(watch) = crate::limits::of(ctx).filter(|watch| watch.can_stop()) else {
+        store.set_epoch_deadline(u64::MAX / 2);
+        return;
+    };
+    static TICKER: Once = Once::new();
+    TICKER.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(EPOCH_TICK);
+            engine().increment_epoch();
+        });
+    });
+    // Asked at every tick, as the QuickJS interrupt handler is: a turn that is over, a fault or a cancellation stops it.
+    store.epoch_deadline_callback(move |_| {
+        if watch.should_stop() {
+            return Err(Trap::Interrupt.into());
+        }
+        Ok(UpdateDeadline::Continue(1))
+    });
+    store.set_epoch_deadline(1);
 }
 
 fn bytes_from_val<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> QjsResult<Vec<u8>> {
@@ -140,6 +173,7 @@ fn run_with_host<'js, T>(
     linking: bool,
     run: impl FnOnce(&mut Store<Option<HostCall>>) -> wasmtime::Result<T>,
 ) -> QjsResult<T> {
+    set_deadline(ctx, store);
     if callbacks.len() == 0 {
         return run(store).map_err(|err| wasm_error(ctx, err, linking));
     }

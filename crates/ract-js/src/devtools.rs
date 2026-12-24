@@ -124,6 +124,9 @@ impl DevToolsState {
             return false;
         }
         for req in reqs {
+            if crate::limits::stopped(ctx) {
+                break;
+            }
             let res = ctx
                 .eval::<Value<'_>, _>(req.code.as_str())
                 .map(|v| {
@@ -137,6 +140,9 @@ impl DevToolsState {
                 .map_err(|e| format_error(ctx, e));
             crate::qjs::run_jobs(ctx);
             let _ = req.reply.send(res);
+        }
+        if crate::limits::stopped(ctx) {
+            return true;
         }
         if let Ok(dom) = ctx.eval::<Value<'_>, _>("globalThis.__ract_devtools_tree ? globalThis.__ract_devtools_tree() : 'null'") {
             if let Some(s) = val_to_str(&dom) {
