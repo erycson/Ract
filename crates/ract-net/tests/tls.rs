@@ -302,6 +302,39 @@ fn a_pin_takes_one_certificate_and_no_other() {
 }
 
 #[test]
+fn a_pinned_certificate_is_taken_only_with_its_key() {
+    let authority = Authority::new("ract test authority");
+    let (pinned, other) = (authority.issue(HOST), authority.issue(HOST));
+    let connector = TlsConnector::pinned(acceptor(&pinned).fingerprint()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = endpoint("wss", listener.local_addr().unwrap());
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        // The server shows the pinned certificate, which anyone may have a copy of, and signs with a key: its own, or not.
+        for (key, its_own) in [(&pinned.key, true), (&other.key, false)] {
+            let connected = thread::scope(|scope| {
+                let client = scope.spawn(|| Link::connect_to(&endpoint, Some(&connector)).map(|_| ()));
+                let mut stream = foreign_server(&listener, &pinned.certificate, key, version);
+                if its_own {
+                    tungstenite::accept(stream).unwrap();
+                } else {
+                    // Until the client refuses it, or has nothing more to say.
+                    while stream.conn.is_handshaking() && stream.conn.complete_io(&mut stream.sock).is_ok() {}
+                    drop(stream);
+                }
+                client.join().unwrap()
+            });
+            match connected {
+                Ok(()) => assert!(its_own, "{version:?}: a server without the key was taken"),
+                Err(NetError::Certificate(CertificateFault::Other(why))) if !its_own => {
+                    assert!(why.contains("BadSignature"), "{version:?}: {why}");
+                }
+                Err(e) => panic!("{version:?}: {e}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn a_side_without_tls_and_one_with_it_say_so_at_once() {
     let authority = Authority::new("ract test authority");
     let started = Instant::now();
