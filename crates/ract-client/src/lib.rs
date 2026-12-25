@@ -71,6 +71,9 @@ pub enum ConnState {
     Reconnecting,
     /// Connecting has failed for longer than `ClientOptions::offline_after`. The client keeps trying.
     Offline,
+    /// The server is there and cannot tell now whose the client's credential is, as its login service does not answer. The
+    /// client keeps trying.
+    Unchecked,
     /// The server no longer had the session, so it started a new one. Shown until the new session's first frame.
     Expired,
 }
@@ -314,7 +317,11 @@ impl Client {
             // An attempt still in progress is a server that is there and starting the app: it has its own deadlines.
             if Instant::now() >= deadline && client.attempt.is_none() {
                 let server = client.target.endpoint();
-                return Err(format!("no connection to {server} within {} s", CONNECT_WAIT.as_secs()));
+                let why = match client.state {
+                    ConnState::Unchecked => ": it cannot check the credential now (HTTP 503)",
+                    _ => "",
+                };
+                return Err(format!("no connection to {server} within {} s{why}", CONNECT_WAIT.as_secs()));
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -1005,7 +1012,7 @@ impl Client {
         });
         match spawned {
             Ok(_) => self.attempt = Some(rx),
-            Err(_) => self.attempt_failed(),
+            Err(_) => self.attempt_failed(false),
         }
     }
 
@@ -1022,7 +1029,8 @@ impl Client {
         self.attempt = None;
         match outcome {
             Ok((link, welcome)) => self.adopt(link, welcome),
-            Err(Failed::Retry) => self.attempt_failed(),
+            Err(Failed::Retry) => self.attempt_failed(false),
+            Err(Failed::Unchecked) => self.attempt_failed(true),
             Err(Failed::Refused(message)) => {
                 self.refused = Some(message.clone());
                 return Err(message);
@@ -1031,10 +1039,18 @@ impl Client {
         Ok(())
     }
 
-    /// An attempt failed: the next one waits longer, and a long outage is `Offline`.
-    fn attempt_failed(&mut self) {
+    /// An attempt failed: the next one waits longer, and a long outage is `Offline`. With `unchecked` the server was there,
+    /// and could not check the credential.
+    fn attempt_failed(&mut self, unchecked: bool) {
         self.next_attempt = Instant::now() + self.wait;
         self.wait = (self.wait * 2).min(self.options.backoff_max);
+        if unchecked {
+            self.set_state(ConnState::Unchecked);
+            return;
+        }
+        if self.state == ConnState::Unchecked {
+            self.set_state(if self.had_session { ConnState::Reconnecting } else { ConnState::Connecting });
+        }
         if matches!(self.state, ConnState::Connecting | ConnState::Reconnecting)
             && self.since.elapsed() >= self.options.offline_after
         {
@@ -1120,6 +1136,8 @@ impl Client {
 /// tried again after the backoff.
 enum Failed {
     Retry,
+    /// To be tried again too: the server cannot check the credential now.
+    Unchecked,
     Refused(String),
 }
 
@@ -1140,6 +1158,7 @@ fn failed_to_connect(e: NetError, target: &Target) -> Failed {
         NetError::Unauthorized => {
             Failed::Refused("the server wants a credential (HTTP 401): give one with --auth-file or RACT_AUTH".to_string())
         }
+        NetError::Unavailable => Failed::Unchecked,
         NetError::Certificate(_)
         | NetError::PeerSpeaksTls
         | NetError::PeerSpeaksPlain

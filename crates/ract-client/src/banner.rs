@@ -19,6 +19,7 @@ pub fn banner(state: ConnState, width: f32, _height: f32) -> Vec<DisplayCommand>
         ConnState::Unanswered => "The server is not answering...",
         ConnState::Reconnecting => "Connection lost. Reconnecting...",
         ConnState::Offline => "Offline. Still trying to reconnect.",
+        ConnState::Unchecked => "The server cannot check who you are right now. Trying again...",
         ConnState::Expired => "The session ended. Starting a new one...",
     };
     let bar = ComputedRect { x: 0.0, y: 0.0, width, height: BAR_HEIGHT };

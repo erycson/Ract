@@ -9,12 +9,13 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use certs::{Authority, Identity};
-use ract_client::{text_centre, texts, Client, ClientOptions, Credential, Endpoint, Fingerprint, Target, TlsConnector};
+use ract_client::{text_centre, texts, Client, ClientOptions, ConnState, Credential, Endpoint, Fingerprint, Target, TlsConnector};
 use ract_remote::{Button, Event};
 use ract_server::{serve, AppSpec, Auth, Options, TlsFiles};
 
@@ -233,14 +234,15 @@ struct Service {
 }
 
 impl Service {
-    fn start(answer: fn(&str) -> (&'static str, &'static str, Duration)) -> Self {
+    fn start(answer: impl Fn(&str) -> (&'static str, &'static str, Duration) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/login", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let got = Arc::clone(&requests);
+        let answer = Arc::new(answer);
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let got = Arc::clone(&got);
+                let (got, answer) = (Arc::clone(&got), Arc::clone(&answer));
                 thread::spawn(move || {
                     let head = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
                     let lines: Vec<String> = head.take_while(|line| !line.is_empty()).collect();
@@ -261,7 +263,17 @@ impl Service {
     }
 }
 
-/// The user of `good` is ana. The others are refused, each in its own way.
+/// Polls a client that is to try again until it says that its credential could not be checked.
+fn wait_unchecked(client: &mut Client) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while client.state() != ConnState::Unchecked {
+        client.poll().expect("the client goes on");
+        assert!(Instant::now() < deadline, "the client is {:?}", client.state());
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The user of `good` is ana. The others get no session, each in its own way.
 fn login(credential: &str) -> (&'static str, &'static str, Duration) {
     const ANA: &str = r#"{"id": 7, "user": "ana"}"#;
     let (status, body) = match credential {
@@ -291,18 +303,25 @@ fn a_login_service_says_who_may_have_a_session() {
     connect(with(addr.into(), "good"));
     assert_eq!(service.requests().len(), 1, "the service was asked again");
 
-    for credential in ["unknown", "broken", "moved", "created", "no-json", "no-user", "no-name"] {
+    for credential in ["unknown", "absent"] {
         let error = refused(with(addr.into(), credential));
         assert!(error.contains("401"), "{credential}: {error}");
     }
-    assert_eq!(service.requests().len(), 8, "a redirect was followed, or a refusal kept");
+    assert_eq!(service.requests().len(), 3);
     refused(with(addr.into(), "unknown"));
-    assert_eq!(service.requests().len(), 9, "a refusal was kept");
+    assert_eq!(service.requests().len(), 4, "a refusal was kept");
     refused(addr.into());
-    assert_eq!(service.requests().len(), 9, "the service was asked about no credential");
+    assert_eq!(service.requests().len(), 4, "the service was asked about no credential");
+
+    // What is neither a yes nor a no is a service that does not work.
+    let once = ClientOptions { backoff: Duration::from_secs(60), backoff_max: Duration::from_secs(60), ..Default::default() };
+    for (n, credential) in ["broken", "moved", "created", "no-json", "no-user", "no-name"].into_iter().enumerate() {
+        wait_unchecked(&mut Client::start(with(addr.into(), credential), 400, 300, 1.0, once));
+        assert_eq!(service.requests().len(), 5 + n, "{credential}: a redirect was followed");
+    }
 }
 
-fn a_login_service_that_is_slow_or_gone_refuses_the_client_and_holds_up_no_other() {
+fn a_login_service_that_is_slow_or_gone_keeps_the_client_waiting_and_holds_up_no_other() {
     let service = Service::start(login);
     let addr = start(Options { auth: Auth::Url(service.url.clone()), ..common::options() });
     let asked = Instant::now();
@@ -314,7 +333,8 @@ fn a_login_service_that_is_slow_or_gone_refuses_the_client_and_holds_up_no_other
     }
     let other = thread::spawn(move || drop(connect(with(addr.into(), "good"))));
     let mut served = None;
-    while slow.poll().is_ok() {
+    while slow.state() != ConnState::Unchecked {
+        slow.poll().expect("the client goes on");
         if other.is_finished() {
             served.get_or_insert(asked.elapsed());
         }
@@ -327,12 +347,30 @@ fn a_login_service_that_is_slow_or_gone_refuses_the_client_and_holds_up_no_other
 
     let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let addr = start(Options { auth: Auth::Url(format!("http://{gone}/")), ..common::options() });
-    assert!(refused(with(addr.into(), "good")).contains("401"));
+    wait_unchecked(&mut Client::start(with(addr.into(), "good"), 400, 300, 1.0, ClientOptions::default()));
+}
+
+fn a_client_gets_its_session_once_the_login_service_is_back_and_an_outage_is_no_wrong_credential() {
+    let works = Arc::new(AtomicBool::new(false));
+    let now = Arc::clone(&works);
+    let service = Service::start(move |credential| login(if now.load(Ordering::SeqCst) { credential } else { "broken" }));
+    let addr = start(Options { auth: Auth::Url(service.url.clone()), auth_failures_per_ip: 1, ..common::options() });
+    let quick = ClientOptions { backoff: Duration::from_millis(20), backoff_max: Duration::from_millis(20), ..Default::default() };
+    let mut client = Client::start(with(addr.into(), "good"), 400, 300, 1.0, quick);
+    // More failures than the address may have refusals.
+    while service.requests().len() < 5 {
+        client.poll().expect("the client goes on");
+        thread::sleep(Duration::from_millis(2));
+    }
+    wait_unchecked(&mut client);
+    works.store(true, Ordering::SeqCst);
+    wait_for(&mut client, "Count 0");
 }
 
 in_both_isolations!(
     a_login_service_says_who_may_have_a_session,
-    a_login_service_that_is_slow_or_gone_refuses_the_client_and_holds_up_no_other,
+    a_login_service_that_is_slow_or_gone_keeps_the_client_waiting_and_holds_up_no_other,
+    a_client_gets_its_session_once_the_login_service_is_back_and_an_outage_is_no_wrong_credential,
     a_credential_of_the_file_opens_a_session_and_any_other_client_is_refused_for_good,
     the_file_of_credentials_is_read_again_and_a_bad_one_is_not_taken,
     a_pinned_certificate_serves_a_session_and_another_is_refused_for_good,

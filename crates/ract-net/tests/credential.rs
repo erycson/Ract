@@ -7,7 +7,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ract_net::{Endpoint, Link, NetError, TlsAcceptor, TlsConnector};
+use ract_net::{Endpoint, Link, NetError, TlsAcceptor, TlsConnector, Verdict};
 
 const SECRET: &str = "a-secret-of-the-test";
 
@@ -20,7 +20,11 @@ fn server(tls: Option<TlsAcceptor>) -> (SocketAddr, JoinHandle<Accepted>) {
     let accepted = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        Link::accept_verified(stream, tls.as_ref(), deadline, |given| (given == Some(SECRET)).then(|| "ana".to_string()))
+        Link::accept_verified(stream, tls.as_ref(), deadline, |given| match given {
+            Some(SECRET) => Verdict::User("ana".to_string()),
+            Some("nobody-can-tell") => Verdict::Unavailable,
+            _ => Verdict::Nobody,
+        })
     });
     (addr, accepted)
 }
@@ -63,6 +67,17 @@ fn both_sides_are_told_of_a_credential_that_is_missing_or_wrong() {
         assert!(matches!(error, NetError::Unauthorized), "{error:?}");
         assert!(matches!(accepted.join().unwrap(), Err(NetError::Unauthorized)));
     }
+}
+
+#[test]
+fn a_credential_that_cannot_be_checked_now_is_not_a_wrong_one() {
+    let (addr, accepted) = server(None);
+    let headers = [("Authorization", "Bearer nobody-can-tell")];
+    let error = Link::connect_with(&addr.into(), None, &headers).err().expect("no connection");
+    assert!(matches!(error, NetError::Unavailable), "{error:?}");
+    assert!(matches!(accepted.join().unwrap(), Err(NetError::Unavailable)));
+    let (status, _) = answer("Authorization: Bearer nobody-can-tell\r\n");
+    assert!(status.starts_with("HTTP/1.1 503"), "{status}");
 }
 
 #[test]

@@ -35,11 +35,11 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use access::Access;
+use access::{Access, Denied};
 use pipe::Start;
 use ract_dom::session::Session;
 use ract_dom::{Fault, JsLimits, STACK_BYTES};
-use ract_net::{Heartbeat, Link, NetError, Waiter, Waker};
+use ract_net::{Heartbeat, Link, NetError, Verdict, Waiter, Waker};
 use ract_remote::{
     check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
     PointerMode, Resume, ServerMsg, Token, MAX_FRAME_COMMANDS, PROTOCOL_VERSION, TOKEN_BYTES,
@@ -661,24 +661,30 @@ fn greet(stream: TcpStream, shared: &Shared, pending: &Pending) -> Result<Greete
     let tls = shared.access.tls();
     let deadline = Instant::now() + if tls.is_some() { TLS_HELLO_TIMEOUT } else { HELLO_TIMEOUT };
     // A client that is nobody ends here, before anything is set aside for it.
+    let mut why = None;
     let accepted = if shared.access.is_restricted() {
         Link::accept_verified(stream, tls, deadline, |credential| {
-            let user = credential.and_then(|credential| shared.access.user_of(credential, deadline));
-            // Counted before the client is told, so that what it does next finds it counted.
-            if user.is_none() {
-                if let Some(line) = pending.unauthorized(Instant::now()) {
-                    eprintln!("ract-server: {line}");
+            let nobody = || Denied::Nobody("the client sent no credential (HTTP 401)".to_string());
+            match credential.ok_or_else(nobody).and_then(|credential| shared.access.user_of(credential, deadline)) {
+                Ok(user) => Verdict::User(user),
+                Err(Denied::Nobody(e)) => {
+                    // Counted before the client is told, so that what it does next finds it counted.
+                    if let Some(line) = pending.unauthorized(Instant::now()) {
+                        eprintln!("ract-server: {line}");
+                    }
+                    why = Some((Notice::Unauthorized, e));
+                    Verdict::Nobody
+                }
+                Err(Denied::Unavailable(e)) => {
+                    why = Some((Notice::Unavailable, e));
+                    Verdict::Unavailable
                 }
             }
-            user
         })
     } else {
         Link::accept_with(stream, tls, deadline).map(|link| (link, String::new()))
     };
-    let (link, user) = accepted.map_err(|e| match e {
-        NetError::Unauthorized => (Notice::Unauthorized, e.to_string()),
-        _ => (Notice::Unfinished, e.to_string()),
-    })?;
+    let (link, user) = accepted.map_err(|e| why.unwrap_or_else(|| (Notice::Unfinished, e.to_string())))?;
     hello(link, user, deadline, shared.options.max_asset_bytes).map_err(|e| (Notice::Unfinished, e))
 }
 

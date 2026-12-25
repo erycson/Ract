@@ -4,7 +4,7 @@
 //! TLS is there when the server has a certificate (`TlsAcceptor`) and the client asks for it (`wss://`, `TlsConnector`). It
 //! hides the connection and proves to the client which server it is. It does not tell the server who the client is: for that a
 //! client may send a credential in the `Authorization` header of its handshake (`Link::connect_with`), and the server asks a
-//! function of its own whose it is (`Link::accept_verified`). Who is refused gets HTTP 401 and never a WebSocket. A handshake
+//! function of its own whose it is (`Link::accept_verified`). Who is refused gets HTTP 401 (or 503 when nobody can tell now) and never a WebSocket. A handshake
 //! that carries an `Origin` header is refused, so a web page open in a browser cannot drive the server; the native client
 //! sends none.
 //!
@@ -97,6 +97,17 @@ fn config() -> WebSocketConfig {
         .max_write_buffer_size(2 * MAX_MESSAGE_BYTES)
 }
 
+/// What `Link::accept_verified` is told of a client's credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// It is this user's.
+    User(String),
+    /// It is nobody's.
+    Nobody,
+    /// Whose it is cannot be told now.
+    Unavailable,
+}
+
 #[derive(Debug)]
 pub enum NetError {
     Io(io::Error),
@@ -117,6 +128,8 @@ pub enum NetError {
     /// The server wants a credential, and the client's is missing or is not one it takes. Both sides get this. Trying again
     /// with the same credential does not help.
     Unauthorized,
+    /// The server cannot tell now whose the client's credential is. Both sides get this. Trying again later may help.
+    Unavailable,
     /// The peer speaks TLS and this side does not.
     PeerSpeaksTls,
     /// This side speaks TLS and the peer does not.
@@ -133,6 +146,7 @@ impl fmt::Display for NetError {
             NetError::Handshake(e) => write!(f, "handshake: {e}"),
             NetError::Closed => write!(f, "the connection is closed"),
             NetError::Unauthorized => write!(f, "the credential is missing or not accepted (HTTP 401)"),
+            NetError::Unavailable => write!(f, "the credential cannot be checked now (HTTP 503)"),
             NetError::Protocol(e) => write!(f, "protocol: {e}"),
             NetError::Refused(reason) => write!(f, "refused: {reason}"),
             NetError::Address(e) => write!(f, "address: {e}"),
@@ -292,21 +306,25 @@ impl Link {
 
     /// `accept_with` for a client that has to say who it is, in the header `Authorization: Bearer <credential>` of its
     /// handshake. `verify` gets the credential, or None without such a header, on this thread, and returns whose it is. The
-    /// user is returned with the connection. If it is nobody's, the client is answered 401 once `verify` has returned, there is
-    /// no WebSocket, and this is `NetError::Unauthorized`. `verify` should keep to `deadline`: it is not interrupted. The whole request is at
+    /// user is returned with the connection. Otherwise there is no WebSocket: once `verify` has returned, the client is
+    /// answered 401 or 503, and this is `NetError::Unauthorized` or `NetError::Unavailable`. `verify` should keep to `deadline`: it is not interrupted. The whole request is at
     /// most 64 KiB, and one that is larger is dropped before `verify` runs.
     pub fn accept_verified(
         stream: TcpStream,
         tls: Option<&TlsAcceptor>,
         deadline: Instant,
-        verify: impl FnOnce(Option<&str>) -> Option<String>,
+        verify: impl FnOnce(Option<&str>) -> Verdict,
     ) -> Result<(Self, String), NetError> {
-        let mut user = None;
-        let link = Self::accept_checked(stream, tls, deadline, |headers| {
-            user = verify(bearer(headers));
-            if user.is_some() { Ok(()) } else { Err(unauthorized()) }
+        let mut user = String::new();
+        let link = Self::accept_checked(stream, tls, deadline, |headers| match verify(bearer(headers)) {
+            Verdict::User(name) => {
+                user = name;
+                Ok(())
+            }
+            Verdict::Nobody => Err(unauthorized()),
+            Verdict::Unavailable => Err(unavailable()),
         })?;
-        Ok((link, user.ok_or(NetError::Unauthorized)?))
+        Ok((link, user))
     }
 
     /// `accept_with`, unless `check` refuses the headers of the client's request.
@@ -555,6 +573,12 @@ fn unauthorized() -> ErrorResponse {
     refused
 }
 
+fn unavailable() -> ErrorResponse {
+    let mut refused = ErrorResponse::new(Some("the credential cannot be checked now".to_string()));
+    *refused.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    refused
+}
+
 fn handshake_error(e: &tungstenite::Error) -> NetError {
     if let Some(e) = tls_error_in(e) {
         return e.clone().into();
@@ -568,6 +592,8 @@ fn handshake_error(e: &tungstenite::Error) -> NetError {
             NetError::PeerSpeaksTls
         }
         tungstenite::Error::Http(answer) if answer.status() == StatusCode::UNAUTHORIZED => NetError::Unauthorized,
+        // A proxy in front of the server answers so too when the server is gone, which is no more final.
+        tungstenite::Error::Http(answer) if answer.status() == StatusCode::SERVICE_UNAVAILABLE => NetError::Unavailable,
         tungstenite::Error::Protocol(ProtocolError::HttparseError(_)) => {
             NetError::Handshake(format!("{e}: the peer speaks no HTTP, and perhaps TLS"))
         }

@@ -44,6 +44,8 @@ pub(crate) enum Notice {
     Full,
     /// A credential was refused.
     Unauthorized,
+    /// A credential could not be checked.
+    Unavailable,
     /// A connection ended for another reason before its hello.
     Unfinished,
 }

@@ -25,6 +25,15 @@ enum Verifier {
     Service(Login),
 }
 
+/// Why a credential opens nothing, and what the log says of it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Denied {
+    /// It is nobody's.
+    Nobody(String),
+    /// Whose it is cannot be told now: the login service does not do its work.
+    Unavailable(String),
+}
+
 impl Access {
     /// Reads what the options name. An error says which file and why.
     pub(crate) fn new(options: &Options) -> Result<Self, String> {
@@ -54,9 +63,12 @@ impl Access {
     }
 
     /// Whose `credential` is. Called on the connection's own thread, which may wait for the answer until `deadline`.
-    pub(crate) fn user_of(&self, credential: &str, deadline: Instant) -> Option<String> {
-        match self.verifier.as_ref()? {
-            Verifier::Tokens(tokens, ..) => tokens.read().unwrap_or_else(PoisonError::into_inner).user_of(credential),
+    pub(crate) fn user_of(&self, credential: &str, deadline: Instant) -> Result<String, Denied> {
+        let nobody = || Denied::Nobody("the credential is not accepted (HTTP 401)".to_string());
+        match self.verifier.as_ref().ok_or_else(nobody)? {
+            Verifier::Tokens(tokens, ..) => {
+                tokens.read().unwrap_or_else(PoisonError::into_inner).user_of(credential).ok_or_else(nobody)
+            }
             Verifier::Service(login) => login.user_of(credential, deadline),
         }
     }

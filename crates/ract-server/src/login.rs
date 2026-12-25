@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use ureq::http::{HeaderValue, Uri};
 
+use crate::access::Denied;
 use crate::auth::{hash, is_user, Hash};
 
 /// How long the service has to answer.
@@ -52,47 +53,51 @@ impl Login {
         Ok(Self { url: url.to_string(), agent: ureq::Agent::new_with_config(config.build()), kept: Mutex::default() })
     }
 
-    /// Whose `credential` is. The service is asked on this thread, and not past `deadline`. If it fails, the credential is
-    /// nobody's.
-    pub(crate) fn user_of(&self, credential: &str, deadline: Instant) -> Option<String> {
+    /// Whose `credential` is. The service is asked on this thread, and not past `deadline`. A service that
+    /// fails never makes it somebody's.
+    pub(crate) fn user_of(&self, credential: &str, deadline: Instant) -> Result<String, Denied> {
         let hash = hash(credential);
         if let Some(user) = self.kept().get(&hash, Instant::now()) {
-            return Some(user);
+            return Ok(user);
         }
-        let user = self.ask(credential, deadline).unwrap_or_else(|e| {
-            eprintln!("ract-server: the login service: {e}");
-            None
-        })?;
+        let user = self.ask(credential, deadline)?;
         self.kept().keep(hash, user.clone(), Instant::now());
-        Some(user)
+        Ok(user)
     }
 
     fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// None if the service says that the credential is nobody's, and an error if it does not do its work.
-    fn ask(&self, credential: &str, deadline: Instant) -> Result<Option<String>, String> {
+    fn ask(&self, credential: &str, deadline: Instant) -> Result<String, Denied> {
+        let failed = |why: &str| Denied::Unavailable(format!("the credential cannot be checked (HTTP 503): the login service: {why}"));
         let left = deadline.saturating_duration_since(Instant::now()).min(TIMEOUT);
         if left.is_zero() {
-            return Err("there is no time left to ask it".to_string());
+            return Err(failed("there is no time left to ask it"));
         }
-        let mut bearer = HeaderValue::from_str(&format!("Bearer {credential}")).map_err(|_| "a credential it cannot be sent")?;
+        let mut bearer =
+            HeaderValue::from_str(&format!("Bearer {credential}")).map_err(|_| failed("the credential cannot be sent"))?;
         bearer.set_sensitive(true);
         let request = self.agent.post(&self.url).config().timeout_global(Some(left)).build();
-        let mut answer = request.header("Authorization", bearer).send_empty().map_err(|e| e.to_string())?;
+        let mut answer =
+            request.header("Authorization", bearer).send_empty().map_err(|e| failed(&e.to_string()))?;
         match answer.status().as_u16() {
             200 => {}
-            401 | 403 => return Ok(None),
-            status => return Err(format!("it answered with status {status}")),
+            // With another status than 401 the address given for the service may be wrong, so the log has it.
+            status @ 400..=499 => {
+                return Err(Denied::Nobody(format!(
+                    "the credential is not accepted (HTTP 401): the login service answered with status {status}"
+                )))
+            }
+            status => return Err(failed(&format!("it answered with status {status}"))),
         }
-        let body = answer.body_mut().with_config().limit(MAX_ANSWER).read_to_vec().map_err(|e| e.to_string())?;
+        let body = answer.body_mut().with_config().limit(MAX_ANSWER).read_to_vec().map_err(|e| failed(&e.to_string()))?;
         // The error of the JSON may repeat part of the answer, which is not for the log.
-        let Answer { user } = serde_json::from_slice(&body).map_err(|_| "its answer is not JSON with a \"user\"")?;
+        let Answer { user } = serde_json::from_slice(&body).map_err(|_| failed("its answer is not JSON with a \"user\""))?;
         if !is_user(&user) {
-            return Err("the name in its answer cannot be used".to_string());
+            return Err(failed("the name in its answer cannot be used"));
         }
-        Ok(Some(user))
+        Ok(user)
     }
 }
 
