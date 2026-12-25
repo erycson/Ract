@@ -628,7 +628,10 @@ impl Builder<'_> {
                 runs: runs
                     .iter()
                     .map(|run| {
-                        Ok(InlineRun { text: run.text.clone(), style: self.style(run.style)?, on_click: self.click(run.click) })
+                        // shortcut: the tree has no pointer handlers of runs, so a tree session does not hear an element
+                        // inside a paragraph, upgrade when `tree::Run` carries them.
+                        let (style, on_click) = (self.style(run.style)?, self.click(run.click));
+                        Ok(InlineRun { text: run.text.clone(), style, on_click, pointer: Box::default() })
                     })
                     .collect::<Result<_, WireError>>()?,
                 on_click: self.click(*click),

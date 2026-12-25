@@ -720,6 +720,16 @@ pub(crate) fn collect_commands(
                     if let Some(cb) = &run.on_click {
                         ctx.hits.push(HitTarget { index: ctx.hit_counter, rect: seg_rect, on_click: cb.clone() });
                     }
+                    // Each inline element with a pointer handler is a box on each line its text is on.
+                    for &(span, x, width) in &segment.pointer {
+                        let area = ComputedRect { x: content.x + offset + x, width, ..seg_rect };
+                        if interaction.pointer_slots {
+                            ctx.commands.push(DisplayCommand::Pointer(area));
+                        }
+                        // Outermost first, so each is the parent of the next until the scopes drop.
+                        let specs = run.pointer[span].specs.iter();
+                        let _scopes: Vec<_> = specs.map(|spec| interaction.enter_pointer(Some(spec), area)).collect();
+                    }
                 }
             }
         }
@@ -1161,8 +1171,8 @@ mod tests {
         let el = Element::Paragraph {
             style: Style { width: Val::Px(200.0), text_align: Align::Center, ..Default::default() },
             runs: vec![
-                InlineRun { text: "Hello ".into(), style: Style::default(), on_click: None },
-                InlineRun { text: "world".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})) },
+                InlineRun { text: "Hello ".into(), style: Style::default(), on_click: None, pointer: Box::default() },
+                InlineRun { text: "world".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default() },
             ],
             on_click: None,
         };
@@ -1206,8 +1216,8 @@ mod tests {
     fn a_paragraph_with_a_top_border_paints_its_border_quad() {
         // A block with only a top border, holding text and a link: its runs make a paragraph that still paints the border.
         let runs = vec![
-            InlineRun { text: "Have a backup? ".into(), style: Style::default(), on_click: None },
-            InlineRun { text: "Restore".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})) },
+            InlineRun { text: "Have a backup? ".into(), style: Style::default(), on_click: None, pointer: Box::default() },
+            InlineRun { text: "Restore".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default() },
         ];
         let el = Element::Paragraph {
             style: Style { width: Val::Px(200.0), border_widths: [1.0, 0.0, 0.0, 0.0], border_color: Color::BLACK, ..Default::default() },
@@ -1258,7 +1268,7 @@ mod tests {
                     margin: aura_layout::Edges { left: Val::Px(0.5), ..Default::default() },
                     ..Default::default()
                 },
-                runs: vec![InlineRun { text: "aaaa bbbb".into(), style: Style::default(), on_click: None }],
+                runs: vec![InlineRun { text: "aaaa bbbb".into(), style: Style::default(), on_click: None, pointer: Box::default() }],
                 on_click: None,
             }],
         };
@@ -1354,7 +1364,7 @@ mod tests {
         };
         let paragraph = Element::Paragraph {
             style: Style::default(),
-            runs: vec![InlineRun { text: TEXT.into(), style: Style::default(), on_click: None }],
+            runs: vec![InlineRun { text: TEXT.into(), style: Style::default(), on_click: None, pointer: Box::default() }],
             on_click: None,
         };
         let el = Element::Div {
@@ -1571,7 +1581,7 @@ mod tests {
         let span = Element::span(contents(50.0, 10.0), "Hi");
         let paragraph = Element::Paragraph {
             style: contents(50.0, 0.0),
-            runs: vec![InlineRun { text: "Yo".into(), style: Style::default(), on_click: None }],
+            runs: vec![InlineRun { text: "Yo".into(), style: Style::default(), on_click: None, pointer: Box::default() }],
             on_click: None,
         };
         let fixed = Element::div(Style { width: Val::Px(100.0), height: Val::Px(10.0), ..Default::default() }, None, Vec::new());
@@ -1901,9 +1911,9 @@ mod tests {
         let el = Element::Paragraph {
             style: Style { width: Val::Px(600.0), ..Default::default() },
             runs: vec![
-                InlineRun { text: "Otherwise you can ".into(), style: Style::default(), on_click: None },
-                InlineRun { text: link.into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})) },
-                InlineRun { text: " and connect it".into(), style: Style::default(), on_click: None },
+                InlineRun { text: "Otherwise you can ".into(), style: Style::default(), on_click: None, pointer: Box::default() },
+                InlineRun { text: link.into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default() },
+                InlineRun { text: " and connect it".into(), style: Style::default(), on_click: None, pointer: Box::default() },
             ],
             on_click: None,
         };

@@ -34,6 +34,8 @@ pub struct Segment {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// Where the text of the run's pointer spans is on this segment: the span's index, `x` as above, and the width.
+    pub pointer: Vec<(usize, f32, f32)>,
 }
 
 /// One line of a paragraph. `width` excludes a collapsed space that ends the line.
@@ -66,6 +68,8 @@ struct Piece {
     kind: Kind,
     run: usize,
     text: String,
+    /// The byte of the run's text the piece starts at.
+    start: usize,
     breaks_before: bool,
 }
 
@@ -73,6 +77,7 @@ struct Piece {
 struct Placed {
     run: usize,
     text: String,
+    start: usize,
     width: f32,
     height: f32,
 }
@@ -89,11 +94,12 @@ fn split(runs: &[InlineRun], mode: WrapMode) -> Vec<Piece> {
     let mut joins = false;
     for (run, item) in runs.iter().enumerate() {
         let chars: Vec<char> = item.text.chars().collect();
+        let at: Vec<usize> = item.text.char_indices().map(|(byte, _)| byte).collect();
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
             if c == '\n' && !collapse {
-                pieces.push(Piece { kind: Kind::Break, run, text: String::new(), breaks_before: false });
+                pieces.push(Piece { kind: Kind::Break, run, text: String::new(), start: at[i], breaks_before: false });
                 last_space = true;
                 joins = false;
                 i += 1;
@@ -106,11 +112,11 @@ fn split(runs: &[InlineRun], mode: WrapMode) -> Vec<Piece> {
                 }
                 if collapse {
                     if !last_space {
-                        pieces.push(Piece { kind: Kind::Space, run, text: " ".to_string(), breaks_before: true });
+                        pieces.push(Piece { kind: Kind::Space, run, text: " ".to_string(), start: at[start], breaks_before: true });
                     }
                 } else {
                     let text: String = chars[start..i].iter().collect();
-                    pieces.push(Piece { kind: Kind::Space, run, text, breaks_before: true });
+                    pieces.push(Piece { kind: Kind::Space, run, text, start: at[start], breaks_before: true });
                 }
                 last_space = true;
                 joins = false;
@@ -131,13 +137,13 @@ fn split(runs: &[InlineRun], mode: WrapMode) -> Vec<Piece> {
                     && chars[j + 1].is_alphanumeric();
                 if hyphen {
                     let text: String = chars[seg..=j].iter().collect();
-                    pieces.push(Piece { kind: Kind::Word, run, text, breaks_before: !joined });
+                    pieces.push(Piece { kind: Kind::Word, run, text, start: at[seg], breaks_before: !joined });
                     seg = j + 1;
                     joined = false;
                 }
             }
             let text: String = chars[seg..i].iter().collect();
-            pieces.push(Piece { kind: Kind::Word, run, text, breaks_before: !joined });
+            pieces.push(Piece { kind: Kind::Word, run, text, start: at[seg], breaks_before: !joined });
             joins = true;
             last_space = false;
         }
@@ -155,6 +161,32 @@ fn measure_drawn(text: &str, style: &aura_layout::Style, measure: &mut Measure<'
     let (bare, height) = measure("aa", fs, fw, lh, ls, None);
     let (spaced, _) = measure(&format!("a{text}a"), fs, fw, lh, ls, None);
     ((spaced - bare).max(0.0), height)
+}
+
+/// The area each pointer span of `run` covers on `segment`, whose pieces are `pieces`, as `layout_paragraph` lists them.
+fn pointer_areas(
+    segment: &Segment,
+    pieces: &[(usize, usize, usize)],
+    run: &InlineRun,
+    measure: &mut Measure<'_>,
+) -> Vec<(usize, f32, f32)> {
+    let mut areas = Vec::new();
+    for (index, span) in run.pointer.iter().enumerate() {
+        // The bytes of the segment's text that are in the span.
+        let held = pieces.iter().filter_map(|&(source, at, len)| {
+            let (from, to) = (span.range.start.max(source), span.range.end.min(source + len));
+            (from < to).then(|| (at + from - source, at + to - source))
+        });
+        let Some((from, to)) = held.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else { continue };
+        let mut x_of = |end: usize| match end {
+            0 => 0.0,
+            end if end == segment.text.len() => segment.width,
+            end => measure_drawn(&segment.text[..end], &run.style, measure).0,
+        };
+        let (left, right) = (x_of(from), x_of(to));
+        areas.push((index, segment.x + left, right - left));
+    }
+    areas
 }
 
 /// Lays out the runs in `max_width` (None never breaks). Measure and paint both call this.
@@ -180,14 +212,14 @@ pub fn layout_paragraph(
         match piece.kind {
             Kind::Break => {
                 let (_, height) = measure("", fs, fw, lh, ls, None);
-                cur.push(Placed { run, text: String::new(), width: 0.0, height });
+                cur.push(Placed { run, text: String::new(), start: piece.start, width: 0.0, height });
                 lines.push(std::mem::take(&mut cur));
                 cur_w = 0.0;
                 pending = None;
             }
             Kind::Space => {
                 let (width, height) = measure_drawn(&piece.text, style, measure);
-                let placed = Placed { run, text: piece.text, width, height };
+                let placed = Placed { run, text: piece.text, start: piece.start, width, height };
                 if !collapse {
                     cur_w += width;
                     cur.push(placed);
@@ -212,7 +244,7 @@ pub fn layout_paragraph(
                     cur.push(space);
                 }
                 cur_w += width;
-                cur.push(Placed { run, text: piece.text, width, height });
+                cur.push(Placed { run, text: piece.text, start: piece.start, width, height });
             }
         }
     }
@@ -226,26 +258,36 @@ pub fn layout_paragraph(
     for placed in lines {
         let height = placed.iter().fold(0.0f32, |h, p| h.max(p.height));
         let mut segments: Vec<Segment> = Vec::new();
+        // For each segment, the pieces in it of a run with pointer spans: where each starts in the run's text and in the
+        // segment's, and how long it is.
+        let mut sources: Vec<Vec<(usize, usize, usize)>> = Vec::new();
         for p in placed {
             if p.text.is_empty() {
                 continue;
             }
-            if let Some(last) = segments.last_mut() {
+            let heard = !runs[p.run].pointer.is_empty();
+            let len = p.text.len();
+            if let (Some(last), Some(pieces)) = (segments.last_mut(), sources.last_mut()) {
                 if last.run == p.run {
+                    if heard {
+                        pieces.push((p.start, last.text.len(), len));
+                    }
                     last.text.push_str(&p.text);
                     last.height = last.height.max(p.height);
                     continue;
                 }
             }
-            segments.push(Segment { run: p.run, text: p.text, x: 0.0, y: 0.0, width: 0.0, height: p.height });
+            sources.push(if heard { vec![(p.start, 0, len)] } else { Vec::new() });
+            segments.push(Segment { run: p.run, text: p.text, x: 0.0, y: 0.0, width: 0.0, height: p.height, pointer: Vec::new() });
         }
         // Each segment is painted as one string, so the next one starts where this one's own measure ends.
         // Summing the pieces instead adds a rounding error per piece at every run boundary.
         let mut x = 0.0f32;
-        for segment in &mut segments {
+        for (segment, pieces) in segments.iter_mut().zip(&sources) {
             let (width, _) = measure_drawn(&segment.text, &runs[segment.run].style, measure);
             segment.x = x;
             segment.width = width;
+            segment.pointer = pointer_areas(segment, pieces, &runs[segment.run], measure);
             x += width;
         }
         // Pieces sit on the line's bottom edge, a stand-in for a shared baseline.
@@ -270,7 +312,7 @@ mod tests {
     }
 
     fn run(text: &str) -> InlineRun {
-        InlineRun { text: text.to_string(), style: aura_layout::Style::default(), on_click: None }
+        InlineRun { text: text.to_string(), style: aura_layout::Style::default(), on_click: None, pointer: Box::default() }
     }
 
     fn link(text: &str) -> InlineRun {

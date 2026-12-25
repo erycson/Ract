@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use aura_core::{
-    ClickHandler, Color, Edges, Element, InlineRun, LayoutHandler, OverflowMode, PointerHandler, PointerSpec, ScrollViewProps, Style,
-    TextChangeHandler, Val,
+    ClickHandler, Color, Edges, Element, InlineRun, LayoutHandler, OverflowMode, PointerHandler, PointerSpan, PointerSpec,
+    ScrollViewProps, Style, TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
 use ract_css::HoverStyles;
@@ -800,6 +800,7 @@ fn inline_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>> {
     let ctx = InlineCtx {
         style: Style { background_color: Color::TRANSPARENT, ..style.clone() },
         on_click: None,
+        pointer: Vec::new(),
     };
     let mut runs = Vec::new();
     let text_only = children.iter().all(|child| collect_runs(child, &ctx, &mut runs));
@@ -824,7 +825,7 @@ fn has_block_child(children: &[Element]) -> bool {
 /// lays out text beside a block. Fragments have no box, so they are looked through. With `keep_heard`, a group with a
 /// callback that `has_callback` finds is left as it is.
 fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Option<ClickHandler>, keep_heard: bool) -> Vec<Element> {
-    let ctx = InlineCtx { style: style.clone(), on_click: None };
+    let ctx = InlineCtx { style: style.clone(), on_click: None, pointer: Vec::new() };
     let mut out = Vec::new();
     let mut group = Vec::new();
     for child in flatten_fragments(children) {
@@ -844,7 +845,7 @@ fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Optio
 fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, keep_heard: bool, group: Vec<Element>, out: &mut Vec<Element>) {
     // Several texts are one line even when they merge into one run, as `a {x}` does, so as not to stack beside the block.
     let several = group.iter().filter(|child| inline_runs(style, std::slice::from_ref(*child)).is_some()).count() > 1;
-    // shortcut: a measured or pointer element keeps its callbacks only outside a paragraph, so a group with one still stacks when its runs merge, and always in a list item, upgrade when runs carry a box.
+    // shortcut: a measured element has a box only outside a paragraph, and a pointer element reaches the client of a tree only there, so a group with one still stacks when its runs merge, and always in a list item, upgrade when runs are measured and the tree carries their handlers.
     let heard = group.iter().any(has_callback);
     let runs = match (heard, several) {
         (true, _) if keep_heard => None,
@@ -891,10 +892,12 @@ fn inline_leaves(children: &[Element]) -> Vec<&Element> {
     out
 }
 
-/// Text and click handler inherited from the nearest inline ancestor.
+/// Text and click handler inherited from the nearest inline ancestor, and the pointer handlers of all of them.
 struct InlineCtx {
     style: Style,
     on_click: Option<ClickHandler>,
+    /// Outermost first.
+    pointer: Vec<PointerSpec>,
 }
 
 /// Appends the runs of one inline node. Returns false at the first atom: an image, input, a boxed
@@ -909,7 +912,7 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
             if !is_plain_inline(style) {
                 return false;
             }
-            push_run(runs, inherit_text(style, &ctx.style), text, ctx.on_click.clone());
+            push_run(runs, inherit_text(style, &ctx.style), text, ctx);
             true
         }
         Element::Div { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click, children }
@@ -920,16 +923,23 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
             let inner = InlineCtx {
                 style: inherit_text(style, &ctx.style),
                 on_click: on_click.clone().or_else(|| ctx.on_click.clone()),
+                pointer: ctx.pointer.clone(),
             };
             children.iter().all(|child| collect_runs(child, &inner, runs))
         }
         // A fragment has no box, so its children join the paragraph that holds it. A measured inline element keeps its
-        // runs; its layout callback has no box to read here.
+        // runs; its layout callback has no box to read here. A pointer handler hears the pointer over those runs.
         // shortcut: a link inside a paragraph is not measured, so its onLayout callback never fires, upgrade when runs carry a box.
         Element::Fragment(items) => items.iter().all(|item| collect_runs(item, ctx, runs)),
         // shortcut: a measured or pointer element that is `display: none` stays an element, so its callback still hears
         // the empty box, at the cost of splitting the paragraph around it; upgrade when runs carry a box.
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => !is_gone(inner) && collect_runs(inner, ctx, runs),
+        Element::Measured(inner, _) | Element::Anchor(inner, _) => !is_gone(inner) && collect_runs(inner, ctx, runs),
+        Element::Pointer(inner, spec) => {
+            let mut pointer = ctx.pointer.clone();
+            pointer.push(spec.clone());
+            let inner_ctx = InlineCtx { style: ctx.style.clone(), on_click: ctx.on_click.clone(), pointer };
+            !is_gone(inner) && collect_runs(inner, &inner_ctx, runs)
+        }
         _ => false,
     }
 }
@@ -1015,19 +1025,40 @@ fn is_plain_inline(style: &Style) -> bool {
         && style.scale_y == 1.0
 }
 
-/// Appends a run, merging it into the previous one when both have the same style and handler.
-fn push_run(runs: &mut Vec<InlineRun>, style: Style, text: &str, on_click: Option<ClickHandler>) {
+/// Appends a run, merging it into the previous one when both have the same style and click handler. The pointer handlers
+/// do not split runs, so they change nothing of how the text is drawn: they are kept as spans of the run's text.
+fn push_run(runs: &mut Vec<InlineRun>, style: Style, text: &str, ctx: &InlineCtx) {
     if text.is_empty() {
         return;
     }
     let text = if style.text_uppercase { text.to_uppercase() } else { text.to_string() };
     if let Some(last) = runs.last_mut() {
-        if last.style == style && same_handler(&last.on_click, &on_click) {
+        if last.style == style && same_handler(&last.on_click, &ctx.on_click) {
+            let start = last.text.len();
             last.text.push_str(&text);
+            push_pointer_span(&mut last.pointer, start..last.text.len(), &ctx.pointer);
             return;
         }
     }
-    runs.push(InlineRun { text, style, on_click });
+    let mut pointer = Box::default();
+    push_pointer_span(&mut pointer, 0..text.len(), &ctx.pointer);
+    runs.push(InlineRun { text, style, on_click: ctx.on_click.clone(), pointer });
+}
+
+/// Notes that the bytes `range` of a run hear the pointer through `specs`, if any.
+fn push_pointer_span(spans: &mut Box<[PointerSpan]>, range: std::ops::Range<usize>, specs: &[PointerSpec]) {
+    if specs.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.range.end == range.start && last.specs.iter().map(|s| s.key).eq(specs.iter().map(|s| s.key)) {
+            last.range.end = range.end;
+            return;
+        }
+    }
+    let mut grown = std::mem::take(spans).into_vec();
+    grown.push(PointerSpan { range, specs: specs.to_vec() });
+    *spans = grown.into();
 }
 
 fn same_handler(a: &Option<ClickHandler>, b: &Option<ClickHandler>) -> bool {
