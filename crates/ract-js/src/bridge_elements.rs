@@ -73,6 +73,9 @@ impl RenderState {
             s.font_weight = inherited_style.font_weight;
             s.letter_spacing = inherited_style.letter_spacing;
             s.text_align = inherited_style.text_align;
+            // Marks a text node of a flex or grid box for `join_flex_texts`, which clears it. An element there is blockified,
+            // so none has the flag.
+            s.inline = is_flex_or_grid(inherited_style.display);
             return Element::span(s, text);
         }
 
@@ -178,6 +181,9 @@ impl RenderState {
             // A fragment has no box: its children are laid out as this box's own, and an empty one, such as an empty string,
             // is nothing between the texts around it. Their paths, and so their state and handlers, are given already.
             children = flatten_fragments(children);
+            if is_flex_or_grid(style.display) {
+                children = join_flex_texts(children);
+            }
         }
 
         let has_before = style.before_style.is_some();
@@ -662,6 +668,9 @@ fn item_text(item: &Style, children: Vec<Element>, is_ce: bool) -> Element {
             return Element::Paragraph { style: text, runs, on_click: None };
         }
     }
+    if paragraph_allowed("li", item, is_ce) && has_block_child(&children) {
+        return Element::div(text.clone(), None, group_inline_children(&text, children, &None));
+    }
     if children.len() > 1 && children.iter().all(is_inline_element) {
         // The wrapping row that a block of inline children lays out as.
         let justify_content = match item.text_align {
@@ -694,6 +703,36 @@ fn text_box(item: &Style) -> Style {
         white_space_nowrap: item.white_space_nowrap,
         ..Style::default()
     }
+}
+
+fn is_flex_or_grid(display: aura_layout::DisplayMode) -> bool {
+    matches!(display, aura_layout::DisplayMode::Flex | aura_layout::DisplayMode::Grid)
+}
+
+/// The text nodes that follow one another in a flex or grid box are one anonymous item, as in a browser. An element
+/// between them ends it, unless it is `display: none`.
+fn join_flex_texts(children: Vec<Element>) -> Vec<Element> {
+    let mut out: Vec<Element> = Vec::new();
+    let mut open = None;
+    for child in children {
+        match child {
+            Element::Span { mut style, text } if style.inline => match open.and_then(|i: usize| out.get_mut(i)) {
+                Some(Element::Span { text: first, .. }) => first.push_str(&text),
+                _ => {
+                    style.inline = false;
+                    open = Some(out.len());
+                    out.push(Element::Span { style, text });
+                }
+            },
+            other => {
+                if !is_gone(&other) {
+                    open = None;
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
 }
 
 /// Boxes whose children are inline content: blocks, and table cells and captions.
@@ -747,6 +786,16 @@ fn paragraph_allowed(tag: &str, style: &Style, is_ce: bool) -> bool {
 /// The runs of a block whose children are all text-only inline content. None when an atom is present,
 /// or when the block holds a single text node, which keeps the existing single-text path.
 fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>> {
+    let runs = inline_runs(style, children)?;
+    // Text around a link stays one paragraph even when the link has no handler and its runs merge, and the links
+    // of an inline wrapper such as a span count as the block's own.
+    let leaves = inline_leaves(children);
+    let linked = leaves.len() > 1 && leaves.iter().any(|leaf| matches!(leaf, Element::Button { .. }));
+    (runs.len() > 1 || linked).then_some(runs)
+}
+
+/// The runs of `children` in a block of `style`. None when an atom is present or there is no text.
+fn inline_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>> {
     // A block's own background paints its box, so its runs start without one.
     let ctx = InlineCtx {
         style: Style { background_color: Color::TRANSPARENT, ..style.clone() },
@@ -755,11 +804,7 @@ fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>>
     let mut runs = Vec::new();
     let text_only = children.iter().all(|child| collect_runs(child, &ctx, &mut runs));
     // shortcut: a run has no white-space mode, so a CSS nowrap span inside a paragraph wraps with it, upgrade when InlineRun carries one.
-    // Text around a link stays one paragraph even when the link has no handler and its runs merge, and the links
-    // of an inline wrapper such as a span count as the block's own.
-    let leaves = inline_leaves(children);
-    let linked = leaves.len() > 1 && leaves.iter().any(|leaf| matches!(leaf, Element::Button { .. }));
-    (text_only && !runs.is_empty() && (runs.len() > 1 || linked)).then_some(runs)
+    (text_only && !runs.is_empty()).then_some(runs)
 }
 
 /// Whether a block's children include a block box, looking through fragments and measured wrappers. Atoms such as
@@ -793,10 +838,15 @@ fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Optio
     out
 }
 
-/// One group of inline children as a paragraph that takes the block's click handler, or as its children when none of
-/// them has text to flow.
+/// One group of inline children as a paragraph that takes the block's click handler, or as its children when they
+/// need no paragraph to make a line.
 fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, group: Vec<Element>, out: &mut Vec<Element>) {
-    match paragraph_runs(style, &group) {
+    // Several texts are one line even when they merge into one run, as `a {x}` does, so as not to stack beside the block.
+    let several = group.iter().filter(|child| inline_runs(style, std::slice::from_ref(*child)).is_some()).count() > 1;
+    // shortcut: a measured or pointer element keeps its callbacks only outside a paragraph, so a group with one whose runs merge still stacks, upgrade when runs carry a box.
+    let wrapped = group.iter().any(|child| matches!(child, Element::Measured(..) | Element::Pointer(..) | Element::Anchor(..)));
+    let runs = if several && !wrapped { inline_runs(style, &group) } else { paragraph_runs(style, &group) };
+    match runs {
         Some(runs) => out.push(Element::Paragraph { style: text_box(style), runs, on_click: on_click.clone() }),
         None => out.extend(group),
     }

@@ -3843,3 +3843,68 @@ fn the_children_of_keyed_fragments_keep_their_state_and_handler_when_the_list_is
     }
     engine.borrow_mut().eval_script(r#"if (clicked.join() !== "c1,a1,d2,b1") throw Error(clicked.join());"#).unwrap();
 }
+
+#[test]
+fn texts_beside_a_block_share_a_line() {
+    for (children, lines) in [
+        ("a {ana}<div>block</div>", &["a ana", "block"][..]),
+        ("<div>block</div>a {ana}", &["block", "a ana"]),
+        ("a {ana}<div>block</div>c {ana}", &["a ana", "block", "c ana"]),
+        ("a {0} z<div>block</div>", &["a 0 z", "block"]),
+        ("a <>{ana}</><div>block</div>", &["a ana", "block"]),
+        ("a <span>b</span><div>block</div>", &["a b", "block"]),
+        ("a <b>b</b><div>block</div>", &["a b", "block"]),
+        ("{ana}<div>block</div>", &["ana", "block"]),
+        ("{e}<div>block</div>", &["block"]),
+        ("a {e}<div>block</div>", &["a ", "block"]),
+        ("a {null}{false}<div>block</div>", &["a ", "block"]),
+        ("a <span style={{ display: 'none' }}>X</span>b<div>block</div>", &["a b", "block"]),
+    ] {
+        assert_eq!(painted_lines(&format!("<div>{children}</div>")), lines, "{children}");
+    }
+    // A list item lays out its text the same way, with its marker or without.
+    assert_eq!(painted_lines("<li>a {ana}<div>block</div></li>"), ["•a ana", "block"]);
+    assert_eq!(painted_lines("<li style={{ listStyle: 'none' }}>a {ana}<div>block</div></li>"), ["a ana", "block"]);
+}
+
+#[test]
+fn texts_that_follow_one_another_in_a_flex_box_are_one_item() {
+    let items = |jsx: String| {
+        let js = format!(
+            r#"function App() {{ const e = "", ana = "ana", Text = "Text"; return <div>{jsx}</div>; }}
+            ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+        );
+        let engine = create_react_engine_with_filename("", &js, "App.tsx").unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        painted_text_boxes(&el).into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+    };
+    for (tag, style) in [
+        ("div", "display: 'flex'"),
+        ("div", "display: 'inline-flex'"),
+        ("div", "display: 'grid'"),
+        ("div", "display: 'flex', flexDirection: 'column'"),
+        ("span", "display: 'flex'"),
+        ("button", "display: 'flex'"),
+    ] {
+        for (children, expected) in [
+            ("User [{ana}]", &["User [ana]"][..]),
+            ("User [{e}]", &["User []"]),
+            ("User", &["User"]),
+            ("{e}", &[]),
+            ("{ana} {ana}", &["ana ana"]),
+            ("a {null}{false}{ana}", &["a ana"]),
+            ("a <>{ana}<></> c</>", &["a ana c"]),
+            ("a<span style={{ display: 'none' }}>X</span>b", &["ab"]),
+            ("a {ana}<b>x</b>c {ana}", &["a ana", "x", "c ana"]),
+            ("<span>a</span><span>b</span>{ana}", &["a", "b", "ana"]),
+            ("<Text>a</Text><Text>b</Text>", &["a", "b"]),
+        ] {
+            let jsx = format!("<{tag} style={{{{ {style} }}}}>{children}</{tag}>");
+            // A span or a button of texts alone draws them as its own single text.
+            if tag != "div" && children.contains('<') {
+                continue;
+            }
+            assert_eq!(items(jsx.clone()), expected, "{jsx}");
+        }
+    }
+}
