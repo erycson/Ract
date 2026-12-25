@@ -662,6 +662,9 @@ fn item_text(item: &Style, children: Vec<Element>, is_ce: bool) -> Element {
             return Element::Paragraph { style: text, runs, on_click: None };
         }
     }
+    if paragraph_allowed("li", item, is_ce) && has_block_child(&children) {
+        return Element::div(text.clone(), None, group_inline_children(&text, children, &None));
+    }
     if children.len() > 1 && children.iter().all(is_inline_element) {
         // The wrapping row that a block of inline children lays out as.
         let justify_content = match item.text_align {
@@ -747,6 +750,16 @@ fn paragraph_allowed(tag: &str, style: &Style, is_ce: bool) -> bool {
 /// The runs of a block whose children are all text-only inline content. None when an atom is present,
 /// or when the block holds a single text node, which keeps the existing single-text path.
 fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>> {
+    let runs = inline_runs(style, children)?;
+    // Text around a link stays one paragraph even when the link has no handler and its runs merge, and the links
+    // of an inline wrapper such as a span count as the block's own.
+    let leaves = inline_leaves(children);
+    let linked = leaves.len() > 1 && leaves.iter().any(|leaf| matches!(leaf, Element::Button { .. }));
+    (runs.len() > 1 || linked).then_some(runs)
+}
+
+/// The runs of `children` in a block of `style`. None when an atom is present or there is no text.
+fn inline_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>> {
     // A block's own background paints its box, so its runs start without one.
     let ctx = InlineCtx {
         style: Style { background_color: Color::TRANSPARENT, ..style.clone() },
@@ -755,11 +768,7 @@ fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>>
     let mut runs = Vec::new();
     let text_only = children.iter().all(|child| collect_runs(child, &ctx, &mut runs));
     // shortcut: a run has no white-space mode, so a CSS nowrap span inside a paragraph wraps with it, upgrade when InlineRun carries one.
-    // Text around a link stays one paragraph even when the link has no handler and its runs merge, and the links
-    // of an inline wrapper such as a span count as the block's own.
-    let leaves = inline_leaves(children);
-    let linked = leaves.len() > 1 && leaves.iter().any(|leaf| matches!(leaf, Element::Button { .. }));
-    (text_only && !runs.is_empty() && (runs.len() > 1 || linked)).then_some(runs)
+    (text_only && !runs.is_empty()).then_some(runs)
 }
 
 /// Whether a block's children include a block box, looking through fragments and measured wrappers. Atoms such as
@@ -793,10 +802,15 @@ fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Optio
     out
 }
 
-/// One group of inline children as a paragraph that takes the block's click handler, or as its children when none of
-/// them has text to flow.
+/// One group of inline children as a paragraph that takes the block's click handler, or as its children when they
+/// need no paragraph to make a line.
 fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, group: Vec<Element>, out: &mut Vec<Element>) {
-    match paragraph_runs(style, &group) {
+    // Several texts are one line even when they merge into one run, as `a {x}` does, so as not to stack beside the block.
+    let several = group.iter().filter(|child| inline_runs(style, std::slice::from_ref(*child)).is_some()).count() > 1;
+    // shortcut: a measured or pointer element keeps its callbacks only outside a paragraph, so a group with one whose runs merge still stacks, upgrade when runs carry a box.
+    let wrapped = group.iter().any(|child| matches!(child, Element::Measured(..) | Element::Pointer(..) | Element::Anchor(..)));
+    let runs = if several && !wrapped { inline_runs(style, &group) } else { paragraph_runs(style, &group) };
+    match runs {
         Some(runs) => out.push(Element::Paragraph { style: text_box(style), runs, on_click: on_click.clone() }),
         None => out.extend(group),
     }

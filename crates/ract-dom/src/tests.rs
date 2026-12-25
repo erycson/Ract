@@ -3843,3 +3843,26 @@ fn the_children_of_keyed_fragments_keep_their_state_and_handler_when_the_list_is
     }
     engine.borrow_mut().eval_script(r#"if (clicked.join() !== "c1,a1,d2,b1") throw Error(clicked.join());"#).unwrap();
 }
+
+#[test]
+fn texts_beside_a_block_share_a_line() {
+    for (children, lines) in [
+        ("a {ana}<div>block</div>", &["a ana", "block"][..]),
+        ("<div>block</div>a {ana}", &["block", "a ana"]),
+        ("a {ana}<div>block</div>c {ana}", &["a ana", "block", "c ana"]),
+        ("a {0} z<div>block</div>", &["a 0 z", "block"]),
+        ("a <>{ana}</><div>block</div>", &["a ana", "block"]),
+        ("a <span>b</span><div>block</div>", &["a b", "block"]),
+        ("a <b>b</b><div>block</div>", &["a b", "block"]),
+        ("{ana}<div>block</div>", &["ana", "block"]),
+        ("{e}<div>block</div>", &["block"]),
+        ("a {e}<div>block</div>", &["a ", "block"]),
+        ("a {null}{false}<div>block</div>", &["a ", "block"]),
+        ("a <span style={{ display: 'none' }}>X</span>b<div>block</div>", &["a b", "block"]),
+    ] {
+        assert_eq!(painted_lines(&format!("<div>{children}</div>")), lines, "{children}");
+    }
+    // A list item lays out its text the same way, with its marker or without.
+    assert_eq!(painted_lines("<li>a {ana}<div>block</div></li>"), ["•a ana", "block"]);
+    assert_eq!(painted_lines("<li style={{ listStyle: 'none' }}>a {ana}<div>block</div></li>"), ["a ana", "block"]);
+}
