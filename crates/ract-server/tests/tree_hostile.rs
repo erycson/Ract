@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_net::NetError;
-use ract_remote::tree::{Act, ActKind, Node, NodeHash, PointerKind, Target, TreeStore, MAX_KEY_BYTES};
+use ract_remote::tree::{Act, ActKind, Node, NodeId, PointerKind, Target, TreeStore, MAX_KEY_BYTES};
 use ract_remote::{encode, ClientMsg, Event, InputEvent, PointerMode, ServerMsg, TextEdit};
 use ract_server::{serve, AppSpec, Options};
 
@@ -70,14 +70,13 @@ impl Client {
     }
 
     fn nodes(&self) -> Vec<Node> {
-        fn walk(store: &TreeStore, hash: &NodeHash, out: &mut Vec<Node>) {
-            let node = store.node(hash).expect("a node of the screen");
-            out.push(node.clone());
-            node.children().iter().for_each(|child| walk(store, child, out));
+        fn walk(store: &TreeStore, id: NodeId, out: &mut Vec<Node>) {
+            out.push(store.node(id).expect("a node of the screen").clone());
+            store.children(id).iter().for_each(|child| walk(store, *child, out));
         }
         let mut out = Vec::new();
         if let Some(root) = self.store.root() {
-            walk(&self.store, &root, &mut out);
+            walk(&self.store, root, &mut out);
         }
         out
     }

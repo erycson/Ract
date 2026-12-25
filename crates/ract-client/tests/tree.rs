@@ -534,14 +534,14 @@ const TICKER: &str = r#"
 fn tick(client: &Client) -> Option<u32> {
     let store = client.tree()?.store();
     let mut at = vec![store.root()?];
-    while let Some(hash) = at.pop() {
-        let node = store.node(&hash)?;
+    while let Some(id) = at.pop() {
+        let node = store.node(id)?;
         if let ract_remote::tree::Node::Span { text, .. } = node {
             if let Some(n) = text.strip_prefix("Tick ") {
                 return n.parse().ok();
             }
         }
-        at.extend(node.children());
+        at.extend(store.children(id));
     }
     None
 }
@@ -719,12 +719,12 @@ fn a_tree_over_one_message_arrives_whole() {
     let store = window.client.tree().expect("a tree").store();
     let mut at = vec![store.root().expect("a screen")];
     let mut bytes = 0;
-    while let Some(hash) = at.pop() {
-        let node = store.node(&hash).expect("a node of the screen");
+    while let Some(id) = at.pop() {
+        let node = store.node(id).expect("a node of the screen");
         if let ract_remote::tree::Node::Button { select: Some(select), .. } = node {
             bytes += select.options.iter().map(|(value, label)| value.len() + label.len()).sum::<usize>();
         }
-        at.extend(node.children());
+        at.extend(store.children(id));
     }
     assert!(bytes > ract_remote::MAX_MESSAGE_BYTES, "only {bytes} bytes");
     window.click("Click");

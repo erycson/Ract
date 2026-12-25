@@ -351,8 +351,8 @@ mod tests {
     fn a_tree_and_an_act_round_trip_and_keep_their_place_in_the_enums() {
         let mut builder = tree::TreeBuilder::new();
         let style = builder.style(&aura_layout::Style::default());
-        let root = builder.node(tree::Node::Span { style, text: "hi".to_string() });
-        let update = tree::TreeSender::default().update(&builder.finish(root), 5).unwrap().unwrap();
+        builder.leaf(tree::Node::Span { style, text: "hi".to_string() });
+        let update = tree::TreeSender::default().update(&mut builder.finish(), 5).unwrap().unwrap();
         let msg = ServerMsg::Tree(update);
         let bytes = encode(&msg).unwrap();
         assert_eq!(bytes[0], 11, "appended after Chunk");

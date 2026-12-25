@@ -362,31 +362,26 @@ fn time_the_client(name: &str, first: &[Vec<u8>], click: &[Vec<u8>]) {
 
 /// One update that has everything the screen of `store` has, numbered as the last one it took.
 fn whole_screen(store: &ract_remote::tree::TreeStore) -> Vec<u8> {
-    use ract_remote::tree::{NodeHash, StyleId, TreeUpdate};
+    use ract_remote::tree::{Insert, Node, NodeId, Op, StyleId, TreeUpdate};
     let mut nodes = Vec::new();
     let mut styles = Vec::<StyleId>::new();
-    let mut seen = std::collections::HashSet::new();
     fn walk(
         store: &ract_remote::tree::TreeStore,
-        hash: NodeHash,
-        seen: &mut std::collections::HashSet<NodeHash>,
-        nodes: &mut Vec<(NodeHash, ract_remote::tree::Node)>,
+        id: NodeId,
+        nodes: &mut Vec<(Node, u32)>,
         styles: &mut Vec<StyleId>,
     ) {
-        if !seen.insert(hash) {
-            return;
-        }
-        let node = store.node(&hash).unwrap();
-        node.children().iter().for_each(|child| walk(store, *child, seen, nodes, styles));
+        let (node, children) = (store.node(id).unwrap(), store.children(id));
         node.for_each_style(|id| styles.push(id));
-        nodes.push((hash, node.clone()));
+        nodes.push((node.clone(), children.len() as u32));
+        children.iter().for_each(|child| walk(store, *child, nodes, styles));
     }
-    let root = store.root().unwrap();
-    walk(store, root, &mut seen, &mut nodes, &mut styles);
+    walk(store, store.root().unwrap(), &mut nodes, &mut styles);
     styles.sort_by_key(|id| id.0);
     styles.dedup();
     let styles = styles.into_iter().map(|id| (id, store.style(id).unwrap().clone())).collect();
-    encode(&ServerMsg::Tree(TreeUpdate { seq: store.seq(), acked: 0, reset: true, root, styles, nodes, scrolls: Vec::new() })).unwrap()
+    let ops = vec![Op::Splice { parent: NodeId::TOP, at: 0, remove: 0, insert: vec![Insert::New(1)] }];
+    encode(&ServerMsg::Tree(TreeUpdate { seq: store.seq(), acked: 0, reset: true, styles, nodes, ops, scrolls: Vec::new() })).unwrap()
 }
 
 /// The cost today: the same app and the same click with the server's drawing commands.

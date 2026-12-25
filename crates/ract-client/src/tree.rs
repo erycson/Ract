@@ -16,7 +16,7 @@ use aura_core::{
     PointerSpec, ScrollViewProps, SelectInfo, Style, TextChangeHandler, TextInputProps, WindowEvent,
 };
 use aura_render::DisplayCommand;
-use ract_remote::tree::{self, Act, ActKind, Node, NodeHash, Scroll, StyleId, Target, TreeStore, TreeUpdate};
+use ract_remote::tree::{self, Act, ActKind, Node, NodeId, Scroll, StyleId, Target, TreeStore, TreeUpdate};
 use ract_remote::{ClientMsg, Event, InputEvent, Mirror, TextEdit, WireError};
 
 /// The acts sent and not yet answered, at most. The others wait for their turn.
@@ -494,7 +494,7 @@ impl TreeScreen {
         }
         let texts = RefCell::default();
         let builder = Builder { store: &self.store, mirror, edits, texts: &texts, calls: &self.calls };
-        self.root = builder.element(&root)?;
+        self.root = builder.element(root)?;
         self.texts = texts.into_inner();
         self.built = self.store.seq();
         self.images = mirror.images_taken();
@@ -550,18 +550,17 @@ fn action_of(scroll: &Scroll) -> ScrollAction {
 fn views_of<'a>(views: &'a mut Option<HashSet<String>>, store: &TreeStore) -> &'a HashSet<String> {
     views.get_or_insert_with(|| {
         let mut found = HashSet::new();
-        store.root().iter().for_each(|root| scroll_views(store, root, &mut found));
+        store.root().into_iter().for_each(|root| scroll_views(store, root, &mut found));
         found
     })
 }
 
-/// Adds the id of each scroll view of the screen under `hash` to `views`.
-fn scroll_views(store: &TreeStore, hash: &NodeHash, views: &mut HashSet<String>) {
-    let Some(node) = store.node(hash) else { return };
-    if let Node::ScrollView { id, .. } = node {
+/// Adds the id of each scroll view of the screen from `node` in to `views`.
+fn scroll_views(store: &TreeStore, node: NodeId, views: &mut HashSet<String>) {
+    if let Some(Node::ScrollView { id, .. }) = store.node(node) {
         views.insert(id.clone());
     }
-    node.children().iter().for_each(|child| scroll_views(store, child, views));
+    store.children(node).iter().for_each(|child| scroll_views(store, *child, views));
 }
 
 /// Whether the server takes `kind`: its numbers are finite and its text is not too long.
@@ -592,11 +591,12 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    fn element(&self, hash: &NodeHash) -> Result<Element, WireError> {
-        let node = self.store.node(hash).ok_or(WireError::BadTree("a node the tree does not have"))?;
-        let mut children = Vec::with_capacity(node.children().len());
-        for child in node.children() {
-            children.push(self.element(child)?);
+    fn element(&self, id: NodeId) -> Result<Element, WireError> {
+        let node = self.store.node(id).ok_or(WireError::BadTree("a node the tree does not have"))?;
+        let below = self.store.children(id);
+        let mut children = Vec::with_capacity(below.len());
+        for child in below {
+            children.push(self.element(*child)?);
         }
         self.assemble(node, children)
     }
@@ -604,7 +604,7 @@ impl Builder<'_> {
     /// The element of `node`, whose children are built. It is apart from the walk so that a deep tree takes little stack.
     #[inline(never)]
     fn assemble(&self, node: &Node, mut children: Vec<Element>) -> Result<Element, WireError> {
-        // A node of one child always has it, as `Node::children` gives it.
+        // A node that wraps one child always has it: the store takes no other.
         let mut only = || Box::new(children.pop().unwrap_or(Element::Fragment(Vec::new())));
         Ok(match node {
             Node::Div { style, hover_style, ancestor_hover_style, hover_anchor, click, .. } => Element::Div {
@@ -659,7 +659,7 @@ impl Builder<'_> {
                 on_key_down: key_down.map(|target| self.key_handler(target)),
             }),
             Node::Image(image) => Element::Image(self.image(image)?),
-            Node::Fragment(_) => Element::Fragment(children),
+            Node::Fragment => Element::Fragment(children),
             // The server lays out what its app measures, so the box is not sent.
             Node::Measured { layout, .. } => {
                 Element::Measured(only(), keyed(LayoutHandler::new(|_| {}), *layout))

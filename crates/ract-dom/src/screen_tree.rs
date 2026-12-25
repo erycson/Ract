@@ -9,7 +9,7 @@ use aura_core::{
     ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, PointerHandler, PointerKind, PointerSpec, SelectInfo, Style,
     TextChangeHandler,
 };
-use ract_remote::tree::{ActKind, Image, Node, NodeHash, PointerHost, PointerSpan, Run, Select, Target, Tree, TreeBuilder};
+use ract_remote::tree::{ActKind, Image, Node, PointerHost, PointerSpan, Run, Select, Target, Tree, TreeBuilder};
 use ract_remote::tree::{PointerKind as WireKind, Scroll, ScrollAction as WireAction, ScrollAlign as WireAlign, StyleId};
 use ract_remote::{AssetPolicy, ImageSender, ServerMsg};
 
@@ -114,9 +114,11 @@ pub(crate) fn screen_of(root: &Element, last: Option<Tree>, images: &mut ImageSe
     let builder = last.map_or_else(TreeBuilder::new, TreeBuilder::after);
     let mut walk =
         Walk { builder, handlers: Handlers::default(), images, assets, new_images: Vec::new(), views: Vec::new(), measured: false };
-    let root = walk.node(root).unwrap_or_else(|| walk.builder.node(Node::Fragment(Vec::new())));
+    if !walk.node(root) {
+        walk.builder.leaf(Node::Fragment);
+    }
     Screen {
-        tree: walk.builder.finish(root),
+        tree: walk.builder.finish(),
         handlers: walk.handlers,
         images: walk.new_images,
         views: walk.views,
@@ -161,35 +163,49 @@ pub(crate) fn wire_scroll(request: &ScrollRequest) -> Scroll {
 }
 
 impl Walk<'_> {
-    /// Adds `el` and all it holds. None when the engine makes no box of it.
-    fn node(&mut self, el: &Element) -> Option<NodeHash> {
+    /// Adds `el` and all it holds. False, and nothing added, when the engine makes no box of it.
+    fn node(&mut self, el: &Element) -> bool {
+        self.builder.open();
+        let node = self.content(el);
+        let made = node.is_some();
+        match node {
+            Some(node) => self.builder.close(node),
+            None => self.builder.cancel(),
+        }
+        made
+    }
+
+    /// Adds what `el` holds, and gives the node of `el` itself.
+    fn content(&mut self, el: &Element) -> Option<Node> {
         let node = match el {
             Element::Div { style, hover_style, ancestor_hover_style, hover_anchor, on_click, children } => {
                 if hidden(style) {
                     return None;
                 }
-                Node::Div {
+                let node = Node::Div {
                     style: self.builder.style(style),
                     hover_style: self.optional(hover_style),
                     ancestor_hover_style: self.optional(ancestor_hover_style),
                     hover_anchor: *hover_anchor,
                     click: self.click(on_click),
-                    children: self.nodes(children),
-                }
+                };
+                self.nodes(children);
+                node
             }
             Element::Button { style, hover_style, ancestor_hover_style, hover_anchor, on_click, children, select } => {
                 if hidden(style) {
                     return None;
                 }
-                Node::Button {
+                let node = Node::Button {
                     style: self.builder.style(style),
                     hover_style: self.optional(hover_style),
                     ancestor_hover_style: self.optional(ancestor_hover_style),
                     hover_anchor: *hover_anchor,
                     click: self.click(on_click),
-                    children: self.nodes(children),
                     select: select.as_ref().map(|select| self.select(select)),
-                }
+                };
+                self.nodes(children);
+                node
             }
             Element::Span { style, text } => {
                 Node::Span { style: self.builder.style(style), text: if hidden(style) { String::new() } else { text.clone() } }
@@ -208,11 +224,10 @@ impl Walk<'_> {
                 if !contents(&props.style) {
                     self.views.push(props.id.clone());
                 }
-                Node::ScrollView {
-                    id: props.id.clone(),
-                    style: self.builder.style(&props.style),
-                    children: if hidden(&props.style) { Vec::new() } else { self.nodes(&props.children) },
+                if !hidden(&props.style) {
+                    self.nodes(&props.children);
                 }
+                Node::ScrollView { id: props.id.clone(), style: self.builder.style(&props.style) }
             }
             Element::TextInput(props) => {
                 if hidden(&props.style) || contents(&props.style) {
@@ -243,28 +258,41 @@ impl Walk<'_> {
                 }
                 Node::Image(self.image(props, !hidden(&props.style)))
             }
-            Element::Fragment(items) => Node::Fragment(self.nodes(items)),
+            Element::Fragment(items) => {
+                self.nodes(items);
+                Node::Fragment
+            }
             Element::Measured(inner, handler) => {
-                let child = self.node(inner)?;
+                self.wrapped(inner)?;
                 self.measured = true;
                 let same = |a: &Action| matches!(a, Action::Layout(other) if other.ptr_eq(handler));
-                Node::Measured { child, layout: self.handlers.add(handler, same, || Action::Layout(handler.clone())) }
+                Node::Measured { layout: self.handlers.add(handler, same, || Action::Layout(handler.clone())) }
             }
             Element::Background(inner, image) => {
-                let child = self.node(inner)?;
-                Node::Background { child, image: self.image(image, true) }
+                self.wrapped(inner)?;
+                Node::Background { image: self.image(image, true) }
             }
             Element::Pointer(inner, spec) => {
-                let child = self.node(inner)?;
-                Node::Pointer { child, key: spec.key, kinds: spec.kinds, target: self.pointer(spec) }
+                self.wrapped(inner)?;
+                Node::Pointer { key: spec.key, kinds: spec.kinds, target: self.pointer(spec) }
             }
-            Element::Anchor(inner, key) => Node::Anchor { child: self.node(inner)?, key: *key },
+            Element::Anchor(inner, key) => {
+                self.wrapped(inner)?;
+                Node::Anchor { key: *key }
+            }
         };
-        Some(self.builder.node(node))
+        Some(node)
     }
 
-    fn nodes(&mut self, children: &[Element]) -> Vec<NodeHash> {
-        children.iter().filter_map(|child| self.node(child)).collect()
+    /// Adds the child of a wrapper, which has no node when the child has none.
+    fn wrapped(&mut self, inner: &Element) -> Option<()> {
+        self.node(inner).then_some(())
+    }
+
+    fn nodes(&mut self, children: &[Element]) {
+        for child in children {
+            self.node(child);
+        }
     }
 
     fn optional(&mut self, style: &Option<Style>) -> Option<StyleId> {
