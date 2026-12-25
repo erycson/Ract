@@ -91,6 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   / `go`, `location.assign` / `replace` and setters, `popstate` and `hashchange` events.
 
 ### Fixed
+- A layout effect, a ref callback or `componentDidMount` / `componentDidUpdate` that reads the box of an element (`getBoundingClientRect`,
+  `offset*`, `scrollHeight`) gets the box of the frame that is being made. It used to get 0 in the first render and the last
+  frame's box after that, in a window and in every remote mode. The state such an effect sets is rendered before the frame is
+  shown, up to four renders a frame, so a tooltip or menu placed by a measure is not shown out of its place first.
 - `border-bottom-color` and the other side colours, and the colour in `border-bottom` and its siblings, paint their own
   side only. They used to recolour the whole border, so Bruno's active tab, white along the bottom, lost its outline.
 - An `<svg>` sized in percentages takes the size of its box. In a `<span>` or another text element it used to force that
