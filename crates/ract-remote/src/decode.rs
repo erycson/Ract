@@ -136,6 +136,12 @@ impl DecodeQueue {
         Self::with(Box::new(decode_and_prepare), MAX_PENDING_BYTES)
     }
 
+    /// A queue that decodes with `decode`, which gives (width, height, RGBA), for a test of what waits on a decode.
+    #[doc(hidden)]
+    pub fn with_decoder(decode: impl Fn(&[u8]) -> Option<(u32, u32, Vec<u8>)> + Send + Sync + 'static) -> Self {
+        Self::with(Box::new(move |bytes| decode(bytes).map(Decoded::plain)), MAX_PENDING_BYTES)
+    }
+
     pub(crate) fn with(decode: Decode, limit: usize) -> Self {
         let shared = Arc::new(Shared { state: Mutex::default(), changed: Condvar::new(), decode, limit });
         let (sender, results) = mpsc::channel();

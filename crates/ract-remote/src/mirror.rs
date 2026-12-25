@@ -1049,6 +1049,31 @@ mod tests {
         (mirror, threads)
     }
 
+    /// A mirror whose decodes wait until the gate is dropped, and which says when one has started.
+    fn held() -> (Mirror, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
+        let gate_rx = std::sync::Mutex::new(gate_rx);
+        let decode = move |bytes: &[u8]| {
+            let _ = started_tx.send(());
+            let _ = gate_rx.lock().unwrap().recv();
+            decode_image_bytes(bytes)
+        };
+        let mut mirror = Mirror::default();
+        mirror.set_decoder(DecodeQueue::with_decoder(decode));
+        (mirror, started, gate)
+    }
+
+    /// Takes what is loaded until a decode has started.
+    fn start_decode(mirror: &mut Mirror, started: &std::sync::mpsc::Receiver<()>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while started.try_recv().is_err() {
+            assert!(std::time::Instant::now() < deadline, "no decode started");
+            std::thread::yield_now();
+            mirror.take_decoded().unwrap();
+        }
+    }
+
     fn png_ref(key: u64) -> ServerMsg {
         let digest = content_digest(&PNG);
         ServerMsg::ImageRef { key, width: 2, height: 2, path: "img/a.png".to_string(), digest, via: Via::Local }
@@ -1121,7 +1146,7 @@ mod tests {
 
     #[test]
     fn a_key_named_again_is_refused_while_its_picture_is_to_come_and_after() {
-        let (mut mirror, _threads) = queued();
+        let (mut mirror, started, gate) = held();
         let pixels = || ServerMsg::Image(ImageMsg { key: 7, width: 2, height: 2, rgba: vec![0; 16] });
         let refused = Err(WireError::ImageAlreadySent { key: 7 });
         mirror.apply(png_ref(7)).unwrap();
@@ -1130,12 +1155,9 @@ mod tests {
         mirror.provide(content_digest(&PNG), PNG.to_vec()).unwrap();
         // Loading, then decoding.
         assert_eq!(mirror.apply(png_ref(7)), refused);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while mirror.decoding.is_empty() {
-            assert!(std::time::Instant::now() < deadline, "the file was not loaded");
-            mirror.take_decoded().unwrap();
-        }
+        start_decode(&mut mirror, &started);
         assert_eq!((mirror.apply(png_ref(7)), mirror.apply(pixels())), (refused.clone(), refused.clone()));
+        drop(gate);
         finish_decodes(&mut mirror);
         assert_eq!(mirror.apply(png_ref(7)), refused);
         // A new connection starts with no key taken.
@@ -1145,19 +1167,14 @@ mod tests {
 
     #[test]
     fn a_picture_decoded_for_the_connection_before_is_dropped() {
-        let (mut mirror, threads) = queued();
+        let (mut mirror, started, gate) = held();
         mirror.apply(png_ref(7)).unwrap();
         mirror.provide(content_digest(&PNG), PNG.to_vec()).unwrap();
-        // The load is taken, so that the decode starts.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while mirror.decoding.is_empty() {
-            assert!(std::time::Instant::now() < deadline, "the file was not loaded");
-            mirror.take_decoded().unwrap();
-        }
-        // The thread has decoded it, or is about to: either way its result is for a connection that is gone.
-        threads.recv_timeout(std::time::Duration::from_secs(10)).expect("the decode");
+        start_decode(&mut mirror, &started);
+        // The decode that runs gives its result to a connection that is gone.
         mirror.begin(true);
         assert!(!mirror.decoding());
+        drop(gate);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while mirror.decoder.as_mut().unwrap().is_pending() {
             assert!(std::time::Instant::now() < deadline, "the result did not come");
