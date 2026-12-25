@@ -18,8 +18,11 @@
 //! A token that is unknown, wrong or expired gets a new session, and the client is told so.
 //!
 //! With `Options::tls` the server has a certificate and speaks TLS only. With `Options::auth` a client has to say who it is
-//! before it gets anything; without it, whoever can connect can run the app. `serve` uses the listener it is given; the
-//! binary binds 127.0.0.1 unless told otherwise.
+//! before it gets anything, and a session is resumed by the user who opened it and by no other; the app reads the name in
+//! `ract.user`. Without it, whoever can connect can run the app. The credentials stay in the server's own process: with
+//! `Process` a session's process gets the name alone. There is no limit yet to how often one address may try, so a server
+//! that is open to a network needs one in front of it, and credentials too long to guess. `serve` uses the listener it is
+//! given; the binary binds 127.0.0.1 unless told otherwise.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
