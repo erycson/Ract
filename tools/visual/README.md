@@ -53,6 +53,13 @@ captured with `PrintWindow` on the client area only, so the desktop stays usable
 Each app gets 15 seconds to load before its capture (`-Seconds` of `shot.ps1`). Each run kills only the process it
 started.
 
+A capture is kept only when the next one, 250 ms later, is the same picture and it is not one colour all over. When
+that does not happen within 60 seconds (`-SettleSeconds`) and at least 8 tries, the check stops with `capture did not
+settle` (the last capture is left in `<App>.png.unsettled.png`): the capture
+failed, and no score is given. The capture reads the window's own GDI surface (`PrintWindow` without
+`PW_RENDERFULLCONTENT`), so it is for the GDI runner: the compositor's copy of an off-screen window can hold only the
+top of a frame, the rest white.
+
 ## When the change is intended
 
 A change that is meant to move pixels (a fix that brings a page closer to the browser, or a deliberate visual change):
@@ -86,7 +93,7 @@ Adding an app: add it to `apps.json`, make its reference (browser if it has a we
 | File | Does |
 |---|---|
 | `check.ps1` | Runs every app, diffs it, prints the table, records scores with `-Accept`. |
-| `shot.ps1` | Runs one app off-screen and saves a PNG of its client area: `-Exe -Css -Js -Title -Out [-Log] [-Seconds]`. |
+| `shot.ps1` | Runs one app off-screen and saves a PNG of its client area: `-Exe -Css -Js -Title -Out [-Log] [-Seconds] [-SettleSeconds]`. |
 | `pixdiff.py` | `python pixdiff.py <client.png> <reference.png> <prefix>`: no alignment, the sizes must match; writes `<prefix>-diff.png` and prints `mismatch=` and `changed=`. |
 | `ref-shot.py` | `python ref-shot.py <url> <out.png> [settle_ms] [text to click] [--scale f]`: a browser reference (`--scale` defaults to 1.0; 1.25 for a 125% display). |
 | `coi-server.py` | `python coi-server.py <port> <dir>`: a static server with the cross-origin isolation headers Actual needs. |
