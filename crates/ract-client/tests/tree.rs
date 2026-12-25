@@ -549,6 +549,11 @@ fn is_ended_alone(button: &str, reason: &str) {
 fn ended_alone(source: &str, button: &str, reason: &str) {
     // To start is a turn too, and a debug build on a loaded machine must get through it.
     let options = Options { js_turn: Some(Duration::from_secs(8)), js_memory_bytes: Some(128 << 20), ..common::options() };
+    ended_alone_with(options, source, button, reason);
+}
+
+/// `ended_alone` for a server of `options`.
+fn ended_alone_with(options: Options, source: &str, button: &str, reason: &str) {
     let addr = start(source, options);
     let mut other = Window::open(addr);
     other.until_shown("Count 0");
@@ -624,7 +629,110 @@ fn an_app_with_a_screen_past_the_depth_limit_is_ended_with_that_reason() {
     ended_alone(DEEP, "Deeper", "nested too deep");
 }
 
+/// Screens at and past each limit, each behind a button.
+const LARGE: &str = r#"
+    function App() {
+        const [count, setCount] = React.useState(0);
+        const [mode, setMode] = React.useState("");
+        // Only the label of the selected option is laid out, so the others weigh on the message alone.
+        const big = mode === "big" ? "x".repeat(50000) : "";
+        const options = mode === "big" ? 200 : 0;
+        const areas = mode === "style" ? { gridTemplateAreas: `"${"a".repeat(17000)}"` } : undefined;
+        return <div>
+            <span>{`Count ${count}`}</span>
+            <span>{`Mode ${mode}.`}</span>
+            <button onClick={() => setCount(count + 1)}>Click</button>
+            <button onClick={() => setMode("big")}>Big</button>
+            <button onClick={() => setMode("style")}>Styled</button>
+            <div style={areas}>Box</div>
+            {options > 0 && <select value="0">
+                {Array.from({ length: options }, (_, i) => <option key={i} value={String(i)}>{i === 0 ? "Zero" : big}</option>)}
+            </select>}
+        </div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+fn a_tree_over_one_message_arrives_whole() {
+    let mut window = Window::open(start(LARGE, common::options()));
+    window.until_shown("Count 0");
+    window.click("Big");
+    window.until_shown("Mode big.");
+    let store = window.client.tree().expect("a tree").store();
+    let mut at = vec![store.root().expect("a screen")];
+    let mut bytes = 0;
+    while let Some(hash) = at.pop() {
+        let node = store.node(&hash).expect("a node of the screen");
+        if let ract_remote::tree::Node::Button { select: Some(select), .. } = node {
+            bytes += select.options.iter().map(|(value, label)| value.len() + label.len()).sum::<usize>();
+        }
+        at.extend(node.children());
+    }
+    assert!(bytes > ract_remote::MAX_MESSAGE_BYTES, "only {bytes} bytes");
+    window.click("Click");
+    window.until_shown("Count 1");
+}
+
+fn a_tree_over_the_byte_limit_ends_the_session_with_that_reason() {
+    // The limit that is given stands for the 64 MiB of the default.
+    let options = Options { max_asset_bytes: 64 << 10, ..common::options() };
+    ended_alone_with(options, LARGE, "Big", "over the 65536 byte limit");
+}
+
+fn a_style_too_large_to_send_ends_the_session_with_that_reason() {
+    ended_alone_with(common::options(), LARGE, "Styled", "a style too large");
+}
+
+/// A turn longer than the client waits for a sign of life, after which the screen is over a limit.
+const SLOW: &str = r#"
+    function App() {
+        const [slow, setSlow] = React.useState(false);
+        const spin = () => { const end = Date.now() + 8000; while (Date.now() < end) {} setSlow(true); };
+        const areas = slow ? { gridTemplateAreas: `"${"a".repeat(17000)}"` } : undefined;
+        return <div><button onClick={spin}>Slow</button><div style={areas}>Count 0</div></div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+/// With the heartbeat of the client as it is by default.
+fn a_reason_that_comes_after_a_long_turn_still_reaches_the_client() {
+    let addr = start(SLOW, Options { js_turn: Some(Duration::from_secs(20)), ..common::options() });
+    let patient = ClientOptions { heartbeat: Heartbeat::default(), ..options() };
+    let mut window = Window::with(Client::start(addr, SIZE.0, SIZE.1, 1.0, patient));
+    window.until_shown("Count 0");
+    window.click("Slow");
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let told = loop {
+        if let Err(e) = window.client.poll() {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "the reason never came: {:?}", window.client.state());
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(told.contains("a style too large"), "{told}");
+}
+
+fn a_first_screen_over_a_limit_is_refused_with_that_reason() {
+    let app = r#"ReactDOM.createRoot(document.getElementById("root"))
+        .render(<div style={{ gridTemplateAreas: `"${"a".repeat(17000)}"` }}>Box</div>);"#;
+    let mut client = Client::start(start(app, common::options()), SIZE.0, SIZE.1, 1.0, options());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let told = loop {
+        match client.poll() {
+            Err(e) => break e,
+            Ok(_) => assert!(Instant::now() < deadline, "the session goes on: {:?}", client.state()),
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(told.contains("a style too large"), "{told}");
+}
+
 in_both_isolations!(
+    a_tree_over_one_message_arrives_whole,
+    a_tree_over_the_byte_limit_ends_the_session_with_that_reason,
+    a_style_too_large_to_send_ends_the_session_with_that_reason,
+    a_first_screen_over_a_limit_is_refused_with_that_reason,
+    a_reason_that_comes_after_a_long_turn_still_reaches_the_client,
     a_screen_near_the_depth_limit_is_drawn_by_both_ends,
     an_app_with_a_screen_past_the_depth_limit_is_ended_with_that_reason,
     an_app_that_does_not_yield_in_the_closure_of_an_act_is_ended_with_that_reason,
