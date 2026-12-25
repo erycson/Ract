@@ -300,6 +300,9 @@ impl Mirror {
             // A mirror draws the display list of the other modes.
             ServerMsg::Tree(_) => Err(WireError::BadTree("a tree on a connection that draws commands")),
             ServerMsg::Image(image) => {
+                if self.awaits(image.key) {
+                    return Err(WireError::ImageAlreadySent { key: image.key });
+                }
                 let bytes = image.rgba.len();
                 if !self.held_bytes.fits(bytes) {
                     eprintln!("ract-client: an image of {bytes} bytes is left out, over {} held", self.held_bytes.limit);
@@ -343,6 +346,10 @@ impl Mirror {
                 Ok(())
             }
             ServerMsg::ImageRef { key, width, height, path, digest, via } => {
+                // A key is sent once per connection, whether its pixels are here already or still to come.
+                if self.images.get(key).is_some() || self.awaits(key) {
+                    return Err(WireError::ImageAlreadySent { key });
+                }
                 let wait = ImageWait { key, width, height, need: Need { path, digest, via } };
                 let decoding = || self.decoding.get(&digest).map(|decoding| &decoding.bytes);
                 match self.cache.get(&digest).or_else(decoding).cloned() {
@@ -366,6 +373,12 @@ impl Mirror {
                 Ok(())
             }
         }
+    }
+
+    /// Whether an image under `key` still waits for its file or its pixels.
+    fn awaits(&self, key: u64) -> bool {
+        let decoding = self.decoding.values().flat_map(|decoding| &decoding.waits);
+        self.image_waits.iter().chain(decoding).any(|wait| wait.key == key)
     }
 
     /// Whether the font the server just sent is one a resumed connection already has, as the replay sends them. A font that
@@ -543,10 +556,6 @@ impl Mirror {
                         // The pixels are copied only for an image that is not the last to take them.
                         let picture = if n + 1 < waits.len() { picture.clone() } else { picture.take() };
                         self.held_bytes.decoding -= wait.width as usize * wait.height as usize * 4;
-                        // A server that sent the pixels of this key meanwhile, or named it twice, keeps the first.
-                        if self.images.get(wait.key).is_some() {
-                            continue;
-                        }
                         match self.store_image(wait, picture) {
                             Ok(stored) => drew |= stored,
                             Err(e) => eprintln!("ract-client: {}: {e}", wait.need.path),
@@ -1108,6 +1117,30 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no error");
         };
         assert_eq!(error, WireError::DigestMismatch { digest });
+    }
+
+    #[test]
+    fn a_key_named_again_is_refused_while_its_picture_is_to_come_and_after() {
+        let (mut mirror, _threads) = queued();
+        let pixels = || ServerMsg::Image(ImageMsg { key: 7, width: 2, height: 2, rgba: vec![0; 16] });
+        let refused = Err(WireError::ImageAlreadySent { key: 7 });
+        mirror.apply(png_ref(7)).unwrap();
+        // Waiting for its file.
+        assert_eq!((mirror.apply(png_ref(7)), mirror.apply(pixels())), (refused.clone(), refused.clone()));
+        mirror.provide(content_digest(&PNG), PNG.to_vec()).unwrap();
+        // Loading, then decoding.
+        assert_eq!(mirror.apply(png_ref(7)), refused);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while mirror.decoding.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the file was not loaded");
+            mirror.take_decoded().unwrap();
+        }
+        assert_eq!((mirror.apply(png_ref(7)), mirror.apply(pixels())), (refused.clone(), refused.clone()));
+        finish_decodes(&mut mirror);
+        assert_eq!(mirror.apply(png_ref(7)), refused);
+        // A new connection starts with no key taken.
+        mirror.begin(true);
+        assert_eq!(mirror.apply(png_ref(7)), Ok(()));
     }
 
     #[test]
