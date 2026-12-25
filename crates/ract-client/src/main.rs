@@ -1,19 +1,25 @@
 #[cfg(windows)]
 mod window;
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ract_client::measure::{self, Options};
-use ract_client::{Assets, ClientOptions};
+use ract_client::{Assets, ClientOptions, Endpoint, Fingerprint, Target, TlsConnector};
 
 const HELP: &str = "\
 ract-client: shows an app that a ract-server runs, in a window, or measures it with no window.
 
 Usage:
-  ract-client <ws-address> [asset options]                  open a window (Windows only)
-  ract-client <ws-address> --headless [options] [asset options]   print the measurements, with no window
+  ract-client <server> [server options] [asset options]     open a window (Windows only)
+  ract-client <server> --headless [options] [server options] [asset options]   print the measurements, with no window
+
+The server is wss://HOST:PORT (over TLS), ws://HOST:PORT, or HOST:PORT, which is the same as ws://.
+
+Server options, for wss:// only:
+  --tls-ca PEM          a file of certificate authorities to trust, beside those the system trusts
+  --tls-pin SHA256      accept only the certificate with this SHA-256, in hexadecimal, whoever issued it. ract-server
+                        writes it to its log.
 
 Options for --headless:
   --samples N           events of each kind to measure (default 9)
@@ -32,7 +38,8 @@ Asset options, for fonts and images that the server names as local or as a URL (
 Window option:
   --max-asset-mib N     the largest font, image or frame taken, in MiB (default 64)
 
-The server has no authentication and no TLS yet: connect only to a server on this machine.
+A certificate that is not accepted, and a server that has TLS where this client has none or the other way, end the client:
+it says why, and does not try again. ws:// hides nothing from the network: use it for a server on this machine.
 ";
 
 fn main() {
@@ -49,7 +56,7 @@ fn run() -> Result<(), String> {
         print!("{HELP}");
         return Ok(());
     }
-    let addr: SocketAddr = args[0].parse().map_err(|e| format!("{}: {e}", args[0]))?;
+    let target = target(&args)?;
 
     if !args.iter().any(|a| a == "--headless") {
         let mut options = ClientOptions::default();
@@ -57,11 +64,11 @@ fn run() -> Result<(), String> {
             let value = args.get(at + 1).ok_or("--max-asset-mib needs a number")?;
             options.max_asset_bytes = positive(value, "--max-asset-mib")?.saturating_mul(1 << 20);
         }
-        return open_window(addr, asset_options(&args)?, options);
+        return open_window(target, asset_options(&args)?, options);
     }
 
     let mut opts = Options {
-        addr,
+        target,
         width: 1600,
         height: 1000,
         scale: 1.25,
@@ -90,8 +97,8 @@ fn run() -> Result<(), String> {
             "--width" => opts.width = positive(&value("--width")?, "--width")? as u32,
             "--height" => opts.height = positive(&value("--height")?, "--height")? as u32,
             "--scale" => opts.scale = value("--scale")?.parse().map_err(|_| "--scale expects a number".to_string())?,
-            // Read by `asset_options`, with the rest of the arguments that name where the app's files come from.
-            "--asset-dir" | "--asset-host" => {
+            // Read by `asset_options` and `target`.
+            "--asset-dir" | "--asset-host" | "--tls-ca" | "--tls-pin" => {
                 value(arg.as_str())?;
             }
             other => return Err(format!("unknown option {other}")),
@@ -102,6 +109,27 @@ fn run() -> Result<(), String> {
 
 fn positive(text: &str, name: &str) -> Result<usize, String> {
     text.parse::<usize>().ok().filter(|n| *n >= 1).ok_or(format!("{name} expects a number of at least 1"))
+}
+
+/// The server that the first argument names, with the server options among the others.
+fn target(args: &[String]) -> Result<Target, String> {
+    let endpoint: Endpoint = args[0].parse().map_err(|e: ract_net::NetError| e.to_string())?;
+    let (mut authorities, mut pin) = (None, None);
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--tls-ca" => authorities = Some(rest.next().ok_or("--tls-ca needs a file")?),
+            "--tls-pin" => pin = Some(rest.next().ok_or("--tls-pin needs a SHA-256")?),
+            _ => {}
+        }
+    }
+    let tls = match (authorities, pin) {
+        (None, None) => None,
+        (Some(file), None) => Some(TlsConnector::new(Some(Path::new(file)))),
+        (None, Some(pin)) => Some(pin.parse::<Fingerprint>().and_then(TlsConnector::pinned)),
+        (Some(_), Some(_)) => return Err("--tls-pin accepts one certificate, whoever issued it: leave out --tls-ca".to_string()),
+    };
+    Target::new(endpoint, tls.transpose().map_err(|e| e.to_string())?)
 }
 
 /// The asset options among the arguments: `--asset-dir DIR` and each `--asset-host HOST[:PORT]`.
@@ -122,19 +150,19 @@ fn asset_options(args: &[String]) -> Result<Assets, String> {
 }
 
 #[cfg(windows)]
-fn open_window(addr: SocketAddr, assets: Assets, options: ClientOptions) -> Result<(), String> {
+fn open_window(target: Target, assets: Assets, options: ClientOptions) -> Result<(), String> {
     // Layout and paint go as deep as the screen does, which is deeper than the main thread's stack takes. A thread owns the
     // windows it makes, so the whole window lives on this one.
     std::thread::Builder::new()
         .name("ract-window".to_string())
         .stack_size(aura_core::depth::STACK_BYTES)
-        .spawn(move || window::run(addr, assets, options))
+        .spawn(move || window::run(target, assets, options))
         .map_err(|e| format!("no thread for the window: {e}"))?
         .join()
         .map_err(|_| "the window failed".to_string())?
 }
 
 #[cfg(not(windows))]
-fn open_window(_addr: SocketAddr, _assets: Assets, _options: ClientOptions) -> Result<(), String> {
+fn open_window(_target: Target, _assets: Assets, _options: ClientOptions) -> Result<(), String> {
     Err("the window needs Windows; use --headless to measure without one".to_string())
 }

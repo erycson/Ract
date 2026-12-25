@@ -17,8 +17,8 @@
 //! when the places are full, the session that has waited longest is forgotten to make room for the one that just dropped.
 //! A token that is unknown, wrong or expired gets a new session, and the client is told so.
 //!
-//! There is no authentication and no TLS yet. `serve` binds the listener it is given; the binary binds 127.0.0.1 unless
-//! told otherwise.
+//! With `Options::tls` the server has a certificate and speaks TLS only. There is no authentication yet. `serve` binds the
+//! listener it is given; the binary binds 127.0.0.1 unless told otherwise.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -30,6 +30,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use access::Access;
 use pipe::Start;
 use ract_dom::session::Session;
 use ract_dom::{Fault, JsLimits, STACK_BYTES};
@@ -40,6 +41,7 @@ use ract_remote::{
 };
 use supervisor::Pool;
 
+mod access;
 mod job;
 mod pipe;
 mod profile;
@@ -55,6 +57,8 @@ const TICK: Duration = Duration::from_millis(16);
 /// How long a client has to connect, do the WebSocket handshake and send its `Hello`, all together. The limit is total, not per
 /// read, so a client that trickles its bytes is cut off at it too.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same with TLS, where the client may say nothing for up to 30 s while its system verifies the certificate.
+const TLS_HELLO_TIMEOUT: Duration = Duration::from_secs(45);
 /// How often the end of a session's process is looked for once its pipe has closed.
 const EXIT_LOOK: Duration = Duration::from_millis(1);
 /// How long the accept loop waits after an error from `accept`, before it tries again.
@@ -134,9 +138,22 @@ impl Default for WorkerCommand {
     }
 }
 
+/// The server's certificate chain and its private key, in PEM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsFiles {
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+}
+
 /// How the server is set up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
+    /// The certificate of the server. With one, a client has to use TLS. The files are read again when they change, and the
+    /// connections that are open keep going.
+    pub tls: Option<TlsFiles>,
+    /// How often the files of the server's certificate are looked at for a change, at most. They are looked at when a client
+    /// connects.
+    pub reload_every: Duration,
     /// Live connections served at once. A connection over the limit is closed before its handshake.
     pub max_connections: usize,
     /// How long a dropped session waits for its client to come back.
@@ -193,6 +210,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            tls: None,
+            reload_every: access::DEFAULT_RELOAD_EVERY,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             park_for: DEFAULT_PARK_FOR,
             max_parked: DEFAULT_MAX_PARKED,
@@ -306,7 +325,12 @@ fn serve_from(
     app: AppSpec,
     options: Options,
 ) -> io::Result<()> {
-    options.js_limits().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let invalid = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
+    options.js_limits().map_err(invalid)?;
+    let access = Access::new(&options).map_err(invalid)?;
+    if let Some(tls) = access.tls() {
+        eprintln!("ract-server: the SHA-256 of the certificate is {}", tls.fingerprint());
+    }
     for name in options.pass_env.iter().filter(|name| std::env::var_os(name).is_none()) {
         eprintln!("ract-server: --pass-env {name}: the server's environment has no such variable");
     }
@@ -319,7 +343,7 @@ fn serve_from(
         Isolation::Process => Runner::Process(Pool::start(&app, &options)?),
         Isolation::Thread => Runner::Thread(app),
     });
-    let shared = Arc::new(Shared::new(options));
+    let shared = Arc::new(Shared::new(options, access));
     let active = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, peer) = match accept() {
@@ -330,6 +354,7 @@ fn serve_from(
                 continue;
             }
         };
+        shared.access.refresh();
         if active.load(Ordering::SeqCst) >= limit {
             eprintln!("ract-server: {peer} refused, {limit} connections are open");
             continue;
@@ -410,11 +435,12 @@ impl Table {
 struct Shared {
     table: Mutex<Table>,
     options: Options,
+    access: Access,
 }
 
 impl Shared {
-    fn new(options: Options) -> Self {
-        Self { table: Mutex::new(Table::default()), options }
+    fn new(options: Options, access: Access) -> Self {
+        Self { table: Mutex::new(Table::default()), options, access }
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
@@ -512,9 +538,10 @@ enum Stop {
 
 /// Runs one connection: the handshake, the client's `Hello`, then either a new session or the parked one the token names.
 fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slot) -> Result<(), String> {
-    // The handshake and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
-    let deadline = Instant::now() + HELLO_TIMEOUT;
-    let mut link = Link::accept_by(stream, deadline).map_err(|e| e.to_string())?;
+    // The handshakes and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
+    let tls = shared.access.tls();
+    let deadline = Instant::now() + if tls.is_some() { TLS_HELLO_TIMEOUT } else { HELLO_TIMEOUT };
+    let mut link = Link::accept_with(stream, tls, deadline).map_err(|e| e.to_string())?;
     let waiter = Arc::new(Waiter::new().map_err(|e| format!("nothing to wait on: {e}"))?);
     let (width, height, scale, resume, limit) = match first_message(&mut link, &waiter, deadline)? {
         ClientMsg::Hello { version, width, height, scale, resume, max_asset_bytes } => {

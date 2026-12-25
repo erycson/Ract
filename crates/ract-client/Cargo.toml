@@ -27,3 +27,4 @@ windows.workspace = true
 ract-dom = { path = "../ract-dom" }
 # With its default features off, the backend of the package under test is the only one built.
 ract-server = { path = "../ract-server", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

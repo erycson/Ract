@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use ract_remote::{parse_rule, parse_source, AssetPolicy, PointerMode, Source};
 use ract_server::{
-    load_app, run_worker, serve, Isolation, Options, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED, DEFAULT_PARK_FOR,
+    load_app, run_worker, serve, Isolation, Options, TlsFiles, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED,
+    DEFAULT_PARK_FOR,
 };
 
 /// The first argument of the process of a session, which this program starts itself. It is not in the help.
@@ -14,7 +15,8 @@ const WORKER: &str = "--worker";
 const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
-Usage: ract-server <app-folder> [--addr ADDR] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
+Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
+                   [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
                    [--js-memory-mib N] [--js-turn-secs S] [--pass-env NAME]... [--profile-dir DIR]
@@ -25,6 +27,9 @@ are read as the runner reads them.
 Options:
   --addr ADDR           address to listen on (default 127.0.0.1:7878). Any other address makes the app reachable from
                         the network.
+  --tls-cert PEM        the server's certificate chain, and its private key. With them a client has to connect with wss://.
+  --tls-key PEM         Both or neither. The files are read again when they change, with no restart: they are looked at when
+                        a client connects, at most every 30 s. The log has the SHA-256 that ract-client --tls-pin takes.
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.
   --park-secs S         seconds a dropped client's session is kept for it to come back (default 180).
   --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
@@ -68,8 +73,8 @@ Options:
                         temporary one).
   -h, --help            show this help
 
-Security: there is no authentication and no TLS yet. Anyone who can reach the address can run the app and send it input.
-Keep the default loopback address until both exist.
+Security: there is no authentication yet. Anyone who can reach the address can run the app and send it input. TLS hides the
+connection and proves the server to the client, and does not say who the client is. Keep the default loopback address.
 ";
 
 fn main() {
@@ -112,6 +117,7 @@ fn run() -> Result<(), String> {
     };
     let mut assets_default = Source::Server;
     let mut asset_rules: Vec<(String, Source)> = Vec::new();
+    let (mut certificate, mut key) = (None, None);
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -119,6 +125,8 @@ fn run() -> Result<(), String> {
                 let value = rest.next().ok_or("--addr needs an address")?;
                 addr = value.parse().map_err(|e| format!("--addr {value}: {e}"))?;
             }
+            "--tls-cert" => certificate = Some(PathBuf::from(rest.next().ok_or("--tls-cert needs a file")?)),
+            "--tls-key" => key = Some(PathBuf::from(rest.next().ok_or("--tls-key needs a file")?)),
             "--max-connections" => {
                 let value = rest.next().ok_or("--max-connections needs a number")?;
                 options.max_connections = value
@@ -221,6 +229,12 @@ fn run() -> Result<(), String> {
         }
     }
     let folder = folder.ok_or("no app folder given")?;
+    options.tls = match (certificate, key) {
+        (Some(certificate), Some(key)) => Some(TlsFiles { certificate, key }),
+        (None, None) => None,
+        (Some(_), None) => return Err("--tls-cert needs --tls-key too".to_string()),
+        (None, Some(_)) => return Err("--tls-key needs --tls-cert too".to_string()),
+    };
     let folder = std::fs::canonicalize(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut assets = AssetPolicy::new(assets_default);
     for (prefix, source) in asset_rules {
@@ -238,7 +252,7 @@ fn run() -> Result<(), String> {
     let app = load_app(&folder)?;
 
     if !addr.ip().is_loopback() {
-        eprintln!("ract-server: warning: listening on {addr}, which is not loopback; there is no authentication or TLS");
+        eprintln!("ract-server: warning: listening on {addr}, which is not loopback; there is no authentication");
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;
     // The port the system gave, when the address leaves it to the system.

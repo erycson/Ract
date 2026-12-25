@@ -4,11 +4,15 @@
 //!
 //! A connection can drop. A closed socket is noticed at once. A server that only says nothing may be busy: after the
 //! heartbeat's silence the client says it is not answering, and after `ClientOptions::dead_after` it counts the connection
-//! as dropped. The client then reconnects with a backoff, presenting the session's token so that the server resumes the session. A server that runs
-//! another protocol version refuses the client for good: `poll` fails with the two versions, and nothing is retried. Until the connection
-//! is up again, what the window shows is the overlay: by default a banner over the last frame, and `set_overlay` replaces it.
-//! Input sent while the client is not connected is discarded, unless `ClientOptions::queue_limit` keeps it to send after the
-//! resume. Input is numbered, so the server never runs an event twice even when the client sends it again.
+//! as dropped. The client then reconnects with a backoff, presenting the session's token so that the server resumes the
+//! session. Until the connection is up again, what the window shows is the overlay: by default a banner over the last frame,
+//! and `set_overlay` replaces it. Input sent while the client is not connected is discarded, unless
+//! `ClientOptions::queue_limit` keeps it to send after the resume. Input is numbered, so the server never runs an event twice
+//! even when the client sends it again.
+//!
+//! What another attempt would not change is final: `poll` fails with the reason, and nothing is retried. That is a server that
+//! runs another protocol version, one whose certificate the client does not accept, and one that has TLS where the client has
+//! none or the other way around.
 //!
 //! `Client` is the connection without a window: the tests and the measurements use it. The binary adds a window (Windows),
 //! which draws the list with `aura-render`.
@@ -16,12 +20,12 @@
 mod assets;
 mod banner;
 pub mod measure;
+mod target;
 #[cfg(test)]
 mod tests_tree;
 mod tree;
 
 use std::collections::{HashSet, VecDeque};
-use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -31,6 +35,7 @@ use aura_core::runner::FrameText;
 use aura_core::{ComputedRect, ElementState, MouseButton, WindowEvent};
 use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link, NetError};
+pub use ract_net::{Endpoint, Fingerprint, TlsConnector};
 pub use ract_remote::{PointerMode, Resume};
 use ract_remote::{
     asset_url, decode, encode, refused_version, Assembler, Button, ChunkOf, ClientMsg, Digest, Event, InputEvent, Mirror,
@@ -40,6 +45,7 @@ use ract_remote::{
 pub use assets::Assets;
 use assets::{parse_hosts, read_local, Fetcher};
 pub use banner::banner;
+pub use target::Target;
 pub use tree::{TreeScreen, MAX_PENDING_ACTS};
 
 /// How long `Client::connect` waits for a server to answer. An app that is starting is waited for longer (`start_timeout`).
@@ -151,7 +157,7 @@ pub type Overlay = Box<dyn Fn(ConnState, f32, f32) -> Vec<DisplayCommand>>;
 
 /// A connection to a server, with the client's copy of what it sends and the state of the connection.
 pub struct Client {
-    addr: SocketAddr,
+    target: Target,
     options: ClientOptions,
     /// The window's size and scale as the last resize sent them. A new connection's hello carries them.
     size: (u32, u32, f32),
@@ -232,13 +238,13 @@ fn position_of(event: &Event) -> Option<(f32, f32)> {
 }
 
 impl Client {
-    /// Starts a connection to `addr` for a window of `width` x `height` device pixels at `scale`. Nothing is waited for: the
+    /// Starts a connection to `target`, an address or a `Target`, for a window of `width` x `height` device pixels at `scale`. Nothing is waited for: the
     /// connection is made by `poll`, and it is made again by itself after a drop.
-    pub fn start(addr: SocketAddr, width: u32, height: u32, scale: f32, options: ClientOptions) -> Self {
+    pub fn start(target: impl Into<Target>, width: u32, height: u32, scale: f32, options: ClientOptions) -> Self {
         let now = Instant::now();
         let (fetched_tx, fetched_rx) = mpsc::channel();
         Self {
-            addr,
+            target: target.into(),
             options,
             size: (width, height, scale),
             state: ConnState::Connecting,
@@ -287,13 +293,19 @@ impl Client {
     }
 
     /// Connects, and waits until the first connection is up. Fails after 10 seconds. Used by tests and measurements.
-    pub fn connect(addr: SocketAddr, width: u32, height: u32, scale: f32) -> Result<Self, String> {
-        Self::connect_with(addr, width, height, scale, Assets::default())
+    pub fn connect(target: impl Into<Target>, width: u32, height: u32, scale: f32) -> Result<Self, String> {
+        Self::connect_with(target, width, height, scale, Assets::default())
     }
 
     /// `connect`, with the app's files taken from `assets`.
-    pub fn connect_with(addr: SocketAddr, width: u32, height: u32, scale: f32, assets: Assets) -> Result<Self, String> {
-        let mut client = Self::start(addr, width, height, scale, ClientOptions::default());
+    pub fn connect_with(
+        target: impl Into<Target>,
+        width: u32,
+        height: u32,
+        scale: f32,
+        assets: Assets,
+    ) -> Result<Self, String> {
+        let mut client = Self::start(target, width, height, scale, ClientOptions::default());
         client.set_assets(assets)?;
         let deadline = Instant::now() + CONNECT_WAIT;
         while client.state != ConnState::Online {
@@ -301,7 +313,8 @@ impl Client {
             client.unreported.add(got);
             // An attempt still in progress is a server that is there and starting the app: it has its own deadlines.
             if Instant::now() >= deadline && client.attempt.is_none() {
-                return Err(format!("no connection to {addr} within {} s", CONNECT_WAIT.as_secs()));
+                let server = client.target.endpoint();
+                return Err(format!("no connection to {server} within {} s", CONNECT_WAIT.as_secs()));
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -985,10 +998,10 @@ impl Client {
             return;
         };
         let (tx, rx) = mpsc::channel();
-        let addr = self.addr;
+        let target = self.target.clone();
         let (silence, timeout) = (self.options.attempt_timeout, self.options.start_timeout);
         let spawned = thread::Builder::new().name("ract-connect".to_string()).spawn(move || {
-            let _ = tx.send(attempt(addr, hello, silence, timeout));
+            let _ = tx.send(attempt(&target, hello, silence, timeout));
         });
         match spawned {
             Ok(_) => self.attempt = Some(rx),
@@ -1102,8 +1115,8 @@ impl Client {
     }
 }
 
-/// Why an attempt failed. A refusal is final: the server runs another protocol version, so the next attempt would be refused
-/// too. Any other failure is tried again after the backoff.
+/// Why an attempt failed. A refusal is final, the server's (it runs another protocol version) or the client's (it does not
+/// accept the certificate): the next attempt would end in the same way. Any other failure is tried again after the backoff.
 enum Failed {
     Retry,
     Refused(String),
@@ -1117,9 +1130,21 @@ fn refusal_message(reason: &str) -> String {
     }
 }
 
+/// Whether a connection that was not made may be made by trying again.
+fn failed_to_connect(e: NetError) -> Failed {
+    match e {
+        NetError::Certificate(_)
+        | NetError::PeerSpeaksTls
+        | NetError::PeerSpeaksPlain
+        | NetError::TlsConfig(_)
+        | NetError::Address(_) => Failed::Refused(e.to_string()),
+        _ => Failed::Retry,
+    }
+}
+
 /// One attempt: the TCP connection, the handshake, the hello, and the welcome. It runs on its own thread.
-fn attempt(addr: SocketAddr, hello: Vec<u8>, silence: Duration, timeout: Duration) -> Result<(Link, ServerMsg), Failed> {
-    let mut link = Link::connect(addr).map_err(|_| Failed::Retry)?;
+fn attempt(target: &Target, hello: Vec<u8>, silence: Duration, timeout: Duration) -> Result<(Link, ServerMsg), Failed> {
+    let mut link = target.connect().map_err(failed_to_connect)?;
     link.queue(hello);
     let deadline = Instant::now() + timeout;
     loop {

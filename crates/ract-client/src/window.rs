@@ -2,7 +2,6 @@
 //! window's input back. The window is created as the runner creates its own. A dropped connection does not close it: the
 //! client reconnects, and the overlay says so over the last frame.
 
-use std::net::SocketAddr;
 use std::time::Instant;
 
 use aura_core::runner::device_rect;
@@ -10,13 +9,13 @@ use aura_layout::Color;
 use aura_pal::{Backdrop, ElementState, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
 use aura_pal_win32::{paint_rect, run_event_loop};
 use aura_render::{damage, perf, Renderer};
-use ract_client::{Assets, Client, ClientOptions};
+use ract_client::{Assets, Client, ClientOptions, Target};
 use ract_remote::{Button, Event};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 
 /// Opens the window and runs it until it is closed. The app's files come from `assets` (see `Assets`).
-pub fn run(addr: SocketAddr, assets: Assets, options: ClientOptions) -> Result<(), String> {
+pub fn run(target: Target, assets: Assets, options: ClientOptions) -> Result<(), String> {
     let config = WindowConfig {
         title: "Ract Remote".to_string(),
         width: 1280,
@@ -29,7 +28,7 @@ pub fn run(addr: SocketAddr, assets: Assets, options: ClientOptions) -> Result<(
         let (mut width, mut height) = window.inner_size();
         let mut scale = window.scale_factor();
         let hwnd = window.inner_hwnd();
-        let mut client = Client::start(addr, width, height, scale, options);
+        let mut client = Client::start(target, width, height, scale, options);
         client.set_assets(assets).unwrap_or_else(|e| fatal(&e));
         let mut renderer = Renderer::new(window).unwrap_or_else(|e| fatal(&format!("the renderer: {e}")));
 

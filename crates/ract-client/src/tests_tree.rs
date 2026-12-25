@@ -2,6 +2,7 @@
 //! no socket is opened.
 
 use std::collections::{HashSet, VecDeque};
+use std::net::SocketAddr;
 
 use aura_core::{ElementState, MouseButton, TextFonts, WindowEvent};
 use aura_render::DisplayCommand;
@@ -931,7 +932,7 @@ fn the_deepest_tree_of_mixed_boxes_draws_on_the_windows_stack() {
 /// A client with no connection, which keeps its input, as it is while one drops.
 fn away() -> Client {
     let mut client =
-        Client::start("127.0.0.1:1".parse().unwrap(), SIZE.0, SIZE.1, 1.0, ClientOptions { queue_limit: 32, ..Default::default() });
+        Client::start(SocketAddr::from(([127, 0, 0, 1], 1)), SIZE.0, SIZE.1, 1.0, ClientOptions { queue_limit: 32, ..Default::default() });
     client.start_session(token(), Resume::New, 0, PointerMode::Tree);
     client
 }

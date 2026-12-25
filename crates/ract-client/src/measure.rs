@@ -2,13 +2,12 @@
 //! window. The server's memory per session is read from outside while `hold` keeps the sessions open.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use aura_render::{scroll, DisplayCommand};
 use ract_remote::{Button, Event};
 
-use crate::{Assets, Client, Received};
+use crate::{Assets, Client, Received, Target};
 
 /// How long the first frame may take, including the server's JS start-up.
 const FIRST_FRAME: Duration = Duration::from_secs(60);
@@ -19,7 +18,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    pub addr: SocketAddr,
+    pub target: Target,
     /// The window's size in device pixels, and its scale factor.
     pub width: u32,
     pub height: u32,
@@ -128,7 +127,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
 }
 
 fn connect(opts: &Options) -> Result<Client, String> {
-    Client::connect_with(opts.addr, opts.width, opts.height, opts.scale, opts.assets.clone())
+    Client::connect_with(opts.target.clone(), opts.width, opts.height, opts.scale, opts.assets.clone())
 }
 
 /// The two points the pointer moves between, and the point clicked. They are the first two texts on screen, and the
