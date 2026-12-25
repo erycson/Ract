@@ -24,10 +24,10 @@ const APP: &str = r#"
         const [pick, setPick] = React.useState("a");
         const [shown, setShown] = React.useState(true);
         return <div>
-            <span>{`Count ${count}.`}</span>
-            <span>{`Name ${name}.`}</span>
-            <span>{`Keys ${keys}.`}</span>
-            <span>{`Picked ${pick}.`}</span>
+            <div>{`Count ${count}.`}</div>
+            <div>{`Name ${name}.`}</div>
+            <div>{`Keys ${keys}.`}</div>
+            <div>{`Picked ${pick}.`}</div>
             <button onClick={() => setCount(count + 1)}>Click</button>
             <button onClick={() => setShown(false)}>Hide</button>
             <input value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => setKeys(keys + e.key)} />

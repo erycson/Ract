@@ -611,7 +611,7 @@ const DEEP_APP: &str = r#"
         for (let i = levels - 1; i >= 0; i--) node = e(TAGS[i % 8], { className: NAMES[i % 8] }, node);
         return e("div", null,
             e("span", null, "Count " + count),
-            e("span", null, "Levels " + levels),
+            e("div", null, "Levels " + levels),
             e("button", { onClick: () => setCount(count + 1) }, "Click"),
             e("button", { onClick: () => setLevels(440) }, "Deep"),
             e("button", { onClick: () => setLevels(700) }, "Deeper"),

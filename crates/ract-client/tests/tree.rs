@@ -608,7 +608,7 @@ const DEEP: &str = r#"
         for (let i = levels - 1; i >= 0; i--) node = React.createElement(TAGS[i % 8], { style: STYLES[i % 8] }, node);
         return <div>
             <span>{`Count ${count}`}</span>
-            <span>{`Levels ${levels}`}</span>
+            <div>{`Levels ${levels}`}</div>
             <button onClick={() => setCount(count + 1)}>Click</button>
             <button onClick={() => setLevels(440)}>Deep</button>
             <button onClick={() => setLevels(700)}>Deeper</button>
@@ -646,7 +646,7 @@ const LARGE: &str = r#"
         const areas = mode === "style" ? { gridTemplateAreas: `"${"a".repeat(17000)}"` } : undefined;
         return <div>
             <span>{`Count ${count}`}</span>
-            <span>{`Mode ${mode}.`}</span>
+            <div>{`Mode ${mode}.`}</div>
             <button onClick={() => setCount(count + 1)}>Click</button>
             <button onClick={() => setMode("big")}>Big</button>
             <button onClick={() => setMode("style")}>Styled</button>

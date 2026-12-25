@@ -559,7 +559,7 @@ const HOVERED: &str = r#"
             <div className="card" onMouseEnter={() => add("in")} onMouseLeave={() => add("out")}>
                 <button onClick={() => setCount((n) => n + 1)}>Inside</button></div>
             <button onClick={() => setCount((n) => n + 1)}>Outside</button>
-            <span>{`Log ${log.join(" ")}.`}</span><span>{count > 0 ? "Clicked" : "Rest"}</span></div>;
+            <div>{`Log ${log.join(" ")}.`}</div><div>{count > 0 ? "Clicked" : "Rest"}</div></div>;
     }
 "#;
 
