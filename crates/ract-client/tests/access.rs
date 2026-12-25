@@ -6,8 +6,8 @@ mod certs;
 #[path = "../../ract-server/tests/common/mod.rs"]
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -367,7 +367,85 @@ fn a_client_gets_its_session_once_the_login_service_is_back_and_an_outage_is_no_
     wait_for(&mut client, "Count 0");
 }
 
+/// Waits until the server closes `stream`, to which it sends nothing.
+fn wait_closed(mut stream: TcpStream) {
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    match stream.read(&mut [0; 1]) {
+        Ok(0) => {}
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+        other => panic!("the server did not close the connection: {other:?}"),
+    }
+}
+
+fn an_address_with_too_many_wrong_credentials_is_shut_out_for_a_while() {
+    let folder = Folder::new("tokens-guessed");
+    let tokens = folder.0.join("tokens");
+    std::fs::write(&tokens, "ana:the-secret").unwrap();
+    let window = Duration::from_secs(3);
+    let options = Options { auth: Auth::Tokens(tokens), auth_failures_per_ip: 3, failure_window: window, ..common::options() };
+    let addr = start(options);
+    let mut open = connect(with(addr.into(), "the-secret"));
+
+    // The right credential in between does not start the count again.
+    let began = Instant::now();
+    for credential in ["guess-1", "guess-2", "the-secret", "guess-3"] {
+        if credential == "the-secret" {
+            drop(connect_while(&mut open, with(addr.into(), credential)));
+        } else {
+            assert!(refused(with(addr.into(), credential)).contains("401"));
+        }
+    }
+    let last = Instant::now();
+    assert!(last - began < window, "the test ran too slowly to say anything");
+    // It is closed with nothing said to it, and the session that is open goes on.
+    wait_closed(TcpStream::connect(addr).unwrap());
+    assert!(last.elapsed() < Duration::from_secs(1), "the connection was not closed at once");
+    click(&mut open);
+    wait_for(&mut open, "Count 1");
+
+    // The client tries again by itself until it is let in.
+    drop(connect_while(&mut open, with(addr.into(), "the-secret")));
+    assert!(last.elapsed() >= window - Duration::from_millis(500), "let in after {:?}", last.elapsed());
+}
+
+fn an_address_has_only_so_many_connections_that_have_not_said_hello() {
+    let addr = start(Options { max_connections: 8, pending_per_ip: 2, ..common::options() });
+    // Those with a session do not count.
+    let mut open = connect(addr.into());
+    let silent = [TcpStream::connect(addr).unwrap(), TcpStream::connect(addr).unwrap()];
+    let started = Instant::now();
+    wait_closed(TcpStream::connect(addr).unwrap());
+    assert!(started.elapsed() < Duration::from_secs(5), "it was kept for {:?}", started.elapsed());
+    drop(silent);
+    drop(connect_while(&mut open, addr.into()));
+}
+
+fn a_client_that_stops_in_its_tls_handshake_is_dropped_in_time() {
+    let identity = Authority::new("ract test authority").issue("127.0.0.1");
+    let files = Files::new("silent", &identity);
+    let time = Duration::from_secs(1);
+    let options = Options { tls: Some(files.tls.clone()), hello_timeout: Some(time), max_connections: 2, ..common::options() };
+    let addr = start(options);
+    // Nothing at all, and the first byte of a TLS handshake.
+    let started = Instant::now();
+    let silent = [&[][..], &[0x16]].map(|sent| {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(sent).unwrap();
+        stream
+    });
+    for stream in silent {
+        wait_closed(stream);
+        let kept = started.elapsed();
+        assert!(kept >= time * 9 / 10 && kept < time * 5, "it was kept for {kept:?}");
+    }
+    // The only two places are free again. The app may take longer to start than the client had for its hello.
+    connect(pinned(addr, &identity));
+}
+
 in_both_isolations!(
+    an_address_with_too_many_wrong_credentials_is_shut_out_for_a_while,
+    an_address_has_only_so_many_connections_that_have_not_said_hello,
+    a_client_that_stops_in_its_tls_handshake_is_dropped_in_time,
     a_login_service_says_who_may_have_a_session,
     a_login_service_that_is_slow_or_gone_keeps_the_client_waiting_and_holds_up_no_other,
     a_client_gets_its_session_once_the_login_service_is_back_and_an_outage_is_no_wrong_credential,

@@ -179,6 +179,9 @@ pub struct Options {
     /// How often the files of the server's certificate and of its credentials are looked at for a change, at most. They are
     /// looked at when a client connects.
     pub reload_every: Duration,
+    /// How long a client has for the handshakes and its hello, all together. `None` is 10 s, or 45 s with `tls`: the client may
+    /// say nothing for up to 30 s while its system verifies the certificate.
+    pub hello_timeout: Option<Duration>,
     /// Live connections served at once. A connection over the limit is closed before its handshake.
     pub max_connections: usize,
     /// The connections of one address that may be without their hello at once: one over the limit is closed before its
@@ -251,6 +254,7 @@ impl Default for Options {
             auth_over_plain: false,
             sessions_per_user: 0,
             reload_every: access::DEFAULT_RELOAD_EVERY,
+            hello_timeout: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             pending_per_ip: DEFAULT_PENDING_PER_IP,
             auth_failures_per_ip: DEFAULT_AUTH_FAILURES_PER_IP,
@@ -289,6 +293,11 @@ impl Options {
             ));
         }
         Ok(())
+    }
+
+    /// How long a client has from its connection to its hello.
+    fn hello_time(&self) -> Duration {
+        self.hello_timeout.unwrap_or(if self.tls.is_some() { TLS_HELLO_TIMEOUT } else { HELLO_TIMEOUT })
     }
 
     /// The limits of each session's JavaScript, or why the options cannot be used.
@@ -659,7 +668,7 @@ struct Greeted {
 fn greet(stream: TcpStream, shared: &Shared, pending: &Pending) -> Result<Greeted, (Notice, String)> {
     // The handshakes and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
     let tls = shared.access.tls();
-    let deadline = Instant::now() + if tls.is_some() { TLS_HELLO_TIMEOUT } else { HELLO_TIMEOUT };
+    let deadline = Instant::now() + shared.options.hello_time();
     // A client that is nobody ends here, before anything is set aside for it.
     let mut why = None;
     let accepted = if shared.access.is_restricted() {
@@ -1357,6 +1366,15 @@ mod tests {
         }
         ReactDOM.createRoot(document.getElementById("root")).render(<App />);
     "#;
+
+    #[test]
+    fn a_client_has_longer_for_its_hello_with_tls() {
+        let tls = Some(TlsFiles { certificate: "cert.pem".into(), key: "key.pem".into() });
+        assert_eq!(Options::default().hello_time(), Duration::from_secs(10));
+        assert_eq!(Options { tls: tls.clone(), ..Options::default() }.hello_time(), Duration::from_secs(45));
+        let given = Some(Duration::from_secs(1));
+        assert_eq!(Options { tls, hello_timeout: given, ..Options::default() }.hello_time(), Duration::from_secs(1));
+    }
 
     #[test]
     fn a_thread_the_system_will_not_start_ends_the_connection_and_no_panic() {
