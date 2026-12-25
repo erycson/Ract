@@ -200,7 +200,8 @@ impl Window {
         let received = self.client.poll().expect("the connection");
         self.bytes += received.frame_bytes;
         self.frames += received.frames;
-        if let Some(fonts) = self.fonts.as_mut() {
+        // The window draws only what changed, too.
+        if let Some(fonts) = self.fonts.as_mut().filter(|_| self.client.take_tree_changed()) {
             if let Some(commands) = self.client.draw_tree(fonts).expect("a tree the client can draw") {
                 self.screen = commands;
             }
