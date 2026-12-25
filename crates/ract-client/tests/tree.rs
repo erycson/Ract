@@ -303,7 +303,7 @@ fn a_chat_stays_at_its_end_and_leaves_the_user_where_they_scroll() {
 
     // A scroll in the commit that brings its view back finds the view there.
     window.click("Late");
-    window.until("the list to go", |w| row_at(w, "Message 3").is_none());
+    // The view is gone for 50 ms, which a loaded machine may not show: the message only a new view has says it came back.
     window.until("the list at its end again", |w| row_at(w, "Message 12") == Some(end));
 }
 /// A 2x2 PNG.
