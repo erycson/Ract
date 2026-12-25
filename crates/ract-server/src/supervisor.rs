@@ -347,6 +347,10 @@ fn read_from(pipe: impl Read + Send + 'static, pulse: Pulse, relay: Waker) -> io
 
 /// The most bytes of a worker's own words that go to the log or to a client.
 const MAX_SAID: usize = 512;
+/// What a client is told of a session that did not say itself why it ended.
+const OVER_MEMORY: &str = "the app went over its memory limit";
+const ENDED: &str = "the app ended unexpectedly";
+const STALLED: &str = "the app stopped responding";
 
 /// A worker's own words as they are passed on: cut short, and with nothing that could begin a line of its own.
 fn one_line(said: &str, max: usize) -> String {
@@ -448,6 +452,10 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
         let mut relay = Relay { connection, attached: false, relayed: 0, reported: 0, full_since: None };
         match relay.run(&mut client, &mut worker, shared) {
             Stop::Failed(e) => {
+                // A client that never got a token does not ask for the session.
+                if let Some(reason) = client.untold.take().filter(|_| connection > 1 || relay.attached) {
+                    shared.bury(&token, &reason);
+                }
                 return Err(format!("the session of process {pid}: {e}"));
             }
             // A client that left while the app started never got a token, so its session could not be resumed: it ends here.
@@ -488,18 +496,28 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         let ended = drain_parked(&worker.from, connection)
-            .or_else(|| worker.over_memory().then(|| "over its memory limit".to_string()))
-            .or_else(|| worker.stalled(parked, stall).then(|| "its app stopped responding".to_string()));
+            .or_else(|| worker.over_memory().then(|| ParkedEnd::Told(OVER_MEMORY.to_string())))
+            .or_else(|| worker.stalled(parked, stall).then(|| ParkedEnd::Told(STALLED.to_string())));
         if ended.is_none() && deadline.map_or(true, |deadline| Instant::now() < deadline) {
             continue;
         }
+        let ended = ended.map(|ended| match ended {
+            ParkedEnd::Said { reason, refusal } => (reason, refusal),
+            ParkedEnd::Told(reason) => (reason.clone(), Some(reason)),
+            ParkedEnd::Died => {
+                let reason = cause(worker);
+                (reason.clone(), Some(reason))
+            }
+        });
+        // What the client would have been told if it were here.
+        if let Some((_, Some(told))) = &ended {
+            shared.bury(token, told);
+        }
         // A client that came back at this very moment is in the channel. With a session it gets it, and without one its
-        // connection closes, so that it asks again and is told that the session expired.
+        // connection closes, so that it asks again and is told why the session ended.
         let back = if shared.expired(token) { waiting.recv().ok() } else { None };
         return match ended {
-            Some(reason) => {
-                Err(format!("a session without a client ended: {reason}"))
-            }
+            Some((reason, _)) => Err(format!("a session without a client ended: {reason}")),
             None => Ok(back),
         };
     }
@@ -514,18 +532,34 @@ fn stall_limit(app_stall: Duration, started: bool) -> Duration {
     }
 }
 
+/// How a session without a client came to its end.
+#[derive(Debug, PartialEq, Eq)]
+enum ParkedEnd {
+    /// Its worker said why, and what the client is to be told if anything.
+    Said { reason: String, refusal: Option<String> },
+    /// For this reason, which is also the client's to know.
+    Told(String),
+    /// Its process is gone.
+    Died,
+}
+
 /// Takes some of what a parked worker sends, which was for the connection that is gone, so that the worker is not left
 /// blocked on it. Returns why the session is over, if it is. A worker may send without end, so this takes no more than
 /// `PARKED_BATCH` messages.
-fn drain_parked(from: &mpsc::Receiver<FromWorker>, connection: u64) -> Option<String> {
+fn drain_parked(from: &mpsc::Receiver<FromWorker>, connection: u64) -> Option<ParkedEnd> {
     for _ in 0..PARKED_BATCH {
         match from.try_recv() {
-            Ok(FromWorker::End { reason, .. }) => return Some(one_line(&reason, MAX_SAID)),
+            Ok(FromWorker::End { reason, refusal }) => {
+                let refusal = refusal.map(|refusal| one_line(&refusal, MAX_SAID));
+                return Some(ParkedEnd::Said { reason: one_line(&reason, MAX_SAID), refusal });
+            }
             // One of an earlier connection may still be on its way; no other has been opened.
-            Ok(FromWorker::Attached(number)) if number > connection => return Some(unexpected(number)),
+            Ok(FromWorker::Attached(number)) if number > connection => {
+                return Some(ParkedEnd::Said { reason: unexpected(number), refusal: Some(ENDED.to_string()) });
+            }
             Ok(_) => {}
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => return Some("its process ended".to_string()),
+            Err(TryRecvError::Disconnected) => return Some(ParkedEnd::Died),
         }
     }
     None
@@ -561,9 +595,8 @@ impl Relay {
                 }
                 let started = self.attached || self.connection > 1;
                 if worker.stalled(began, stall_limit(shared.options.app_stall, started)) {
-                    let reason = "the app stopped responding";
-                    turn_away(client, worker, reason);
-                    return Stop::Failed(reason.to_string());
+                    turn_away(client, worker, STALLED);
+                    return Stop::Failed(STALLED.to_string());
                 }
             }
             let full = !client.is_idle();
@@ -619,7 +652,7 @@ impl Relay {
                 Ok(FromWorker::Attached(connection)) => {
                     // The worker answers each connection once, in order: a lower number is for one that is gone.
                     if connection > self.connection || self.attached {
-                        turn_away(client, worker, "the app ended unexpectedly");
+                        turn_away(client, worker, ENDED);
                         return Err(Stop::Failed(unexpected(connection)));
                     }
                     self.attached = connection == self.connection;
@@ -658,20 +691,23 @@ fn unexpected(connection: u64) -> String {
 
 /// The end of a session whose worker is gone, or has to go. The client is told.
 fn died(client: &mut Client, worker: &mut Worker) -> Stop {
-    let reason = if worker.over_memory() {
-        "the app went over its memory limit".to_string()
-    } else {
-        let how = worker.exit().map_or_else(|| "its pipe closed".to_string(), |status| status.to_string());
-        // Asked again: the end may have come before the word of the refused allocation.
-        if worker.over_memory() {
-            "the app went over its memory limit".to_string()
-        } else {
-            eprintln!("ract-server: process {} ended by itself: {how}", worker.child.id());
-            "the app ended unexpectedly".to_string()
-        }
-    };
+    let reason = cause(worker);
     turn_away(client, worker, &reason);
     Stop::Failed(reason)
+}
+
+/// Why a worker is gone, or has to go, in the words its client is told.
+fn cause(worker: &mut Worker) -> String {
+    if worker.over_memory() {
+        return OVER_MEMORY.to_string();
+    }
+    let how = worker.exit().map_or_else(|| "its pipe closed".to_string(), |status| status.to_string());
+    // Asked again: the end may have come before the word of the refused allocation.
+    if worker.over_memory() {
+        return OVER_MEMORY.to_string();
+    }
+    eprintln!("ract-server: process {} ended by itself: {how}", worker.child.id());
+    ENDED.to_string()
 }
 
 /// Ends the worker, then tells its client why: a refusal takes a while to be read, and nothing is left running meanwhile.

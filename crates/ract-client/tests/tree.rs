@@ -869,7 +869,12 @@ fn told_of_the_end(options: Options, spin: Duration, clicks: u32) -> String {
     (0..clicks).for_each(|_| {
         window.click("Work");
     });
-    let deadline = Instant::now() + spin * clicks + Duration::from_secs(30);
+    the_end(&mut window, &states, spin * clicks + Duration::from_secs(30))
+}
+
+/// What the client says when its session ends, which it must within `limit`. Panics if it gets a new session instead.
+fn the_end(window: &mut Window, states: &Mutex<Vec<ConnState>>, limit: Duration) -> String {
+    let deadline = Instant::now() + limit;
     loop {
         if let Err(e) = window.client.poll() {
             return e;
@@ -890,7 +895,6 @@ fn an_app_out_of_memory_after_long_turns_tells_its_client() {
 
 /// A turn longer than the client's `dead_after`, which only a `js_turn` and an `app_stall` above the default allow.
 #[test]
-#[ignore = "a session that ends while its client is away keeps no reason: the client gets a new session and is not told"]
 fn a_session_that_ends_after_its_client_gave_up_on_the_turn_still_says_why() {
     let turn = Some(Duration::from_secs(45));
     let stall = Duration::from_secs(60);
@@ -899,7 +903,35 @@ fn a_session_that_ends_after_its_client_gave_up_on_the_turn_still_says_why() {
     assert!(told.contains("ran out of memory"), "{told}");
 }
 
+/// The connection drops during a turn, which ends the session while the client is away. With the server's times as they are by
+/// default.
+fn a_session_that_ends_while_the_network_is_down_says_why_once_it_is_back() {
+    let spin = Duration::from_secs(4);
+    let app = SPINNER.replace("SPIN", &spin.as_millis().to_string()).replace("LAST", "1");
+    let proxy = Proxy::start(start(&app, Options { js_memory_bytes: Some(128 << 20), ..common::options() }));
+    let mut window = Window::open(proxy.addr);
+    window.until_shown("Count 0");
+    let states = record_states(&mut window.client);
+    assert!(matches!(window.click("Work"), Delivery::Sent(_)));
+    window.poll_for(Duration::from_secs(1));
+    drop_connection(&proxy, &mut window);
+    window.poll_for(spin + Duration::from_secs(1));
+    proxy.set(Mode::Forward);
+    let told = the_end(&mut window, &states, Duration::from_secs(30));
+    assert!(told.contains("the app ran out of memory"), "{told}");
+
+    // It stays that way: the client does not connect again.
+    proxy.set(Mode::Refuse);
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        assert_eq!(window.client.poll().err().as_ref(), Some(&told));
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*states.lock().unwrap(), [ConnState::Reconnecting], "the states since the click");
+}
+
 in_both_isolations!(
+    a_session_that_ends_while_the_network_is_down_says_why_once_it_is_back,
     an_app_out_of_memory_after_long_turns_tells_its_client,
     a_session_over_tls_is_resumed_with_its_place_and_focus_and_each_act_runs_once,
     the_token_of_a_tree_session_is_nothing_to_another_user,

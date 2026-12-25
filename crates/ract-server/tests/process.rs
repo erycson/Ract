@@ -196,6 +196,29 @@ fn a_session_whose_process_dies_ends_alone_and_its_client_is_told() {
 }
 
 #[test]
+fn a_client_that_was_away_when_the_process_of_its_session_died_is_told_when_it_is_back() {
+    let server = Server::start("dies-parked", &[]);
+    let (mut peer, welcome) = server.connect();
+    peer.wait_for_text("Count 0");
+    let pid = server.sessions(1)[0];
+    drop(peer);
+    // The server notices the drop at once, and looks at a session with no client every so often.
+    thread::sleep(Duration::from_millis(500));
+    output("taskkill", &["/F", "/PID", &pid.to_string()]);
+    server.wait_log(1, "ract-server: process ");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let told = loop {
+        match Peer::connect(server.addr, Some(welcome.token.clone())) {
+            Ok((_, back)) => panic!("a session, {:?}, and no reason", back.resume),
+            Err(e) if e.contains("refused") => break e,
+            Err(e) => assert!(Instant::now() < deadline, "no reason: {e}"),
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(told.contains("the app ended unexpectedly"), "{told}");
+}
+
+#[test]
 fn a_program_started_as_a_session_process_that_serves_instead_is_told_so() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("process-recursion");
     std::fs::create_dir_all(&dir).expect("the app's folder");

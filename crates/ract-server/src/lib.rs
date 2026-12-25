@@ -17,6 +17,10 @@
 //! when the places are full, the session that has waited longest is forgotten to make room for the one that just dropped.
 //! A token that is unknown, wrong or expired gets a new session, and the client is told so.
 //!
+//! A session that ends for a reason of its own, such as an app over a limit, tells its client that reason as it closes the
+//! connection. If the client was away, the reason is kept under the session's token for `park_for`, and the client is refused
+//! with it when it comes back.
+//!
 //! With `Options::tls` the server has a certificate and speaks TLS only. With `Options::auth` a client has to say who it is
 //! before it gets anything, and a session is resumed by the user who opened it and by no other; the app reads the name in
 //! `ract.user`. Without it, whoever can connect can run the app. The credentials stay in the server's own process: with
@@ -195,7 +199,8 @@ pub struct Options {
     /// How long a refused credential counts. The log also says a thing of one address, that it is refused or that its
     /// handshake failed, once in this time.
     pub failure_window: Duration,
-    /// How long a dropped session waits for its client to come back.
+    /// How long a dropped session waits for its client to come back. Also how long the reason a session ended for is kept for a
+    /// client that has not heard it.
     pub park_for: Duration,
     /// Dropped sessions waiting at once. 0 turns resuming off: a dropped session ends at once. When the places are full, the
     /// session that has waited longest is forgotten to make room.
@@ -487,11 +492,14 @@ enum Entry {
 }
 
 /// What a token presented on a new connection found, when it did not resume.
+#[derive(Debug, PartialEq, Eq)]
 enum Found {
     /// No session has this token: it never existed, it is wrong, or it expired.
     Unknown,
     /// The session has a connection already, so the token cannot resume a second one.
     Live,
+    /// The session ended for this reason, and its client has not been told.
+    Ended(String),
 }
 
 /// A session, and the user who opened it: "" without authentication.
@@ -500,6 +508,16 @@ struct Held {
     entry: Entry,
 }
 
+/// Why a session ended that could not tell its client.
+struct Ended {
+    user: String,
+    reason: String,
+    at: Instant,
+}
+
+/// The least number of `Ended` that are kept, whatever `Options::max_parked`: they are small.
+const MIN_ENDED: usize = 64;
+
 #[derive(Default)]
 struct Table {
     sessions: HashMap<Vec<u8>, Held>,
@@ -507,6 +525,8 @@ struct Table {
     parked: usize,
     /// How many sessions have parked so far, which numbers each parking.
     parks: u64,
+    /// By the tokens of their sessions, which are no longer in `sessions`.
+    ended: HashMap<Vec<u8>, Ended>,
 }
 
 impl Table {
@@ -564,13 +584,44 @@ impl Shared {
         Some(Forget(self, token.to_vec()))
     }
 
+    /// Keeps the reason that the session with `token` ended for, which its client was not told. Called before the session is
+    /// forgotten, so that a client that comes back finds the one or the other. Those kept too long are dropped here, and the
+    /// oldest when they are too many.
+    fn bury(&self, token: &[u8], reason: &str) {
+        let mut table = self.table();
+        let Table { sessions, ended, .. } = &mut *table;
+        let Some(user) = sessions.get(token).map(|held| held.user.clone()) else {
+            return;
+        };
+        ended.retain(|_, ended| ended.at.elapsed() < self.options.park_for);
+        if ended.len() >= self.options.max_parked.max(MIN_ENDED) {
+            let oldest = ended.iter().min_by_key(|(_, ended)| ended.at).map(|(token, _)| token.clone());
+            oldest.map(|token| ended.remove(&token));
+        }
+        let reason = clip(reason, MAX_REFUSAL_BYTES).to_string();
+        ended.insert(token.to_vec(), Ended { user, reason, at: Instant::now() });
+    }
+
+    /// Why the session with `token` ended, if it was one of `user` and its client was not told.
+    fn why_ended(&self, token: &[u8], user: &str) -> Option<String> {
+        let table = self.table();
+        let ended = table.ended.get(token)?;
+        (ended.user == user && ended.at.elapsed() < self.options.park_for).then(|| ended.reason.clone())
+    }
+
+    /// Forgets why a session ended, once its client was told.
+    fn told(&self, token: &[u8]) {
+        self.table().ended.remove(token);
+    }
+
     /// Gives a connection of `user` to the parked session with `token`. Otherwise the handoff comes back with why. The session
-    /// of another user is not found, so that nobody learns that it exists.
+    /// of another user is not found, so that nobody learns that it exists or did.
     fn resume(&self, token: &[u8], user: &str, handoff: Handoff) -> Result<(), (Handoff, Found)> {
         let mut table = self.table();
         let Table { sessions, parked, .. } = &mut *table;
         let Some(Held { entry, .. }) = sessions.get_mut(token).filter(|held| held.user == user) else {
-            return Err((handoff, Found::Unknown));
+            drop(table);
+            return Err((handoff, self.why_ended(token, user).map_or(Found::Unknown, Found::Ended)));
         };
         let tx = match entry {
             Entry::Live => return Err((handoff, Found::Live)),
@@ -734,6 +785,13 @@ fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: 
                 Ok(()) => return Ok(()),
                 // The connection is dropped here, which closes it: the client tries again after a while.
                 Err((_, Found::Live)) => return Err("the session is in use by another connection".to_string()),
+                // The reason is kept until the client has it for certain: it asks again if this connection drops too.
+                Err(((mut link, _slot, _), Found::Ended(reason))) => {
+                    if refuse_and_drain(&mut link, &reason) {
+                        shared.told(&token);
+                    }
+                    return Err("the session has ended, and the client is told why".to_string());
+                }
                 Err(((back_link, back_slot, _), Found::Unknown)) => {
                     link = back_link;
                     slot = back_slot;
@@ -855,6 +913,9 @@ fn own(
     loop {
         welcome(&mut client, &mut session, &token, kind, shared.options.pointer)?;
         if let Stop::Failed(e) = serve_session(&mut client, &mut session, &mut named, std::mem::take(&mut first), limit) {
+            if let Some(reason) = client.untold.take() {
+                shared.bury(&token, &reason);
+            }
             return Err(e);
         }
         // The connection is gone: its socket closes now, and it no longer counts against the connection limit while the
@@ -948,6 +1009,8 @@ struct Client {
     allowance: MessageAllowance,
     patience: Duration,
     waiter: Arc<Waiter>,
+    /// The reason the client was refused with, when it is not known to have read it.
+    untold: Option<String>,
 }
 
 impl Client {
@@ -958,6 +1021,7 @@ impl Client {
             allowance: MessageAllowance::new(options.max_message_rate),
             patience: options.flood_patience,
             waiter,
+            untold: None,
         }
     }
 
@@ -1019,7 +1083,7 @@ impl Transport for Client {
     }
 
     fn refuse(&mut self, reason: &str) {
-        refuse_and_drain(&mut self.link, reason);
+        self.untold = (!refuse_and_drain(&mut self.link, reason)).then(|| reason.to_string());
     }
 }
 
@@ -1290,19 +1354,21 @@ impl MessageAllowance {
     }
 }
 
-/// Refuses the client with `reason`, then reads what it still sends for a moment (see `REFUSAL_DRAIN`).
-fn refuse_and_drain(link: &mut Link, reason: &str) {
+/// Refuses the client with `reason`, then reads what it still sends for a moment (see `REFUSAL_DRAIN`). Returns whether the
+/// client answered, and so has the reason. A socket that takes the reason says nothing of that: the client may be gone.
+fn refuse_and_drain(link: &mut Link, reason: &str) -> bool {
     if link.refuse(clip(reason, MAX_REFUSAL_BYTES)).is_err() {
-        return;
+        return false;
     }
     let deadline = Instant::now() + REFUSAL_DRAIN;
     while Instant::now() < deadline {
         match link.recv() {
             Ok(Some(_)) => {}
             Ok(None) => thread::sleep(Duration::from_millis(1)),
-            Err(_) => return,
+            Err(e) => return matches!(e, NetError::Refused(_)),
         }
     }
+    false
 }
 
 /// The start of `text`, at most `max` bytes of it, cut between two characters.
@@ -1393,6 +1459,54 @@ mod tests {
         drop(client.join());
     }
 
+    /// The sessions of a server whose options are `options`, with those of `tokens` recorded.
+    fn sessions_of(options: Options, tokens: impl IntoIterator<Item = u8>) -> Shared {
+        let access = Access::new(&options).unwrap();
+        let shared = Shared::new(options, access);
+        for token in tokens {
+            std::mem::forget(shared.insert_live(&[token], "ana").unwrap());
+        }
+        shared
+    }
+
+    #[test]
+    fn the_reasons_kept_are_bounded_and_the_oldest_goes_first() {
+        for (max_parked, kept) in [(0, MIN_ENDED), (70, 70)] {
+            let shared = sessions_of(Options { max_parked, ..Options::default() }, 0..100);
+            for token in 0..100 {
+                shared.bury(&[token], &format!("reason {token}"));
+                shared.forget(&[token]);
+            }
+            assert_eq!(shared.table().ended.len(), kept);
+            let first = 100 - kept as u8;
+            assert_eq!(shared.why_ended(&[first - 1], "ana"), None);
+            assert!((first..100).all(|token| shared.why_ended(&[token], "ana") == Some(format!("reason {token}"))));
+        }
+    }
+
+    #[test]
+    fn a_reason_is_its_users_for_the_time_a_session_is_kept_and_once() {
+        let park_for = Duration::from_millis(200);
+        let shared = sessions_of(Options { park_for, ..Options::default() }, 0..3);
+        shared.bury(&[0], "over a limit");
+        shared.bury(&[9], "of no session");
+        let began = Instant::now();
+        assert_eq!(shared.why_ended(&[0], "bia"), None);
+        assert_eq!(shared.why_ended(&[9], "ana"), None);
+        let found = shared.why_ended(&[0], "ana");
+        assert!(found.as_deref() == Some("over a limit") || began.elapsed() >= park_for, "{found:?}");
+        thread::sleep(park_for);
+        assert_eq!(shared.why_ended(&[0], "ana"), None);
+        shared.bury(&[1], "over a limit");
+        assert!(!shared.table().ended.contains_key(&[0][..]), "one that is over is still kept");
+        shared.told(&[1]);
+        assert!(shared.table().ended.is_empty());
+
+        let shared = sessions_of(Options { park_for: Duration::MAX, ..Options::default() }, 0..1);
+        shared.bury(&[0], &"\u{e9}".repeat(100));
+        assert_eq!(shared.why_ended(&[0], "ana"), Some("\u{e9}".repeat(61)), "no more than is told");
+    }
+
     /// The thread of a connection may be held up after its client was answered, and the client may be back before it ends. Here
     /// it has not ended: what it holds is still held.
     #[test]
@@ -1422,7 +1536,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let mut link = Link::accept(listener.accept().unwrap().0).unwrap();
-            refuse_and_drain(&mut link, "the app ran out of memory");
+            assert!(refuse_and_drain(&mut link, "the app ran out of memory"), "the client's answer did not come");
         });
         let mut client = Link::connect(addr).unwrap();
         // How late the client is, not a wait for the server.

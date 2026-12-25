@@ -476,8 +476,15 @@ impl Link {
     /// The next binary message, or `None` if none has arrived yet. Pings are answered by the library, and one call takes no
     /// more than one of them, so a peer that floods them does not keep the caller here. A close from the peer
     /// is `NetError::Closed`, a close with a refusal's reason is `NetError::Refused`, and any text message is a protocol error.
+    /// The answer to a close carries the same reason, so the side that refused gets `NetError::Refused` too, once the peer has
+    /// read it.
     pub fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
         let read = self.ws.read();
+        if matches!(read, Ok(Message::Close(_))) {
+            // The library would send its answer on the next read, and there may be none. A few bytes, which the socket takes at
+            // once if it takes any.
+            let _ = self.ws.flush();
+        }
         self.drained = matches!(&read, Err(e) if is_would_block(e));
         match read {
             Ok(Message::Binary(bytes)) => {

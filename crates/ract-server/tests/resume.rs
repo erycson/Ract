@@ -1,6 +1,6 @@
 //! The resume protocol, over raw connections with no client library: a dropped session comes back with its state and its input
 //! runs once; a token that is wrong or never issued gets a new session; an expired session is told as such; a live token is
-//! refused; a session is its user's; the parked sessions are capped; a silent client is dropped by the heartbeat and its session waits for it.
+//! refused; a session is its user's; the reason a session ended for waits for a client that was away; the parked sessions are capped; a silent client is dropped by the heartbeat and its session waits for it.
 
 mod common;
 mod peer;
@@ -14,7 +14,14 @@ use ract_net::Heartbeat;
 use ract_remote::{AssetPolicy, PointerMode, Resume, Token};
 use ract_server::{serve, AppSpec, Auth, Options};
 
+/// "Hoard" keeps its turn for a while and then takes more memory than `with_little_memory` gives.
 const APP: &str = r#"
+    const kept = [];
+    function hoard() {
+        const end = Date.now() + 500;
+        while (Date.now() < end) {}
+        for (let i = 0; i < 256; i++) kept.push(new Uint8Array(1 << 22));
+    }
     function App() {
         const [count, setCount] = React.useState(0);
         return (
@@ -22,6 +29,7 @@ const APP: &str = r#"
                 <span>Count {count}</span>
                 <span>{`User [${ract.user}]`}</span>
                 <button onClick={() => setCount(count + 1)}>Click</button>
+                <button onClick={hoard}>Hoard</button>
             </div>
         );
     }
@@ -235,6 +243,72 @@ fn a_user_has_no_more_sessions_than_the_limit() {
     assert_eq!(back.resume, Resume::Expired, "the first session is still there");
 }
 
+fn with_little_memory(options: Options) -> Options {
+    Options { js_memory_bytes: Some(64 << 20), ..options }
+}
+
+/// Opens a session whose app goes over its memory, with a client that is gone before it is told. Returns the session's token,
+/// once the session has had the time to end.
+fn end_unheard(addr: SocketAddr, credential: &str) -> Token {
+    let (mut peer, welcome) = Peer::connect_as(addr, credential, None).expect("a session");
+    peer.wait_for_text("Count 0");
+    peer.click(1, "Hoard");
+    while !peer.link.is_idle() {
+        peer.link.service().expect("the connection");
+    }
+    // The click arrives, and nothing is read any more: whatever the server says from here on is not heard.
+    thread::sleep(Duration::from_millis(100));
+    drop(peer);
+    thread::sleep(Duration::from_secs(1));
+    welcome.token
+}
+
+/// What a client that comes back with `token` is refused with. The session may be about to end, and closes the connection.
+fn told_on_return(addr: SocketAddr, credential: &str, token: &Token) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match Peer::connect_as(addr, credential, Some(token.clone())) {
+            Ok((_, back)) => panic!("a session, {:?}, and no reason", back.resume),
+            Err(e) if e.contains("refused: ") => return e,
+            Err(e) => assert!(Instant::now() < deadline, "no reason: {e}"),
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn a_client_that_was_away_when_its_session_ended_is_told_why_once() {
+    let addr = start(with_little_memory(options()));
+    let token = end_unheard(addr, "any");
+    let told = told_on_return(addr, "any", &token);
+    assert!(told.ends_with("refused: the app ran out of memory"), "{told}");
+    let (_, back) = Peer::connect(addr, Some(token)).expect("a session of its own");
+    assert_eq!(back.resume, Resume::Expired, "the reason was told and is still kept");
+}
+
+fn the_reason_a_session_ended_for_is_kept_as_long_as_a_session_is() {
+    let park_for = Duration::from_secs(5);
+    let addr = start(with_little_memory(Options { park_for, ..options() }));
+    let (heard, late) = (end_unheard(addr, "any"), end_unheard(addr, "any"));
+    // Kept until the first is told, and the second ended about then.
+    let told = told_on_return(addr, "any", &heard);
+    assert!(told.contains("ran out of memory"), "{told}");
+    thread::sleep(park_for + Duration::from_secs(1));
+    let (_, back) = reconnect(addr, &late);
+    assert_eq!(back.resume, Resume::Expired);
+}
+
+fn the_reason_a_session_ended_for_is_for_its_user_alone() {
+    let addr = start(with_little_memory(with_users("ended")));
+    let token = end_unheard(addr, "ana-secret");
+    for _ in 0..2 {
+        let (_, back) = Peer::connect_as(addr, "bia-secret", Some(token.clone())).expect("a session of her own");
+        assert_eq!(back.resume, Resume::Expired);
+        assert_ne!(back.token, token);
+    }
+    let told = told_on_return(addr, "ana-secret", &token);
+    assert!(told.contains("ran out of memory"), "{told}");
+}
+
 fn an_app_without_authentication_has_no_user() {
     let (mut peer, _) = Peer::connect(start(options()), None).expect("a session");
     peer.wait_for_text("User []");
@@ -243,6 +317,9 @@ fn an_app_without_authentication_has_no_user() {
 in_both_isolations!(
     a_session_is_resumed_by_its_user_and_is_not_there_for_another,
     a_user_has_no_more_sessions_than_the_limit,
+    a_client_that_was_away_when_its_session_ended_is_told_why_once,
+    the_reason_a_session_ended_for_is_kept_as_long_as_a_session_is,
+    the_reason_a_session_ended_for_is_for_its_user_alone,
     an_app_without_authentication_has_no_user,
     a_dropped_client_resumes_its_session_and_its_input_runs_once,
     a_token_that_is_wrong_or_never_issued_gets_a_new_session,
