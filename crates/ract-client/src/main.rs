@@ -42,7 +42,7 @@ Window option:
   --max-asset-mib N     the largest font, image or frame taken, in MiB (default 64)
 
 A certificate or a credential that is not accepted, and a server that has TLS where this client has none or the other way, end the client:
-it says why, and does not try again. ws:// hides nothing from the network: use it for a server on this machine.
+it says why, and does not try again. It does try again when the server cannot check the credential now (HTTP 503). ws:// hides nothing from the network: use it for a server on this machine.
 ";
 
 fn main() {
