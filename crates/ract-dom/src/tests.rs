@@ -4003,20 +4003,118 @@ fn a_pointer_handler_does_not_break_the_line_of_a_text_beside_a_block() {
     }
 }
 
-#[test]
-#[ignore = "a CSS :hover style of an inline element inside a text is not applied; a run has no hover style"]
-fn a_css_hover_on_an_inline_element_in_a_text_applies() {
-    let js = r#"function App() { return <div>a <span className="h">b</span><div>block</div></div>; }
-        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#;
-    let mut page = Page::new(".h:hover { color: #ff0000; }", js);
-    page.event(aura_core::WindowEvent::CursorMoved { x: 25.0, y: 10.0 });
-    let (commands, _) = page.frame.draw(&mut page.root, &mut FixedText, (400, 300), 1.0);
-    let red = |cmd: &_| matches!(cmd, aura_render::DisplayCommand::Text { color, .. } if color.r > 0.9 && color.g < 0.1);
-    assert!(commands.iter().any(red), "{commands:?}");
+const HOVER_CSS: &str = ".h:hover { color: #ff0000; } .o:hover { color: #00ff00; } .card:hover .t { color: #ff0000; }\
+    .big:hover { font-size: 32px; } .box:hover { background-color: #00ff00; }";
+
+/// A measure whose widths follow the font size, unlike `FixedText`.
+struct SizedText;
+
+impl aura_core::runner::FrameText for SizedText {
+    fn load_font(&mut self, _font: FontFile) {}
+    fn use_sans_family(&mut self, _family: &str) {}
+    fn measure(&mut self, text: &str, size: f32, _weight: u16, _line_height: f32, _spacing: f32, _max_width: Option<f32>) -> (f32, f32) {
+        (text.chars().count() as f32 * size / 2.0, size)
+    }
+}
+
+fn hover_page(jsx: &str) -> Page {
+    let js = format!(
+        r#"function App() {{ return <div>{jsx}<div>block</div></div>; }}
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+    );
+    Page::new(HOVER_CSS, &js)
+}
+
+/// The text runs of the frame after the pointer moved to (x, y): each with its place and whether it is red or green.
+fn hovering(page: &mut Page, x: f32, y: f32) -> Vec<(String, aura_core::ComputedRect, &'static str)> {
+    page.frame.input(&aura_core::WindowEvent::CursorMoved { x, y });
+    let (commands, _) = page.frame.draw(&mut page.root, &mut SizedText, (400, 300), 1.0);
+    let ink = |r: f32, g: f32| match (r > 0.9, g > 0.9) {
+        (true, false) => "red",
+        (false, true) => "green",
+        _ => "",
+    };
+    commands
+        .into_iter()
+        .filter_map(|command| match command {
+            aura_render::DisplayCommand::Text { text, rect, color, .. } => Some((text.trim().to_string(), rect, ink(color.r, color.g))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The middle of the run of `text`.
+fn middle(page: &mut Page, text: &str) -> (f32, f32) {
+    let runs = hovering(page, 399.0, 299.0);
+    let (_, rect, _) = runs.iter().find(|run| run.0 == text).unwrap_or_else(|| panic!("no {text:?} in {runs:?}"));
+    (rect.x + rect.width / 2.0 - 1.0, rect.y + rect.height / 2.0)
+}
+
+/// The runs with an ink while the pointer is on the run of `on`, as "text:ink".
+fn inked(page: &mut Page, on: &str) -> String {
+    let (x, y) = middle(page, on);
+    let runs = hovering(page, x, y);
+    runs.iter().filter(|run| !run.2.is_empty()).map(|run| format!("{}:{}", run.0, run.2)).collect::<Vec<_>>().join(" ")
 }
 
 #[test]
-#[ignore = "a run has no box, so a ref inside a paragraph measures nothing"]
+fn a_css_hover_on_an_inline_element_in_a_text_applies() {
+    let mut page = hover_page(r#"a <span className="h">b</span> c"#);
+    assert_eq!(inked(&mut page, "b"), "b:red");
+    assert_eq!(inked(&mut page, "a"), "", "the pointer left the element");
+    assert_eq!(inked(&mut page, "block"), "");
+}
+
+#[test]
+fn a_hovered_inline_element_that_wraps_changes_on_each_line() {
+    let mut page = hover_page(r#"<div style={{ width: 100 }}>aaaa <b className="h">bbbb cccc</b></div>"#);
+    assert_eq!(inked(&mut page, "bbbb"), "bbbb:red cccc:red");
+    assert_eq!(inked(&mut page, "cccc"), "bbbb:red cccc:red");
+    assert_eq!(inked(&mut page, "aaaa"), "");
+}
+
+#[test]
+fn nested_inline_elements_hover_from_the_inside_out() {
+    let mut page = hover_page(r#"x <span className="o">out <b className="h">in</b></span> z"#);
+    assert_eq!(inked(&mut page, "in"), "out:green in:red");
+    assert_eq!(inked(&mut page, "out"), "out:green in:green");
+    assert_eq!(inked(&mut page, "x"), "");
+}
+
+#[test]
+fn an_inline_element_hovers_in_a_list_item_and_under_a_hovered_box() {
+    let mut page = hover_page(r#"<ul><li>a <b className="h">b</b> c</li></ul><div className="card">d <span className="t">e</span> f</div>"#);
+    assert_eq!(inked(&mut page, "b"), "b:red");
+    assert_eq!(inked(&mut page, "d"), "e:red", "a rule that names the box above");
+    let mut page = hover_page(r#"<div className="box"><span className="h">alone</span></div>"#);
+    let (x, y) = middle(&mut page, "alone");
+    assert_eq!(inked(&mut page, "alone"), "alone:red");
+    page.frame.input(&aura_core::WindowEvent::CursorMoved { x, y });
+    let (commands, _) = page.frame.draw(&mut page.root, &mut SizedText, (400, 300), 1.0);
+    let green = |command: &aura_render::DisplayCommand| matches!(command, aura_render::DisplayCommand::Quad { style, .. } if style.background_color.g > 0.9 && style.background_color.r < 0.1);
+    assert!(commands.iter().any(green), "the box around the run keeps its own state");
+}
+
+#[test]
+fn a_hover_that_changes_the_size_of_a_text_measures_its_paragraph_again() {
+    let mut page = hover_page(r#"<div style={{ width: 100 }}>aa <b className="big">bbbb</b> cc</div>"#);
+    let at = |runs: &[(String, aura_core::ComputedRect, &'static str)], text: &str| {
+        runs.iter().find(|run| run.0 == text).unwrap_or_else(|| panic!("no {text:?} in {runs:?}")).1
+    };
+    // The first screen was measured by another measure, so the runs are measured again by this one first.
+    let (x, y) = middle(&mut page, "bbbb");
+    hovering(&mut page, x, y);
+    let rest = hovering(&mut page, 399.0, 299.0);
+    let (x, y) = (at(&rest, "bbbb").x + 4.0, at(&rest, "bbbb").y + 4.0);
+    let over = hovering(&mut page, x, y);
+    assert!(at(&over, "bbbb").width > at(&rest, "bbbb").width * 1.5, "{rest:?} {over:?}");
+    assert!(at(&over, "block").y > at(&rest, "block").y, "the box below moves down: {rest:?} {over:?}");
+    let again = hovering(&mut page, 399.0, 299.0);
+    let places = |runs: &[(String, aura_core::ComputedRect, &str)]| runs.iter().map(|run| format!("{run:?}")).collect::<Vec<_>>();
+    assert_eq!(places(&again), places(&rest));
+}
+
+#[test]
 fn a_ref_inside_a_paragraph_is_measured() {
     let mut page = Page::new("", r#"function App() {
             return <p>a <b ref={(el) => { globalThis.measured = el; }}>bcd</b></p>;
@@ -4153,4 +4251,92 @@ fn an_element_deep_in_the_text_beside_a_block_is_measured_and_scrolled_to() {
         page.settle();
         assert!(page.offset("list") >= 240.0, "{open}: scrolled to {}", page.offset("list"));
     }
+}
+
+#[test]
+fn a_client_of_frames_hovers_a_run_without_the_server_unless_its_measure_changes() {
+    use ract_remote::{FrameSender, Mirror, ServerMsg};
+    let client = |jsx: &str| {
+        let mut page = hover_page(jsx);
+        page.frame.interaction.hover_slots = true;
+        let (commands, _) = page.frame.draw(&mut page.root, &mut SizedText, (400, 300), 1.0);
+        let mut mirror = Mirror::default();
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&commands))).unwrap();
+        mirror
+    };
+    let inks = |mirror: &Mirror| {
+        mirror
+            .display()
+            .iter()
+            .filter_map(|command| match command {
+                aura_render::DisplayCommand::Text { text, rect, color, .. } => Some((text.trim().to_string(), *rect, color.r > 0.9)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut mirror = client(r#"a <b className="h">b</b> c"#);
+    assert!(!mirror.needs_pointer());
+    let rect = inks(&mirror).iter().find(|run| run.0 == "b").expect("the run").1;
+    assert!(mirror.pointer(rect.x + 1.0, rect.y + 1.0));
+    assert!(inks(&mirror).iter().all(|run| run.2 == (run.0 == "b")), "{:?}", inks(&mirror));
+    assert!(mirror.pointer(399.0, 299.0));
+    assert!(inks(&mirror).iter().all(|run| !run.2), "{:?}", inks(&mirror));
+
+    assert!(client(r#"a <b className="big">b</b> c"#).needs_pointer(), "only the server can measure the text again");
+}
+
+/// A page of `jsx` beside a block, whose elements with `ref={keep("name")}` are `globalThis.name`.
+fn kept_page(css: &str, jsx: &str) -> Page {
+    let js = format!(
+        r#"const keeps = {{}};
+        const keep = (name) => keeps[name] ??= (el) => {{ globalThis[name] = el; }};
+        function App() {{ return <div>{jsx}<div ref={{keep("below")}}>block</div></div>; }}
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+    );
+    let mut page = Page::new(css, &js);
+    page.settle();
+    page
+}
+
+/// Checks the box of `globalThis.<name>`, as "x y width height".
+fn rect_is(page: &mut Page, name: &str, expected: &str) {
+    page.run(&format!(
+        "(() => {{ const r = {name}.getBoundingClientRect(); const got = [r.x, r.y, r.width, r.height].map(Math.round).join(' ');
+        if (got !== '{expected}') throw Error('{name} is ' + got); }})()"
+    ));
+}
+
+#[test]
+fn a_measured_inline_element_that_wraps_has_the_union_of_its_lines() {
+    let mut page = kept_page("", r#"<div style={{ width: 100 }}>aaaa <b ref={keep("b")}>bbbb cccc</b> dd</div>"#);
+    rect_is(&mut page, "b", "0 0 90 40");
+    rect_is(&mut page, "below", "0 40 400 20");
+}
+
+#[test]
+fn nested_measured_inline_elements_stay_on_their_line() {
+    let mut page = kept_page("", r#"x <span ref={keep("o")}>out <b ref={keep("i")}>in</b></span> z"#);
+    rect_is(&mut page, "o", "20 0 60 20");
+    rect_is(&mut page, "i", "60 0 20 20");
+    rect_is(&mut page, "below", "0 20 400 20");
+}
+
+#[test]
+fn a_measured_inline_element_in_a_list_item_has_its_own_box() {
+    let mut page = kept_page("ul { margin: 0; padding: 0; list-style: none; }", r#"<ul><li>a <b ref={keep("b")}>bcd</b></li></ul>"#);
+    rect_is(&mut page, "b", "20 0 30 20");
+}
+
+#[test]
+fn a_view_scrolls_to_an_inline_element_of_a_paragraph() {
+    let mut page = kept_page(
+        ".s { width: 100px; height: 40px; overflow-y: auto; }",
+        r#"<div className="s"><div>aaaa bbbb cccc dddd eeee <b ref={keep("b")}>ffff</b> gggg hhhh</div></div>"#,
+    );
+    rect_is(&mut page, "b", "50 40 40 20");
+    page.run("b.scrollIntoView()");
+    page.settle();
+    page.draw();
+    assert_eq!(page.offset("s"), 40.0);
+    rect_is(&mut page, "b", "50 0 40 20");
 }

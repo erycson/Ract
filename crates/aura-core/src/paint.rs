@@ -1,5 +1,6 @@
 //! DisplayCommand collection, z-index layering, and hit-target lookup.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,9 +11,10 @@ use aura_render::select::{Look, SelectSlot};
 use aura_render::DisplayCommand;
 
 use crate::calc_tree::CalcTree;
-use crate::element::{ClickHandler, LayoutBox, LayoutHandler};
+use crate::element::{ClickHandler, InlineRun, LayoutBox, LayoutHandler, RunBox, RunHover};
 use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
-use crate::inline::{layout_paragraph, WrapMode};
+use crate::inline::{layout_paragraph, Measure, ParagraphLayout, WrapMode};
+use crate::scrolling::ScrollMetrics;
 use crate::layout_tree::{built_style, BuiltKind, BuiltNode, TextMeasure};
 
 pub(crate) struct CollectCtx<'a> {
@@ -111,6 +113,7 @@ fn paint_over(ctx: &mut CollectCtx<'_>) {
 /// Paints the root of a tree and the contexts that sit over the whole page.
 pub(crate) fn paint_root(ctx: &mut CollectCtx<'_>, root: &BuiltNode) {
     ctx.interaction.begin_pointer_pass();
+    ctx.interaction.begin_hover_pass();
     collect_commands(ctx, root, 0.0, 0.0, false);
     paint_over(ctx);
     run_handlers(std::mem::take(&mut ctx.boxes));
@@ -139,9 +142,14 @@ fn scroll_limit(max_bottom: f32, height: f32) -> f32 {
 /// Gives each measured node of the page its box, and nothing else: no command, no target and no interaction state. The
 /// nodes it reaches and the boxes are the ones `paint_root` has with no pointer on the page. Returns each scroll view it
 /// reaches, with the furthest its content can move.
-pub(crate) fn deliver_boxes(tree: &CalcTree<TextMeasure>, root: &BuiltNode, offsets: &ScrollOffsets) -> Vec<(String, f32)> {
+pub(crate) fn deliver_boxes(
+    tree: &CalcTree<TextMeasure>,
+    root: &BuiltNode,
+    offsets: &ScrollOffsets,
+    measure_text: &mut Measure<'_>,
+) -> Vec<(String, f32)> {
     let (mut boxes, mut views) = (Vec::new(), Vec::new());
-    collect_boxes(tree, root, 0.0, 0.0, offsets, &mut boxes, &mut views);
+    collect_boxes(tree, root, 0.0, 0.0, offsets, measure_text, &mut boxes, &mut views);
     run_handlers(boxes);
     views
 }
@@ -152,6 +160,7 @@ fn collect_boxes(
     parent_x: f32,
     parent_y: f32,
     offsets: &ScrollOffsets,
+    measure_text: &mut Measure<'_>,
     boxes: &mut Boxes,
     views: &mut Vec<(String, f32)>,
 ) {
@@ -161,6 +170,7 @@ fn collect_boxes(
     if draws_nothing(node) {
         return;
     }
+    note_run_boxes(&paragraph_run_boxes(tree, node, rect, measure_text), boxes);
     let mut scroll_y = 0.0;
     match &node.kind {
         // Paint skips a box nobody can see, with all that is in it.
@@ -175,7 +185,7 @@ fn collect_boxes(
     for child in &node.children {
         let fixed = built_style(&child.kind).position_fixed;
         let (x, y) = if fixed { (0.0, 0.0) } else { (rect.x, rect.y - scroll_y) };
-        collect_boxes(tree, child, x, y, offsets, boxes, views);
+        collect_boxes(tree, child, x, y, offsets, measure_text, boxes, views);
     }
 }
 
@@ -208,6 +218,108 @@ fn note_box(
     }
 }
 
+/// Notes the box of each inline element of a paragraph that the app measures.
+fn note_run_boxes(run_boxes: &[(RunBox, ComputedRect)], boxes: &mut Boxes) {
+    for (run_box, rect) in run_boxes {
+        if let RunBox::Measure(on_layout) = run_box {
+            let scroll = ScrollMetrics { client_width: rect.width, client_height: rect.height, scroll_height: rect.height, scroll_top: 0.0 };
+            boxes.push((on_layout.clone(), LayoutBox { rect: *rect, padding: [0.0; 4], border: [0.0; 4], scroll }));
+        }
+    }
+}
+
+/// Where the text of a paragraph goes in its box `rect`.
+fn paragraph_content(layout: &taffy::Layout, rect: ComputedRect) -> ComputedRect {
+    let inset_l = layout.padding.left + layout.border.left;
+    let inset_r = layout.padding.right + layout.border.right;
+    let inset_t = layout.padding.top + layout.border.top;
+    let inset_b = layout.padding.bottom + layout.border.bottom;
+    ComputedRect {
+        x: rect.x + inset_l,
+        y: rect.y + inset_t,
+        width: (rect.width - inset_l - inset_r).max(0.0),
+        height: (rect.height - inset_t - inset_b).max(0.0),
+    }
+}
+
+/// The lines of a paragraph in `content`, broken now unless `lines` has them for this width.
+fn paragraph_lines(
+    lines: &RefCell<Option<(Option<f32>, Rc<ParagraphLayout>)>>,
+    runs: &[InlineRun],
+    style: &Style,
+    content: ComputedRect,
+    measure_text: &mut Measure<'_>,
+) -> Rc<ParagraphLayout> {
+    let mode = if style.white_space_nowrap { WrapMode::NoWrap } else { WrapMode::Normal };
+    // shortcut: paint breaks 2px wider than the box (as push_text does) because Taffy rounds the box up to 1px narrower than measure's width, so text can overhang by up to 2px, upgrade when layout rounding is off or measure receives the rounded box.
+    let max_width = (mode == WrapMode::Normal).then_some(content.width + 2.0);
+    let mut last = lines.borrow_mut();
+    match &*last {
+        Some((width, paragraph)) if *width == max_width => Rc::clone(paragraph),
+        _ => {
+            let paragraph = Rc::new(layout_paragraph(runs, mode, max_width, measure_text));
+            *last = Some((max_width, Rc::clone(&paragraph)));
+            paragraph
+        }
+    }
+}
+
+/// How much of the room a line leaves goes before it.
+fn align_share(style: &Style) -> f32 {
+    match style.text_align {
+        Align::Center => 0.5,
+        Align::End => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// The box of each measured or scrolled-to inline element of a paragraph: the union of its pieces on every line, as
+/// `getBoundingClientRect` of an inline element is in a browser.
+fn union_of_runs(runs: &[InlineRun], paragraph: &ParagraphLayout, content: ComputedRect, share: f32) -> Vec<(RunBox, ComputedRect)> {
+    let mut out: Vec<(RunBox, ComputedRect)> = Vec::new();
+    for line in &paragraph.lines {
+        let offset = (content.width - line.width).max(0.0) * share;
+        for segment in &line.segments {
+            let piece = ComputedRect {
+                x: content.x + offset + segment.x,
+                y: content.y + line.y + segment.y,
+                width: segment.width,
+                height: segment.height,
+            };
+            for run_box in &runs[segment.run].boxes {
+                match out.iter_mut().find(|(known, _)| known.same(run_box)) {
+                    Some((_, all)) => {
+                        let right = (all.x + all.width).max(piece.x + piece.width);
+                        let bottom = (all.y + all.height).max(piece.y + piece.height);
+                        (all.x, all.y) = (all.x.min(piece.x), all.y.min(piece.y));
+                        (all.width, all.height) = (right - all.x, bottom - all.y);
+                    }
+                    None => out.push((run_box.clone(), piece)),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `union_of_runs` for the paragraph `node`, whose box is `rect`. Empty for any other node.
+pub(crate) fn paragraph_run_boxes(
+    tree: &CalcTree<TextMeasure>,
+    node: &BuiltNode,
+    rect: ComputedRect,
+    measure_text: &mut Measure<'_>,
+) -> Vec<(RunBox, ComputedRect)> {
+    let BuiltKind::Paragraph { style, runs, lines, .. } = &node.kind else { return Vec::new() };
+    let Ok(layout) = tree.layout(node.taffy_id) else { return Vec::new() };
+    if runs.iter().all(|run| run.boxes.is_empty()) {
+        return Vec::new();
+    }
+    let runs = tree.context(node.taffy_id).and_then(|leaf| leaf.paragraph.clone()).unwrap_or_else(|| Rc::clone(runs));
+    let content = paragraph_content(layout, rect);
+    let paragraph = paragraph_lines(lines, &runs, style, content, measure_text);
+    union_of_runs(&runs, &paragraph, content, align_share(style))
+}
+
 /// Whether `node` is a `display: none` leaf or view: it has an empty box, and its text must not be drawn there.
 fn draws_nothing(node: &BuiltNode) -> bool {
     built_style(&node.kind).display == DisplayMode::None && !matches!(node.kind, BuiltKind::Quad { .. })
@@ -231,6 +343,7 @@ fn pinned(node: &BuiltNode, hover_slots: bool) -> bool {
             (hover && !client_hover) || select.is_some()
         }
         BuiltKind::Scroll { .. } | BuiltKind::TextInput { .. } => true,
+        BuiltKind::Paragraph { runs, .. } => runs.iter().any(|run| run.boxes.iter().any(|b| matches!(b, RunBox::Measure(_)))),
         _ => false,
     };
     own || node.children.iter().any(|child| pinned(child, hover_slots))
@@ -289,10 +402,6 @@ pub(crate) fn collect_commands(
         } => {
             let idx = ctx.hit_counter;
             ctx.hit_counter += 1;
-            if idx == 0 {
-                // The first quad of a pass is the first one visited, so the regions start empty here.
-                ctx.interaction.begin_hover_pass();
-            }
             let is_hovered = ctx.interaction.is_hovered(idx);
             // A hovered element takes its own hover style. Under a hovered anchor it takes the ancestor-hover style.
             let effective_style =
@@ -661,40 +770,28 @@ pub(crate) fn collect_commands(
                     ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: cb.clone() });
                 }
             }
-            let inset_l = layout.padding.left + layout.border.left;
-            let inset_r = layout.padding.right + layout.border.right;
-            let inset_t = layout.padding.top + layout.border.top;
-            let inset_b = layout.padding.bottom + layout.border.bottom;
-            let content = ComputedRect {
-                x: rect.x + inset_l,
-                y: rect.y + inset_t,
-                width: (rect.width - inset_l - inset_r).max(0.0),
-                height: (rect.height - inset_t - inset_b).max(0.0),
-            };
-            let mode = if style.white_space_nowrap { WrapMode::NoWrap } else { WrapMode::Normal };
-            // shortcut: paint breaks 2px wider than the box (as push_text does) because Taffy rounds the box up to 1px narrower than measure's width, so text can overhang by up to 2px, upgrade when layout rounding is off or measure receives the rounded box.
-            let max_width = (mode == WrapMode::Normal).then_some(content.width + 2.0);
-            let runs = runs.as_slice();
-            let mut last = lines.borrow_mut();
-            let paragraph = match &*last {
-                Some((width, paragraph)) if *width == max_width => Rc::clone(paragraph),
-                _ => {
-                    let paragraph = Rc::new(layout_paragraph(runs, mode, max_width, &mut *ctx.measure_text));
-                    *last = Some((max_width, Rc::clone(&paragraph)));
-                    paragraph
+            let content = paragraph_content(layout, rect);
+            // The runs the box was measured with: after a hover that changed the measure, the hovered ones.
+            let runs_base = runs.as_slice();
+            let measured = ctx.tree.context(node.taffy_id).and_then(|leaf| leaf.paragraph.clone()).unwrap_or_else(|| Rc::clone(runs));
+            let runs = measured.as_slice();
+            // Each inline element with a `:hover` state takes a hover id, as a box does.
+            let mut ids: Vec<(u64, usize)> = Vec::new();
+            for key in runs.iter().filter_map(|run| run.hover.as_deref()).flat_map(|hover| &hover.keys) {
+                if !ids.iter().any(|(known, _)| known == key) {
+                    ids.push((*key, ctx.hit_counter));
+                    ctx.hit_counter += 1;
                 }
-            };
-            let align = match style.text_align {
-                Align::Center => 0.5,
-                Align::End => 1.0,
-                _ => 0.0,
-            };
+            }
+            let paragraph = paragraph_lines(lines, runs, style, content, &mut *ctx.measure_text);
+            let align = align_share(style);
+            note_run_boxes(&union_of_runs(runs, &paragraph, content, align), &mut ctx.boxes);
             let rotation = (style.rotate_deg, rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
             for line in &paragraph.lines {
                 let offset = (content.width - line.width).max(0.0) * align;
                 for segment in &line.segments {
                     let run = &runs[segment.run];
-                    let text_style = &run.style;
+                    let text_style = run_style(run, &ids, interaction, under_hover);
                     // A hidden run keeps the room its line gave it.
                     if text_style.font_size <= 0.0 || hides(text_style, hidden) {
                         continue;
@@ -705,11 +802,24 @@ pub(crate) fn collect_commands(
                         width: segment.width,
                         height: segment.height,
                     };
-                    if text_style.background_color.a > 0.01 {
-                        ctx.commands.push(DisplayCommand::Quad {
-                            rect: seg_rect,
-                            style: Style { background_color: text_style.background_color, ..Default::default() },
-                        });
+                    let hover = run.hover.as_deref();
+                    if let Some(hover) = hover {
+                        for key in &hover.keys {
+                            interaction.add_hover_region(hover_id(&ids, *key), seg_rect);
+                        }
+                    }
+                    let background = |style: &Style| Style { background_color: style.background_color, ..Default::default() };
+                    // A client that resolves hover states needs the quad there even while the run has no background.
+                    let may_paint = |hover: &RunHover| hover.styles.iter().chain(&hover.within).any(|s| s.background_color.a > 0.01);
+                    let empty_slot = interaction.hover_slots && hover.is_some_and(may_paint);
+                    if text_style.background_color.a > 0.01 || empty_slot {
+                        if let Some(hover) = hover.filter(|_| interaction.hover_slots) {
+                            push_run_slots(ctx.commands, interaction, &run.style, hover, &ids, seg_rect, background);
+                        }
+                        ctx.commands.push(DisplayCommand::Quad { rect: seg_rect, style: background(text_style) });
+                    }
+                    if let Some(hover) = hover.filter(|_| interaction.hover_slots) {
+                        push_run_slots(ctx.commands, interaction, &run.style, hover, &ids, seg_rect, Style::clone);
                     }
                     ctx.commands.push(DisplayCommand::Text {
                         // One spare pixel: push_text wraps at the rect width, and measure and paint can round apart.
@@ -739,6 +849,26 @@ pub(crate) fn collect_commands(
                         let specs = run.pointer[span].specs.iter();
                         let _scopes: Vec<_> = specs.map(|spec| interaction.enter_pointer(Some(spec), area)).collect();
                     }
+                }
+            }
+            // A `:hover` rule that changes how much room a text takes has the box measured again, with the runs as
+            // the pointer leaves them. `FrameState` does that and paints once more.
+            if runs.iter().any(|run| run.hover.is_some()) {
+                let base = |index: usize| &runs_base[index].style;
+                let now: Vec<InlineRun> = runs_base
+                    .iter()
+                    .map(|run| InlineRun { style: run_style(run, &ids, interaction, under_hover).clone(), ..run.clone() })
+                    .collect();
+                for (index, run) in runs_base.iter().enumerate() {
+                    if let Some(hover) = run.hover.as_deref() {
+                        if hover.styles.iter().chain(&hover.within).any(|style| font(style) != font(base(index))) {
+                            interaction.note_reflow_ids(hover.keys.iter().map(|key| hover_id(&ids, *key)));
+                        }
+                    }
+                }
+                if now.iter().zip(runs).any(|(now, was)| font(&now.style) != font(&was.style)) {
+                    lines.replace(None);
+                    interaction.note_reflow(node.taffy_id, now);
                 }
             }
         }
@@ -796,6 +926,73 @@ pub(crate) fn collect_commands(
             });
         }
     }
+}
+
+/// The fields of a style that change how much room its text takes.
+fn font(style: &Style) -> (f32, u16, f32, f32) {
+    (style.font_size, style.font_weight, style.line_height, style.letter_spacing)
+}
+
+/// The hover id that the paragraph gave the element of `key`.
+fn hover_id(ids: &[(u64, usize)], key: u64) -> usize {
+    ids.iter().find(|(known, _)| *known == key).map_or(usize::MAX, |(_, id)| *id)
+}
+
+/// The style a run paints with: that of the innermost of its elements under the pointer, else that of a hovered box above.
+fn run_style<'a>(run: &'a InlineRun, ids: &[(u64, usize)], interaction: &InteractionState, under: bool) -> &'a Style {
+    let Some(hover) = run.hover.as_deref() else { return &run.style };
+    let deepest = hover.keys.iter().rposition(|key| interaction.is_hovered(hover_id(ids, *key)));
+    match deepest.and_then(|at| hover.styles.get(at)) {
+        Some(style) => style,
+        None => hover.within.as_ref().filter(|_| under).unwrap_or(&run.style),
+    }
+}
+
+/// The hover slots of one command of a run, right before it, with `drawn` giving the command's style from the run's. One
+/// element, or one inside another, is what a slot can say; more, or a change of measure or visibility, only the server paints.
+fn push_run_slots(
+    commands: &mut Vec<DisplayCommand>,
+    interaction: &InteractionState,
+    base: &Style,
+    hover: &RunHover,
+    ids: &[(u64, usize)],
+    rect: ComputedRect,
+    drawn: impl Fn(&Style) -> Style,
+) {
+    let count = hover.keys.len();
+    let local = (count < 2 || (count == 2 && hover.within.is_none()))
+        && hover.styles.iter().chain(&hover.within).all(|style| {
+            font(style) == font(base)
+                && style.opacity > 0.001
+                && (style.visibility_hidden, style.visibility_visible) == (base.visibility_hidden, base.visibility_visible)
+        });
+    let slot = |slot: HoverSlot| DisplayCommand::Hover(Box::new(slot));
+    // The elements around the innermost one take the pointer over this text too.
+    for key in hover.keys.iter().take(count.saturating_sub(1)) {
+        commands.push(slot(HoverSlot {
+            id: hover_id(ids, *key),
+            region: Some(rect),
+            anchors: Vec::new(),
+            base: Style::default(),
+            hover: None,
+            ancestor: None,
+            local: true,
+        }));
+    }
+    let inner = count.checked_sub(1);
+    let (anchors, ancestor) = match inner {
+        Some(at @ 1..) => (vec![hover_id(ids, hover.keys[at - 1])], hover.styles.get(at - 1)),
+        _ => (interaction.hover_anchor_ids(), hover.within.as_ref()),
+    };
+    commands.push(slot(HoverSlot {
+        id: inner.map_or(usize::MAX, |at| hover_id(ids, hover.keys[at])),
+        region: inner.map(|_| rect),
+        anchors,
+        base: drawn(base),
+        hover: inner.and_then(|at| hover.styles.get(at)).map(&drawn),
+        ancestor: ancestor.map(&drawn),
+        local,
+    }));
 }
 
 /// The hover slot of a quad, or None when no hover style, ancestor-hover style or anchor role can change its paint. The
@@ -1184,8 +1381,8 @@ mod tests {
         let el = Element::Paragraph {
             style: Style { width: Val::Px(200.0), text_align: Align::Center, ..Default::default() },
             runs: vec![
-                InlineRun { text: "Hello ".into(), style: Style::default(), on_click: None, pointer: Box::default() },
-                InlineRun { text: "world".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default() },
+                InlineRun { text: "Hello ".into(), style: Style::default(), on_click: None, pointer: Box::default(), hover: None, boxes: Box::default() },
+                InlineRun { text: "world".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default(), hover: None, boxes: Box::default() },
             ],
             on_click: None,
         };
@@ -1229,8 +1426,8 @@ mod tests {
     fn a_paragraph_with_a_top_border_paints_its_border_quad() {
         // A block with only a top border, holding text and a link: its runs make a paragraph that still paints the border.
         let runs = vec![
-            InlineRun { text: "Have a backup? ".into(), style: Style::default(), on_click: None, pointer: Box::default() },
-            InlineRun { text: "Restore".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default() },
+            InlineRun { text: "Have a backup? ".into(), style: Style::default(), on_click: None, pointer: Box::default(), hover: None, boxes: Box::default() },
+            InlineRun { text: "Restore".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default(), hover: None, boxes: Box::default() },
         ];
         let el = Element::Paragraph {
             style: Style { width: Val::Px(200.0), border_widths: [1.0, 0.0, 0.0, 0.0], border_color: Color::BLACK, ..Default::default() },
@@ -1281,7 +1478,7 @@ mod tests {
                     margin: aura_layout::Edges { left: Val::Px(0.5), ..Default::default() },
                     ..Default::default()
                 },
-                runs: vec![InlineRun { text: "aaaa bbbb".into(), style: Style::default(), on_click: None, pointer: Box::default() }],
+                runs: vec![InlineRun { text: "aaaa bbbb".into(), style: Style::default(), on_click: None, pointer: Box::default(), hover: None, boxes: Box::default() }],
                 on_click: None,
             }],
         };
@@ -1377,7 +1574,7 @@ mod tests {
         };
         let paragraph = Element::Paragraph {
             style: Style::default(),
-            runs: vec![InlineRun { text: TEXT.into(), style: Style::default(), on_click: None, pointer: Box::default() }],
+            runs: vec![InlineRun { text: TEXT.into(), style: Style::default(), on_click: None, pointer: Box::default(), hover: None, boxes: Box::default() }],
             on_click: None,
         };
         let el = Element::Div {
@@ -1594,7 +1791,7 @@ mod tests {
         let span = Element::span(contents(50.0, 10.0), "Hi");
         let paragraph = Element::Paragraph {
             style: contents(50.0, 0.0),
-            runs: vec![InlineRun { text: "Yo".into(), style: Style::default(), on_click: None, pointer: Box::default() }],
+            runs: vec![InlineRun { text: "Yo".into(), style: Style::default(), on_click: None, pointer: Box::default(), hover: None, boxes: Box::default() }],
             on_click: None,
         };
         let fixed = Element::div(Style { width: Val::Px(100.0), height: Val::Px(10.0), ..Default::default() }, None, Vec::new());
@@ -1924,9 +2121,9 @@ mod tests {
         let el = Element::Paragraph {
             style: Style { width: Val::Px(600.0), ..Default::default() },
             runs: vec![
-                InlineRun { text: "Otherwise you can ".into(), style: Style::default(), on_click: None, pointer: Box::default() },
-                InlineRun { text: link.into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default() },
-                InlineRun { text: " and connect it".into(), style: Style::default(), on_click: None, pointer: Box::default() },
+                InlineRun { text: "Otherwise you can ".into(), style: Style::default(), on_click: None, pointer: Box::default(), hover: None, boxes: Box::default() },
+                InlineRun { text: link.into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default(), hover: None, boxes: Box::default() },
+                InlineRun { text: " and connect it".into(), style: Style::default(), on_click: None, pointer: Box::default(), hover: None, boxes: Box::default() },
             ],
             on_click: None,
         };

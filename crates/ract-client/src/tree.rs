@@ -13,7 +13,7 @@ use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::scrolling::{ScrollAction, ScrollAlign};
 use aura_core::{
     ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, LayoutHandler, PointerHandler, PointerKind, PointerSpan,
-    PointerSpec, ScrollViewProps, SelectInfo, Style, Tags, TextChangeHandler, TextInputProps, WindowEvent,
+    PointerSpec, RunBox, RunHover, ScrollViewProps, SelectInfo, Style, Tags, TextChangeHandler, TextInputProps, WindowEvent,
 };
 use aura_render::DisplayCommand;
 use ract_remote::tree::{self, Act, ActKind, Changes, Node, NodeId, Op, Scroll, StyleId, Target, TreeStore, TreeUpdate};
@@ -739,7 +739,7 @@ impl Builder<'_> {
             Node::Background { image, .. } => Element::Background(only(), self.image(image)?),
             Node::Pointer { key, kinds, target, .. } => Element::Pointer(
                 only(),
-                PointerSpec { key: *key, kinds: *kinds, handler: self.pointer(*target) },
+                PointerSpec { key: *key, kinds: *kinds, handler: self.pointer(*target), hover: None },
             ),
             Node::Anchor { key, .. } => Element::Anchor(only(), *key),
         })
@@ -777,7 +777,9 @@ impl Builder<'_> {
     }
 
     fn run(&self, run: &tree::Run) -> Result<InlineRun, WireError> {
-        let host = |host: &tree::PointerHost| PointerSpec { key: host.key, kinds: host.kinds, handler: self.pointer(host.target) };
+        let host = |host: &tree::PointerHost| {
+            PointerSpec { key: host.key, kinds: host.kinds, handler: self.pointer(host.target), hover: None }
+        };
         // The store takes only spans that the text has.
         let span = |span: &tree::PointerSpan| PointerSpan {
             range: span.start as usize..span.end as usize,
@@ -788,7 +790,17 @@ impl Builder<'_> {
             style: self.style(run.style)?,
             on_click: self.click(run.click),
             pointer: run.pointer.iter().map(span).collect(),
+            hover: run.hover.as_ref().map(|hover| self.run_hover(hover)).transpose()?,
+            boxes: run.anchors.iter().map(|key| RunBox::Anchor(*key)).collect(),
         })
+    }
+
+    fn run_hover(&self, hover: &tree::RunHover) -> Result<Box<RunHover>, WireError> {
+        Ok(Box::new(RunHover {
+            keys: hover.keys.clone(),
+            styles: hover.styles.iter().map(|id| self.style(*id)).collect::<Result<_, _>>()?,
+            within: self.optional(hover.within)?,
+        }))
     }
 
     fn click(&self, target: Option<Target>) -> Option<ClickHandler> {

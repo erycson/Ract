@@ -6,7 +6,7 @@ use std::sync::Arc;
 use aura_render::hover::{clip_region, hover_variant, hovered_ids, HoverSlot};
 use aura_render::scroll::{self, ScrollMark};
 use aura_render::select::{self, Outcome, PopupState, SelectPopup, SelectSlot};
-use aura_layout::ComputedRect;
+use aura_layout::{Color, ComputedRect};
 use aura_render::{attach_prepared, content_digest, decode_image_bytes, release_prepared, DisplayCommand};
 
 use crate::decode::{load, Decoded, Done, LoadError, Picture};
@@ -850,14 +850,28 @@ impl Mirror {
         for entry in &self.slots {
             let Some(index) = entry.quad else { continue };
             let slot = &entry.slot;
+            // A slot with no variant only gives the pointer its region.
+            if slot.hover.is_none() && slot.ancestor.is_none() {
+                continue;
+            }
             let hovered = self.hovered.contains(&slot.id);
             let under = slot.anchors.iter().any(|anchor| self.hovered.contains(anchor));
             let style = hover_variant(&slot.base, slot.hover.as_ref(), slot.ancestor.as_ref(), hovered, under);
-            if let Some(DisplayCommand::Quad { style: drawn, .. }) = self.display.get_mut(index) {
-                if *drawn != *style {
+            match self.display.get_mut(index) {
+                Some(DisplayCommand::Quad { style: drawn, .. }) if *drawn != *style => {
                     *drawn = style.clone();
                     changed = true;
                 }
+                // A run of a paragraph: what a local slot may change of its text, none of which moves it.
+                Some(DisplayCommand::Text { color, italic, underline, strikeout, .. }) => {
+                    let ink = Color { a: style.color.a * style.opacity, ..style.color };
+                    let now = (ink, style.font_italic, style.text_underline, style.text_line_through);
+                    if (*color, *italic, *underline, *strikeout) != now {
+                        (*color, *italic, *underline, *strikeout) = now;
+                        changed = true;
+                    }
+                }
+                _ => {}
             }
         }
         changed

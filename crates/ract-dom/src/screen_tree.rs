@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use aura_core::events::HitTarget;
 use aura_core::scrolling::{ScrollAction, ScrollAlign, ScrollRequest};
 use aura_core::{
-    ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, PointerHandler, PointerKind, PointerSpec, SelectInfo, Style,
+    ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, RunBox, PointerHandler, PointerKind, PointerSpec, SelectInfo, Style,
     TextChangeHandler,
 };
-use ract_remote::tree::{ActKind, Image, Node, PointerHost, PointerSpan, Run, Select, Target, Tree, TreeBuilder};
+use ract_remote::tree::{ActKind, RunHover, Image, Node, PointerHost, PointerSpan, Run, Select, Target, Tree, TreeBuilder};
 use ract_remote::tree::{PointerKind as WireKind, Scroll, ScrollAction as WireAction, ScrollAlign as WireAlign, StyleId};
 use ract_remote::{AssetPolicy, ImageSender, ServerMsg};
 
@@ -272,6 +272,8 @@ impl Walk<'_> {
                 self.wrapped(inner)?;
                 Node::Background { image: self.image(image, true) }
             }
+            // A wrapper for hover styles alone is no box: inside a paragraph its runs carry them.
+            Element::Pointer(inner, spec) if spec.kinds == 0 => return self.content(inner),
             Element::Pointer(inner, spec) => {
                 self.wrapped(inner)?;
                 Node::Pointer { key: spec.key, kinds: spec.kinds, target: self.pointer(spec) }
@@ -306,7 +308,21 @@ impl Walk<'_> {
             // A run's text is far shorter than 4 GiB: a message that carries it is at most 8 MiB.
             pointer.push(PointerSpan { start: span.range.start as u32, end: span.range.end as u32, hosts: hosts.collect() });
         }
-        Run { text: run.text.clone(), style: self.builder.style(&run.style), click: self.click(&run.on_click), pointer }
+        let hover = run.hover.as_deref().map(|hover| RunHover {
+            keys: hover.keys.clone(),
+            styles: hover.styles.iter().map(|style| self.builder.style(style)).collect(),
+            within: self.optional(&hover.within),
+        });
+        // The server lays the runs out and calls the measured ones itself, as for a measured node: the client hears only of
+        // the keys it may have to scroll to.
+        let mut anchors = Vec::new();
+        for run_box in run.boxes.iter() {
+            match run_box {
+                RunBox::Measure(_) => self.measured = true,
+                RunBox::Anchor(key) => anchors.push(*key),
+            }
+        }
+        Run { text: run.text.clone(), style: self.builder.style(&run.style), click: self.click(&run.on_click), pointer, hover, anchors }
     }
 
     fn pointer(&mut self, spec: &PointerSpec) -> Target {

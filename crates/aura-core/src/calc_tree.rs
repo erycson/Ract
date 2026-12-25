@@ -167,6 +167,10 @@ impl<C> CalcTree<C> {
         }
     }
 
+    pub(crate) fn context(&self, id: NodeId) -> Option<&C> {
+        self.nodes[usize::from(id)].context.as_ref()
+    }
+
     pub(crate) fn context_mut(&mut self, id: NodeId) -> Option<&mut C> {
         self.nodes[usize::from(id)].context.as_mut()
     }

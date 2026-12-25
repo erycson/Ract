@@ -189,8 +189,8 @@ impl Model {
                 let end = self.text.len() as u32;
                 let pointer = if end > 0 { vec![PointerSpan { start: 0, end, hosts: vec![host] }] } else { Vec::new() };
                 let runs = vec![
-                    Run { text: "of ".into(), style: big, click: None, pointer: Vec::new() },
-                    Run { text: self.text.clone(), style, click, pointer },
+                    Run { text: "of ".into(), style: big, click: None, pointer: Vec::new(), hover: None, anchors: Vec::new() },
+                    Run { text: self.text.clone(), style, click, pointer, hover: None, anchors: Vec::new() },
                 ];
                 Some(Node::Paragraph { style, runs, click })
             }

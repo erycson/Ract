@@ -241,7 +241,7 @@ impl RenderState {
             return Element::span(style, joined);
         }
         let has_class = class_str.is_some();
-        let child_has_block_hint = children.iter().any(|c| match c {
+        let child_has_block_hint = children.iter().map(without_hover).any(|c| match c {
             Element::Span { style: cs, .. } => {
                 cs.margin.top != aura_core::Val::Px(0.0) || cs.max_width != aura_core::Val::Auto
             }
@@ -253,6 +253,7 @@ impl RenderState {
                 .iter()
                 // A clickable text child arrives as an inline Div (propagate_text_style recurses into Div,
                 // not into Button), so an inline Div must count as inline or the parent loses its row.
+                .map(without_hover)
                 .all(|c| matches!(c, Element::Span { .. } | Element::Image(_))
                     || matches!(c, Element::Button { style, .. } if style.inline)
                     || matches!(c, Element::Div { style, .. } if style.inline))
@@ -331,4 +332,12 @@ fn strip_simple_html(html: &str) -> String {
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+}
+
+/// An element as it is but for the wrapper that only carries its hover styles to a paragraph.
+pub(crate) fn without_hover(element: &Element) -> &Element {
+    match element {
+        Element::Pointer(inner, spec) if spec.kinds == 0 => inner,
+        other => other,
+    }
 }
