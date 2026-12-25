@@ -1,6 +1,6 @@
-//! Decoding pictures off the interface thread. A `DecodeQueue` has at most `MAX_WORKERS` threads, started as jobs come in.
-//! A job is the digest of a file and its bytes; its result is taken with `try_recv`. A digest that has a job, or a result
-//! not yet taken, gets no second one.
+//! Reading, checking and decoding files off the interface thread. A `DecodeQueue` has at most `MAX_WORKERS` threads,
+//! started as jobs come in. A job either loads a file and checks its bytes against its digest, or decodes a picture; its
+//! result is taken with `try_recv`. A job that waits, runs or has a result not yet taken gets no second one.
 
 use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -8,13 +8,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use aura_render::Mips;
+use aura_render::{content_digest, Mips};
 
 use crate::Digest;
 
 const MAX_WORKERS: usize = 2;
-/// The decoded bytes of the pictures being decoded or waiting to be taken, at most. A job that does not fit waits for
-/// results to be taken; one larger than this runs alone.
+/// The bytes of the files loaded and the pictures being decoded or waiting to be taken, past which no job starts. A decode
+/// that does not fit waits for results to be taken; one larger than this runs alone.
 const MAX_PENDING_BYTES: usize = 128 * 1024 * 1024;
 
 /// A decoded picture, with the smaller levels it is drawn from when the renderer uses them.
@@ -44,19 +44,53 @@ fn decode_and_prepare(bytes: &[u8]) -> Picture {
     Some(picture)
 }
 type Decode = Box<dyn Fn(&[u8]) -> Picture + Send + Sync>;
+/// Gets the bytes of a file, or None when it cannot be had.
+type Read = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
+
+/// Why a file was not loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadError {
+    Unreadable,
+    /// The bytes do not hash to the file's digest.
+    Mismatch,
+}
+
+/// What a job is for: the decode of a file, or its load for the connection of this number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Decode,
+    Load(u64),
+}
+
+enum Work {
+    Decode(Arc<Vec<u8>>),
+    Load(Read),
+}
 
 struct Job {
-    digest: Digest,
-    bytes: Arc<Vec<u8>>,
-    /// The bytes the picture takes once decoded, as its header says.
-    decoded: usize,
+    key: (Digest, Kind),
+    work: Work,
+    /// The bytes the picture takes once decoded, as its header says. A load's are counted once it has read them.
+    cost: usize,
+}
+
+/// A finished job.
+pub(crate) enum Done {
+    Decoded(Picture),
+    Loaded(u64, Result<Vec<u8>, LoadError>),
+}
+
+struct Finished {
+    key: (Digest, Kind),
+    cost: usize,
+    done: Done,
 }
 
 #[derive(Default)]
 struct State {
     jobs: VecDeque<Job>,
-    /// The digests with a job here, a decode running or a result not taken.
-    active: HashSet<Digest>,
+    /// The jobs waiting here, running, or with a result not taken.
+    active: HashSet<(Digest, Kind)>,
     pending_bytes: usize,
     workers: usize,
     idle: usize,
@@ -80,8 +114,8 @@ impl Shared {
 /// it has finished.
 pub struct DecodeQueue {
     shared: Arc<Shared>,
-    sender: Sender<(Digest, usize, Picture)>,
-    results: Receiver<(Digest, usize, Picture)>,
+    sender: Sender<Finished>,
+    results: Receiver<Finished>,
 }
 
 impl std::fmt::Debug for DecodeQueue {
@@ -111,11 +145,26 @@ impl DecodeQueue {
     /// Asks for the picture in `bytes`, whose digest is `digest` and which takes `decoded` bytes once decoded. Never waits.
     /// Returns false, with nothing queued, when there is no thread to decode it.
     pub(crate) fn submit(&mut self, digest: Digest, bytes: Arc<Vec<u8>>, decoded: usize) -> bool {
-        let mut state = self.shared.lock();
-        if !state.active.insert(digest) {
-            return true;
+        self.push(Job { key: (digest, Kind::Decode), work: Work::Decode(bytes), cost: decoded }).is_ok()
+    }
+
+    /// Asks for the bytes `read` gets, checked against `digest`, for the connection `generation`. Never waits. Gives `read`
+    /// back when there is no thread to run it.
+    pub(crate) fn load(&mut self, digest: Digest, generation: u64, read: Read) -> Result<(), Read> {
+        match self.push(Job { key: (digest, Kind::Load(generation)), work: Work::Load(read), cost: 0 }) {
+            Err(Work::Load(read)) => Err(read),
+            _ => Ok(()),
         }
-        state.jobs.push_back(Job { digest, bytes, decoded });
+    }
+
+    /// Queues `job`, unless one of its key is there already. Gives the work back when there is no thread for it.
+    fn push(&mut self, job: Job) -> Result<(), Work> {
+        let mut state = self.shared.lock();
+        if !state.active.insert(job.key) {
+            return Ok(());
+        }
+        let key = job.key;
+        state.jobs.push_back(job);
         if state.workers < MAX_WORKERS && state.idle < state.jobs.len() {
             let (shared, sender) = (Arc::clone(&self.shared), self.sender.clone());
             match thread::Builder::new().name("ract-decode".to_string()).spawn(move || work(&shared, &sender)) {
@@ -124,28 +173,30 @@ impl DecodeQueue {
             }
         }
         if state.workers == 0 {
-            state.jobs.pop_back();
-            state.active.remove(&digest);
-            return false;
+            state.active.remove(&key);
+            return match state.jobs.pop_back() {
+                Some(job) => Err(job.work),
+                None => Ok(()),
+            };
         }
         drop(state);
         self.shared.changed.notify_all();
-        true
+        Ok(())
     }
 
-    /// The next finished picture, if there is one.
-    pub(crate) fn try_recv(&mut self) -> Option<(Digest, Picture)> {
+    /// The next finished job, if there is one.
+    pub(crate) fn try_recv(&mut self) -> Option<(Digest, Done)> {
         let result = self.results.try_recv().ok()?;
         Some(self.taken(result))
     }
 
-    fn taken(&mut self, (digest, decoded, picture): (Digest, usize, Picture)) -> (Digest, Picture) {
+    fn taken(&mut self, Finished { key, cost, done }: Finished) -> (Digest, Done) {
         let mut state = self.shared.lock();
-        state.active.remove(&digest);
-        state.pending_bytes -= decoded;
+        state.active.remove(&key);
+        state.pending_bytes -= cost;
         drop(state);
         self.shared.changed.notify_all();
-        (digest, picture)
+        (key.0, done)
     }
 
     /// Drops the jobs not started. One that is running still gives its result.
@@ -153,7 +204,7 @@ impl DecodeQueue {
         let mut state = self.shared.lock();
         let State { jobs, active, .. } = &mut *state;
         for job in jobs.drain(..) {
-            active.remove(&job.digest);
+            active.remove(&job.key);
         }
     }
 
@@ -163,10 +214,10 @@ impl DecodeQueue {
         !self.shared.lock().active.is_empty()
     }
 
-    /// Waits for the next finished picture.
+    /// Waits for the next finished job.
     #[cfg(test)]
-    pub(crate) fn recv(&mut self) -> (Digest, Picture) {
-        let result = self.results.recv_timeout(std::time::Duration::from_secs(10)).expect("a decoded picture");
+    fn recv(&mut self) -> (Digest, Done) {
+        let result = self.results.recv_timeout(std::time::Duration::from_secs(10)).expect("a finished job");
         self.taken(result)
     }
 }
@@ -181,8 +232,8 @@ impl Drop for DecodeQueue {
     }
 }
 
-/// One thread: takes the jobs in order, each once its picture fits under the limit.
-fn work(shared: &Shared, results: &Sender<(Digest, usize, Picture)>) {
+/// One thread: takes the jobs in order, each once it fits under the limit.
+fn work(shared: &Shared, results: &Sender<Finished>) {
     loop {
         let job = {
             let mut state = shared.lock();
@@ -192,7 +243,7 @@ fn work(shared: &Shared, results: &Sender<(Digest, usize, Picture)>) {
                 }
                 let pending = state.pending_bytes;
                 if let Some(job) = state.jobs.front() {
-                    if pending == 0 || pending.saturating_add(job.decoded) <= shared.limit {
+                    if pending == 0 || pending.saturating_add(job.cost) <= shared.limit {
                         break;
                     }
                 }
@@ -201,15 +252,38 @@ fn work(shared: &Shared, results: &Sender<(Digest, usize, Picture)>) {
                 state.idle -= 1;
             }
             let Some(job) = state.jobs.pop_front() else { continue };
-            state.pending_bytes += job.decoded;
+            state.pending_bytes += job.cost;
             job
         };
-        // A decoder that panics fails its picture, so that nothing waits for it for ever.
-        let picture = catch_unwind(AssertUnwindSafe(|| (shared.decode)(&job.bytes))).unwrap_or(None);
-        if results.send((job.digest, job.decoded, picture)).is_err() {
+        let Job { key, work, mut cost } = job;
+        let done = match (work, key.1) {
+            (Work::Load(read), Kind::Load(generation)) => {
+                let loaded = load(key.0, read);
+                if let Ok(bytes) = &loaded {
+                    cost = bytes.len();
+                    shared.lock().pending_bytes += cost;
+                }
+                Done::Loaded(generation, loaded)
+            }
+            // A decoder that panics fails its picture, so that nothing waits for it for ever.
+            (Work::Decode(bytes), _) => {
+                Done::Decoded(catch_unwind(AssertUnwindSafe(|| (shared.decode)(&bytes))).unwrap_or(None))
+            }
+            (Work::Load(_), Kind::Decode) => continue,
+        };
+        if results.send(Finished { key, cost, done }).is_err() {
             return;
         }
     }
+}
+
+/// The bytes `read` gets, when they hash to `digest`.
+pub(crate) fn load(digest: Digest, read: Read) -> Result<Vec<u8>, LoadError> {
+    let bytes = catch_unwind(AssertUnwindSafe(read)).ok().flatten().ok_or(LoadError::Unreadable)?;
+    if content_digest(&bytes) != digest {
+        return Err(LoadError::Mismatch);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -238,14 +312,21 @@ mod tests {
         assert!(queue.submit([n; 32], Arc::new(vec![n]), decoded));
     }
 
+    /// The next finished job, which is a decode.
+    fn decoded(queue: &mut DecodeQueue) -> (Digest, Option<Vec<u8>>) {
+        match queue.recv() {
+            (digest, Done::Decoded(picture)) => (digest, picture.map(|p| p.rgba)),
+            (_, Done::Loaded(..)) => panic!("a load"),
+        }
+    }
+
     #[test]
     fn a_digest_asked_for_twice_is_decoded_once() {
         let (mut queue, started, gate) = gated(usize::MAX);
         submit(&mut queue, 1, 4);
         submit(&mut queue, 1, 4);
         gate.send(()).unwrap();
-        let (digest, picture) = queue.recv();
-        assert_eq!((digest, picture.map(|p| p.rgba)), ([1; 32], Some(vec![1; 4])));
+        assert_eq!(decoded(&mut queue), ([1; 32], Some(vec![1; 4])));
         assert_eq!(started.try_iter().collect::<Vec<_>>(), [1]);
         // Once its result is taken, it may be asked for again.
         submit(&mut queue, 1, 4);
@@ -297,7 +378,29 @@ mod tests {
     fn a_decoder_that_panics_fails_its_picture() {
         let mut queue = DecodeQueue::with(Box::new(|_| panic!("a decoder that fails")), usize::MAX);
         assert!(queue.submit([1; 32], Arc::new(Vec::new()), 4));
-        let (digest, picture) = queue.recv();
-        assert!(digest == [1; 32] && picture.is_none());
+        assert_eq!(decoded(&mut queue), ([1; 32], None));
+    }
+
+    #[test]
+    fn a_load_runs_on_another_thread_and_checks_the_digest() {
+        let mut queue = DecodeQueue::new();
+        let bytes = b"a file".to_vec();
+        let digest = content_digest(&bytes);
+        let cases: [(Digest, Option<Vec<u8>>, Result<Vec<u8>, LoadError>); 3] = [
+            (digest, Some(bytes.clone()), Ok(bytes.clone())),
+            ([1; 32], Some(bytes), Err(LoadError::Mismatch)),
+            ([2; 32], None, Err(LoadError::Unreadable)),
+        ];
+        let caller = thread::current().id();
+        for (digest, file, expected) in cases {
+            let read = move || {
+                assert_ne!(thread::current().id(), caller);
+                file
+            };
+            assert!(queue.load(digest, 0, Box::new(read)).is_ok());
+            let (of, Done::Loaded(0, loaded)) = queue.recv() else { panic!("a load") };
+            assert_eq!((of, loaded), (digest, expected));
+        }
+        assert_eq!(queue.shared.lock().pending_bytes, 0);
     }
 }

@@ -599,8 +599,10 @@ impl Client {
         let mut got = Received::default();
         self.collect_attempt()?;
         self.collect_fetches();
-        // The window polls on each tick, so a decoded picture is drawn at the next one.
-        self.mirror.take_decoded();
+        // The window polls on each tick, so what the decode threads finished is taken in at the next one.
+        for digest in self.mirror.take_decoded().map_err(|e| e.to_string())? {
+            self.want(digest);
+        }
         if self.link.is_some() {
             self.pump(&mut got)?;
             // An answer makes room for the acts and the scrolls that waited for one.
@@ -633,8 +635,7 @@ impl Client {
                     continue;
                 }
             };
-            if self.mirror.provide(digest, bytes).is_err() {
-                eprintln!("ract-client: a fetched file does not match its digest; the server sends it");
+            if !self.mirror.obtain(digest, move || Some(bytes)) {
                 self.want(digest);
             }
         }
@@ -651,8 +652,11 @@ impl Client {
                 // Asked for rather than pushed, so that a file the client has is not sent again when it reconnects.
                 Via::Server => self.want(need.digest),
                 Via::Local => {
-                    let bytes = self.assets.dir.as_deref().and_then(|dir| read_local(dir, &need.path));
-                    if !bytes.is_some_and(|bytes| self.mirror.provide(need.digest, bytes).is_ok()) {
+                    let asked = self.assets.dir.clone().is_some_and(|dir| {
+                        let path = need.path.clone();
+                        self.mirror.obtain(need.digest, move || read_local(&dir, &path))
+                    });
+                    if !asked {
                         self.want(need.digest);
                     }
                 }
