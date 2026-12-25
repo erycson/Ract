@@ -215,7 +215,7 @@ pub struct Options {
     pub max_message_rate: u32,
     /// How long a client may keep its allowance used up before it is disconnected with that reason.
     pub flood_patience: Duration,
-    /// Where the sessions run. The options below are for `Isolation::Process` only.
+    /// Where the sessions run. The options below are for `Isolation::Process` only, unless they say otherwise.
     pub isolation: Isolation,
     /// The program of a session's process.
     pub worker: WorkerCommand,
@@ -227,7 +227,8 @@ pub struct Options {
     pub session_memory_bytes: usize,
     /// How long the app of a session's process may run without returning, as in a loop that does not end, before the session
     /// ends and its client is told. It counts while the session waits for its client too. Under 3 s is taken as 3 s, and
-    /// an app that is starting has at least 2 minutes, as long as `ract-client` waits for it. 0 sets no limit.
+    /// an app that is starting has at least 2 minutes, as long as `ract-client` waits for it. 0 sets no limit. With
+    /// `Isolation::Thread` nothing ends such an app, and this only bounds `js_turn`.
     pub app_stall: Duration,
     /// The memory the QuickJS heap of a session may hold, in bytes, and that of each Web Worker it starts. The session of an
     /// app that asks for more ends with that reason. `None` is three quarters of `session_memory_bytes`, or
@@ -322,9 +323,9 @@ impl Options {
             0 => DEFAULT_JS_MEMORY_BYTES,
             session => session / 4 * 3,
         });
-        // Only a session's process has the watchdog, which must not end it before the app is told.
-        let stall = (self.isolation == Isolation::Process && !self.app_stall.is_zero())
-            .then(|| self.app_stall.max(supervisor::MIN_APP_STALL));
+        // The watchdog of a session's process must not end it before the app is told. A session in a thread has none, and is
+        // held to the same, so that the options mean one thing wherever it runs.
+        let stall = (!self.app_stall.is_zero()).then(|| self.app_stall.max(supervisor::MIN_APP_STALL));
         let turn = match (self.js_turn, stall) {
             (Some(turn), Some(stall)) if turn >= stall => {
                 return Err(format!(

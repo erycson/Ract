@@ -888,13 +888,13 @@ fn an_app_out_of_memory_after_long_turns_tells_its_client() {
     assert!(told.contains("ran out of memory"), "{told}");
 }
 
-/// A turn longer than the client's `dead_after`, which only a `js_turn` above the default allows. A server of thread isolation
-/// takes one above `app_stall` too, which a server of process isolation refuses.
+/// A turn longer than the client's `dead_after`, which only a `js_turn` and an `app_stall` above the default allow.
 #[test]
 #[ignore = "a session that ends while its client is away keeps no reason: the client gets a new session and is not told"]
 fn a_session_that_ends_after_its_client_gave_up_on_the_turn_still_says_why() {
     let turn = Some(Duration::from_secs(45));
-    let options = Options { isolation: Isolation::Thread, js_turn: turn, ..Options::default() };
+    let stall = Duration::from_secs(60);
+    let options = Options { isolation: Isolation::Thread, js_turn: turn, app_stall: stall, ..Options::default() };
     let told = told_of_the_end(options, Duration::from_secs(33), 1);
     assert!(told.contains("ran out of memory"), "{told}");
 }

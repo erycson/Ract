@@ -713,11 +713,12 @@ fn a_session_process_is_given_only_the_variables_asked_for() {
 #[test]
 fn options_that_cannot_be_used_stop_the_server_before_it_serves() {
     for (args, said) in [
-        (["--pass-env", "AWS_*"], "not the name of one environment variable"),
-        (["--js-turn-secs", "30"], "must be under the app stall time"),
-        (["--js-memory-mib", "1024"], "must be under the session memory limit"),
+        (&["--pass-env", "AWS_*"][..], "not the name of one environment variable"),
+        (&["--js-turn-secs", "30"], "must be under the app stall time"),
+        (&["--js-turn-secs", "30", "--isolation", "thread"], "must be under the app stall time"),
+        (&["--js-memory-mib", "1024"], "must be under the session memory limit"),
     ] {
-        let log = failure(&["--addr", "127.0.0.1:0", args[0], args[1]]);
+        let log = failure(&[&["--addr", "127.0.0.1:0"], args].concat());
         assert!(log.contains(said), "{log}");
     }
 }
