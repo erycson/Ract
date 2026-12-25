@@ -780,6 +780,25 @@ impl RenderState {
         s
     }
 
+    /// Whether an inline style sets a flex display and no direction of its own.
+    pub(crate) fn implies_row(&self, val: &Value<'_>) -> bool {
+        let is_flex = |display: &str| {
+            let display = display.strip_suffix("!important").unwrap_or(display.trim()).trim();
+            matches!(display, "flex" | "inline-flex")
+        };
+        if let Some(object) = val.as_object() {
+            let get = |key: &str| object.get::<_, Value<'_>>(key).ok().and_then(|v| val_to_str(&v));
+            get("display").is_some_and(|d| is_flex(&self.stylesheet.resolve_value(&d)))
+                && get("flexDirection").or_else(|| get("flex-direction")).is_none()
+        } else {
+            let Some(text) = val_to_str(val) else { return false };
+            let declared = |name: &str| {
+                text.split(';').filter_map(|d| d.split_once(':')).rfind(|(prop, _)| prop.trim() == name).map(|(_, v)| v)
+            };
+            declared("display").is_some_and(|d| is_flex(&self.stylesheet.resolve_value(d.trim()))) && declared("flex-direction").is_none()
+        }
+    }
+
     pub(crate) fn apply_js_style<'js>(&mut self, _ctx: &Ctx<'js>, style: &mut Style, val: &Value<'js>) {
         if let Some(arr_or_obj) = val.as_object() {
             for key_str in arr_or_obj.keys::<String>().flatten() {

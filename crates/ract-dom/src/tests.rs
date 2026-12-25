@@ -3944,11 +3944,161 @@ fn an_element_deep_in_the_text_beside_a_block_hears_the_pointer() {
 }
 
 #[test]
-#[ignore = "a run of a paragraph has no box, so an element in it that hears the pointer in a style of its own never does"]
 fn an_element_of_another_style_in_a_text_hears_the_pointer() {
-    for block in ["<div>a <b onMouseEnter={enter}>b</b></div>", "<div>a <b onMouseEnter={enter}>b</b><div>block</div></div>"] {
-        assert!(entered(block), "{block}");
+    for tag in ["b", "span style={{ color: 'red' }}", "a", "i", "em", "strong", "code"] {
+        let name = tag.split(' ').next().unwrap();
+        let text = format!("a <{tag} onMouseEnter={{enter}}>b</{name}>");
+        for block in [format!("<div>{text}</div>"), format!("<div>{text}<div>block</div></div>"), format!("<ul><li>{text}</li></ul>")] {
+            assert!(entered(&block), "{block}");
+        }
     }
+}
+
+#[test]
+fn a_pointer_handler_does_not_break_the_line_of_a_text_beside_a_block() {
+    // As Edge lays them out: the text on one line, and the block on the next.
+    for (open, close) in [("<div>", "</div>"), ("<ul style={{ padding: 0, margin: 0 }}><li>", "</li></ul>")] {
+        let lines = |span: &str| painted_lines(&format!("{open}a {span}<div>block</div>{close}"));
+        let drawn = lines("<span onMouseEnter={() => {}}>b</span>");
+        assert_eq!(drawn, lines("<span>b</span>"), "{open}");
+        assert_eq!(drawn.len(), 2, "{drawn:?}");
+        let mut page = text_page(&format!(
+            r#"{open}a <span onMouseEnter={{say("in")}} onMouseLeave={{say("out")}}>b</span><div>block</div>{close}"#
+        ));
+        moves(&mut page, &[(5.0, 10.0), (35.0, 10.0), (25.0, 30.0)], "");
+        moves(&mut page, &[(25.0, 10.0)], "in");
+        moves(&mut page, &[(35.0, 10.0)], "out");
+    }
+}
+
+#[test]
+#[ignore = "a CSS :hover style of an inline element inside a text is not applied; a run has no hover style"]
+fn a_css_hover_on_an_inline_element_in_a_text_applies() {
+    let js = r#"function App() { return <div>a <span className="h">b</span><div>block</div></div>; }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#;
+    let mut page = Page::new(".h:hover { color: #ff0000; }", js);
+    page.event(aura_core::WindowEvent::CursorMoved { x: 25.0, y: 10.0 });
+    let (commands, _) = page.frame.draw(&mut page.root, &mut FixedText, (400, 300), 1.0);
+    let red = |cmd: &_| matches!(cmd, aura_render::DisplayCommand::Text { color, .. } if color.r > 0.9 && color.g < 0.1);
+    assert!(commands.iter().any(red), "{commands:?}");
+}
+
+#[test]
+#[ignore = "a run has no box, so a ref inside a paragraph measures nothing"]
+fn a_ref_inside_a_paragraph_is_measured() {
+    let mut page = Page::new("", r#"function App() {
+            return <p>a <b ref={(el) => { globalThis.measured = el; }}>bcd</b></p>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#);
+    page.run("if (!(measured.getBoundingClientRect().width >= 30)) throw Error('width ' + measured.getBoundingClientRect().width);");
+}
+
+#[test]
+fn an_inline_flex_display_is_a_row_unless_a_direction_is_named() {
+    let css = ".column { flex-direction: column } .flex { display: flex }";
+    let in_a_row = |attrs: &str| {
+        let js = format!(
+            r#"function App() {{ return <div {attrs}><div>a</div><div>b</div></div>; }}
+            ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+        );
+        let engine = create_react_engine_with_filename(css, &js, "App.tsx").unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let boxes = painted_text_boxes(&el);
+        boxes[0].1.y == boxes[1].1.y
+    };
+    for row in [
+        "style={{ display: 'flex' }}",
+        "style={{ display: 'inline-flex' }}",
+        "style={{ display: 'flex', flexDirection: undefined }}",
+        r#"style="display: flex""#,
+        r#"className="flex""#,
+    ] {
+        assert!(in_a_row(row), "{row}");
+    }
+    for column in [
+        "",
+        "style={{ display: 'block' }}",
+        "style={{ display: 'flex', flexDirection: 'column' }}",
+        r#"style="display: flex; flex-direction: column""#,
+        r#"className="column" style={{ display: 'flex' }}"#,
+        r#"className="column" style="display: flex""#,
+    ] {
+        assert!(!in_a_row(column), "{column}");
+    }
+}
+
+/// An app of `jsx` in a box, whose elements add to `log` with `say(name)`, a handler.
+fn text_page(jsx: &str) -> Page {
+    Page::new("", &format!(
+        r#"globalThis.log = [];
+        const say = (name) => () => {{ log.push(name); }};
+        function App() {{ return <div>{jsx}</div>; }}
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+    ))
+}
+
+/// Moves the pointer to each point in turn, and then checks what the app heard since the last call.
+fn moves(page: &mut Page, points: &[(f32, f32)], heard: &str) {
+    for &(x, y) in points {
+        page.event(aura_core::WindowEvent::CursorMoved { x, y });
+    }
+    page.run(&format!("if (log.join() !== '{heard}') throw Error('heard ' + log.join() + ' at {points:?}'); log.length = 0;"));
+}
+
+#[test]
+fn a_piece_of_text_that_wraps_hears_the_pointer_over_each_of_its_lines() {
+    // 10px a character in a box of 100px: "aaaa bbbb" and then "cccc".
+    let mut page = text_page(r#"<div style={{ width: 100 }}>aaaa <b onMouseEnter={say("in")} onMouseLeave={say("out")}>bbbb cccc</b></div>"#);
+    moves(&mut page, &[(25.0, 10.0), (45.0, 10.0)], "");
+    moves(&mut page, &[(55.0, 10.0), (85.0, 10.0)], "in");
+    moves(&mut page, &[(95.0, 10.0)], "out");
+    moves(&mut page, &[(5.0, 30.0), (35.0, 30.0)], "in");
+    moves(&mut page, &[(45.0, 30.0)], "out");
+}
+
+#[test]
+fn pieces_of_one_text_hear_the_pointer_each_over_its_own_area() {
+    // "x a bc d e": the x is bold, so the text is a paragraph, and the rest is drawn as one string.
+    let mut page = text_page(
+        r#"<b>x</b> a <span onMouseEnter={say("b")} onMouseLeave={say("-b")}>b<span onMouseEnter={say("c")} onMouseLeave={say("-c")}>c</span></span> <span onMouseEnter={say("d")} onMouseLeave={say("-d")}>d</span> e"#,
+    );
+    moves(&mut page, &[(5.0, 10.0), (35.0, 10.0)], "");
+    moves(&mut page, &[(45.0, 10.0)], "b");
+    moves(&mut page, &[(55.0, 10.0)], "c");
+    moves(&mut page, &[(65.0, 10.0)], "-c,-b");
+    moves(&mut page, &[(75.0, 10.0)], "d");
+    moves(&mut page, &[(85.0, 10.0)], "-d");
+    // Handlers change nothing of what is drawn.
+    let drawn = |jsx: &str| {
+        let js = format!(r#"function App() {{ return <div>{jsx}</div>; }} ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#);
+        let engine = create_react_engine_with_filename("", &js, "App.tsx").unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        painted_text_boxes(&el)
+    };
+    for (with, without) in [
+        ("<b>x</b> a <span onMouseEnter={() => {}}>b</span> c", "<b>x</b> a <span>b</span> c"),
+        ("a <b onMouseEnter={() => {}}>b</b> c", "a <b>b</b> c"),
+    ] {
+        assert_eq!(format!("{:?}", drawn(with)), format!("{:?}", drawn(without)), "{with}");
+    }
+}
+
+#[test]
+fn a_piece_of_text_in_a_list_item_hears_the_pointer() {
+    let mut page = text_page(r#"<ul style={{ padding: 0, margin: 0 }}><li>a <b onMouseEnter={say("b")}>b</b></li></ul>"#);
+    moves(&mut page, &[(5.0, 10.0)], "");
+    moves(&mut page, &[(25.0, 10.0)], "b");
+}
+
+#[test]
+fn a_link_in_a_text_takes_a_click_over_its_own_area() {
+    use aura_core::{ElementState, MouseButton, WindowEvent};
+    let mut page = text_page(r#"a <a onClick={say("click")} onMouseEnter={say("in")}>link</a> z"#);
+    moves(&mut page, &[(25.0, 10.0)], "in");
+    for state in [ElementState::Pressed, ElementState::Released] {
+        page.event(WindowEvent::MouseInput { x: 25.0, y: 10.0, button: MouseButton::Left, state });
+    }
+    moves(&mut page, &[], "click");
 }
 
 #[test]

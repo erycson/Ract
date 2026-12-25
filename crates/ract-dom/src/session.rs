@@ -62,8 +62,11 @@ pub struct Session {
     /// Whether the session is in `PointerMode::Tree`.
     tree_mode: bool,
     trees: TreeSender,
-    /// The tree of the last screen rendered. None before the first, and after a `resync`, which has to build it again.
+    /// The tree of the last screen rendered. None before the first, and after a `resync`, which has to build it again. Its nodes
+    /// are gone once it is sent: only its styles stay, for the next one.
     tree: Option<Tree>,
+    /// Whether `tree` was sent.
+    tree_sent: bool,
     /// The closures of the last screen, by the target its nodes carry.
     handlers: Handlers,
     /// Whether the app reads the box of a node of the last screen, so the session lays it out.
@@ -200,6 +203,7 @@ impl Session {
             tree_mode: false,
             trees: TreeSender::default(),
             tree: None,
+            tree_sent: false,
             handlers: Handlers::default(),
             measured: false,
             scrolls: Vec::new(),
@@ -464,8 +468,14 @@ impl Session {
         let images = std::mem::take(&mut self.tree_images);
         let mut out = self.assets_first(images);
         let ran = self.gate.last();
-        let tree = self.tree.as_ref().expect("built above when there was none");
-        match self.trees.update_and_scroll(tree, ran, std::mem::take(&mut self.scrolls)) {
+        let scrolls = std::mem::take(&mut self.scrolls);
+        let update = if std::mem::replace(&mut self.tree_sent, true) {
+            Ok(self.trees.scroll(ran, scrolls))
+        } else {
+            let tree = self.tree.as_mut().expect("built above when there was none");
+            self.trees.update_and_scroll(tree, ran, scrolls)
+        };
+        match update {
             Ok(Some(update)) => out.push(ServerMsg::Tree(update)),
             Ok(None) if ran > self.acked => out.push(ServerMsg::Ack { seq: ran }),
             Ok(None) => {}
@@ -488,6 +498,7 @@ impl Session {
         if changed {
             let screen = screen_of(&root, self.tree.take(), &mut self.images, &self.assets);
             self.tree = Some(screen.tree);
+            self.tree_sent = false;
             self.handlers = screen.handlers;
             self.measured = screen.measured;
             self.tree_images.extend(screen.images);
@@ -1817,9 +1828,10 @@ mod tests {
                 last = Some(screen.tree);
                 time
             }));
-            let screen_tree = last.unwrap();
+            let mut screen_tree = last.unwrap();
+            let screen_nodes = screen_tree.nodes().len();
             let start = Instant::now();
-            let update = trees.update(&screen_tree, 0).unwrap();
+            let update = trees.update(&mut screen_tree, 0).unwrap();
             let tree_diff = start.elapsed();
             let nodes = update.as_ref().map_or(0, |update| update.nodes.len());
             let tree_bytes = update.map_or(0, |update| bytes(&ServerMsg::Tree(update)));
@@ -1840,7 +1852,7 @@ mod tests {
             println!(
                 "{step}: {} nodes, {} commands, measured {measured}\n  tree: walk {walk:?} + diff {tree_diff:?}, {tree_bytes} bytes, {nodes} nodes sent\n  \
                  frame: layout and paint {lay_out:?} + diff {frame_diff:?}, {frame_bytes} bytes",
-                screen_tree.len(),
+                screen_nodes,
                 commands.len(),
             );
             tree = Some(screen_tree);

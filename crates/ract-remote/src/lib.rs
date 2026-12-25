@@ -10,7 +10,8 @@
 //!
 //! A server in `PointerMode::Tree` sends the screen's tree in place of its display list: `Tree`, one `TreeUpdate` per
 //! screen that changed (`tree`). The client lays it out, draws it and resolves its interaction itself, and sends an `Act`
-//! only for what the app's code has to run. Images and fonts travel as they do with a display list.
+//! only for what the app's code has to run. A paragraph's run says which of its text the app's inline elements hear the
+//! pointer over (`tree::PointerSpan`). Images and fonts travel as they do with a display list.
 //!
 //! An asset file the developer keeps on the client, or at a URL, goes as a reference instead: `FontRef` and `ImageRef`
 //! name the file's path and digest and where to get it (`asset`). The client takes the bytes from there, checks the
@@ -54,7 +55,7 @@ pub const TOKEN_BYTES: usize = 32;
 
 /// The version of this wire protocol, which the client sends in its `Hello`. It changes whenever a message's encoding or
 /// meaning changes. A server with another version refuses the connection (see `version_refusal`).
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The secret that lets a client resume its session after its connection drops. It is never printed: `Debug` hides it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,8 +351,8 @@ mod tests {
     fn a_tree_and_an_act_round_trip_and_keep_their_place_in_the_enums() {
         let mut builder = tree::TreeBuilder::new();
         let style = builder.style(&aura_layout::Style::default());
-        let root = builder.node(tree::Node::Span { style, text: "hi".to_string() });
-        let update = tree::TreeSender::default().update(&builder.finish(root), 5).unwrap().unwrap();
+        builder.leaf(tree::Node::Span { style, text: "hi".to_string() });
+        let update = tree::TreeSender::default().update(&mut builder.finish(), 5).unwrap().unwrap();
         let msg = ServerMsg::Tree(update);
         let bytes = encode(&msg).unwrap();
         assert_eq!(bytes[0], 11, "appended after Chunk");

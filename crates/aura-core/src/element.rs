@@ -174,6 +174,16 @@ pub struct InlineRun {
     pub style: Style,
     /// Handler of the nearest inline ancestor that has one.
     pub on_click: Option<ClickHandler>,
+    /// The parts of `text` that inline elements with pointer handlers hold, in order.
+    pub pointer: Box<[PointerSpan]>,
+}
+
+/// A part of a run's text that hears the pointer: its bytes in the text, and the inline elements around them that take a
+/// pointer handler, outermost first.
+#[derive(Clone)]
+pub struct PointerSpan {
+    pub range: std::ops::Range<usize>,
+    pub specs: Vec<PointerSpec>,
 }
 
 #[derive(Clone)]

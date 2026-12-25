@@ -8,6 +8,7 @@ pub mod inline;
 mod calc_tree;
 mod layout_tree;
 mod paint;
+mod retained;
 pub mod runner;
 pub mod scrolling;
 
@@ -20,8 +21,9 @@ pub use aura_render::{
     content_digest, decode_image_bytes, perf, rasterize_svg, rasterize_svg_intrinsic, AssetFile, DisplayCommand, TextFonts,
     TextMeasurer,
 };
+pub use calc_tree::Tags;
 pub use element::{
-    ClickHandler, Element, Handler, ImageProps, InlineRun, LayoutBox, LayoutHandler, PointerHandler, PointerKind, PointerSpec, ScrollViewProps, SelectInfo,
+    ClickHandler, Element, Handler, ImageProps, InlineRun, LayoutBox, LayoutHandler, PointerHandler, PointerKind, PointerSpan, PointerSpec, ScrollViewProps, SelectInfo,
     TextChangeHandler, TextInputProps,
 };
 pub use hooks::{use_effect, use_memo, use_ref, use_state, HookContext, StateSetter};

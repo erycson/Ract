@@ -29,6 +29,7 @@ const CSS: &str = "
     .list { height: 60px; overflow-y: auto; }
     .row { height: 30px; flex-shrink: 0; }
     input { width: 200px; height: 24px; }
+    .narrow { width: 70px; }
 ";
 
 const APP: &str = r#"
@@ -385,6 +386,57 @@ fn a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once() {
     assert!(window.shows("Count 1"), "the click ran once: {:?}", texts(&window.draw()));
 }
 
+/// Elements inside paragraphs that hear the pointer, one of them over two lines.
+const SPANS: &str = r#"
+    function App() {
+        const [log, setLog] = React.useState("");
+        const heard = (what) => () => setLog((all) => all + what + ".");
+        return <div>
+            <p>Say <b onMouseEnter={heard("in")} onMouseLeave={heard("out")} onClick={heard("click")}>here</b> now</p>
+            <div className="narrow"><p>z <i onMouseEnter={heard("wrap")} onMouseLeave={heard("gone")}>aaaaaa bbbbbb</i></p></div>
+            <span>{`Heard ${log}`}</span>
+        </div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+fn an_element_inside_a_paragraph_hears_the_pointer_and_still_does_after_a_resume() {
+    let proxy = Proxy::start(start(SPANS, Options { park_for: Duration::from_secs(30), ..common::options() }));
+    let mut window = Window::open(proxy.addr);
+    window.until_shown("Heard ");
+    let here = window.centre("here");
+    let (first, second) = (window.centre("aaaaaa"), window.centre("bbbbbb"));
+    assert!(first.1 < second.1, "the element is over two lines");
+    let off = (300.0, 500.0);
+    let hover = |window: &mut Window, (x, y): (f32, f32)| {
+        window.client.move_pointer(x, y).expect("a move");
+        window.draw();
+    };
+
+    hover(&mut window, here);
+    window.until_shown("Heard in.");
+    window.press(here);
+    window.until_shown("Heard in.click.");
+    hover(&mut window, off);
+    window.until_shown("Heard in.click.out.");
+
+    // Both lines are the one element's, so it is left and entered once over them.
+    hover(&mut window, first);
+    hover(&mut window, off);
+    hover(&mut window, second);
+    hover(&mut window, off);
+    let so_far = "Heard in.click.out.wrap.gone.wrap.gone.";
+    window.until_shown(so_far);
+
+    drop_connection(&proxy, &mut window);
+    proxy.set(Mode::Forward);
+    window.until("the resume", |w| w.client.state() == ConnState::Online && w.shows(so_far));
+    hover(&mut window, here);
+    window.until_shown(&format!("{so_far}in."));
+    window.press(here);
+    window.until_shown(&format!("{so_far}in.click."));
+}
+
 /// A field whose Enter sends its text and empties it, and a counter whose click adds to the count of its own render.
 const COMPOSER: &str = r#"
     function App() {
@@ -482,14 +534,14 @@ const TICKER: &str = r#"
 fn tick(client: &Client) -> Option<u32> {
     let store = client.tree()?.store();
     let mut at = vec![store.root()?];
-    while let Some(hash) = at.pop() {
-        let node = store.node(&hash)?;
+    while let Some(id) = at.pop() {
+        let node = store.node(id)?;
         if let ract_remote::tree::Node::Span { text, .. } = node {
             if let Some(n) = text.strip_prefix("Tick ") {
                 return n.parse().ok();
             }
         }
-        at.extend(node.children());
+        at.extend(store.children(id));
     }
     None
 }
@@ -667,12 +719,12 @@ fn a_tree_over_one_message_arrives_whole() {
     let store = window.client.tree().expect("a tree").store();
     let mut at = vec![store.root().expect("a screen")];
     let mut bytes = 0;
-    while let Some(hash) = at.pop() {
-        let node = store.node(&hash).expect("a node of the screen");
+    while let Some(id) = at.pop() {
+        let node = store.node(id).expect("a node of the screen");
         if let ract_remote::tree::Node::Button { select: Some(select), .. } = node {
             bytes += select.options.iter().map(|(value, label)| value.len() + label.len()).sum::<usize>();
         }
-        at.extend(node.children());
+        at.extend(store.children(id));
     }
     assert!(bytes > ract_remote::MAX_MESSAGE_BYTES, "only {bytes} bytes");
     window.click("Click");
@@ -954,6 +1006,7 @@ in_both_isolations!(
     a_chat_stays_at_its_end_and_leaves_the_user_where_they_scroll,
     an_image_the_client_has_no_file_of_is_asked_for_and_drawn,
     a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once,
+    an_element_inside_a_paragraph_hears_the_pointer_and_still_does_after_a_resume,
     acts_that_arrive_together_each_see_what_the_one_before_them_did,
     a_long_text_typed_while_away_drops_no_click,
     a_session_that_expired_is_replaced_by_a_new_screen_that_works,

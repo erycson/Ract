@@ -4,6 +4,9 @@
 //! drawing commands, which in tree mode it lays out itself. Bytes are those of the messages, before any TLS. It measures
 //! and asserts no more than that the screen changed.
 //!
+//! `RACT_MEASURE_ONLY` names one scenario, as "Notely 16 tree". The memory of the client is the most its process has
+//! committed, so it is of one scenario only when that is the only one run.
+//!
 //! ```text
 //! cargo test --release -p ract-client --test measure_tree -- --ignored --nocapture --test-threads=1
 //! ```
@@ -132,6 +135,28 @@ extern "system" {
     fn GetCurrentThread() -> isize;
     fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
     fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+    fn K32GetProcessMemoryInfo(process: isize, counters: *mut MemoryCounters, size: u32) -> i32;
+}
+
+/// `PROCESS_MEMORY_COUNTERS` of Windows.
+#[repr(C)]
+#[derive(Default)]
+struct MemoryCounters {
+    size: u32,
+    page_faults: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    pool: [usize; 4],
+    commit: usize,
+    peak_commit: usize,
+}
+
+fn memory(process: isize) -> MemoryCounters {
+    let size = size_of::<MemoryCounters>() as u32;
+    let mut counters = MemoryCounters { size, ..Default::default() };
+    // SAFETY: the handle is of a process that is held, and the call writes one struct of the size given.
+    assert_ne!(unsafe { K32GetProcessMemoryInfo(process, &mut counters, size) }, 0);
+    counters
 }
 
 fn process_cycles(process: isize) -> u64 {
@@ -175,7 +200,8 @@ impl Window {
         let received = self.client.poll().expect("the connection");
         self.bytes += received.frame_bytes;
         self.frames += received.frames;
-        if let Some(fonts) = self.fonts.as_mut() {
+        // The window draws only what changed, too.
+        if let Some(fonts) = self.fonts.as_mut().filter(|_| self.client.take_tree_changed()) {
             if let Some(commands) = self.client.draw_tree(fonts).expect("a tree the client can draw") {
                 self.screen = commands;
             }
@@ -189,7 +215,15 @@ impl Window {
     }
 }
 
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / 1_048_576.0
+}
+
 fn measure(name: &str, mode: PointerMode, interval: u32, app: Option<&Path>, hertz: f64) {
+    let label = if mode == PointerMode::Tree { "tree" } else { "events" };
+    if std::env::var("RACT_MEASURE_ONLY").is_ok_and(|only| only != format!("{name} {interval} {label}")) {
+        return;
+    }
     let server = Server::start(mode, interval, app);
     let handle = server.process.as_raw_handle() as isize;
     let mut window = Window {
@@ -224,15 +258,19 @@ fn measure(name: &str, mode: PointerMode, interval: u32, app: Option<&Path>, her
     assert_eq!(window.client.state(), ConnState::Online);
     assert!(changed > 0, "{name}: the screen did not change");
     println!(
-        "MEASURE {name} | {interval} ms | {} | client {:.1} ms/s | server {:.1} ms/s | {:.0} bytes/update | {:.1} KiB/s | \
-         {:.1} updates/s | {:.1} ticks/s of the app",
-        if mode == PointerMode::Tree { "tree" } else { "events" },
+        "MEASURE {name} | {interval} ms | {label} | client {:.1} ms/s | server {:.1} ms/s | {:.0} bytes/update | {:.1} KiB/s | \
+         {:.1} updates/s | {:.1} ticks/s of the app | client {:.1} MiB committed, {:.1} at its peak, {:.1} in its peak \
+         working set | server {:.1} MiB at its peak",
         client * 1000.0,
         server_cpu * 1000.0,
         window.bytes as f64 / window.frames.max(1) as f64,
         window.bytes as f64 / seconds / 1024.0,
         window.frames as f64 / seconds,
         changed as f64 / seconds,
+        mib(memory(own).commit),
+        mib(memory(own).peak_commit),
+        mib(memory(own).peak_working_set),
+        mib(memory(handle).peak_commit),
     );
 }
 

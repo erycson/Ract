@@ -249,6 +249,17 @@ impl CssStylesheet {
         out
     }
 
+    /// Whether a rule that matches `el` sets its flex direction.
+    pub fn sets_flex_direction<E: SelectorElement>(&self, el: &E) -> bool {
+        self.matched(el, &MatchEnv::plain(), None).iter().any(|&i| {
+            let rule = &self.rules[i as usize];
+            [false, true]
+                .into_iter()
+                .filter_map(|important| rule.declarations(&self.decls, important))
+                .any(|block| block.mask & BIT_FLEX_DIR != 0)
+        })
+    }
+
     /// The placeholder style of a form control: `base` with the default placeholder colour, then `::placeholder` rules.
     pub fn resolve_placeholder_style<E: SelectorElement>(&self, el: &E, base: &Style) -> Style {
         let mut style = base.clone();

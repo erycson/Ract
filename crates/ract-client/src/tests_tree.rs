@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use aura_core::{ElementState, MouseButton, TextFonts, WindowEvent};
 use aura_render::DisplayCommand;
 use ract_dom::session::{LocalWindow, Session};
-use ract_remote::tree::{ActKind, Node, NodeHash, StyleId, Target, Tree, TreeBuilder, TreeSender, TreeUpdate};
+use ract_remote::tree::{ActKind, Node, NodeId, Op, StyleId, Target, Tree, TreeBuilder, TreeSender, TreeUpdate};
 use ract_remote::{decode, encode, ClientMsg, Event, Mirror, PointerMode, Resume, ServerMsg, TextEdit, WireError};
 
 use crate::tree::{TreeScreen, MAX_PENDING_ACTS};
@@ -630,13 +630,13 @@ fn a_click_on_its_way_finds_its_keyed_item_after_the_list_changed() {
 
 impl Rig {
     fn input_id(&self) -> String {
-        fn find(rig: &Rig, hash: &NodeHash) -> Option<String> {
-            match rig.screen.store().node(hash).unwrap() {
+        fn find(rig: &Rig, node: NodeId) -> Option<String> {
+            match rig.screen.store().node(node).unwrap() {
                 Node::TextInput { id, .. } => Some(id.clone()),
-                node => node.children().iter().find_map(|child| find(rig, child)),
+                _ => rig.screen.store().children(node).iter().find_map(|child| find(rig, *child)),
             }
         }
-        find(self, &self.screen.store().root().unwrap()).expect("a text input")
+        find(self, self.screen.store().root().unwrap()).expect("a text input")
     }
 }
 
@@ -696,21 +696,21 @@ fn a_new_session_starts_with_no_focus_no_scroll_and_no_edit() {
 fn button_tree(extra: &str) -> Tree {
     let mut builder = TreeBuilder::new();
     let style = builder.style(&aura_core::Style::default());
-    let text = builder.node(Node::Span { style, text: format!("Press{extra}") });
-    let root = builder.node(Node::Button {
+    builder.open();
+    builder.leaf(Node::Span { style, text: format!("Press{extra}") });
+    builder.close(Node::Button {
         style,
         hover_style: None,
         ancestor_hover_style: None,
         hover_anchor: false,
         click: Some(Target(7)),
-        children: vec![text],
         select: None,
     });
-    builder.finish(root)
+    builder.finish()
 }
 
 fn first_update(tree: &Tree) -> TreeUpdate {
-    TreeSender::default().update(tree, 0).unwrap().unwrap()
+    TreeSender::default().update(&mut tree.clone(), 0).unwrap().unwrap()
 }
 
 #[test]
@@ -754,12 +754,13 @@ fn a_view_that_comes_back_is_told_to_the_server_again() {
         let mut builder = TreeBuilder::new();
         let small = aura_core::Style { height: aura_core::Val::Px(20.0), ..Default::default() };
         let style = builder.style(&small);
-        let children = ["One", "Two", "Three"].map(|n| builder.node(Node::Span { style, text: n.into() })).to_vec();
-        let root = builder.node(Node::ScrollView { id: "list".into(), style, children });
-        builder.finish(root)
+        builder.open();
+        ["One", "Two", "Three"].iter().for_each(|n| builder.leaf(Node::Span { style, text: n.to_string() }));
+        builder.close(Node::ScrollView { id: "list".into(), style });
+        builder.finish()
     };
     let mut show = |screen: &mut TreeScreen, tree: &Tree| {
-        screen.apply(sender.update(tree, 0).unwrap().unwrap()).unwrap();
+        screen.apply(sender.update(&mut tree.clone(), 0).unwrap().unwrap()).unwrap();
         screen.draw(&mut mirror, &mut text, SIZE, 1.0).unwrap();
     };
     show(&mut screen, &with_list);
@@ -791,17 +792,17 @@ fn an_update_that_breaks_the_tree_is_an_error_and_the_screen_stays() {
     let good = first_update(&button_tree(""));
 
     let mut no_node = good.clone();
-    no_node.root = NodeHash([9; 16]);
+    no_node.ops.push(Op::Content { id: NodeId(9), node: Node::Fragment });
     let mut no_style = good.clone();
     no_style.styles.clear();
     let mut lost_child = good.clone();
-    lost_child.nodes.remove(0);
+    lost_child.nodes.pop();
     for bad in [no_node, no_style, lost_child] {
         assert!(matches!(screen.apply(bad), Err(WireError::BadTree(_))));
         assert!(texts(&screen.draw(&mut mirror, &mut text, SIZE, 1.0).unwrap()).is_empty());
     }
     screen.apply(good.clone()).unwrap();
-    assert!(screen.apply(good).is_err(), "the same number twice");
+    assert!(screen.apply(TreeUpdate { reset: false, ..good }).is_err(), "the same number twice");
     assert_eq!(texts(&screen.draw(&mut mirror, &mut text, SIZE, 1.0).unwrap()), ["Press"]);
 }
 
@@ -812,12 +813,14 @@ fn an_image_of_an_absurd_size_is_not_drawn() {
         let mut builder = TreeBuilder::new();
         let style = builder.style(&aura_core::Style::default());
         let image = ract_remote::tree::Image { key: 5, width, height, style, click: None };
-        let child = builder.node(Node::Span { style, text: "After".into() });
-        let picture = builder.node(Node::Image(image.clone()));
-        let behind = builder.node(Node::Background { child, image });
-        let root = builder.node(Node::Fragment(vec![picture, behind]));
+        builder.open();
+        builder.leaf(Node::Image(image.clone()));
+        builder.open();
+        builder.leaf(Node::Span { style, text: "After".into() });
+        builder.close(Node::Background { image });
+        builder.close(Node::Fragment);
         let mut screen = TreeScreen::new();
-        screen.apply(first_update(&builder.finish(root))).unwrap();
+        screen.apply(first_update(&builder.finish())).unwrap();
         let commands = screen.draw(&mut Mirror::default(), &mut TextFonts::new(), SIZE, 1.0).unwrap();
         assert!(!commands.iter().any(|cmd| matches!(cmd, DisplayCommand::Image { .. })), "{width}x{height}");
         assert_eq!(texts(&commands), ["After"]);
@@ -828,20 +831,20 @@ fn an_image_of_an_absurd_size_is_not_drawn() {
 fn an_image_keeps_its_box_until_its_pixels_come() {
     let mut builder = TreeBuilder::new();
     let style = builder.style(&aura_core::Style::default());
-    let image = builder.node(Node::Image(ract_remote::tree::Image { key: 5, width: 2, height: 1, style, click: None }));
-    let label = builder.node(Node::Span { style, text: "After".into() });
-    let root = builder.node(Node::Div {
+    builder.open();
+    builder.leaf(Node::Image(ract_remote::tree::Image { key: 5, width: 2, height: 1, style, click: None }));
+    builder.leaf(Node::Span { style, text: "After".into() });
+    builder.close(Node::Div {
         style,
         hover_style: None,
         ancestor_hover_style: None,
         hover_anchor: false,
         click: None,
-        children: vec![image, label],
     });
     let mut screen = TreeScreen::new();
     let mut mirror = Mirror::default();
     let mut text = TextFonts::new();
-    screen.apply(first_update(&builder.finish(root))).unwrap();
+    screen.apply(first_update(&builder.finish())).unwrap();
     let without = screen.draw(&mut mirror, &mut text, SIZE, 1.0).unwrap();
     assert!(!without.iter().any(|cmd| matches!(cmd, DisplayCommand::Image { .. })));
     assert!(!screen.changed(&mirror));
@@ -857,19 +860,20 @@ fn the_deepest_tree_a_server_may_send_draws_on_the_windows_stack() {
     let run = || {
         let mut builder = TreeBuilder::new();
         let style: StyleId = builder.style(&aura_core::Style::default());
-        let mut node = builder.node(Node::Span { style, text: "Deep".into() });
-        for _ in 0..ract_remote::tree::MAX_TREE_DEPTH - 1 {
-            node = builder.node(Node::Div {
+        let boxes = ract_remote::tree::MAX_TREE_DEPTH - 1;
+        (0..boxes).for_each(|_| builder.open());
+        builder.leaf(Node::Span { style, text: "Deep".into() });
+        for _ in 0..boxes {
+            builder.close(Node::Div {
                 style,
                 hover_style: None,
                 ancestor_hover_style: None,
                 hover_anchor: false,
                 click: None,
-                children: vec![node],
             });
         }
         let mut screen = TreeScreen::new();
-        screen.apply(first_update(&builder.finish(node))).unwrap();
+        screen.apply(first_update(&builder.finish())).unwrap();
         let commands = screen.draw(&mut Mirror::default(), &mut TextFonts::new(), SIZE, 1.0).unwrap();
         assert_eq!(texts(&commands), ["Deep"]);
     };
@@ -897,18 +901,19 @@ fn the_deepest_tree_of_mixed_boxes_draws_on_the_windows_stack() {
             DisplayMode::Flex,
         ]
         .map(|display| builder.style(&Style { display, before_style: Some(Box::new(before.clone())), ..Style::default() }));
-        let mut node = builder.node(Node::Span { style: styles[5], text: "Deep".into() });
-        for level in (0..ract_remote::tree::MAX_TREE_DEPTH as usize - 1).rev() {
-            let (style, children) = (styles[level % styles.len()], vec![node]);
-            node = builder.node(match level % styles.len() {
-                5 => Node::ScrollView { id: format!("view-{level}"), style, children },
+        let boxes = ract_remote::tree::MAX_TREE_DEPTH as usize - 1;
+        (0..boxes).for_each(|_| builder.open());
+        builder.leaf(Node::Span { style: styles[5], text: "Deep".into() });
+        for level in (0..boxes).rev() {
+            let style = styles[level % styles.len()];
+            builder.close(match level % styles.len() {
+                5 => Node::ScrollView { id: format!("view-{level}"), style },
                 6 => Node::Button {
                     style,
                     hover_style: Some(styles[4]),
                     ancestor_hover_style: None,
                     hover_anchor: false,
                     click: Some(Target(level as u64 + 1)),
-                    children,
                     select: None,
                 },
                 _ => Node::Div {
@@ -917,12 +922,11 @@ fn the_deepest_tree_of_mixed_boxes_draws_on_the_windows_stack() {
                     ancestor_hover_style: None,
                     hover_anchor: false,
                     click: Some(Target(level as u64 + 1)),
-                    children,
                 },
             });
         }
         let mut screen = TreeScreen::new();
-        screen.apply(first_update(&builder.finish(node))).unwrap();
+        screen.apply(first_update(&builder.finish())).unwrap();
         let commands = screen.draw(&mut Mirror::default(), &mut TextFonts::new(), SIZE, 1.0).unwrap();
         assert_eq!(texts(&commands), ["Deep"]);
     };

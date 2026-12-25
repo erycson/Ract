@@ -1,6 +1,7 @@
 //! Win32 event loop runner, layout pass orchestration, and screenshot harness.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use aura_layout::{Color, ComputedRect, Style, Val};
@@ -15,9 +16,10 @@ use crate::scrolling::{self, ScrollRequest};
 use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
 use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
-use crate::calc_tree::{calc_value, CalcTree};
+use crate::calc_tree::{calc_value, CalcTree, Tags};
 use crate::layout_tree::{assign_calc, build_taffy_node, built_style, BuiltKind, BuiltNode, TextMeasure};
 use crate::paint::{content_bottom, deliver_boxes, find_hit_by_label, paint_root, CollectCtx, Layers};
+use crate::retained;
 
 pub fn run_app<F>(config: WindowConfig, root_component: F) -> Result<(), String>
 where
@@ -521,6 +523,46 @@ impl FrameState {
         size: (u32, u32),
         scale: f32,
     ) -> (Vec<DisplayCommand>, bool) {
+        self.paint(Some(root_el), text, size, scale)
+    }
+
+    /// `lay_out` for the screen that `rebuild` kept and `patch` changed since, after a `render`.
+    pub fn lay_out_kept<T: FrameText>(&mut self, text: &mut T, size: (u32, u32), scale: f32) -> (Vec<DisplayCommand>, bool) {
+        self.paint(None, text, size, scale)
+    }
+
+    /// Whether the last layout is the one `rebuild` made, for this size and the fonts there are.
+    pub fn is_kept(&self, size: (u32, u32), scale: f32) -> bool {
+        let vp = (size.0 as f32 / scale, size.1 as f32 / scale);
+        self.frame_layout.key == Some(FrameLayout::key_of(vp, scale))
+    }
+
+    /// Lays out a new screen and keeps it, so that `patch` can change it. `tags` has the id of each element of `root_el` that a
+    /// change will name, by its address. What is the same as in the last screen keeps the layout it had there.
+    pub fn rebuild<T: FrameText>(&mut self, root_el: &Element, tags: Tags, text: &mut T, size: (u32, u32), scale: f32) {
+        let vp = (size.0 as f32 / scale, size.1 as f32 / scale);
+        let last = self.frame_layout.built.take().filter(|_| self.is_kept(size, scale));
+        self.frame_layout.built = retained::rebuild(last, root_el, tags, vp, &mut |t, fs, fw, lh, ls, mw| text.measure(t, fs, fw, lh, ls, mw));
+        self.frame_layout.key = Some(FrameLayout::key_of(vp, scale));
+        self.frame_layout.count += 1;
+    }
+
+    /// Puts each element of `changes` in the box that has its id in the screen kept, which `is_kept`. An element comes with
+    /// no children: the box keeps those it has. Returns false when a change needs other boxes, and then the screen has to be
+    /// built again before it is painted.
+    pub fn patch<T: FrameText>(&mut self, changes: HashMap<u32, Element>, text: &mut T, size: (u32, u32), scale: f32) -> bool {
+        let vp = (size.0 as f32 / scale, size.1 as f32 / scale);
+        let Some(built) = &mut self.frame_layout.built else { return false };
+        let mut measure = |t: &str, fs: f32, fw: u16, lh: f32, ls: f32, mw: Option<f32>| text.measure(t, fs, fw, lh, ls, mw);
+        let Some(resized) = retained::patch(built, changes, &mut measure) else { return false };
+        if resized {
+            retained::lay_out_again(built, vp, &mut measure);
+            self.frame_layout.count += 1;
+        }
+        true
+    }
+
+    fn paint<T: FrameText>(&mut self, root_el: Option<&Element>, text: &mut T, size: (u32, u32), scale: f32) -> (Vec<DisplayCommand>, bool) {
         let vp = (size.0 as f32 / scale, size.1 as f32 / scale);
         let mut commands = Vec::new();
         self.hits.clear();
@@ -539,7 +581,7 @@ impl FrameState {
             measured
         };
         let layout_start = std::time::Instant::now();
-        let reused = self.frame_layout.update(root_el, self.cx.root_unchanged(), vp, scale, &mut measure_fn);
+        let reused = root_el.is_none_or(|root_el| self.frame_layout.update(root_el, self.cx.root_unchanged(), vp, scale, &mut measure_fn));
         crate::perf::note("layout_reused", u8::from(reused));
         // Scrolls are applied to this frame's layout before it is painted, so they are clamped to what it holds.
         self.applied_scrolls = self.cx.take_scroll_requests();
@@ -664,14 +706,22 @@ pub(crate) fn layout_frame(
     measure_text: &mut Measure<'_>,
 ) -> Option<(CalcTree<TextMeasure>, BuiltNode)> {
     let build_start = std::time::Instant::now();
-    let mut taffy: CalcTree<TextMeasure> = CalcTree::new();
-    let mut roots = build_taffy_node(&mut taffy, root_el, (width, height));
+    let mut taffy = CalcTree::new();
+    let root_node = build_frame(&mut taffy, root_el, width, height)?;
+    crate::perf::note_ms("build_ms", build_start);
+    compute_frame(&mut taffy, &root_node, width, height, measure_text, &[]);
+    Some((taffy, root_node))
+}
+
+/// Builds the boxes of `root_el` in `taffy`, which has none, for a `width` x `height` window.
+pub(crate) fn build_frame(taffy: &mut CalcTree<TextMeasure>, root_el: &Element, width: f32, height: f32) -> Option<BuiltNode> {
+    let mut roots = build_taffy_node(taffy, root_el, (width, height));
     // position:fixed boxes are placed against the window, so each leaves its parent's box for a window-sized wrapper.
     let mut fixed = Vec::new();
     let mut placed = Vec::new();
-    detach_fixed(&mut taffy, &mut roots, false, &mut fixed, &mut placed);
+    detach_fixed(taffy, &mut roots, false, &mut fixed, &mut placed);
     if roots.len() == 1 {
-        fill_window(&mut taffy, roots[0].taffy_id, width, height);
+        fill_window(taffy, roots[0].taffy_id, width, height);
     }
     let root_node = if roots.len() == 1 && placed.is_empty() {
         roots.pop()
@@ -687,6 +737,7 @@ pub(crate) fn layout_frame(
         let taffy_id = taffy.new_with_children(root_style.to_taffy(), &child_ids).unwrap();
         Some(BuiltNode {
             taffy_id,
+            tag: 0,
             on_layout: None,
             on_pointer: None,
             scroll_key: None,
@@ -704,8 +755,20 @@ pub(crate) fn layout_frame(
     } else {
         None
     }?;
-    assign_calc(&mut taffy, &root_node);
-    crate::perf::note_ms("build_ms", build_start);
+    assign_calc(taffy, &root_node);
+    Some(root_node)
+}
+
+/// Lays out the boxes of `taffy`, whose root is `root_node`, in a `width` x `height` window. In a retained tree only what its
+/// caches do not answer is laid out, and `reserved` are the scroll boxes that had a bar in the last layout.
+pub(crate) fn compute_frame(
+    taffy: &mut CalcTree<TextMeasure>,
+    root_node: &BuiltNode,
+    width: f32,
+    height: f32,
+    measure_text: &mut Measure<'_>,
+    reserved: &[NodeId],
+) {
     let mut layout = |tree: &mut CalcTree<TextMeasure>| {
         let _ = tree.compute_layout_with_measure(
             root_node.taffy_id,
@@ -715,24 +778,31 @@ pub(crate) fn layout_frame(
             },
             |inputs, _node_id, node_context, style, calcs| match node_context {
                 Some(tm) => compute_leaf_layout(inputs, style, |h, basis| calc_value(calcs, h, basis), |known, available| {
-                    measure_text_leaf(tm, known, available, &mut *measure_text)
+                    let Size { width, height } = measure_text_leaf(tm, known, available, &mut *measure_text);
+                    // A text that wraps is as wide as its room, which a calc() can make less than nothing.
+                    let size = Size { width: width.max(0.0), height: height.max(0.0) };
+                    tm.seen.note((known, available), size);
+                    size
                 }),
                 None => compute_leaf_layout(inputs, style, |h, basis| calc_value(calcs, h, basis), |_, _| Size::ZERO),
             },
         );
     };
     let pass1_start = std::time::Instant::now();
-    layout(&mut taffy);
+    taffy.start_first();
+    layout(taffy);
     crate::perf::note_ms("layout1_ms", pass1_start);
     // A scroll box's bar takes width only where its content overflows, which the first layout shows.
-    let scrolled = reserve_scrollbars(&mut taffy, &root_node);
+    let scrolled = reserve_scrollbars(taffy, root_node);
     crate::perf::note("scroll_pass", u8::from(scrolled));
     if scrolled {
         let pass2_start = std::time::Instant::now();
-        layout(&mut taffy);
+        taffy.start_second(root_node.taffy_id, reserved);
+        layout(taffy);
         crate::perf::note_ms("layout2_ms", pass2_start);
+    } else if !reserved.is_empty() {
+        taffy.forget_second();
     }
-    Some((taffy, root_node))
 }
 
 /// Width of a vertical scroll bar in CSS px: the thin bar a browser draws on Windows, reserved inside a scroll box's
@@ -754,9 +824,7 @@ fn reserve_scrollbars(tree: &mut CalcTree<TextMeasure>, node: &BuiltNode) -> boo
                 // that scrolls, and the other axis is hidden so it reserves nothing.
                 style.overflow.x = taffy::style::Overflow::Hidden;
                 style.overflow.y = taffy::style::Overflow::Scroll;
-                let _ = tree.set_style(node.taffy_id, style);
-                // The box and the boxes around it are laid out again; the rest of the tree keeps its cache.
-                tree.clear_caches_above(node.taffy_id);
+                tree.reserve(node.taffy_id, style);
                 changed = true;
             }
         }
@@ -815,7 +883,7 @@ fn detach_fixed(
 
 /// Taffy's measure for a text leaf. A paragraph lays out its runs. A single run wraps at the width
 /// Taffy gives it, and never wraps when it is nowrap.
-fn measure_text_leaf(
+pub(crate) fn measure_text_leaf(
     tm: &TextMeasure,
     known: Size<Option<f32>>,
     available: Size<AvailableSpace>,
@@ -867,9 +935,13 @@ struct FrameLayout {
 }
 
 impl FrameLayout {
+    fn key_of(vp: (f32, f32), scale: f32) -> [u32; 3] {
+        [vp.0.to_bits(), vp.1.to_bits(), scale.to_bits()]
+    }
+
     /// Lays `root_el` out in a window of `vp` CSS pixels, unless the last layout still holds. Returns whether it did.
     fn update(&mut self, root_el: &Element, root_unchanged: bool, vp: (f32, f32), scale: f32, measure: &mut Measure<'_>) -> bool {
-        let key = [vp.0.to_bits(), vp.1.to_bits(), scale.to_bits()];
+        let key = Self::key_of(vp, scale);
         let reused = layout_still_holds(root_unchanged, self.key, key);
         if !reused {
             self.built = layout_frame(root_el, vp.0, vp.1, measure);

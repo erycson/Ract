@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use aura_core::{ClickHandler, DisplayMode, Element, ImageProps, ScrollViewProps, Style, TextInputProps};
-use ract_remote::tree::{ActKind, Image, Node, NodeHash, PointerKind, Scroll, ScrollAction, ScrollAlign, StyleId, Target, TreeSender, TreeStore};
+use ract_remote::tree::{ActKind, Image, Node, NodeId, Op, PointerKind, Scroll, ScrollAction, ScrollAlign, StyleId, Target, TreeSender, TreeStore};
 use ract_remote::{encode, Act, AssetPolicy, Event, ImageSender, InputEvent, PointerMode, ServerMsg, TextEdit, TreeUpdate};
 
 use crate::create_react_engine_with_filename;
@@ -61,13 +61,12 @@ impl Client {
     }
 
     fn nodes(&self) -> Vec<Node> {
-        fn walk(store: &TreeStore, hash: &NodeHash, out: &mut Vec<Node>) {
-            let node = store.node(hash).expect("the client holds every node of the screen");
-            out.push(node.clone());
-            node.children().iter().for_each(|child| walk(store, child, out));
+        fn walk(store: &TreeStore, id: NodeId, out: &mut Vec<Node>) {
+            out.push(store.node(id).expect("the client holds every node of the screen").clone());
+            store.children(id).iter().for_each(|child| walk(store, *child, out));
         }
         let mut out = Vec::new();
-        walk(&self.store, &self.store.root().expect("a screen"), &mut out);
+        walk(&self.store, self.store.root().expect("a screen"), &mut out);
         out
     }
 
@@ -123,40 +122,42 @@ const COUNTER: &str = r#"
     }
 "#;
 
-/// Asserts that the client's node `hash` is `el`: the same kind, styles, texts and children.
-fn assert_same(el: &Element, store: &TreeStore, hash: &NodeHash) {
+/// Asserts that the client's node `id` is `el`: the same kind, styles, texts and children.
+fn assert_same(el: &Element, store: &TreeStore, id: NodeId) {
     let style = |id: &StyleId, own: &Style| assert_eq!(store.style(*id).unwrap(), own);
     let optional = |id: &Option<StyleId>, own: &Option<Style>| assert_eq!(id.map(|id| store.style(id).unwrap()), own.as_ref());
-    let all = |els: &[Element], hashes: &[NodeHash]| {
-        assert_eq!(els.len(), hashes.len());
-        els.iter().zip(hashes).for_each(|(el, hash)| assert_same(el, store, hash));
+    let children = store.children(id);
+    let all = |els: &[Element]| {
+        assert_eq!(els.len(), children.len());
+        els.iter().zip(children).for_each(|(el, id)| assert_same(el, store, *id));
     };
+    let wrapped = |inner: &Element| all(std::slice::from_ref(inner));
     let image = |props: &ImageProps, sent: &Image| {
         assert_eq!((sent.key, sent.width, sent.height), (props.key, props.width, props.height));
         assert_eq!(sent.click.is_some(), props.on_click.is_some());
         style(&sent.style, &props.style);
     };
-    match (el, store.node(hash).expect("the client holds the node")) {
+    match (el, store.node(id).expect("the client holds the node")) {
         (
-            Element::Div { style: own, hover_style, ancestor_hover_style, hover_anchor, on_click, children },
-            Node::Div { style: s, hover_style: h, ancestor_hover_style: a, hover_anchor: anchor, click, children: c },
+            Element::Div { style: own, hover_style, ancestor_hover_style, hover_anchor, on_click, children: els },
+            Node::Div { style: s, hover_style: h, ancestor_hover_style: a, hover_anchor: anchor, click },
         ) => {
             style(s, own);
             optional(h, hover_style);
             optional(a, ancestor_hover_style);
             assert_eq!((hover_anchor, on_click.is_some()), (anchor, click.is_some()));
-            all(children, c);
+            all(els);
         }
         (
-            Element::Button { style: own, hover_style, ancestor_hover_style, hover_anchor, on_click, children, select },
-            Node::Button { style: s, hover_style: h, ancestor_hover_style: a, hover_anchor: anchor, click, children: c, select: sent },
+            Element::Button { style: own, hover_style, ancestor_hover_style, hover_anchor, on_click, children: els, select },
+            Node::Button { style: s, hover_style: h, ancestor_hover_style: a, hover_anchor: anchor, click, select: sent },
         ) => {
             style(s, own);
             optional(h, hover_style);
             optional(a, ancestor_hover_style);
             assert_eq!((hover_anchor, on_click.is_some()), (anchor, click.is_some()));
             assert_eq!(select.as_ref().map(|s| (&s.options, s.selected as u64)), sent.as_ref().map(|s| (&s.options, s.selected)));
-            all(children, c);
+            all(els);
         }
         (Element::Span { style: own, text }, Node::Span { style: s, text: t }) => {
             style(s, own);
@@ -170,10 +171,10 @@ fn assert_same(el: &Element, store: &TreeStore, hash: &NodeHash) {
                 assert_eq!((&own.text, own.on_click.is_some()), (&sent.text, sent.click.is_some()));
             }
         }
-        (Element::ScrollView(props), Node::ScrollView { id, style: s, children }) => {
+        (Element::ScrollView(props), Node::ScrollView { id, style: s }) => {
             style(s, &props.style);
             assert_eq!(&props.id, id);
-            all(&props.children, children);
+            all(&props.children);
         }
         (
             Element::TextInput(props),
@@ -186,19 +187,19 @@ fn assert_same(el: &Element, store: &TreeStore, hash: &NodeHash) {
             assert_eq!(props.on_change.is_some(), change.is_some());
         }
         (Element::Image(props), Node::Image(sent)) => image(props, sent),
-        (Element::Fragment(items), Node::Fragment(c)) => all(items, c),
-        (Element::Measured(inner, _), Node::Measured { child, .. }) => assert_same(inner, store, child),
-        (Element::Background(inner, props), Node::Background { child, image: sent }) => {
+        (Element::Fragment(items), Node::Fragment) => all(items),
+        (Element::Measured(inner, _), Node::Measured { .. }) => wrapped(inner),
+        (Element::Background(inner, props), Node::Background { image: sent }) => {
             image(props, sent);
-            assert_same(inner, store, child);
+            wrapped(inner);
         }
-        (Element::Pointer(inner, spec), Node::Pointer { child, key, kinds, .. }) => {
+        (Element::Pointer(inner, spec), Node::Pointer { key, kinds, .. }) => {
             assert_eq!((spec.key, spec.kinds), (*key, *kinds));
-            assert_same(inner, store, child);
+            wrapped(inner);
         }
-        (Element::Anchor(inner, key), Node::Anchor { child, key: sent }) => {
+        (Element::Anchor(inner, key), Node::Anchor { key: sent }) => {
             assert_eq!(key, sent);
-            assert_same(inner, store, child);
+            wrapped(inner);
         }
         (_, node) => panic!("another kind of node: {node:?}"),
     }
@@ -209,7 +210,7 @@ fn screen(root: &Element) -> Screen {
 }
 
 fn sent(screen: &Screen) -> TreeStore {
-    let update = TreeSender::default().update(&screen.tree, 0).unwrap().expect("a first tree");
+    let update = TreeSender::default().update(&mut screen.tree.clone(), 0).unwrap().expect("a first tree");
     let mut store = TreeStore::default();
     store.apply(ract_remote::decode(&encode(&update).unwrap()).unwrap()).unwrap();
     store
@@ -242,7 +243,7 @@ fn the_tree_a_client_rebuilds_is_the_apps_own_element_tree() {
     let root = engine.borrow_mut().render_element(&engine).unwrap();
     let screen = screen(&root);
     let store = sent(&screen);
-    assert_same(&root, &store, &store.root().unwrap());
+    assert_same(&root, &store, store.root().unwrap());
     assert!(store.len() > 15, "the app is on the tree: {}", store.len());
     assert!(screen.measured, "the ref makes a measured node");
     assert_eq!(screen.views.len(), 1);
@@ -252,7 +253,7 @@ fn the_tree_a_client_rebuilds_is_the_apps_own_element_tree() {
 fn a_click_changes_the_state_and_only_the_changed_nodes_travel() {
     let mut session = session(COUNTER);
     let mut client = Client::default();
-    let first = client.take(&mut session).expect("a first screen");
+    client.take(&mut session).expect("a first screen");
     assert!(client.texts().contains(&"Count 0".to_string()), "{:?}", client.texts());
     let button = client.button(0);
 
@@ -260,8 +261,9 @@ fn a_click_changes_the_state_and_only_the_changed_nodes_travel() {
     let update = client.take(&mut session).expect("a new screen");
     assert_eq!(update.acked, 1);
     assert!(client.texts().contains(&"Count 1".to_string()));
-    assert_eq!(texts(update.nodes.iter().map(|(_, node)| node)), ["Count 1"], "no other text comes again");
-    assert!(update.nodes.len() < first.nodes.len(), "{} of {}", update.nodes.len(), first.nodes.len());
+    let changed: Vec<&Node> = update.ops.iter().filter_map(|op| if let Op::Content { node, .. } = op { Some(node) } else { None }).collect();
+    assert_eq!((changed.len(), update.ops.len(), update.nodes.len()), (1, 1, 0), "nothing else comes again");
+    assert_eq!(texts(changed.into_iter()), ["Count 1"]);
     assert!(update.styles.is_empty());
     assert_eq!(client.button(0), button, "a node keeps its target across renders");
 }
@@ -470,12 +472,12 @@ fn hidden_elements_of_every_kind_leave_the_tree_without_what_they_hold() {
     ]);
     let screen = screen(&root);
     let store = sent(&screen);
-    let Some(Node::Fragment(children)) = store.node(&store.root().unwrap()) else { panic!("a fragment") };
+    let children = store.children(store.root().unwrap());
     // The layout keeps an empty box for a hidden span, scroll view and image, so their nodes stay.
-    let kinds: Vec<&Node> = children.iter().map(|hash| store.node(hash).unwrap()).collect();
+    let kinds: Vec<&Node> = children.iter().map(|id| store.node(*id).unwrap()).collect();
     assert!(
-        matches!(&kinds[..], [Node::Span { text, .. }, Node::ScrollView { children, .. }, Node::Image(_), Node::Image(_)]
-            if text.is_empty() && children.is_empty()),
+        matches!(&kinds[..], [Node::Span { text, .. }, Node::ScrollView { .. }, Node::Image(_), Node::Image(_)]
+            if text.is_empty() && store.children(children[1]).is_empty()),
         "{kinds:?}"
     );
     assert!(matches!(&screen.images[..], [ServerMsg::Image(image)] if image.key == 3), "only the image on screen is sent");
@@ -502,10 +504,10 @@ fn closures_of_one_key_get_targets_of_their_own_which_stay_across_renders() {
         let clicks = [click(1, 7), click(2, 7), click(3, 0), click(4, 0), shared.clone(), shared];
         let screen = screen(&Element::Fragment(clicks.iter().enumerate().map(|(i, c)| boxed(c, &i.to_string())).collect()));
         let store = sent(&screen);
-        let Some(Node::Fragment(children)) = store.node(&store.root().unwrap()) else { panic!("a fragment") };
-        let targets: Vec<Target> = children
+        let targets: Vec<Target> = store
+            .children(store.root().unwrap())
             .iter()
-            .map(|hash| match store.node(hash) {
+            .map(|id| match store.node(*id) {
                 Some(Node::Div { click: Some(target), .. }) => *target,
                 other => panic!("a clickable box: {other:?}"),
             })
@@ -643,7 +645,7 @@ fn a_scroll_of_the_app_goes_once_with_the_box_it_names() {
     assert_eq!(update.scrolls[1].action, ScrollAction::IntoView { block: ScrollAlign::Center, inline: ScrollAlign::Nearest });
     client.act(&mut session, end, CLICK);
     let update = client.take(&mut session).unwrap();
-    assert_eq!((update.nodes.len(), update.scrolls.len()), (0, 1), "a scroll with nothing else changed");
+    assert_eq!((update.ops.len(), update.scrolls.len()), (0, 1), "a scroll with nothing else changed");
     assert_eq!(session.layouts(), 0, "the client makes the scrolls, so the server lays nothing out");
 }
 

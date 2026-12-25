@@ -22,6 +22,8 @@ mod banner;
 pub mod measure;
 mod target;
 #[cfg(test)]
+mod tests_retained;
+#[cfg(test)]
 mod tests_tree;
 mod tree;
 

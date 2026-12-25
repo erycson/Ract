@@ -1,5 +1,6 @@
 //! DisplayCommand collection, z-index layering, and hit-target lookup.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use aura_layout::{Align, Color, ComputedRect, DisplayMode, OverflowMode, Style, Val, LINE_HEIGHT_NORMAL};
@@ -226,7 +227,7 @@ fn pinned(node: &BuiltNode, hover_slots: bool) -> bool {
             // A hover the client resolves from its slot pins nothing: the slot travels with the view. Without slots the
             // client cannot resolve any hover, so every one pins.
             let hover = hover_style.is_some() || ancestor_hover_style.is_some() || *hover_anchor;
-            let client_hover = hover_slots && hover_is_local(style, hover_style.as_ref(), ancestor_hover_style.as_ref());
+            let client_hover = hover_slots && hover_is_local(style, hover_style.as_deref(), ancestor_hover_style.as_deref());
             (hover && !client_hover) || select.is_some()
         }
         BuiltKind::Scroll { .. } | BuiltKind::TextInput { .. } => true,
@@ -295,11 +296,11 @@ pub(crate) fn collect_commands(
             let is_hovered = ctx.interaction.is_hovered(idx);
             // A hovered element takes its own hover style. Under a hovered anchor it takes the ancestor-hover style.
             let effective_style =
-                hover_variant(style, hover_style.as_ref(), ancestor_hover_style.as_ref(), is_hovered, under_hover).clone();
+                hover_variant(style, hover_style.as_deref(), ancestor_hover_style.as_deref(), is_hovered, under_hover).clone();
             // A frame that asks for hover slots marks the element. A slot the client can resolve goes right before its quad.
             // One it cannot stands alone, so the pointer is sent to the server, and it goes before the element's early return.
             let slot = if ctx.interaction.hover_slots {
-                hover_slot(ctx.interaction, idx, rect, style, hover_style.as_ref(), ancestor_hover_style.as_ref(), *hover_anchor)
+                hover_slot(ctx.interaction, idx, rect, style, hover_style.as_deref(), ancestor_hover_style.as_deref(), *hover_anchor)
             } else {
                 None
             };
@@ -648,7 +649,7 @@ pub(crate) fn collect_commands(
                 ctx.hits.push(HitTarget { index: ctx.hit_counter, rect, on_click: cb.clone() });
             }
         }
-        BuiltKind::Paragraph { style, runs, on_click } => {
+        BuiltKind::Paragraph { style, runs, on_click, lines } => {
             let hidden = hides(style, ctx.hidden);
             if !hidden {
                 if style.background_color.a > 0.01 || style.border_width > 0.0 || style.border_widths.iter().any(|w| *w > 0.0) || style.box_shadow.is_some() {
@@ -674,7 +675,15 @@ pub(crate) fn collect_commands(
             // shortcut: paint breaks 2px wider than the box (as push_text does) because Taffy rounds the box up to 1px narrower than measure's width, so text can overhang by up to 2px, upgrade when layout rounding is off or measure receives the rounded box.
             let max_width = (mode == WrapMode::Normal).then_some(content.width + 2.0);
             let runs = runs.as_slice();
-            let paragraph = layout_paragraph(runs, mode, max_width, &mut *ctx.measure_text);
+            let mut last = lines.borrow_mut();
+            let paragraph = match &*last {
+                Some((width, paragraph)) if *width == max_width => Rc::clone(paragraph),
+                _ => {
+                    let paragraph = Rc::new(layout_paragraph(runs, mode, max_width, &mut *ctx.measure_text));
+                    *last = Some((max_width, Rc::clone(&paragraph)));
+                    paragraph
+                }
+            };
             let align = match style.text_align {
                 Align::Center => 0.5,
                 Align::End => 1.0,
@@ -720,10 +729,20 @@ pub(crate) fn collect_commands(
                     if let Some(cb) = &run.on_click {
                         ctx.hits.push(HitTarget { index: ctx.hit_counter, rect: seg_rect, on_click: cb.clone() });
                     }
+                    // Each inline element with a pointer handler is a box on each line its text is on.
+                    for &(span, x, width) in &segment.pointer {
+                        let area = ComputedRect { x: content.x + offset + x, width, ..seg_rect };
+                        if interaction.pointer_slots {
+                            ctx.commands.push(DisplayCommand::Pointer(area));
+                        }
+                        // Outermost first, so each is the parent of the next until the scopes drop.
+                        let specs = run.pointer[span].specs.iter();
+                        let _scopes: Vec<_> = specs.map(|spec| interaction.enter_pointer(Some(spec), area)).collect();
+                    }
                 }
             }
         }
-        BuiltKind::Text { text, style } => {
+        BuiltKind::Text { text, style, line } => {
             if hides(style, ctx.hidden) {
                 return;
             }
@@ -752,7 +771,11 @@ pub(crate) fn collect_commands(
             // A nowrap run keeps the one line its measure reserved, even in a box Taffy made narrower.
             // The renderer wraps any text at its rect width, so the rect widens to the measured line.
             let text_rect = if style.white_space_nowrap {
-                let (line, _) = (ctx.measure_text)(&display_text, style.font_size, style.font_weight, style.line_height, style.letter_spacing, None);
+                let line = line.get().unwrap_or_else(|| {
+                    let (width, _) = (ctx.measure_text)(&display_text, style.font_size, style.font_weight, style.line_height, style.letter_spacing, None);
+                    line.set(Some(width));
+                    width
+                });
                 ComputedRect { width: text_rect.width.max(line + 1.0), ..text_rect }
             } else {
                 text_rect
@@ -1161,8 +1184,8 @@ mod tests {
         let el = Element::Paragraph {
             style: Style { width: Val::Px(200.0), text_align: Align::Center, ..Default::default() },
             runs: vec![
-                InlineRun { text: "Hello ".into(), style: Style::default(), on_click: None },
-                InlineRun { text: "world".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})) },
+                InlineRun { text: "Hello ".into(), style: Style::default(), on_click: None, pointer: Box::default() },
+                InlineRun { text: "world".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default() },
             ],
             on_click: None,
         };
@@ -1206,8 +1229,8 @@ mod tests {
     fn a_paragraph_with_a_top_border_paints_its_border_quad() {
         // A block with only a top border, holding text and a link: its runs make a paragraph that still paints the border.
         let runs = vec![
-            InlineRun { text: "Have a backup? ".into(), style: Style::default(), on_click: None },
-            InlineRun { text: "Restore".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})) },
+            InlineRun { text: "Have a backup? ".into(), style: Style::default(), on_click: None, pointer: Box::default() },
+            InlineRun { text: "Restore".into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default() },
         ];
         let el = Element::Paragraph {
             style: Style { width: Val::Px(200.0), border_widths: [1.0, 0.0, 0.0, 0.0], border_color: Color::BLACK, ..Default::default() },
@@ -1258,7 +1281,7 @@ mod tests {
                     margin: aura_layout::Edges { left: Val::Px(0.5), ..Default::default() },
                     ..Default::default()
                 },
-                runs: vec![InlineRun { text: "aaaa bbbb".into(), style: Style::default(), on_click: None }],
+                runs: vec![InlineRun { text: "aaaa bbbb".into(), style: Style::default(), on_click: None, pointer: Box::default() }],
                 on_click: None,
             }],
         };
@@ -1354,7 +1377,7 @@ mod tests {
         };
         let paragraph = Element::Paragraph {
             style: Style::default(),
-            runs: vec![InlineRun { text: TEXT.into(), style: Style::default(), on_click: None }],
+            runs: vec![InlineRun { text: TEXT.into(), style: Style::default(), on_click: None, pointer: Box::default() }],
             on_click: None,
         };
         let el = Element::Div {
@@ -1571,7 +1594,7 @@ mod tests {
         let span = Element::span(contents(50.0, 10.0), "Hi");
         let paragraph = Element::Paragraph {
             style: contents(50.0, 0.0),
-            runs: vec![InlineRun { text: "Yo".into(), style: Style::default(), on_click: None }],
+            runs: vec![InlineRun { text: "Yo".into(), style: Style::default(), on_click: None, pointer: Box::default() }],
             on_click: None,
         };
         let fixed = Element::div(Style { width: Val::Px(100.0), height: Val::Px(10.0), ..Default::default() }, None, Vec::new());
@@ -1901,9 +1924,9 @@ mod tests {
         let el = Element::Paragraph {
             style: Style { width: Val::Px(600.0), ..Default::default() },
             runs: vec![
-                InlineRun { text: "Otherwise you can ".into(), style: Style::default(), on_click: None },
-                InlineRun { text: link.into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})) },
-                InlineRun { text: " and connect it".into(), style: Style::default(), on_click: None },
+                InlineRun { text: "Otherwise you can ".into(), style: Style::default(), on_click: None, pointer: Box::default() },
+                InlineRun { text: link.into(), style: Style::default(), on_click: Some(ClickHandler::new(|| {})), pointer: Box::default() },
+                InlineRun { text: " and connect it".into(), style: Style::default(), on_click: None, pointer: Box::default() },
             ],
             on_click: None,
         };

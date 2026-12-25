@@ -310,7 +310,7 @@ fn time_the_client(name: &str, first: &[Vec<u8>], click: &[Vec<u8>]) {
     }
     let whole = whole_screen(&tree);
     print_weights(name, first.iter().chain(click));
-    let mut times: [Vec<Duration>; 8] = Default::default();
+    let mut times: [Vec<Duration>; 6] = Default::default();
     for _ in 0..RUNS {
         let mut remote = Remote::new(size, scale);
         for bytes in first.iter().filter(|bytes| !is_tree(bytes)) {
@@ -321,14 +321,11 @@ fn time_the_client(name: &str, first: &[Vec<u8>], click: &[Vec<u8>]) {
             receive(&mut remote.screen, &mut remote.mirror, bytes);
             times[at].push(start.elapsed());
             let start = Instant::now();
-            remote.screen.build(&remote.mirror).unwrap();
+            let commands = remote.draw(size, scale);
             times[at + 1].push(start.elapsed());
             let start = Instant::now();
-            let commands = remote.draw(size, scale);
-            times[at + 2].push(start.elapsed());
-            let start = Instant::now();
             remote.renderer.render(&commands, Color::WHITE);
-            times[at + 3].push(start.elapsed());
+            times[at + 2].push(start.elapsed());
         };
         step(&mut remote, &whole, 0);
         // The updates of the click may name nodes of the screens before the last, so they follow the ones the server sent.
@@ -340,53 +337,48 @@ fn time_the_client(name: &str, first: &[Vec<u8>], click: &[Vec<u8>]) {
         remote.renderer.render(&commands, Color::WHITE);
         for bytes in click {
             if is_tree(bytes) {
-                step(&mut remote, bytes, 4);
+                step(&mut remote, bytes, 3);
             } else {
                 receive(&mut remote.screen, &mut remote.mirror, bytes);
             }
         }
     }
     let updates: Vec<usize> = click.iter().filter(|bytes| is_tree(bytes)).map(Vec::len).collect();
-    let [a, b, c, d, e, f, g, h] = times;
+    let [a, b, c, d, e, f] = times;
     println!(
-        "TIME {name} tree first: {} bytes, apply {:.2} build {:.2} layout+commands {:.2} raster {:.2} ms",
-        whole.len(), median(a), median(b), median(c), median(d)
+        "TIME {name} tree first: {} bytes, apply {:.2} layout+commands {:.2} raster {:.2} ms",
+        whole.len(), median(a), median(b), median(c)
     );
     if !updates.is_empty() {
         println!(
-            "TIME {name} tree click: {updates:?} bytes, apply {:.2} build {:.2} layout+commands {:.2} raster {:.2} ms",
-            median(e), median(f), median(g), median(h)
+            "TIME {name} tree click: {updates:?} bytes, apply {:.2} layout+commands {:.2} raster {:.2} ms",
+            median(d), median(e), median(f)
         );
     }
 }
 
 /// One update that has everything the screen of `store` has, numbered as the last one it took.
 fn whole_screen(store: &ract_remote::tree::TreeStore) -> Vec<u8> {
-    use ract_remote::tree::{NodeHash, StyleId, TreeUpdate};
+    use ract_remote::tree::{Insert, Node, NodeId, Op, StyleId, TreeUpdate};
     let mut nodes = Vec::new();
     let mut styles = Vec::<StyleId>::new();
-    let mut seen = std::collections::HashSet::new();
     fn walk(
         store: &ract_remote::tree::TreeStore,
-        hash: NodeHash,
-        seen: &mut std::collections::HashSet<NodeHash>,
-        nodes: &mut Vec<(NodeHash, ract_remote::tree::Node)>,
+        id: NodeId,
+        nodes: &mut Vec<(Node, u32)>,
         styles: &mut Vec<StyleId>,
     ) {
-        if !seen.insert(hash) {
-            return;
-        }
-        let node = store.node(&hash).unwrap();
-        node.children().iter().for_each(|child| walk(store, *child, seen, nodes, styles));
+        let (node, children) = (store.node(id).unwrap(), store.children(id));
         node.for_each_style(|id| styles.push(id));
-        nodes.push((hash, node.clone()));
+        nodes.push((node.clone(), children.len() as u32));
+        children.iter().for_each(|child| walk(store, *child, nodes, styles));
     }
-    let root = store.root().unwrap();
-    walk(store, root, &mut seen, &mut nodes, &mut styles);
+    walk(store, store.root().unwrap(), &mut nodes, &mut styles);
     styles.sort_by_key(|id| id.0);
     styles.dedup();
     let styles = styles.into_iter().map(|id| (id, store.style(id).unwrap().clone())).collect();
-    encode(&ServerMsg::Tree(TreeUpdate { seq: store.seq(), acked: 0, reset: true, root, styles, nodes, scrolls: Vec::new() })).unwrap()
+    let ops = vec![Op::Splice { parent: NodeId::TOP, at: 0, remove: 0, insert: vec![Insert::New(1)] }];
+    encode(&ServerMsg::Tree(TreeUpdate { seq: store.seq(), acked: 0, reset: true, styles, nodes, ops, scrolls: Vec::new() })).unwrap()
 }
 
 /// The cost today: the same app and the same click with the server's drawing commands.

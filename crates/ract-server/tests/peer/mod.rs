@@ -112,6 +112,18 @@ impl Peer {
     }
 }
 
+/// Runs `work`, and `read` over and over until it is done. A live client always reads: the server drops one that is silent for
+/// a few seconds, and starting a session or a program may take longer than that on a loaded machine.
+pub fn meanwhile<T: Send>(mut read: impl FnMut(), work: impl FnOnce() -> T + Send) -> T {
+    thread::scope(|scope| {
+        let work = scope.spawn(work);
+        while !work.is_finished() {
+            read();
+        }
+        work.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 pub fn has_text(display: &[DisplayCommand], label: &str) -> bool {
     display.iter().any(|cmd| matches!(cmd, DisplayCommand::Text { text, .. } if text.as_str() == label))
 }

@@ -1866,9 +1866,9 @@ mod tests {
         fn walk(&self) -> Vec<Node> {
             let mut out = Vec::new();
             let mut left: Vec<_> = self.store.root().into_iter().collect();
-            while let Some(hash) = left.pop() {
-                let node = self.store.node(&hash).expect("the client holds every node of the screen");
-                left.extend(node.children().iter().rev());
+            while let Some(id) = left.pop() {
+                let node = self.store.node(id).expect("the client holds every node of the screen");
+                left.extend(self.store.children(id).iter().rev());
                 out.push(node.clone());
             }
             out

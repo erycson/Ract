@@ -153,16 +153,9 @@ fn refusal(peer: &mut Peer) -> String {
     }
 }
 
-/// Runs `work` while `idle` is read, as a live client always is: the server drops one that is silent for a few seconds, and
-/// starting a session or a program may take longer than that on a loaded machine.
+/// Runs `work` while `idle` is read.
 fn meanwhile<T: Send>(idle: &mut Peer, work: impl FnOnce() -> T + Send) -> T {
-    thread::scope(|scope| {
-        let work = scope.spawn(work);
-        while !work.is_finished() {
-            idle.read_for(Duration::from_millis(50));
-        }
-        work.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    peer::meanwhile(|| idle.read_for(Duration::from_millis(50)), work)
 }
 
 /// A new session, once its app is on screen.
@@ -178,13 +171,15 @@ fn a_session_whose_process_dies_ends_alone_and_its_client_is_told() {
     let (mut lost, welcome) = server.connect();
     lost.wait_for_text("Count 0");
     let mut other = meanwhile(&mut lost, || counting(&server));
-    let pids = server.sessions(2);
+    let pids = meanwhile(&mut other, || meanwhile(&mut lost, || server.sessions(2)));
     assert_ne!(pids[0], pids[1], "two sessions share a process");
     assert!(!pids.contains(&server.process.id()), "a session runs in the server");
 
     let told = meanwhile(&mut other, || {
-        output("taskkill", &["/F", "/PID", &pids[0].to_string()]);
-        refusal(&mut lost)
+        thread::scope(|scope| {
+            scope.spawn(|| output("taskkill", &["/F", "/PID", &pids[0].to_string()]));
+            refusal(&mut lost)
+        })
     });
     assert!(told.contains("refused") && told.contains("ended unexpectedly"), "{told}");
 
