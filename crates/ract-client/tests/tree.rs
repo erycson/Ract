@@ -23,7 +23,7 @@ use proxy::{Mode, Proxy};
 use ract_client::{text_centre, texts, Assets, Client, ClientOptions, ConnState, Credential, Delivery, Endpoint, Fingerprint, Target, TlsConnector};
 use ract_net::{Heartbeat, Link, TlsAcceptor};
 use ract_remote::{AssetPolicy, Button, Event, PointerMode, Resume, ServerMsg, Source, Token};
-use ract_server::{serve, AppSpec, Auth, Options, TlsFiles};
+use ract_server::{serve, AppSpec, Auth, Isolation, Options, TlsFiles};
 
 const CSS: &str = "
     .list { height: 60px; overflow-y: auto; }
@@ -843,7 +843,64 @@ fn the_token_of_a_tree_session_is_nothing_to_another_user() {
     assert_eq!(back.resume, Resume::Resumed);
 }
 
+/// A click that takes `SPIN` of the turn it may have. The one numbered `LAST` then takes all the memory the app may have.
+const SPINNER: &str = r#"
+    const kept = [];
+    let clicks = 0;
+    function App() {
+        const work = () => {
+            const end = Date.now() + SPIN;
+            while (Date.now() < end) {}
+            if (++clicks === LAST) try { for (let i = 0; i < 256; i++) kept.push(new Uint8Array(1 << 22)); } catch (e) {}
+        };
+        return <div><span>Count 0</span><button onClick={work}>Work</button></div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+/// Clicks `clicks` times, each a turn of `spin`, with the last one out of memory, and returns what the client, with its default
+/// settings, says when the session ends. Panics if it gets a new session instead.
+fn told_of_the_end(options: Options, spin: Duration, clicks: u32) -> String {
+    let app = SPINNER.replace("SPIN", &spin.as_millis().to_string()).replace("LAST", &clicks.to_string());
+    let addr = start(&app, Options { js_memory_bytes: Some(128 << 20), ..options });
+    let mut window = Window::with(Client::start(addr, SIZE.0, SIZE.1, 1.0, ClientOptions::default()));
+    window.until_shown("Count 0");
+    let states = record_states(&mut window.client);
+    (0..clicks).for_each(|_| {
+        window.click("Work");
+    });
+    let deadline = Instant::now() + spin * clicks + Duration::from_secs(30);
+    loop {
+        if let Err(e) = window.client.poll() {
+            return e;
+        }
+        let states = states.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let again = states.contains(&ConnState::Reconnecting) && window.client.state() == ConnState::Online;
+        assert!(!again, "the client has a new session and was not told why: {states:?}");
+        assert!(Instant::now() < deadline, "no end: {states:?}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// With the heartbeat, the turn limit and the stall time as they are by default, over several turns in a row.
+fn an_app_out_of_memory_after_long_turns_tells_its_client() {
+    let told = told_of_the_end(common::options(), Duration::from_secs(9), 4);
+    assert!(told.contains("ran out of memory"), "{told}");
+}
+
+/// A turn longer than the client's `dead_after`, which only a `js_turn` above the default allows. A server of thread isolation
+/// takes one above `app_stall` too, which a server of process isolation refuses.
+#[test]
+#[ignore = "a session that ends while its client is away keeps no reason: the client gets a new session and is not told"]
+fn a_session_that_ends_after_its_client_gave_up_on_the_turn_still_says_why() {
+    let turn = Some(Duration::from_secs(45));
+    let options = Options { isolation: Isolation::Thread, js_turn: turn, ..Options::default() };
+    let told = told_of_the_end(options, Duration::from_secs(33), 1);
+    assert!(told.contains("ran out of memory"), "{told}");
+}
+
 in_both_isolations!(
+    an_app_out_of_memory_after_long_turns_tells_its_client,
     a_session_over_tls_is_resumed_with_its_place_and_focus_and_each_act_runs_once,
     the_token_of_a_tree_session_is_nothing_to_another_user,
     a_tree_over_one_message_arrives_whole,
