@@ -2,6 +2,7 @@
 //! credentials that are refused it may try. It is looked at as a connection is accepted, before a thread is started for it.
 //! What the log says of an address that does not get in is limited too, so that nobody fills the log.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
@@ -130,7 +131,7 @@ impl Visitors {
             }));
         }
         visitor.pending += 1;
-        Ok(Pending { visitors: Arc::clone(self), origin })
+        Ok(Pending { visitors: Arc::clone(self), origin, counted: Cell::new(true) })
     }
 
     /// Before a new address is added: forgets those there is nothing to remember of, and if they are too many yet, the one that
@@ -152,13 +153,24 @@ impl Visitors {
     }
 }
 
-/// A connection that has not said hello yet. It counts as such until this is dropped.
+/// A connection that has not said hello yet. It counts as such until `settle`, or until this is dropped.
 pub(crate) struct Pending {
     visitors: Arc<Visitors>,
     origin: Origin,
+    counted: Cell<bool>,
 }
 
 impl Pending {
+    /// Stops counting the connection. Called before a client is told that it is refused, since one that is told may connect
+    /// again before this thread gets to end.
+    pub(crate) fn settle(&self) {
+        if self.counted.replace(false) {
+            if let Some(visitor) = self.visitors.table().get_mut(&self.origin) {
+                visitor.pending -= 1;
+            }
+        }
+    }
+
     /// Counts a credential of this connection that was refused. If with it the address has reached the limit, its new
     /// connections are closed from now on, and this returns what to say of that in the log.
     pub(crate) fn unauthorized(&self, now: Instant) -> Option<String> {
@@ -197,9 +209,7 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Some(visitor) = self.visitors.table().get_mut(&self.origin) {
-            visitor.pending -= 1;
-        }
+        self.settle();
     }
 }
 
@@ -238,7 +248,12 @@ mod tests {
         assert!(visitors.admit(ip("10.0.0.1"), start + WINDOW).err().unwrap().is_some());
         assert!(visitors.admit(ip("10.0.0.2"), start).is_ok());
         drop(first);
-        assert!(visitors.admit(ip("10.0.0.1"), start).is_ok());
+        let third = visitors.admit(ip("10.0.0.1"), start).ok().unwrap();
+        // One that was answered gives its place back once, though its thread has yet to end.
+        third.settle();
+        let _fourth = visitors.admit(ip("10.0.0.1"), start).ok().unwrap();
+        drop(third);
+        assert!(visitors.admit(ip("10.0.0.1"), start).is_err());
     }
 
     #[test]

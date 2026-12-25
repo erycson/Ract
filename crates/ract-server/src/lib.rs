@@ -681,10 +681,12 @@ fn greet(stream: TcpStream, shared: &Shared, pending: &Pending) -> Result<Greete
                     if let Some(line) = pending.unauthorized(Instant::now()) {
                         eprintln!("ract-server: {line}");
                     }
+                    pending.settle();
                     why = Some((Notice::Unauthorized, e));
                     Verdict::Nobody
                 }
                 Err(Denied::Unavailable(e)) => {
+                    pending.settle();
                     why = Some((Notice::Unavailable, e));
                     Verdict::Unavailable
                 }
@@ -1388,6 +1390,27 @@ mod tests {
         assert_eq!(value, 7);
         assert!(left.as_deref().is_some_and(|reason| reason.starts_with("no thread")), "{left:?}");
         drop(client.join());
+    }
+
+    /// The thread of a connection may be held up after its client was answered, and the client may be back before it ends. Here
+    /// it has not ended: what it holds is still held.
+    #[test]
+    fn a_client_told_that_it_is_nobody_can_connect_again_at_once() {
+        let file = std::env::temp_dir().join(format!("ract-nobody-{}", std::process::id()));
+        std::fs::write(&file, "ana:the-secret\n").unwrap();
+        let options = Options { auth: Auth::Tokens(file.clone()), pending_per_ip: 1, ..Options::default() };
+        let visitors = Visitors::new(&options);
+        let access = Access::new(&options).unwrap();
+        let _ = std::fs::remove_file(file);
+        let shared = Shared::new(options, access);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || Link::connect(addr).err());
+        let (stream, peer) = listener.accept().unwrap();
+        let pending = visitors.admit(peer.ip(), Instant::now()).ok().unwrap();
+        assert!(matches!(greet(stream, &shared, &pending), Err((Notice::Unauthorized, _))));
+        assert!(matches!(client.join().unwrap(), Some(NetError::Unauthorized)));
+        assert!(visitors.admit(peer.ip(), Instant::now()).is_ok(), "the connection that was answered still counts");
     }
 
     /// A client may be busy when it is refused, and send before it reads: input, or a ping. The socket is still open then, so
