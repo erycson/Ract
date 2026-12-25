@@ -6,7 +6,7 @@ use std::time::Duration;
 use ract_remote::{parse_rule, parse_source, AssetPolicy, PointerMode, Source};
 use ract_server::{
     load_app, run_worker, serve, Auth, Isolation, Options, TlsFiles, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED,
-    DEFAULT_PARK_FOR,
+    DEFAULT_PARK_FOR, NO_SANDBOX,
 };
 
 /// The first argument of the process of a session, which this program starts itself. It is not in the help.
@@ -19,7 +19,7 @@ Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
                    [--auth-tokens FILE | --auth-url URL [--auth-recheck S]] [--auth-over-plain] [--sessions-per-user N]
                    [--auth-failures-per-ip N] [--pending-per-ip N] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
-                   [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
+                   [--isolation process|thread] [--sandbox on|off] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
                    [--js-memory-mib N] [--js-turn-secs S] [--pass-env NAME]... [--profile-dir DIR] [--state-dir DIR]
 
 The folder holds bundle.css and bundle.js, as ract-runner loads them. index.html styles and the file named by RACT_PRELOAD
@@ -79,9 +79,17 @@ Options:
                         client that stays over it for 10 s is disconnected.
   --isolation MODE      where each session runs: process (default) or thread. process: in a process of its own, so an app that
                         aborts, runs out of memory or loops ends or holds up its own session only, and no two sessions
-                        share localStorage. thread: all in this process, which takes less memory. process isolates faults
-                        and resources only: it is not a sandbox against compromised native code, since a session's process
-                        has the server's user and integrity level.
+                        share localStorage. thread: all in this process, which takes less memory.
+  --sandbox on|off      whether the process of each session runs in a Windows AppContainer (default on, on Windows with
+                        --isolation process; other systems have none yet). With it an app, or native code that it
+                        compromises, cannot read this server's credentials and key, the user's files or another session. It
+                        reads the app's folder (with dist-ract, dist and public beside it), what Windows opens to every
+                        AppContainer and much of the registry (some of the user's keys too), writes to its own profile only, and reaches the internet but not this machine nor the
+                        addresses of its private network: an app that calls a service there needs off. The server does not
+                        start if the sandbox cannot be set up, or if --auth-tokens, --tls-key or --state-dir is in the app's
+                        folder. It adds an entry to the access list of that folder and of its own program, and the log has
+                        the icacls command that removes it. off: isolates faults and resources only, since the process has
+                        the access of the server's user.
   --spare-workers N     session processes started ahead of their clients (default 1).
   --session-memory-mib N  the memory the process of a session may commit, in MiB (default 1024). A session that asks for more
                         is ended. What its app starts is held to as much, and all of it together to twice as much. 0 sets no
@@ -153,6 +161,7 @@ fn run() -> Result<(), String> {
     let mut asset_rules: Vec<(String, Source)> = Vec::new();
     let (mut certificate, mut key) = (None, None);
     let mut recheck = None;
+    let mut sandbox = None;
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -251,6 +260,14 @@ fn run() -> Result<(), String> {
                     _ => return Err(format!("--isolation {value}: expected process or thread")),
                 };
             }
+            "--sandbox" => {
+                let value = rest.next().ok_or("--sandbox needs on or off")?;
+                sandbox = Some(match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("--sandbox {value}: expected on or off")),
+                });
+            }
             "--spare-workers" => {
                 let value = rest.next().ok_or("--spare-workers needs a number")?;
                 options.spare_workers = value.parse().map_err(|_| format!("--spare-workers {value}: expected a number"))?;
@@ -304,6 +321,14 @@ fn run() -> Result<(), String> {
         }
         options.auth_recheck = recheck;
     }
+    match sandbox {
+        Some(true) if !cfg!(windows) => return Err(NO_SANDBOX.to_string()),
+        Some(true) if options.isolation == Isolation::Thread => {
+            return Err("--sandbox on needs --isolation process: a thread of this process has its access".to_string());
+        }
+        Some(sandbox) => options.sandbox = sandbox,
+        None => {}
+    }
     options.tls = match (certificate, key) {
         (Some(certificate), Some(key)) => Some(TlsFiles { certificate, key }),
         (None, None) => None,
@@ -337,13 +362,14 @@ fn run() -> Result<(), String> {
     // The port the system gave, when the address leaves it to the system.
     let addr = listener.local_addr().unwrap_or(addr);
     eprintln!(
-        "ract-server: serving {} on {addr}, up to {} clients; a dropped session waits {} s, {} at most; pointer {:?}; isolation {:?}",
+        "ract-server: serving {} on {addr}, up to {} clients; a dropped session waits {} s, {} at most; pointer {:?}; isolation {:?}, sandbox {}",
         folder.display(),
         options.max_connections,
         options.park_for.as_secs(),
         options.max_parked,
         options.pointer,
         options.isolation,
+        if options.sandbox && options.isolation == Isolation::Process { "on" } else { "off" },
     );
     serve(listener, app, options).map_err(|e| e.to_string())
 }

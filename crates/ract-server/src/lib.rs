@@ -6,10 +6,16 @@
 //! say to each other). An app that aborts, runs out of memory or loops touches its own session only. With `Thread` the
 //! session runs on its connection's thread in this process, which costs less memory and isolates nothing.
 //!
-//! A process for each session isolates faults and resources, and is not a sandbox. A session's process runs as the server's
-//! user, at its integrity level, with its access to files, the network and other processes, so native code that is
-//! compromised there (in the engine, or in a library it decodes with) can do what the server can. Untrusted apps need a
-//! sandbox around the server, or around `Options::worker`, that this crate does not give.
+//! On Windows each session's process also runs in a sandbox (`Options::sandbox`), an AppContainer of its own, so that native
+//! code that is compromised there, in the engine or in a library it decodes with, does not have what the server has. The
+//! process can read the app's folders, what Windows lets every AppContainer read and much of the registry, can write to its session's profile only,
+//! and can reach the internet. The server's credentials and key, the files of its user, the other sessions, the server itself
+//! and the machine's own services are out of its reach. `sandbox` says exactly what is given, and what that leaves on the
+//! system. It does not protect from a hole in Windows itself.
+//!
+//! Without the sandbox, on other systems or when it is turned off, a process for each session isolates faults and resources
+//! only. It runs as the server's user, with its access to files, the network and other processes, and an app that is not
+//! trusted needs a sandbox around the server, or around `Options::worker`, that this crate does not give.
 //!
 //! A session outlives its connection. When the connection drops, the session waits for `park_for`, and a client
 //! that presents the session's token on a new connection gets it back: its state, and the input it had sent, which does not
@@ -61,6 +67,8 @@ mod job;
 mod login;
 mod pipe;
 mod profile;
+#[cfg(windows)]
+mod sandbox;
 mod state;
 mod supervisor;
 mod visitors;
@@ -132,6 +140,9 @@ pub const DEFAULT_APP_STALL: Duration = Duration::from_secs(30);
 pub const DEFAULT_JS_MEMORY_BYTES: u64 = 768 << 20;
 /// How long one turn of JavaScript may run, when no time is given.
 pub const DEFAULT_JS_TURN: Duration = Duration::from_secs(10);
+
+/// What `--sandbox on` says where there is none.
+pub const NO_SANDBOX: &str = "the sandbox of the sessions is not available on this system yet";
 
 /// Where the sessions run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -235,6 +246,12 @@ pub struct Options {
     pub flood_patience: Duration,
     /// Where the sessions run. The options below are for `Isolation::Process` only, unless they say otherwise.
     pub isolation: Isolation,
+    /// Whether each session's process runs in a sandbox (see the documentation of the crate). On by default on Windows, and an
+    /// error on other systems, which have none yet. A sandbox that cannot be set up is an error of `serve`, and so are a file of
+    /// credentials, a key or a `state_dir` that a session could read. The sessions get no access to a folder above the app's.
+    /// A process in it starts in its profile's folder, so the paths in `worker` have to be absolute. The app reaches no service of this
+    /// machine or of its private network.
+    pub sandbox: bool,
     /// The program of a session's process.
     pub worker: WorkerCommand,
     /// Processes started ahead of the clients that will need them, so that a client does not wait for one to start.
@@ -291,6 +308,7 @@ impl Default for Options {
             max_message_rate: DEFAULT_MAX_MESSAGE_RATE,
             flood_patience: DEFAULT_FLOOD_PATIENCE,
             isolation: Isolation::default(),
+            sandbox: cfg!(windows),
             worker: WorkerCommand::default(),
             spare_workers: DEFAULT_SPARE_WORKERS,
             session_memory_bytes: DEFAULT_SESSION_MEMORY_BYTES,

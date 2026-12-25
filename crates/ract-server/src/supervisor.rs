@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 
 use ract_net::{Waiter, Waker};
 
-use crate::job::Job;
 use crate::access::{Lease, WITHDRAWN};
+use crate::job::Job;
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, MAX_FROM_WORKER};
 use crate::profile::{Profile, Profiles};
+#[cfg(windows)]
+use crate::sandbox::{Contained, Sandbox};
 use crate::{clip, AppSpec, Client, Handoff, Options, Shared, Stop, Transport, EXIT_LOOK};
 
 /// Set in the environment of every worker, and so of what a worker starts: a server there starts no workers of its own.
@@ -70,6 +72,9 @@ const RELAY_BURST: usize = 64;
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// The least `Options::app_stall` is taken as: a few of a worker's signs of life.
 pub(crate) const MIN_APP_STALL: Duration = Duration::from_secs(3);
+/// The most a process has to say that it runs in the sandbox, as the server starts.
+#[cfg(windows)]
+const PROOF: Duration = Duration::from_secs(60);
 /// The least time an app has to start: as long as `ract-client` waits for the welcome of a new session.
 const APP_START: Duration = Duration::from_secs(120);
 /// The messages of a parked worker taken before its deadline and its client are looked for again.
@@ -94,6 +99,8 @@ struct Starter {
     /// `ToWorker::Init`, as it goes to every worker.
     init: Vec<u8>,
     profiles: Profiles,
+    #[cfg(windows)]
+    sandbox: Option<Sandbox>,
     spares: Mutex<Vec<Worker>>,
 }
 
@@ -118,7 +125,29 @@ impl Pool {
         }))?;
         let profiles = Profiles::create(&options.profile_root)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", options.profile_root.display())))?;
-        let starter = Arc::new(Starter { options: options.clone(), init, profiles, spares: Mutex::new(Vec::new()) });
+        #[cfg(not(windows))]
+        if options.sandbox {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, crate::NO_SANDBOX));
+        }
+        #[cfg(windows)]
+        let sandbox = if options.sandbox { Some(Sandbox::new(options).map_err(no_sandbox)?) } else { None };
+        let starter = Arc::new(Starter {
+            options: options.clone(),
+            init,
+            profiles,
+            #[cfg(windows)]
+            sandbox,
+            spares: Mutex::new(Vec::new()),
+        });
+        // One is started now, so that a system that does not let it says so before there is a client.
+        #[cfg(windows)]
+        if starter.sandbox.is_some() {
+            let mut first = starter.start_worker().map_err(no_sandbox)?;
+            first.prove().map_err(no_sandbox)?;
+            if options.spare_workers > 0 {
+                starter.spares().push(first);
+            }
+        }
         let (refill, asked) = mpsc::channel();
         let keeper = Arc::clone(&starter);
         thread::Builder::new().name("ract-spares".to_string()).spawn(move || loop {
@@ -170,47 +199,22 @@ impl Starter {
 
     fn start_worker(&self) -> io::Result<Worker> {
         let profile = self.profiles.session()?;
-        let command = &self.options.worker;
-        let mut process = std::process::Command::new(&command.program);
-        process
-            .args(&command.args)
-            .env_clear()
-            .envs(worker_env(&self.options.pass_env))
-            .env("RACT_PROFILE_DIR", profile.path())
-            .env(WORKER_MARK, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-            process.creation_flags(CREATE_NO_WINDOW.0);
-        }
-        let mut child = process
-            .spawn()
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", command.program.display())))?;
-        if let Some(output) = child.stderr.take() {
-            if let Err(e) = log_output(output, child.id()) {
-                end(&mut child);
-                return Err(e);
-            }
-        }
-        // The worker does nothing before its `Init`, so it is in its job before it can use memory or start a process. If this
-        // process ends in between, the worker sees its stdin close.
-        let mut set_up = || -> io::Result<_> {
-            let job = Job::hold(&child, self.options.session_memory_bytes)?;
-            let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-                return Err(io::Error::other("a session process with no pipes"));
-            };
+        let mut job = Job::new(self.options.session_memory_bytes)?;
+        let (mut child, pipes) = self
+            .spawn(&profile, &mut job)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.options.worker.program.display())))?;
+        let set_up = || -> io::Result<_> {
+            let Pipes { stdin, stdout, stderr } = pipes;
+            log_output(stderr, child.id())?;
+            child.run()?;
             let untaken = Arc::new(AtomicUsize::new(0));
             let waiter = Arc::new(Waiter::new()?);
             let to = write_to(stdin, Arc::clone(&untaken), waiter.waker())?;
-            let pulse = Pulse::default();
+            let pulse = Arc::new(Pulse::default());
             let from = read_from(stdout, Arc::clone(&pulse), waiter.waker())?;
-            Ok((job, untaken, to, from, pulse, waiter))
+            Ok((untaken, to, from, pulse, waiter))
         };
-        let (job, untaken, to, from, pulse, waiter) = match set_up() {
+        let (untaken, to, from, pulse, waiter) = match set_up() {
             Ok(parts) => parts,
             Err(e) => {
                 end(&mut child);
@@ -221,6 +225,92 @@ impl Starter {
         eprintln!("ract-server: session process {} started", worker.child.id());
         worker.push(self.init.clone());
         Ok(worker)
+    }
+
+    /// Starts a worker's process and has it in `job` before it can use memory or start another: one in the sandbox from the
+    /// first, and any other before its `Init`, until when it does nothing. If this process ends before that, the first ends
+    /// with the job, and the other as it sees its stdin close.
+    fn spawn(&self, profile: &Profile, job: &mut Job) -> io::Result<(Process, Pipes)> {
+        let command = &self.options.worker;
+        let own = [("RACT_PROFILE_DIR".into(), profile.path().into()), (WORKER_MARK.into(), "1".into())];
+        let env = worker_env(&self.options.pass_env).filter(|(name, _)| own.iter().all(|(other, _)| !name.eq_ignore_ascii_case(other)));
+        let env: Vec<(OsString, OsString)> = env.chain(own.clone()).collect();
+        #[cfg(windows)]
+        if let Some(sandbox) = &self.sandbox {
+            let (process, stdin, stdout, stderr) = sandbox.start(command, env, profile.path(), job.as_handle())?;
+            job.born_in(process.id());
+            let pipes = Pipes { stdin: Box::new(stdin), stdout: Box::new(stdout), stderr: Box::new(stderr) };
+            return Ok((Process::Contained(process), pipes));
+        }
+        let mut process = std::process::Command::new(&command.program);
+        process.args(&command.args).env_clear().envs(env);
+        process.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            process.creation_flags(CREATE_NO_WINDOW.0);
+        }
+        let mut child = process.spawn()?;
+        #[cfg(windows)]
+        if let Err(e) = job.hold(std::os::windows::io::AsHandle::as_handle(&child), child.id()) {
+            end(&mut Process::Plain(child));
+            return Err(e);
+        }
+        #[cfg(not(windows))]
+        let _ = job;
+        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+            end(&mut Process::Plain(child));
+            return Err(io::Error::other("a session process with no pipes"));
+        };
+        Ok((Process::Plain(child), Pipes { stdin: Box::new(stdin), stdout: Box::new(stdout), stderr: Box::new(stderr) }))
+    }
+}
+
+/// What is said when the server does not start for want of its sandbox. It does not go on without one by itself.
+#[cfg(windows)]
+fn no_sandbox(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("the sandbox of the sessions cannot be set up: {e} (--sandbox off runs them without one)"))
+}
+
+/// The supervisor's ends of a worker's pipes.
+struct Pipes {
+    stdin: Box<dyn Write + Send>,
+    stdout: Box<dyn Read + Send>,
+    stderr: Box<dyn Read + Send>,
+}
+
+/// The process of a worker, as the server's user or in the sandbox.
+enum Process {
+    Plain(Child),
+    #[cfg(windows)]
+    Contained(Contained),
+}
+
+impl Process {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Plain(child) => child.id(),
+            #[cfg(windows)]
+            Self::Contained(process) => process.id(),
+        }
+    }
+
+    /// Lets a process that was started held go on.
+    fn run(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(_) => Ok(()),
+            #[cfg(windows)]
+            Self::Contained(process) => process.resume(),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Plain(child) => child.try_wait(),
+            #[cfg(windows)]
+            Self::Contained(process) => process.try_wait(),
+        }
     }
 }
 
@@ -305,11 +395,16 @@ fn relay_output(mut from: impl BufRead, mut now: impl FnMut() -> Instant, mut sa
 
 /// Since when the thread that reads a worker has waited for its next message. None while it waits for the supervisor to
 /// take one, when a worker that says nothing may only be waiting to be read.
-type Pulse = Arc<Mutex<Option<Instant>>>;
+#[derive(Default)]
+struct Pulse {
+    waiting: Mutex<Option<Instant>>,
+    /// Whether it has said anything yet.
+    spoke: AtomicBool,
+}
 
 /// Reads a worker on a thread of its own. The channel is short, so a worker whose messages are not taken blocks. Its signs
 /// of life go to `pulse` and no further. The relay is woken for each message, and for the end.
-fn read_from(pipe: impl Read + Send + 'static, pulse: Pulse, relay: Waker) -> io::Result<mpsc::Receiver<FromWorker>> {
+fn read_from(pipe: impl Read + Send + 'static, pulse: Arc<Pulse>, relay: Waker) -> io::Result<mpsc::Receiver<FromWorker>> {
     /// Closes the channel, then says so.
     struct Sending(Option<mpsc::SyncSender<FromWorker>>, Waker);
     impl Drop for Sending {
@@ -323,10 +418,12 @@ fn read_from(pipe: impl Read + Send + 'static, pulse: Pulse, relay: Waker) -> io
     thread::Builder::new().name("ract-from-worker".to_string()).stack_size(PIPE_STACK).spawn(move || {
         let mut pipe = BufReader::new(pipe);
         let Sending(Some(tx), relay) = &to else { return };
-        let waiting = |since| *pulse.lock().unwrap_or_else(PoisonError::into_inner) = since;
+        let waiting = |since| *pulse.waiting.lock().unwrap_or_else(PoisonError::into_inner) = since;
         loop {
             waiting(Some(Instant::now()));
-            match pipe::read(&mut pipe, MAX_FROM_WORKER) {
+            let read = pipe::read(&mut pipe, MAX_FROM_WORKER);
+            pulse.spoke.fetch_or(matches!(read, Ok(Some(_))), Ordering::SeqCst);
+            match read {
                 Ok(Some(FromWorker::Alive)) => {}
                 Ok(Some(msg)) => {
                     waiting(None);
@@ -371,13 +468,13 @@ const PIPE_STACK: usize = 256 << 10;
 
 /// The process of one session. Dropping it kills the process, with any the app started, and deletes the session's profile.
 struct Worker {
-    child: Child,
+    child: Process,
     to: mpsc::Sender<Vec<u8>>,
     /// The bytes sent to `to` that the process has not taken.
     untaken: Arc<AtomicUsize>,
     /// Closed when the process ends.
     from: mpsc::Receiver<FromWorker>,
-    pulse: Pulse,
+    pulse: Arc<Pulse>,
     /// What the relay waits on. The threads that read and write the process wake it.
     waiter: Arc<Waiter>,
     /// Whether the process has asked for more memory than it may have.
@@ -401,13 +498,29 @@ impl Worker {
 
     /// Whether the worker has given no sign of life for `limit`, all of it after `since`. A limit of 0 is none.
     fn stalled(&self, since: Instant, limit: Duration) -> bool {
-        let waiting = *self.pulse.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = *self.pulse.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         !limit.is_zero() && waiting.is_some_and(|waiting| waiting.max(since).elapsed() >= limit)
     }
 
     fn over_memory(&mut self) -> bool {
         self.over_memory = self.over_memory || self.job.over_memory();
         self.over_memory
+    }
+
+    /// Waits for the first sign of life of a worker that has its `Init`: an error if it ends or stays silent.
+    #[cfg(windows)]
+    fn prove(&mut self) -> io::Result<()> {
+        let started = Instant::now();
+        while started.elapsed() < PROOF {
+            if let Some(status) = self.child.try_wait()? {
+                return Err(io::Error::other(format!("a session process ended as it started: {status}")));
+            }
+            if self.pulse.spoke.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "a session process said nothing as it started"))
     }
 
     /// How the process ended, once its pipe has closed.
@@ -429,10 +542,19 @@ impl Drop for Worker {
     }
 }
 
-fn end(child: &mut Child) {
+fn end(child: &mut Process) {
     // An error here is a process that has ended already.
-    let _ = child.kill();
-    let _ = child.wait();
+    match child {
+        Process::Plain(child) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        #[cfg(windows)]
+        Process::Contained(process) => {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
 }
 
 /// Runs a new session in a worker for as long as it has a connection or a client that may come back. `handoff` is its first
@@ -765,7 +887,7 @@ mod tests {
         let app = AppSpec { css: String::new(), source: String::new(), filename: "app.js".to_string() };
         // This test program, told to list its tests, is a process that starts and ends and does nothing else.
         let worker = crate::WorkerCommand { program: program.clone(), args: vec!["--list".into()] };
-        let pool = Pool::start(&app, &Options { worker, profile_root: dir.join("profiles"), ..Options::default() }).unwrap();
+        let pool = Pool::start(&app, &Options { worker, profile_root: dir.join("profiles"), sandbox: false, ..Options::default() }).unwrap();
         assert!(pool.take().is_err(), "a program that is not there started");
         thread::sleep(Duration::from_millis(500));
         assert!(pool.starter.spares().is_empty());

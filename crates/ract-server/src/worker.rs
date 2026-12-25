@@ -89,6 +89,8 @@ fn own(client: &mut PipeEnd) -> Result<std::convert::Infallible, String> {
     let Some(ToWorker::Init(app)) = client.next() else {
         return Err("no app to run".to_string());
     };
+    // The supervisor waits for this from its first worker, to know that one runs in the sandbox.
+    pipe::write(&mut client.to, &FromWorker::Alive).map_err(|e| e.to_string())?;
     let Some(ToWorker::Start { mut connection, limit, start }) = client.next() else {
         return Err("no session to run".to_string());
     };

@@ -187,6 +187,21 @@ fn a_session_process_gets_only_what_it_needs_of_the_servers_environment() {
     }
 }
 
+#[test]
+fn native_code_in_a_session_opens_neither_the_server_nor_its_files_in_the_sandbox() {
+    let secret = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("hostile-secret.txt");
+    std::fs::write(&secret, "hunter2").expect("a file");
+    let paths = [("RACT_REACH_FILE", secret.to_str().expect("a path in UTF-8"))];
+    for (sandbox, reached) in [("sandbox=1", false), ("sandbox=0", true)] {
+        let server = Server::start_with("reaches", &[sandbox], &paths);
+        server.wait_log("reaches over");
+        let lines = server.lines();
+        for what in ["RACT_REACH_FILE", "RACT_REACH_SERVER"] {
+            assert!(lines.iter().any(|line| line.ends_with(&format!("reaches {what}: {reached}"))), "{sandbox}: {lines:#?}");
+        }
+    }
+}
+
 fn is_running(pid: u32) -> bool {
     let filter = format!("PID eq {pid}");
     let run = Command::new("tasklist").args(["/NH", "/FO", "CSV", "/FI", &filter]).creation_flags(CREATE_NO_WINDOW).output();

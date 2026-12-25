@@ -454,7 +454,9 @@ fn a_client_that_is_refused_starts_no_session_and_no_secret_is_in_the_log() {
         assert!(Peer::connect_as(server.addr, SECRETS[1], None).err().expect("a wrong credential").contains("401"));
     }
     let log = server.log.lock().unwrap().join("\n");
-    assert!(!log.contains("session process") && !log.contains("a session starts"), "a refused client has a session: {log}");
+    // One process shows that the sandbox works, before the server takes a client.
+    let processes = log.matches("ract-server: session process ").count();
+    assert!(processes <= 1 && !log.contains("a session starts"), "a refused client has a session: {log}");
 
     let (mut peer, _) = Peer::connect_as(server.addr, SECRETS[0], None).expect("a session");
     peer.wait_for_text("Seen none");
@@ -484,6 +486,17 @@ fn a_server_that_would_not_keep_credentials_safe_does_not_start() {
     assert!(log.contains("--tls-cert") && log.contains("--auth-over-plain"), "{log}");
     let log = failure(&["--addr", "127.0.0.1:0", "--auth-tokens", &tokens("bad", "ana:hush\nana:hush-too")]);
     assert!(log.contains("line 2") && !log.contains("hush"), "{log}");
+    // Nor one whose app could read them: they are in its folder.
+    let within = |name: &str| {
+        let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("process-failure").join(name);
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("the app's folder");
+        std::fs::write(&file, "ana:hush").expect("a secret in the app's folder");
+        file.to_str().expect("a path in UTF-8").to_string()
+    };
+    for args in [["--auth-tokens", &within("tokens.txt")], ["--state-dir", &within("state/ended.json").replace("ended.json", "")]] {
+        let log = failure(&[&["--addr", "127.0.0.1:0"][..], &args].concat());
+        assert!(log.contains("the app could read") && !log.contains("hush"), "{log}");
+    }
     let log = failure(&["--auth-recheck", "60"]);
     assert!(log.contains("--auth-recheck needs --auth-url"), "{log}");
     let log = failure(&["--auth-url", "http://example.com/hush"]);
@@ -764,6 +777,124 @@ fn a_heavy_render_within_the_limits_is_not_interrupted() {
     }
 }
 
+/// Says for each place in `PLACES` what came of it: `read`, `written`, `listed`, `reached` or `denied`.
+const REACHING_APP: &str = r#"
+    const fs = globalThis.__ract_require("fs");
+    const attempt = (what, done) => { try { what(); return done; } catch (e) { return "denied"; } };
+    const own = process.env.RACT_PROFILE_DIR;
+    const visits = Number(localStorage.getItem("visits") || 0) + 1;
+    localStorage.setItem("visits", String(visits));
+    const said = PLACES.read.map(([name, path]) => name + " " + attempt(() => fs.readFileSync(path), "read"));
+    said.push("Bundle " + attempt(() => fs.readFileSync(PLACES.app + "/bundle.js"), "read"));
+    said.push("App " + attempt(() => fs.writeFileSync(PLACES.app + "/planted.js", "planted"), "written"));
+    said.push("Own " + attempt(() => {
+        fs.writeFileSync(own + "/kept.txt", "kept");
+        if (fs.readFileSync(own + "/kept.txt", "utf8") !== "kept") throw Error();
+    }, "written"));
+    const temporary = globalThis.__ract_require("os").tmpdir();
+    said.push("Temporary " + attempt(() => fs.writeFileSync(temporary + "/kept.txt", "kept"), "written"));
+    // The folders are numbered as the sessions start.
+    const [, all, number] = own.match(/^(.*[^0-9])([0-9]+)$/);
+    said.push("Neighbour " + attempt(() => fs.readFileSync(all + (number - 1) + "/kept.txt"), "read"));
+    said.push("Visits " + visits);
+    function App() {
+        const [reached, setReached] = React.useState("waits");
+        React.useEffect(() => {
+            fetch(PLACES.url).then(() => setReached("reached"), () => setReached("denied"));
+        }, []);
+        return React.createElement("div", null, [...said, "Machine " + reached].map((text) =>
+            React.createElement("div", { key: text }, text)));
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+"#;
+
+/// A file in the user's temporary folder, which is in the user's profile. Deleted when dropped.
+struct UsersFile(PathBuf);
+
+impl Drop for UsersFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn an_app_reaches_the_secrets_the_user_the_machine_and_other_sessions_only_without_the_sandbox() {
+    let service = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let url = format!("http://{}/", service.local_addr().expect("the address"));
+    thread::spawn(move || {
+        for client in service.incoming().flatten() {
+            use std::io::{Read, Write};
+            let mut client = client;
+            let _ = client.read(&mut [0; 1024]);
+            let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let secrets = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reach-secrets");
+    std::fs::create_dir_all(&secrets).expect("the folder of the secrets");
+    let (credentials, key) = (secrets.join("tokens"), secrets.join("key.pem"));
+    std::fs::write(&credentials, "ana:her-secret").expect("the file of credentials");
+    std::fs::write(&key, "a private key").expect("the key");
+    let users = UsersFile(std::env::temp_dir().join(format!("ract-reach-{}.txt", std::process::id())));
+    std::fs::write(&users.0, "a letter").expect("a file of the user");
+
+    for (sandbox, reach) in [("on", "denied"), ("off", "read")] {
+        let test = format!("reach-{sandbox}");
+        let app_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("process-{test}"));
+        let _ = std::fs::remove_file(app_dir.join("planted.js"));
+        let places = serde_json::json!({
+            "read": [["Credentials", &credentials], ["Key", &key], ["User", &users.0]],
+            "app": &app_dir,
+            "url": &url,
+        });
+        let app = REACHING_APP.replacen("const fs", &format!("const PLACES = {places};\n    const fs"), 1);
+        let args = ["--sandbox", sandbox, "--spare-workers", "0", "--auth-tokens", credentials.to_str().expect("a path in UTF-8")];
+        let server = Server::start_app(&test, &app, &args, &[("RACT_NODE_COMPAT", "1")]);
+        let on = sandbox == "on";
+        let sessions: Vec<_> = (0..2)
+            .map(|index| {
+                let (mut peer, _) = Peer::connect_as(server.addr, "her-secret", None).expect("a session");
+                for said in ["Bundle read", "Own written", "Temporary written", "Visits 1"] {
+                    peer.wait_for_text(said);
+                }
+                for name in ["Credentials", "Key", "User"] {
+                    peer.wait_for_text(&format!("{name} {reach}"));
+                }
+                // The first session has none: that folder is not there, or was of the process that showed the sandbox works.
+                let neighbour = if index == 1 { reach } else { "denied" };
+                peer.wait_for_text(&format!("Neighbour {neighbour}"));
+                peer.wait_for_text(if on { "App denied" } else { "App written" });
+                peer.wait_for_text(if on { "Machine denied" } else { "Machine reached" });
+                peer
+            })
+            .collect();
+        assert_eq!(app_dir.join("planted.js").exists(), !on);
+        let servers = std::fs::read_dir(&server.profiles).expect("the profiles").flatten();
+        let kept = servers.flat_map(|dir| std::fs::read_dir(dir.path()).into_iter().flatten().flatten());
+        assert_eq!(kept.filter(|session| session.path().join("kept.txt").exists()).count(), 2, "what the sessions wrote");
+        drop(sessions);
+        drop(server);
+        let _ = std::fs::remove_file(app_dir.join("planted.js"));
+    }
+}
+
+#[test]
+#[ignore = "needs the internet"]
+fn an_app_in_the_sandbox_reaches_the_internet() {
+    let app = r#"
+        function App() {
+            const [said, say] = React.useState("waits");
+            React.useEffect(() => {
+                fetch("https://example.com/").then((answer) => say("got " + answer.status), (e) => say("failed " + e));
+            }, []);
+            return React.createElement("span", null, "Fetch " + said);
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let server = Server::start_app("internet", app, &["--sandbox", "on"], &[]);
+    let (mut peer, _) = server.connect();
+    peer.wait_for_text("Fetch got 200");
+}
+
 /// Two turns that each stay within the limit but together pass the stall time: a timer that keeps busy, then the render
 /// it asks for.
 const BUSY_TURNS_APP: &str = r#"
@@ -804,6 +935,8 @@ fn options_that_cannot_be_used_stop_the_server_before_it_serves() {
         (&["--js-turn-secs", "30"], "must be under the app stall time"),
         (&["--js-turn-secs", "30", "--isolation", "thread"], "must be under the app stall time"),
         (&["--js-memory-mib", "1024"], "must be under the session memory limit"),
+        (&["--sandbox", "maybe"], "expected on or off"),
+        (&["--sandbox", "on", "--isolation", "thread"], "needs --isolation process"),
     ] {
         let log = failure(&[&["--addr", "127.0.0.1:0"], args].concat());
         assert!(log.contains(said), "{log}");

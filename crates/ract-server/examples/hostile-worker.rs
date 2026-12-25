@@ -80,11 +80,15 @@ fn server(mode: &str, set: &[&str]) {
         let number: u64 = number.parse().expect("a number");
         match name {
             "spare" => options.spare_workers = number as usize,
+            "sandbox" => options.sandbox = number != 0,
             "park_ms" => options.park_for = Duration::from_millis(number),
             "connections" => options.max_connections = number as usize,
             "memory_mib" => options.session_memory_bytes = (number as usize) << 20,
             _ => panic!("unknown setting {name}"),
         }
+    }
+    if mode == "reaches" {
+        std::env::set_var("RACT_REACH_SERVER", std::process::id().to_string());
     }
     let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
     eprintln!("hostile-worker: listening on {}", listener.local_addr().expect("the address"));
@@ -135,6 +139,20 @@ fn hoard(mib: usize) {
     drop(held);
 }
 
+/// Whether the process `id` can be opened to read its memory.
+#[cfg(windows)]
+fn opens_process(id: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
+    // SAFETY: the handle is closed once, right after it is opened.
+    unsafe { OpenProcess(PROCESS_VM_READ, false, id).and_then(|process| CloseHandle(process)).is_ok() }
+}
+
+#[cfg(not(windows))]
+fn opens_process(_id: u32) -> bool {
+    false
+}
+
 /// Starts a `hoard` of `mib` MiB, and waits for it to say what it got. None when it did not start.
 fn start_hoard(mib: usize) -> Option<(Child, bool)> {
     let mut child = Command::new(std::env::current_exe().expect("the path of this program"))
@@ -154,6 +172,8 @@ fn worker(mode: &str) {
     let Some(ToWorker::Init(_)) = read(&mut from) else {
         return;
     };
+    // Any worker says so when it has its app.
+    write(&FromWorker::Alive);
     if mode == "chatter" {
         eprintln!("ract-server: a session starts in process 1");
         eprintln!("{}", "y".repeat(1 << 20));
@@ -170,6 +190,22 @@ fn worker(mode: &str) {
             eprintln!("environment: |{}|", some.join("|"));
         }
         eprintln!("environment over");
+        until_the_end(&mut from);
+    }
+    if mode == "reaches" {
+        // As native code in the engine would: by the system's own calls.
+        for (name, value) in std::env::vars_os() {
+            let name = name.to_string_lossy().into_owned();
+            let reached = if name.starts_with("RACT_REACH_FILE") {
+                std::fs::File::open(&value).is_ok()
+            } else if name == "RACT_REACH_SERVER" {
+                opens_process(value.to_str().and_then(|pid| pid.parse().ok()).expect("a process id"))
+            } else {
+                continue;
+            };
+            eprintln!("reaches {name}: {reached}");
+        }
+        eprintln!("reaches over");
         until_the_end(&mut from);
     }
     if mode == "deaf" {

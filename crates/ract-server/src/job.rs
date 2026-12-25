@@ -4,14 +4,15 @@
 //! closes, and has no limit.
 
 use std::io;
-use std::process::Child;
+#[cfg(windows)]
+use std::os::windows::io::BorrowedHandle;
 
 #[cfg(not(windows))]
 pub struct Job;
 
 #[cfg(not(windows))]
 impl Job {
-    pub fn hold(_child: &Child, _memory: usize) -> io::Result<Self> {
+    pub fn new(_memory: usize) -> io::Result<Self> {
         Ok(Self)
     }
 
@@ -27,25 +28,25 @@ const MAX_PROCESSES: u32 = 32;
 
 #[cfg(windows)]
 pub struct Job {
-    /// The process ID of the worker.
+    /// The process ID of the worker, 0 before it has one.
     worker: u32,
     port: std::os::windows::io::OwnedHandle,
     /// Closed last by the drop, which kills what is in the job.
-    _job: std::os::windows::io::OwnedHandle,
+    job: std::os::windows::io::OwnedHandle,
 }
 
 #[cfg(windows)]
 impl Job {
-    /// Puts `child` in a job of its own. `memory` is the most each process in it may commit, in bytes, and half of what they
-    /// may commit all together; 0 sets no limit.
-    pub fn hold(child: &Child, memory: usize) -> io::Result<Self> {
+    /// A job with nothing in it. `memory` is the most each process in it may commit, in bytes, and half of what they may
+    /// commit all together; 0 sets no limit.
+    pub fn new(memory: usize) -> io::Result<Self> {
         use std::ffi::c_void;
         use std::mem::size_of;
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
         use windows::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
+            CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
             JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
@@ -80,9 +81,30 @@ impl Job {
                 (&raw const notify).cast::<c_void>(),
                 size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
             )?;
-            AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))?;
-            Ok(Self { worker: child.id(), port: owned_port, _job: owned_job })
+            Ok(Self { worker: 0, port: owned_port, job: owned_job })
         }
+    }
+
+    /// Puts `worker`, whose process ID is `id`, in the job.
+    pub fn hold(&mut self, worker: BorrowedHandle<'_>, id: u32) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        // SAFETY: both handles are open.
+        unsafe { AssignProcessToJobObject(HANDLE(self.job.as_raw_handle()), HANDLE(worker.as_raw_handle())) }?;
+        self.born_in(id);
+        Ok(())
+    }
+
+    /// Says that the process `id` is the worker, which was started in the job.
+    pub fn born_in(&mut self, id: u32) {
+        self.worker = id;
+    }
+
+    /// For a process to be started in the job.
+    pub fn as_handle(&self) -> BorrowedHandle<'_> {
+        std::os::windows::io::AsHandle::as_handle(&self.job)
     }
 
     /// Whether the worker has been refused memory since the last call, by its own limit or by the job's. What the app started
