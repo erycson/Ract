@@ -6,9 +6,13 @@
 //!
 //! The memory limit covers the QuickJS heap and the bytes of the ArrayBuffers a `postMessage` delivers. It does not
 //! cover what else Rust allocates for the app (decoded images, audio, canvas pixels, fetch bodies, fonts, layout and the
-//! frame), WebAssembly memory, or SharedArrayBuffer memory. Not covered by the turn limit while it lasts: a native call
-//! that does not return (a blocking read). One that returns late faults the runtime then. Time spent blocked in a wait
-//! (`Atomics.wait` in a worker, a file dialog) is not counted.
+//! frame), WebAssembly memory, or SharedArrayBuffer memory.
+//!
+//! The turn limit counts the processor time of the thread that runs the script, so that a turn is not ended for the time it
+//! waited for a processor on a busy machine. A thread that does nothing and does not return uses none, so a turn is also over
+//! `WALL_TURNS` times its limit after it began by the clock. Not covered by either while it lasts: a native call that does
+//! not return (a blocking read). One that returns late faults the runtime then. Time spent blocked in a wait (`Atomics.wait`
+//! in a worker, a file dialog) is not counted.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -23,7 +27,7 @@ use rquickjs::{qjs, Ctx, JsLifetime, Runtime};
 pub struct JsLimits {
     /// Bytes the QuickJS heap may hold. Under `MIN_MEMORY` is taken as `MIN_MEMORY`.
     pub memory_bytes: u64,
-    /// How long one turn may run.
+    /// How long one turn may run, in processor time of its thread. By the clock it may last ten times as long.
     pub turn: Duration,
 }
 
@@ -63,6 +67,43 @@ const INTERRUPT_HEADROOM: usize = 256 * 1024;
 /// The least memory limit: enough to create a runtime, which QuickJS does not survive failing at every point.
 const MIN_MEMORY: usize = 4 * 1024 * 1024;
 
+/// How many times its limit a turn may last by the clock, whatever processor time it had.
+const WALL_TURNS: u32 = 10;
+
+/// The processor time this thread has used, in nanoseconds. Counted in steps of some milliseconds on Windows. Where it is
+/// not known all the time that passes counts, as if the thread had run all along.
+#[cfg(windows)]
+fn thread_time() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let [mut created, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the handle is this thread's own, and the four are written before the call returns.
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut ended, &mut kernel, &mut user) }.is_err() {
+        return u64::MAX;
+    }
+    // Both are in units of 100 ns.
+    let units = |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    (units(kernel) + units(user)) * 100
+}
+
+#[cfg(unix)]
+fn thread_time() -> u64 {
+    // SAFETY: a `timespec` is plain numbers, and the call only writes it.
+    let (read, time) = unsafe {
+        let mut time: libc::timespec = std::mem::zeroed();
+        (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time), time)
+    };
+    if read != 0 {
+        return u64::MAX;
+    }
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+}
+
+#[cfg(not(any(windows, unix)))]
+fn thread_time() -> u64 {
+    u64::MAX
+}
+
 thread_local! {
     static TURN_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
@@ -90,8 +131,11 @@ pub(crate) struct Watch {
     /// `limits.turn` in nanoseconds, apart so that a test can shorten it once an engine has started.
     turn: AtomicU64,
     start: Instant,
-    /// Nanoseconds after `start` at which the running turn is over. Zero between turns.
+    /// Nanoseconds after `start` before which the running turn cannot be over, as if it had run all along. Zero between
+    /// turns.
     deadline: AtomicU64,
+    /// The `thread_time` at which the running turn is over. Read once `deadline` has passed.
+    thread_deadline: AtomicU64,
     fault: AtomicU8,
     /// Set by the owner of a worker that no longer wants it.
     cancelled: Arc<AtomicBool>,
@@ -117,6 +161,7 @@ impl Watch {
             turn: AtomicU64::new(limits.turn.as_nanos() as u64),
             start: Instant::now(),
             deadline: AtomicU64::new(0),
+            thread_deadline: AtomicU64::new(0),
             fault: AtomicU8::new(0),
             cancelled,
             cancellable: AtomicBool::new(false),
@@ -168,11 +213,20 @@ impl Watch {
         self.start.elapsed().as_nanos() as u64
     }
 
+    /// Whether a turn whose `deadline` is this is over. Asked on the thread that runs it.
+    fn over(&self, deadline: u64) -> bool {
+        let now = self.now();
+        if deadline == 0 || now < deadline {
+            return false;
+        }
+        let rest = self.turn.load(Ordering::Relaxed).saturating_mul(u64::from(WALL_TURNS - 1));
+        thread_time() >= self.thread_deadline.load(Ordering::Relaxed) || now >= deadline.saturating_add(rest)
+    }
+
     /// The interrupt handler: whether the running script must stop.
     pub(crate) fn should_stop(&self) -> bool {
         if !self.stopped() {
-            let deadline = self.deadline.load(Ordering::Relaxed);
-            if deadline == 0 || self.now() < deadline {
+            if !self.over(self.deadline.load(Ordering::Relaxed)) {
                 return false;
             }
             self.trip(Fault::Turn);
@@ -191,6 +245,7 @@ impl Watch {
             turn_boundary();
             let limit = self.turn.load(Ordering::Relaxed);
             if limit != 0 {
+                self.thread_deadline.store(thread_time().saturating_add(limit), Ordering::Relaxed);
                 self.deadline.store(self.now().saturating_add(limit), Ordering::Relaxed);
             }
         }
@@ -289,7 +344,7 @@ impl Drop for Turn {
         if watch.depth.fetch_sub(1, Ordering::Relaxed) == 1 {
             // A native call runs no interrupt handler, so a turn it made late is found here.
             let deadline = watch.deadline.swap(0, Ordering::Relaxed);
-            if deadline != 0 && watch.now() >= deadline {
+            if watch.over(deadline) {
                 watch.trip(Fault::Turn);
             }
             turn_boundary();
@@ -488,7 +543,7 @@ mod tests {
 
     #[test]
     fn a_late_turn_faults_and_time_blocked_does_not_count() {
-        let watch = Watch::new(limits(0, 2_000), Default::default());
+        let watch = Watch::new(limits(0, 200), Default::default());
         let turn = watch.enter();
         watch.blocked(|| std::thread::sleep(Duration::from_millis(3_000)));
         assert!(!watch.should_stop());
@@ -496,6 +551,22 @@ mod tests {
         assert_eq!(watch.fault(), None);
         let turn = watch.enter();
         std::thread::sleep(Duration::from_millis(2_500));
+        drop(turn);
+        assert_eq!(watch.fault(), Some(Fault::Turn));
+    }
+
+    #[test]
+    fn a_turn_is_over_by_the_time_its_thread_ran_and_not_by_the_clock() {
+        let watch = Watch::new(limits(0, 1_000), Default::default());
+        let (began, used) = (Instant::now(), thread_time());
+        let turn = watch.enter();
+        std::thread::sleep(Duration::from_millis(2_000));
+        assert!(!watch.should_stop(), "the time that the thread did not run counts");
+        while !watch.should_stop() {
+            assert!(thread_time() - used < 1_500_000_000, "the time that the thread ran does not count");
+        }
+        // On a machine too busy to give it a second in ten, the clock ends it first.
+        assert!(thread_time() - used >= 1_000_000_000 || began.elapsed() >= Duration::from_secs(10), "it ended early");
         drop(turn);
         assert_eq!(watch.fault(), Some(Fault::Turn));
     }

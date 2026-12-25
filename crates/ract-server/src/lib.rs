@@ -270,7 +270,8 @@ pub struct Options {
     /// How long the app of a session's process may run without returning, as in a loop that does not end, before the session
     /// ends and its client is told. It counts while the session waits for its client too. Under 3 s is taken as 3 s, and
     /// an app that is starting has at least 2 minutes, as long as `ract-client` waits for it. 0 sets no limit. With
-    /// `Isolation::Thread` nothing ends such an app, and this only bounds `js_turn`.
+    /// `Isolation::Thread` nothing ends such an app, and this only bounds `js_turn`. It counts by the clock, so on a machine
+    /// too busy to run the app it ends one whose turn has used little of its `js_turn`.
     pub app_stall: Duration,
     /// The memory the QuickJS heap of a session may hold, in bytes, and that of each Web Worker it starts. The session of an
     /// app that asks for more ends with that reason. `None` is three quarters of `session_memory_bytes`, or
@@ -278,7 +279,10 @@ pub struct Options {
     /// canvas, fetch bodies, layout), WebAssembly memory and SharedArrayBuffer memory are not counted. For both isolations.
     pub js_memory_bytes: Option<u64>,
     /// How long one turn of JavaScript (an event, a tick of timers, a render) may run before it is interrupted and the
-    /// session ends with that reason. A Web Worker has turns of its own, and only the worker ends. `None` is
+    /// session ends with that reason. It is the processor time of the thread that runs the turn, measured there, so in the
+    /// session's process if it has one: what the turn waits for a processor is not counted. A turn is also over once it has
+    /// lasted ten times as long by the clock, for one that is blocked; in a session's process `app_stall` may come first,
+    /// and it is never before `js_turn`. A Web Worker has turns of its own, and only the worker ends. `None` is
     /// `DEFAULT_JS_TURN`, or less when `app_stall` is as short; 0 sets no limit. A given time must be under `app_stall`.
     /// For both isolations.
     pub js_turn: Option<Duration>,

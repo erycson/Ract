@@ -3247,6 +3247,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "image",
+ "libc",
  "pbkdf2",
  "ract-css",
  "ract-jsx",
@@ -3260,6 +3261,7 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "wasmtime",
+ "windows 0.58.0",
 ]
 
 [[package]]

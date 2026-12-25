@@ -28,5 +28,12 @@ wasmtime = { version = "36.0.20", default-features = false, features = ["craneli
 cpal = "0.18.2"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "vorbis", "ogg", "wav", "pcm", "isomp4", "aac"] }
 
+# The processor time of a thread, which the turn limit counts.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 aura-render = { path = "../aura-render" }

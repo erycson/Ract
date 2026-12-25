@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -744,6 +745,89 @@ fn an_app_that_does_not_yield_is_ended_after_the_turn_limit() {
     }
 }
 
+/// `Slow` returns after nine seconds by the clock, whatever of them it got to run.
+const SLOW_APP: &str = r#"
+    function App() {
+        const [said, say] = React.useState("Idle");
+        const slow = () => {
+            const started = Date.now();
+            while (Date.now() - started < 9000) {}
+            say("Done");
+        };
+        const e = React.createElement;
+        return e("div", null,
+            e("span", null, said),
+            e("button", { onClick: slow }, "Slow"),
+            e("button", { onClick: () => { for (;;) {} } }, "Loop"));
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+"#;
+
+/// Runs `work` while `count` threads that never rest share the one processor that `server` is held to.
+fn contended<T>(server: &Server, count: usize, work: impl FnOnce() -> T) -> T {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetProcessAffinityMask, SetThreadAffinityMask,
+    };
+
+    /// Ends the threads however `work` ends.
+    struct Rest<'a>(&'a AtomicBool);
+    impl Drop for Rest<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let (mut own, mut system) = (0usize, 0usize);
+    // SAFETY: both are written before the call returns, and the handle is of a process that `server` holds.
+    let one = unsafe {
+        GetProcessAffinityMask(GetCurrentProcess(), &mut own, &mut system).expect("the processors of this process");
+        let one = 1usize << (usize::BITS - 1 - own.leading_zeros());
+        SetProcessAffinityMask(HANDLE(server.process.as_raw_handle()), one).expect("the server on one processor");
+        one
+    };
+    let rest = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let end = Rest(&rest);
+        for _ in 0..count {
+            scope.spawn(|| {
+                // SAFETY: the handle is this thread's own.
+                assert_ne!(unsafe { SetThreadAffinityMask(GetCurrentThread(), one) }, 0);
+                while !rest.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        let value = work();
+        drop(end);
+        value
+    })
+}
+
+#[test]
+fn a_turn_is_held_to_the_time_it_ran_and_not_to_the_time_it_waited_for_a_processor() {
+    for mode in MODES {
+        let args = ["--isolation", mode, "--js-turn-secs", "4", "--app-stall-secs", "120", "--spare-workers", "0"];
+        let server = Server::start_app(&format!("contended-{mode}"), SLOW_APP, &args, &[]);
+        // Its nine seconds are over twice the limit, and less than two of them are its own.
+        contended(&server, 8, || {
+            let (mut peer, _) = server.connect();
+            peer.wait_for_text("Idle");
+            peer.click(1, "Slow");
+            peer.wait_for_text("Done");
+        });
+        contended(&server, 1, || {
+            let (mut peer, _) = server.connect();
+            peer.wait_for_text("Idle");
+            let started = Instant::now();
+            peer.click(1, "Loop");
+            let told = refusal(&mut peer);
+            assert!(told.contains("the app ran too long without yielding"), "{mode}: {told}");
+            assert!(started.elapsed() >= Duration::from_millis(3800), "{mode}: {:?}", started.elapsed());
+        });
+    }
+}
 #[test]
 fn a_webassembly_loop_is_ended_after_the_turn_limit() {
     for mode in MODES {

@@ -108,7 +108,8 @@ Options:
                         --session-memory-mib, when that is not 0.
   --js-turn-secs S      seconds one turn of JavaScript (an event, a tick of timers, a render) may run before it is
                         interrupted and the session ends (default 10, or less under a short --app-stall-secs, which a
-                        given S must be under). A Web Worker that overruns ends alone. 0 sets no limit.
+                        given S must be under). They are seconds of a processor: what the turn waits for one is not counted,
+                        up to ten times S by the clock. A Web Worker that overruns ends alone. 0 sets no limit.
   --pass-env NAME       also give this environment variable to the process of each session, by its exact name.
                         Repeatable. With --isolation thread the app sees the whole environment of the server.
   --profile-dir DIR     holds the profile of each session, deleted with it (default RACT_PROFILE_DIR, or a folder in the
