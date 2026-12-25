@@ -91,10 +91,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   / `go`, `location.assign` / `replace` and setters, `popstate` and `hashchange` events.
 
 ### Fixed
-- A layout effect, a ref callback or `componentDidMount` / `componentDidUpdate` that reads the box of an element (`getBoundingClientRect`,
-  `offset*`, `scrollHeight`) gets the box of the frame that is being made. It used to get 0 in the first render and the last
-  frame's box after that, in a window and in every remote mode. The state such an effect sets is rendered before the frame is
-  shown, up to four renders a frame, so a tooltip or menu placed by a measure is not shown out of its place first.
 - `border-bottom-color` and the other side colours, and the colour in `border-bottom` and its siblings, paint their own
   side only. They used to recolour the whole border, so Bruno's active tab, white along the bottom, lost its outline.
 - An `<svg>` sized in percentages takes the size of its box. In a `<span>` or another text element it used to force that
@@ -140,6 +136,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Programmatic scrolling (`scrollTo`, `scrollTop` writes) is not wired to native scroll views yet.
 - `<video>` sources are not played; only the poster is shown.
 - `<link rel=stylesheet>` added at runtime is not loaded.
+
+## [0.2.3] - 2026-12-25
+
+### Added
+- `onLayout` on boxes and on the inline elements of a paragraph, called with React Native's event,
+  `{ nativeEvent: { layout: { x, y, width, height } } }`, `x` and `y` from the parent's box. It runs after the first layout
+  of the element and again when that box changes, in a window and in every remote mode, and what it sets is rendered before
+  the frame is shown, up to four renders a frame.
+
+### Fixed
+- A layout effect, a ref callback or `componentDidMount` / `componentDidUpdate` that reads the box of an element (`getBoundingClientRect`,
+  `offset*`, `scrollHeight`) gets the box of the frame that is being made. It used to get 0 in the first render and the last
+  frame's box after that, in a window and in every remote mode. The state such an effect sets is rendered before the frame is
+  shown, up to four renders a frame, so a tooltip or menu placed by a measure is not shown out of its place first.
+- A `:hover` rule that changes `text-transform` changes the text of an inline element, and `text-transform: none` in one
+  clears an `uppercase` rule of the same element.
+- A `:hover` rule applies to an inline element beside an image or an input. One with padding, a border or an image inside
+  keeps its hover style as any box does.
+
+### Known limitations
+- An inline element of a paragraph takes no padding or border, with the pointer on it or not.
+- A `:hover` colour on a box does not reach the text written directly in it; that of an inline element does.
+- A client of 0.2.2 in the tree mode shows as written an uppercase inline element whose `:hover` rule removes the uppercase.
 
 ## [0.2.2] - 2026-12-07
 

@@ -221,11 +221,11 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "aura-anim"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "aura-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-layout",
  "aura-pal",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "aura-layout"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "slotmap",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "aura-macros"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -257,14 +257,14 @@ dependencies = [
 
 [[package]]
 name = "aura-pal"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "raw-window-handle",
 ]
 
 [[package]]
 name = "aura-pal-desktop"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-pal",
  "raw-window-handle",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "aura-pal-win32"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-pal",
  "raw-window-handle",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "aura-render"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-layout",
  "aura-pal",
@@ -1490,7 +1490,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hello_app"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-core",
  "aura-macros",
@@ -3190,14 +3190,14 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "ract-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "ract-client"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-core",
  "aura-layout",
@@ -3216,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "ract-css"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-layout",
  "postcard",
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "ract-dom"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-core",
  "aura-render",
@@ -3235,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "ract-js"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes",
  "aura-core",
@@ -3266,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "ract-jsx"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "ract-net"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ract-remote",
  "rcgen",
@@ -3293,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "ract-remote"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-layout",
  "aura-render",
@@ -3304,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "ract-server"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-core",
  "aura-render",
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "ract_js_app"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aura-core",
  "ract-dom",
