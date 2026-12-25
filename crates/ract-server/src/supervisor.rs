@@ -99,10 +99,11 @@ struct Starter {
     options: Options,
     /// `ToWorker::Init`, as it goes to every worker.
     init: Vec<u8>,
+    /// Before `profiles`, whose folder is deleted once those of the workers are.
+    spares: Mutex<Vec<Worker>>,
     profiles: Profiles,
     #[cfg(windows)]
     sandbox: Option<Sandbox>,
-    spares: Mutex<Vec<Worker>>,
 }
 
 impl Pool {
@@ -887,10 +888,25 @@ mod tests {
         assert_eq!(said[burst], format!("({} lines dropped)", 1004 - burst));
     }
 
+    /// A test's folder, deleted when dropped, a panic included. The pool ends its spare workers on a thread of its own, and
+    /// until then they hold their program, which is in the folder.
+    struct TestDir(std::path::PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while std::fs::remove_dir_all(&self.0).is_err() && self.0.exists() && Instant::now() < deadline {
+                thread::sleep(EXIT_LOOK);
+            }
+        }
+    }
+
     #[test]
     fn a_spare_that_did_not_start_is_tried_again_for_the_next_session() {
-        let dir = std::env::temp_dir().join(format!("ract-spares-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Dropped after the pool and its workers, which are declared later.
+        let folder = TestDir(std::env::temp_dir().join(format!("ract-spares-{}", std::process::id())));
+        let dir = &folder.0;
+        std::fs::create_dir_all(dir).unwrap();
         let program = dir.join(format!("worker{}", std::env::consts::EXE_SUFFIX));
         let app = AppSpec { css: String::new(), source: String::new(), filename: "app.js".to_string() };
         // This test program, told to list its tests, is a process that starts and ends and does nothing else.
@@ -907,8 +923,7 @@ mod tests {
             assert!(Instant::now() < deadline, "no spare since the one that did not start");
             thread::sleep(EXIT_LOOK);
         }
-        drop((taken, pool));
-        let _ = std::fs::remove_dir_all(dir);
+        drop(taken);
     }
 
     #[test]

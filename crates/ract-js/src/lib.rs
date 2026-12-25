@@ -3835,10 +3835,27 @@ mod tests {
 
     /// A unique directory for a test's public files. A test points its engine at it through `public_dir`, not the process
     /// environment, so tests that run in parallel do not see each other's directory.
-    fn public_test_dir(name: &str) -> std::path::PathBuf {
+    fn public_test_dir(name: &str) -> PublicTestDir {
         let dir = std::env::temp_dir().join(format!("ract_{name}_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        PublicTestDir(dir)
+    }
+
+    /// The directory, deleted when its test is done with it, a panic included.
+    struct PublicTestDir(std::path::PathBuf);
+
+    impl std::ops::Deref for PublicTestDir {
+        type Target = std::path::PathBuf;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for PublicTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -3881,7 +3898,6 @@ mod tests {
         let second = find_image(&el).expect("the edited image draws");
         assert_eq!(&second.rgba[..3], &[30, 200, 30], "a same-length edit shows, because its mtime is in the key");
         assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - tint_before, 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3925,7 +3941,6 @@ mod tests {
             .eval_script("if (globalThis.__fetches !== 0 || globalThis.__loads !== 1 || globalThis.__errors !== 0) throw Error('fetches ' + globalThis.__fetches + ' loads ' + globalThis.__loads + ' errors ' + globalThis.__errors)")
             .unwrap();
         assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3967,7 +3982,6 @@ mod tests {
             .eval_script("if (globalThis.__fetches !== 0 || globalThis.__loads !== 0 || globalThis.__errors !== 1) throw Error('fetches ' + globalThis.__fetches + ' loads ' + globalThis.__loads + ' errors ' + globalThis.__errors)")
             .unwrap();
         assert_eq!(crate::bridge_media::DECODES.with(|count| count.get()) - before, 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

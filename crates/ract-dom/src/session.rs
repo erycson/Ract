@@ -1613,7 +1613,8 @@ mod tests {
     fn an_asset_the_frame_named_is_read_from_its_file_and_that_file_is_kept() {
         let name = "session-asset-named.bin";
         let bytes = b"a file the frame named";
-        let file = crate::tests::link_public_dir().join(name);
+        let dir = crate::tests::link_public_dir();
+        let file = dir.join(name);
         std::fs::write(&file, bytes).unwrap();
         let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
         let digest = asset_digest(name, bytes);
@@ -1626,7 +1627,8 @@ mod tests {
     fn an_asset_whose_file_changed_is_not_returned_and_is_found_again_once_it_matches() {
         let name = "session-asset-changed.bin";
         let bytes = b"the bytes first";
-        let file = crate::tests::link_public_dir().join(name);
+        let dir = crate::tests::link_public_dir();
+        let file = dir.join(name);
         std::fs::write(&file, bytes).unwrap();
         let mut session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
         let digest = asset_digest(name, bytes);
@@ -1642,7 +1644,8 @@ mod tests {
     fn an_asset_no_frame_named_is_not_read_even_when_a_file_of_the_app_has_its_bytes() {
         let name = "session-asset-unnamed.bin";
         let bytes = b"a file of the app that no frame named";
-        std::fs::write(crate::tests::link_public_dir().join(name), bytes).unwrap();
+        let dir = crate::tests::link_public_dir();
+        std::fs::write(dir.join(name), bytes).unwrap();
         let session = Session::new("", APP, "App.tsx", 400, 300, 1.0).unwrap();
         assert_eq!(session.asset(&asset_digest(name, bytes)), None, "an unnamed digest gets nothing");
         assert!(session.resolved.borrow().is_empty(), "nothing is resolved for a digest the session did not name");

@@ -2485,7 +2485,8 @@ fn iframe_sandbox_is_a_live_token_list_over_the_attribute() {
 
 #[test]
 fn head_links_are_queryable_and_listed_in_style_sheets_after_load() {
-    std::fs::write(link_public_dir().join("theme.css"), ".theme-probe { color: #0000ff; }").unwrap();
+    let dir = link_public_dir();
+    std::fs::write(dir.join("theme.css"), ".theme-probe { color: #0000ff; }").unwrap();
     let engine = create_react_engine("", "").unwrap();
     engine.borrow_mut().eval_script(r#"
         globalThis.link = document.createElement("link");
@@ -2535,16 +2536,42 @@ fn head_links_are_queryable_and_listed_in_style_sheets_after_load() {
 }
 
 /// Directory served as RACT_PUBLIC_DIR to every test that loads a stylesheet by href. The variable is process-wide,
-/// so it is set once, to this one directory.
-pub(crate) fn link_public_dir() -> std::path::PathBuf {
-    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("ract-link-tests-{}", std::process::id()));
+/// so it always names this one directory. It is there for as long as a test holds what this returns.
+pub(crate) fn link_public_dir() -> LinkPublicDir {
+    let dir = std::env::temp_dir().join(format!("ract-link-tests-{}", std::process::id()));
+    let mut holders = link_dir_holders();
+    if *holders == 0 {
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("RACT_PUBLIC_DIR", &dir);
-        dir
-    })
-    .clone()
+    }
+    *holders += 1;
+    LinkPublicDir(dir)
+}
+
+/// How many tests hold the directory. The last one deletes it, a panic included.
+fn link_dir_holders() -> std::sync::MutexGuard<'static, usize> {
+    static HOLDERS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+    HOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) struct LinkPublicDir(std::path::PathBuf);
+
+impl std::ops::Deref for LinkPublicDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for LinkPublicDir {
+    fn drop(&mut self) {
+        let mut holders = link_dir_holders();
+        *holders -= 1;
+        if *holders == 0 {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 /// The digest a client is given for the bytes of a file of the app at `name`.
@@ -2556,14 +2583,16 @@ fn digest_of(name: &str, bytes: &[u8]) -> [u8; 32] {
 fn read_asset_returns_the_bytes_of_a_file_whose_digest_matches() {
     let name = "read-asset-match.bin";
     let bytes = b"the bytes the client asked for";
-    std::fs::write(link_public_dir().join(name), bytes).unwrap();
+    let dir = link_public_dir();
+    std::fs::write(dir.join(name), bytes).unwrap();
     assert_eq!(read_asset(name, &digest_of(name, bytes)), Some(bytes.to_vec()));
 }
 
 #[test]
 fn read_asset_returns_nothing_for_a_file_whose_digest_differs() {
     let name = "read-asset-mismatch.bin";
-    std::fs::write(link_public_dir().join(name), b"the bytes on disk now").unwrap();
+    let dir = link_public_dir();
+    std::fs::write(dir.join(name), b"the bytes on disk now").unwrap();
     let digest = digest_of(name, b"the bytes the client was given");
     assert_eq!(read_asset(name, &digest), None, "a file that is not the one asked for is not returned");
 }
@@ -2644,7 +2673,8 @@ fn later_injected_sheet_wins_and_removing_it_restores_the_earlier_one() {
 
 #[test]
 fn head_link_applies_its_file_until_disabled_or_removed() {
-    std::fs::write(link_public_dir().join("link-theme.css"), ".probe { color: #0000ff; }").unwrap();
+    let dir = link_public_dir();
+    std::fs::write(dir.join("link-theme.css"), ".probe { color: #0000ff; }").unwrap();
     let engine = probe_engine("");
     let base = probe_color(&engine);
     engine.borrow_mut().eval_script(r#"
@@ -2668,7 +2698,8 @@ fn head_link_applies_its_file_until_disabled_or_removed() {
 
 #[test]
 fn head_link_appended_disabled_is_not_applied_until_enabled() {
-    std::fs::write(link_public_dir().join("late-theme.css"), ".probe { color: #0000ff; }").unwrap();
+    let dir = link_public_dir();
+    std::fs::write(dir.join("late-theme.css"), ".probe { color: #0000ff; }").unwrap();
     let engine = probe_engine("");
     let base = probe_color(&engine);
     engine.borrow_mut().eval_script(r#"
@@ -2704,7 +2735,8 @@ fn head_link_to_a_missing_file_fires_onerror_and_gets_no_entry() {
 #[test]
 fn link_to_the_initial_stylesheet_is_not_injected_again() {
     let css = ".probe { color: #123456; }";
-    std::fs::write(link_public_dir().join("initial-theme.css"), css).unwrap();
+    let dir = link_public_dir();
+    std::fs::write(dir.join("initial-theme.css"), css).unwrap();
     let engine = probe_engine(css);
     let initial = aura_core::Color::hex("#123456");
     assert_eq!(probe_color(&engine), initial);

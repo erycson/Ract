@@ -1,8 +1,8 @@
 //! The profile folder of each session: what the app keeps in `localStorage` and IndexedDB. It lasts as long as the session.
 //!
-//! A server makes one folder under the root, and one inside it for each worker. The server has no moment of its own to
-//! clean up, since it runs until it is killed, so it holds a lock on a file in its folder, and the next server deletes the
-//! folders whose lock nobody holds.
+//! A server makes one folder under the root, and one inside it for each worker, and deletes it as it stops. One that is
+//! killed has no moment to, so a server holds a lock on a file in its folder, and the next one deletes the folders whose
+//! lock nobody holds.
 //!
 //! An app keeps its user's data here, and the default root is in a folder every user of the system writes to. Off Windows,
 //! where the temporary folder is not the user's own, the folders are made for their owner only, and a root that another user
@@ -52,6 +52,15 @@ impl Profiles {
         let dir = self.dir.join(self.made.fetch_add(1, Ordering::Relaxed).to_string());
         create_folder(&dir)?;
         Ok(Profile(dir))
+    }
+}
+
+impl Drop for Profiles {
+    fn drop(&mut self) {
+        // While a session's folder is there the lock's file stays too: by it the next server knows the folder as one to delete.
+        if fs::read_dir(&self.dir).is_ok_and(|entries| entries.count() == 1) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -155,7 +164,9 @@ mod tests {
         let path = kept.path().to_path_buf();
         drop(kept);
         assert!(!path.exists(), "the folder outlived its session");
+        let own = running.dir.clone();
         drop((running, _next));
+        assert!(!own.exists(), "the folder outlived its server");
         fs::remove_dir_all(root).unwrap();
     }
 
