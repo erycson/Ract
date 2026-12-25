@@ -251,7 +251,7 @@ impl RenderState {
             && paragraph_allowed(&tag, &style, is_ce)
             && has_block_child(&children)
         {
-            children = group_inline_children(&style, children, &on_click);
+            children = group_inline_children(&style, children, &on_click, false);
         }
         // Use a wrapping row for block containers whose children all
         // participate in inline layout. Explicit flex containers keep their direction.
@@ -669,7 +669,7 @@ fn item_text(item: &Style, children: Vec<Element>, is_ce: bool) -> Element {
         }
     }
     if paragraph_allowed("li", item, is_ce) && has_block_child(&children) {
-        return Element::div(text.clone(), None, group_inline_children(&text, children, &None));
+        return Element::div(text.clone(), None, group_inline_children(&text, children, &None, true));
     }
     if children.len() > 1 && children.iter().all(is_inline_element) {
         // The wrapping row that a block of inline children lays out as.
@@ -821,8 +821,9 @@ fn has_block_child(children: &[Element]) -> bool {
 }
 
 /// Groups a block's inline children into anonymous paragraphs, so a block child ends the text before it, as a browser
-/// lays out text beside a block. Fragments have no box, so they are looked through.
-fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Option<ClickHandler>) -> Vec<Element> {
+/// lays out text beside a block. Fragments have no box, so they are looked through. With `keep_heard`, a group with a
+/// callback that `has_callback` finds is left as it is.
+fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Option<ClickHandler>, keep_heard: bool) -> Vec<Element> {
     let ctx = InlineCtx { style: style.clone(), on_click: None };
     let mut out = Vec::new();
     let mut group = Vec::new();
@@ -830,25 +831,38 @@ fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Optio
         if collect_runs(&child, &ctx, &mut Vec::new()) {
             group.push(child);
         } else {
-            push_inline_group(style, on_click, std::mem::take(&mut group), &mut out);
+            push_inline_group(style, on_click, keep_heard, std::mem::take(&mut group), &mut out);
             out.push(child);
         }
     }
-    push_inline_group(style, on_click, group, &mut out);
+    push_inline_group(style, on_click, keep_heard, group, &mut out);
     out
 }
 
 /// One group of inline children as a paragraph that takes the block's click handler, or as its children when they
 /// need no paragraph to make a line.
-fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, group: Vec<Element>, out: &mut Vec<Element>) {
+fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, keep_heard: bool, group: Vec<Element>, out: &mut Vec<Element>) {
     // Several texts are one line even when they merge into one run, as `a {x}` does, so as not to stack beside the block.
     let several = group.iter().filter(|child| inline_runs(style, std::slice::from_ref(*child)).is_some()).count() > 1;
-    // shortcut: a measured or pointer element keeps its callbacks only outside a paragraph, so a group with one whose runs merge still stacks, upgrade when runs carry a box.
-    let wrapped = group.iter().any(|child| matches!(child, Element::Measured(..) | Element::Pointer(..) | Element::Anchor(..)));
-    let runs = if several && !wrapped { inline_runs(style, &group) } else { paragraph_runs(style, &group) };
+    // shortcut: a measured or pointer element keeps its callbacks only outside a paragraph, so a group with one still stacks when its runs merge, and always in a list item, upgrade when runs carry a box.
+    let heard = group.iter().any(has_callback);
+    let runs = match (heard, several) {
+        (true, _) if keep_heard => None,
+        (false, true) => inline_runs(style, &group),
+        _ => paragraph_runs(style, &group),
+    };
     match runs {
         Some(runs) => out.push(Element::Paragraph { style: text_box(style), runs, on_click: on_click.clone() }),
         None => out.extend(group),
+    }
+}
+
+/// Whether an inline element, or one inside it, is measured, hears the pointer or is scrolled to, which a run cannot be.
+fn has_callback(element: &Element) -> bool {
+    match element {
+        Element::Measured(..) | Element::Pointer(..) | Element::Anchor(..) => true,
+        Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => children.iter().any(has_callback),
+        _ => false,
     }
 }
 

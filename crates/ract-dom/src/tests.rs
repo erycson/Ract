@@ -3908,3 +3908,67 @@ fn texts_that_follow_one_another_in_a_flex_box_are_one_item() {
         }
     }
 }
+
+/// Whether the element with `onMouseEnter={enter}` in `jsx` hears the pointer enter it, as the pointer goes over all of the window.
+fn entered(jsx: &str) -> bool {
+    let mut page = Page::new("", &format!(
+        r#"const enter = () => {{ globalThis.entered = true; }};
+        function App() {{ return <div>{jsx}</div>; }}
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+    ));
+    for y in (5..300).step_by(10) {
+        for x in (5..400).step_by(5) {
+            page.event(aura_core::WindowEvent::CursorMoved { x: x as f32, y: y as f32 });
+        }
+    }
+    let heard = page.host.current().borrow_mut().eval_script("if (!globalThis.entered) throw Error();").is_ok();
+    heard
+}
+
+#[test]
+fn an_element_deep_in_the_text_beside_a_block_hears_the_pointer() {
+    for text in [
+        "a <span onMouseEnter={enter}>b</span>",
+        "a <span><span onMouseEnter={enter}>b</span></span>",
+        "a <span><><span><span onMouseEnter={enter}>b</span> c</span></></span>",
+        "a <><span><span onMouseEnter={enter}>b</span></span></>",
+    ] {
+        for block in [format!("<div>{text}<div>block</div></div>"), format!("<ul><li>{text}<div>block</div></li></ul>")] {
+            assert!(entered(&block), "{block}");
+        }
+    }
+    // The text box of a list item with a marker keeps them even in a style of their own.
+    for text in ["a <b onMouseEnter={enter}>b</b>", "a <b><i onMouseEnter={enter}>b</i></b>"] {
+        assert!(entered(&format!("<ul><li>{text}<div>block</div></li></ul>")), "{text}");
+    }
+}
+
+#[test]
+#[ignore = "a run of a paragraph has no box, so an element in it that hears the pointer in a style of its own never does"]
+fn an_element_of_another_style_in_a_text_hears_the_pointer() {
+    for block in ["<div>a <b onMouseEnter={enter}>b</b></div>", "<div>a <b onMouseEnter={enter}>b</b><div>block</div></div>"] {
+        assert!(entered(block), "{block}");
+    }
+}
+
+#[test]
+fn an_element_deep_in_the_text_beside_a_block_is_measured_and_scrolled_to() {
+    for (open, close) in [("<div>", "</div>"), ("<ul><li>", "</li></ul>")] {
+        let mut page = Page::new(SCROLL_CSS, &format!(
+            r#"function App() {{
+                return <div className="list">
+                    <div className="tall" />
+                    {open}a <span><span ref={{(el) => {{ globalThis.measured = el; }}}}>bcd</span></span><div>block</div>{close}
+                    {open}a <span><span id="target">b</span></span><div>block</div>{close}
+                    <div className="tall" />
+                </div>;
+            }}
+            ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+        ));
+        page.run(CHECK);
+        page.run("const box = measured.getBoundingClientRect(); eq(box.height, 20); eq(box.width >= 30 && box.top >= 200, true);");
+        page.run("document.querySelector('#target').scrollIntoView();");
+        page.settle();
+        assert!(page.offset("list") >= 240.0, "{open}: scrolled to {}", page.offset("list"));
+    }
+}
