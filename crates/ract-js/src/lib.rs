@@ -27,7 +27,7 @@ use aura_core::{runner::run_app_with_viewport, WindowConfig};
 pub use bridge::JsEngine;
 pub use bridge_media::decode_base64;
 pub use devtools::{DevToolsMemory, DevToolsSnapshot};
-pub use limits::{on_turn, Fault, JsLimits};
+pub use limits::{on_turn, stop_with, Fault, JsLimits};
 pub use native_bridge::NativeValue;
 pub use ract_css::fnv1a64;
 pub use wake::on_work;

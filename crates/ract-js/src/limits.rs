@@ -106,12 +106,20 @@ fn thread_time() -> u64 {
 
 thread_local! {
     static TURN_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
 /// Calls `hook` as each turn of a runtime on this thread starts and ends, for whoever watches that the thread is not
 /// stuck: a host may run several turns, each within its limit, without returning.
 pub fn on_turn(hook: impl FnMut() + 'static) {
     TURN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Stops the runtimes that this thread makes from here on once `stop` is set, which any thread may do: a script that runs is
+/// interrupted as one that ran too long, and nothing more runs. Until then a host has no other hold on an app that does
+/// not return as it starts.
+pub fn stop_with(stop: Arc<AtomicBool>) {
+    STOP.with(|slot| *slot.borrow_mut() = Some(stop));
 }
 
 fn turn_boundary() {
@@ -139,6 +147,8 @@ pub(crate) struct Watch {
     fault: AtomicU8,
     /// Set by the owner of a worker that no longer wants it.
     cancelled: Arc<AtomicBool>,
+    /// See `stop_with`.
+    stop: Option<Arc<AtomicBool>>,
     /// Whether the runtime has an interrupt handler for `cancelled`.
     cancellable: AtomicBool,
     /// Turns entered and not left.
@@ -164,6 +174,7 @@ impl Watch {
             thread_deadline: AtomicU64::new(0),
             fault: AtomicU8::new(0),
             cancelled,
+            stop: STOP.with(|slot| slot.borrow().clone()),
             cancellable: AtomicBool::new(false),
             depth: AtomicU32::new(0),
             heap: AtomicUsize::new(0),
@@ -185,6 +196,7 @@ impl Watch {
             1 => Some(Fault::Memory),
             2 => Some(Fault::Turn),
             3 => Some(Fault::Depth),
+            _ if self.stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)) => Some(Fault::Turn),
             _ => None,
         }
     }
@@ -206,7 +218,7 @@ impl Watch {
 
     /// Whether a script of the runtime can be stopped while it runs.
     pub(crate) fn can_stop(&self) -> bool {
-        !self.limits.turn.is_zero() || self.cancellable.load(Ordering::Relaxed)
+        !self.limits.turn.is_zero() || self.stop.is_some() || self.cancellable.load(Ordering::Relaxed)
     }
 
     fn now(&self) -> u64 {
@@ -426,7 +438,7 @@ pub(crate) fn runtime(watch: &Arc<Watch>, interruptible: bool) -> rquickjs::Resu
         _ => Runtime::new_with_alloc(Capped(Arc::clone(watch)))?,
     };
     watch.cancellable.store(interruptible, Ordering::Relaxed);
-    if interruptible || watch.limits() != JsLimits::default() {
+    if interruptible || watch.stop.is_some() || watch.limits() != JsLimits::default() {
         let watch = Arc::clone(watch);
         rt.set_interrupt_handler(Some(Box::new(move || watch.should_stop())));
     }
@@ -737,6 +749,23 @@ mod tests {
         );
         sent.send(()).expect("the guard");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_runtime_with_no_limits_is_stopped_by_who_holds_its_stop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        stop_with(Arc::clone(&stop));
+        let mut engine = engine(JsLimits::default());
+        engine.eval_script("globalThis.__second = false;").expect("the app starts");
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(engine.eval_script("try { for (;;) {} } catch {} globalThis.__second = true;").is_err());
+        assert_eq!(engine.fault(), Some(Fault::Turn));
+        assert!(!flag(&engine));
+        assert!(engine.eval_script("globalThis.__second = true;").is_err() && !flag(&engine), "it ran on");
+        setter.join().expect("the setter");
     }
 
     fn engine(limits: JsLimits) -> JsEngine {

@@ -20,8 +20,12 @@ const APP: &str = r#"
 "#;
 
 fn hello(addr: SocketAddr, resume: Option<Token>) -> Link {
+    hello_sized(addr, resume, 400)
+}
+
+fn hello_sized(addr: SocketAddr, resume: Option<Token>, width: u32) -> Link {
     let mut link = Link::connect(addr).expect("a connection");
-    let msg = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume, max_asset_bytes: u64::MAX };
+    let msg = ClientMsg::Hello { version: PROTOCOL_VERSION, width, height: 300, scale: 1.0, resume, max_asset_bytes: u64::MAX };
     link.queue(encode(&msg).expect("a hello"));
     link.service().expect("the hello goes out");
     link
@@ -99,7 +103,36 @@ fn clients_that_leave_while_they_wait_for_their_turn_cost_the_others_nothing() {
     assert!(said.elapsed() < Duration::from_secs(10), "it waited for {:?}", said.elapsed());
 }
 
+/// Hangs in a client's window that is 400 wide, and nothing but the end of its session ends it.
+const HANGS: &str = r#"
+    if (window.innerWidth === 400) for (;;) {}
+    ReactDOM.createRoot(document.getElementById("root")).render(<span>Well</span>);
+"#;
+
+fn apps_that_hang_as_they_start_leave_their_places_with_their_clients() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
+    let addr = listener.local_addr().expect("the listener's address");
+    let app = AppSpec { css: String::new(), source: HANGS.to_string(), filename: "App.tsx".to_string() };
+    let options = Options {
+        max_connections: 32,
+        pending_per_ip: 0,
+        starts_at_once: Some(3),
+        js_turn: Some(Duration::ZERO),
+        ..common::options()
+    };
+    thread::spawn(move || {
+        let _ = serve(listener, app, options);
+    });
+
+    let hung: Vec<Link> = (0..3).map(|_| hello(addr, None)).collect();
+    thread::sleep(Duration::from_secs(2));
+    let mut last = hello_sized(addr, None, 500);
+    drop(hung);
+    welcome(&mut last).expect("a session behind those that hung");
+}
+
 in_both_isolations!(
+    apps_that_hang_as_they_start_leave_their_places_with_their_clients,
     clients_that_leave_while_they_wait_for_their_turn_cost_the_others_nothing,
     a_client_that_leaves_while_the_app_starts_does_not_take_a_parked_place,
 );

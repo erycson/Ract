@@ -449,7 +449,7 @@ const MAX_SAID: usize = 512;
 /// What a client is told of a session that did not say itself why it ended.
 const OVER_MEMORY: &str = "the app went over its memory limit";
 const ENDED: &str = "the app ended unexpectedly";
-const STALLED: &str = "the app stopped responding";
+pub(crate) const STALLED: &str = "the app stopped responding";
 
 /// A worker's own words as they are passed on: cut short, and with nothing that could begin a line of its own.
 fn one_line(said: &str, max: usize) -> String {
@@ -655,8 +655,9 @@ fn wait_parked(
     }
 }
 
-/// How long a worker may give no sign of life under `Options::app_stall`, before its app has started or after.
-fn stall_limit(app_stall: Duration, started: bool) -> Duration {
+/// How long a worker may give no sign of life under `Options::app_stall`, before its app has started or after. Before, it is
+/// also how long an app in a thread may take to start.
+pub(crate) fn stall_limit(app_stall: Duration, started: bool) -> Duration {
     match app_stall {
         Duration::ZERO => Duration::ZERO,
         stall if started => stall.max(MIN_APP_STALL),

@@ -270,7 +270,7 @@ pub struct Options {
     /// How long the app of a session's process may run without returning, as in a loop that does not end, before the session
     /// ends and its client is told. It counts while the session waits for its client too. Under 3 s is taken as 3 s, and
     /// an app that is starting has at least 2 minutes, as long as `ract-client` waits for it. 0 sets no limit. With
-    /// `Isolation::Thread` nothing ends such an app, and this only bounds `js_turn`. It counts by the clock, so on a machine
+    /// `Isolation::Thread` nothing ends such an app once it has started, and this only bounds `js_turn`. It counts by the clock, so on a machine
     /// too busy to run the app it ends one whose turn has used little of its `js_turn`.
     pub app_stall: Duration,
     /// The memory the QuickJS heap of a session may hold, in bytes, and that of each Web Worker it starts. The session of an
@@ -958,7 +958,18 @@ fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: 
     // The app starts and draws its first frame before the welcome, which may take long.
     let waker = waiter.waker();
     ract_dom::on_work(move || waker.wake());
-    let started = while_starting(&mut link, &waiter, heartbeat, thread::Builder::new(), || -> Result<_, String> {
+    // One that is given up stops at once, or as soon as a call of the app to the system returns, and what it is given up for
+    // does not depend on it: its place is for the next client from then on.
+    let stop = Arc::new(AtomicBool::new(false));
+    ract_dom::stop_with(Arc::clone(&stop));
+    let overdue = Overdue {
+        after: supervisor::stall_limit(shared.options.app_stall, false),
+        give_up: move || {
+            stop.store(true, Ordering::Relaxed);
+            drop(turn);
+        },
+    };
+    let started = while_starting(&mut link, &waiter, heartbeat, thread::Builder::new(), overdue, || -> Result<_, String> {
         let limits = shared.options.js_limits()?;
         let mut session = Session::with_limits(&app.css, &app.source, &app.filename, width, height, scale, limits, &user)?;
         session.set_pointer_mode(shared.options.pointer);
@@ -977,9 +988,8 @@ fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: 
                 refuse_and_drain(&mut link, error);
             }
         })?,
-        (_, Some(why)) => return Err(format!("the client left while the app started: {why}")),
+        (_, Some(why)) => return Err(why),
     };
-    drop(turn);
     own((link, slot, limit, lease), waiter, session, first, token, kind, shared)
 }
 
@@ -996,13 +1006,22 @@ fn tend(link: &mut Link, heartbeat: Heartbeat) -> Result<(), String> {
     Ok(())
 }
 
+/// When a start is given up though its client waits, and what is done as it is, for that or because the client left.
+struct Overdue<G> {
+    /// Zero is never.
+    after: Duration,
+    /// Called while the start still runs. Dropped if the start ends first.
+    give_up: G,
+}
+
 /// Runs `start` on this thread, which a session is pinned to, while another tends the connection (see `tend`).
-/// Returns why the client left, if it did.
+/// Returns why it was given up, if it was.
 fn while_starting<T>(
     link: &mut Link,
     waiter: &Waiter,
     heartbeat: Heartbeat,
     keeper: thread::Builder,
+    overdue: Overdue<impl FnOnce() + Send>,
     start: impl FnOnce() -> T,
 ) -> (T, Option<String>) {
     /// Ends the keeper however `start` ends, a panic included.
@@ -1015,21 +1034,35 @@ fn while_starting<T>(
     }
 
     let done = AtomicBool::new(false);
+    let Overdue { after, give_up } = overdue;
+    let began = Instant::now();
     thread::scope(|scope| {
-        let keeper = keeper.spawn_scoped(scope, || {
+        let done = &done;
+        let keeper = keeper.spawn_scoped(scope, move || {
             loop {
                 // Looked at before the client is, so that one that left as the start ended has left.
                 let done = done.load(Ordering::SeqCst);
                 if let Err(why) = tend(link, heartbeat) {
-                    return Some(why);
+                    give_up();
+                    return Some(format!("the client left while the app started: {why}"));
                 }
                 if done {
                     return None;
                 }
-                waiter.wait(Some((&*link, true)), link.next_beat(heartbeat, true));
+                let mut nap = link.next_beat(heartbeat, true);
+                if !after.is_zero() {
+                    let left = after.saturating_sub(began.elapsed());
+                    if left.is_zero() {
+                        give_up();
+                        refuse_and_drain(link, supervisor::STALLED);
+                        return Some(supervisor::STALLED.to_string());
+                    }
+                    nap = nap.min(left);
+                }
+                waiter.wait(Some((&*link, true)), nap);
             }
         });
-        let finish = Done(&done, waiter.waker());
+        let finish = Done(done, waiter.waker());
         let value = start();
         drop(finish);
         let left = match keeper {
@@ -1640,7 +1673,7 @@ mod tests {
         let mut link = Link::accept(listener.accept().unwrap().0).unwrap();
         // No system reserves a stack of this size.
         let builder = thread::Builder::new().stack_size(usize::MAX / 4);
-        let (value, left) = while_starting(&mut link, &Waiter::new().unwrap(), Heartbeat::default(), builder, || 7);
+        let (value, left) = while_starting(&mut link, &Waiter::new().unwrap(), Heartbeat::default(), builder, never(), || 7);
         assert_eq!(value, 7);
         assert!(left.as_deref().is_some_and(|reason| reason.starts_with("no thread")), "{left:?}");
         drop(client.join());
@@ -1657,11 +1690,59 @@ mod tests {
         let starting = |link: &mut Link, every| {
             let heartbeat = Heartbeat { every, silence: Duration::from_millis(50) };
             let start = || thread::sleep(Duration::from_millis(500));
-            while_starting(link, &Waiter::new().unwrap(), heartbeat, thread::Builder::new(), start).1
+            while_starting(link, &Waiter::new().unwrap(), heartbeat, thread::Builder::new(), never(), start).1
         };
         assert_eq!(starting(&mut link, Duration::from_secs(60)), None);
         // The client is there and nothing reads for it, so a ping has no answer.
-        assert_eq!(starting(&mut link, Duration::from_millis(10)).as_deref(), Some("no answer"));
+        let left = starting(&mut link, Duration::from_millis(10));
+        assert_eq!(left.as_deref(), Some("the client left while the app started: no answer"));
+    }
+
+    fn never() -> Overdue<impl FnOnce() + Send> {
+        Overdue { after: Duration::ZERO, give_up: || {} }
+    }
+
+    /// Its JavaScript has no limit of its own, so nothing else ends either app.
+    #[test]
+    fn an_app_that_hangs_as_it_starts_is_given_up_at_its_time_and_its_place_goes_to_the_next() {
+        for app in ["for (;;) {}", "(async () => { for (;;) await 0; })();"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = thread::spawn(move || {
+                let mut link = Link::connect(addr).unwrap();
+                loop {
+                    match link.service().and_then(|()| link.recv()) {
+                        Ok(_) => thread::sleep(Duration::from_millis(5)),
+                        Err(e) => return e.to_string(),
+                    }
+                }
+            });
+            let mut link = Link::accept(listener.accept().unwrap().0).unwrap();
+            let (waiter, next) = (Waiter::new().unwrap(), Waiter::new().unwrap());
+            let starts = Starts::new(Some(1));
+            let (mut turn, mut waiting) = (starts.wait(waiter.waker()), starts.wait(next.waker()));
+            assert!(turn.has_come() && !waiting.has_come());
+
+            let stop = Arc::new(AtomicBool::new(false));
+            ract_dom::stop_with(Arc::clone(&stop));
+            let given_up = AtomicBool::new(false);
+            let overdue = Overdue {
+                after: Duration::from_secs(1),
+                give_up: || {
+                    // The place is free though the app still runs.
+                    drop(turn);
+                    given_up.store(waiting.has_come(), Ordering::SeqCst);
+                    stop.store(true, Ordering::SeqCst);
+                },
+            };
+            let start = || Session::with_limits("", app, "app.js", 400, 300, 1.0, JsLimits::default(), "").err();
+            let builder = thread::Builder::new();
+            let (error, why) = while_starting(&mut link, &waiter, Heartbeat::default(), builder, overdue, start);
+            assert_eq!(why.as_deref(), Some(supervisor::STALLED), "{app}");
+            assert!(error.is_some() && given_up.load(Ordering::SeqCst), "{app}: {error:?}");
+            let told = client.join().unwrap();
+            assert!(told.contains(supervisor::STALLED), "{told}");
+        }
     }
 
     /// The sessions of a server whose options are `options`, with those of `tokens` recorded.

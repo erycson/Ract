@@ -9,7 +9,7 @@ use aura_core::{
     Element, HookContext, Style, TextMeasurer, WindowConfig,
 };
 pub use aura_core::depth::STACK_BYTES;
-pub use ract_js::{on_turn, on_work, Fault, JsEngine, JsLimits, NativeValue};
+pub use ract_js::{on_turn, on_work, stop_with, Fault, JsEngine, JsLimits, NativeValue};
 
 mod screen_tree;
 pub mod session;
