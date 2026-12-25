@@ -236,8 +236,8 @@ impl Session {
         Some(bytes)
     }
 
-    /// Sets how the input reaches this session. `Events` is the default: the frame marks the hover states, the selects and the
-    /// pointer boxes that the client resolves. `Stream` marks none of them, so the client resolves nothing and the server
+    /// Sets how the input reaches this session. A new session is in `Events`, whatever the server's default: the frame marks
+    /// the hover states, the selects and the pointer boxes that the client resolves. `Stream` marks none of them, so the client resolves nothing and the server
     /// paints every state, and every input that runs gets a frame. The scroll views are marked in both, so the session knows
     /// them; a `Stream` frame sends them with no mark. `Tree` is for a session driven by `next_tree` and `act`, and is set
     /// before the first of either.

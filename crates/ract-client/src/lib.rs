@@ -1,6 +1,7 @@
-//! The client of remote rendering (steps 3 and 4 of `core/docs/REMOTE.md`). It connects to a `ract-server`, keeps the display
-//! list the server sends, and sends back the input. It has no JS engine. A server in `PointerMode::Tree` sends the tree of each
-//! screen instead, and the client lays it out, paints it and runs its input itself (see `TreeScreen`).
+//! The client of remote rendering (steps 3 and 4 of `core/docs/REMOTE.md`). It connects to a `ract-server`, shows its app, and
+//! sends back the input. It has no JS engine. A server in `PointerMode::Tree`, the default, sends the tree of each screen, and
+//! the client lays it out, paints it and runs its input itself (see `TreeScreen`). A server in another mode sends display
+//! lists, which the client keeps and draws.
 //!
 //! A connection can drop. A closed socket is noticed at once. A server that only says nothing may be busy: after the
 //! heartbeat's silence the client says it is not answering, and after `ClientOptions::dead_after` it counts the connection

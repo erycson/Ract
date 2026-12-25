@@ -1,5 +1,6 @@
 //! Serves a Ract app to clients over WebSocket (steps 3 and 4 of `core/docs/REMOTE.md`). The app runs with no window: each
-//! connection gets its own `Session`, whose frames go to the client and whose input comes back.
+//! connection gets its own `Session`, whose screen goes to the client and whose input comes back. The screen goes as its
+//! tree by default, or as the frames to draw (`Options::pointer`).
 //!
 //! Where a session runs is `Options::isolation`. With `Process`, the default, each one has a process of its own (`worker`),
 //! and this process runs no JS: it holds the connections and relays the messages (`supervisor`, and `pipe` for what the two
@@ -237,7 +238,7 @@ pub struct Options {
     pub max_parked: usize,
     /// The ping and silence limits that tell a vanished client from a slow one.
     pub heartbeat: Heartbeat,
-    /// How the input reaches the server, and what the client is sent: `Events` (the default), `Stream` or `Tree`. Told to each
+    /// How the input reaches the server, and what the client is sent: `Tree` (the default), `Events` or `Stream`. Told to each
     /// client in its Welcome.
     pub pointer: PointerMode,
     /// Where each client gets the files of the app: the server (the default), its own folder, or a URL (see `AssetPolicy`).

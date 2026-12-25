@@ -17,7 +17,7 @@ ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
                    [--auth-tokens FILE | --auth-url URL [--auth-recheck S]] [--auth-over-plain] [--sessions-per-user N]
-                   [--auth-failures-per-ip N] [--pending-per-ip N] [--max-connections N] [--starts-at-once N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
+                   [--auth-failures-per-ip N] [--pending-per-ip N] [--max-connections N] [--starts-at-once N] [--park-secs S] [--max-parked N] [--pointer tree|events|stream]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--sandbox on|off] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
                    [--js-memory-mib N] [--js-turn-secs S] [--pass-env NAME]... [--profile-dir DIR] [--state-dir DIR]
@@ -66,13 +66,14 @@ Options:
                         wait for their turn, in the order they came. Raise it for an app that waits for something as it starts.
   --park-secs S         seconds a dropped client's session is kept for it to come back (default 180).
   --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
-  --pointer MODE        how the input reaches the server: events (default), stream or tree. Events: the client resolves the hover
-                        states and selects it can, and sends the pointer only where a box takes it. Stream: every input is
-                        sent as it happens, and the server paints every state. Tree: the client is sent the screen's elements,
-                        and lays them out, paints them and scrolls them itself. A tree screen has limits: 200000 elements,
-                        text runs and options, 256 MiB of built elements (at least 3 KiB each), 512 levels, and 16 KiB for
-                        one element's style without its image URLs. An app over one is told which, and its session ends;
-                        it runs in the other modes. A list that changes needs React keys, or a click can meet another item.
+  --pointer MODE        how the input reaches the server: tree (default), events or stream. Tree: the client is sent the
+                        screen's elements, and lays them out, paints them and scrolls them itself. A tree screen has limits:
+                        200000 elements, text runs and options, 256 MiB of built elements (at least 3 KiB each), 512 levels,
+                        and 16 KiB for one element's style without its image URLs. An app over one is told which, and its
+                        session ends; it runs in the other modes. A list that changes needs React keys, or a click can meet
+                        another item. In events and stream the client is sent what to draw. Events: the client resolves the
+                        hover states and selects it can, and sends the pointer only where a box takes it. Stream: every input
+                        is sent as it happens, and the server paints every state.
   --assets SOURCE       where each client gets the app's fonts and images (default server). server: sent as bytes by this
                         server. local: read from the client's own program folder, checked by digest, server as fallback.
                         url:BASE: downloaded from BASE/path by the client, checked by digest, server as fallback.
@@ -228,12 +229,12 @@ fn run() -> Result<(), String> {
                 options.max_parked = value.parse().map_err(|_| format!("--max-parked {value}: expected a number"))?;
             }
             "--pointer" => {
-                let value = rest.next().ok_or("--pointer needs events, stream or tree")?;
+                let value = rest.next().ok_or("--pointer needs tree, events or stream")?;
                 options.pointer = match value.as_str() {
                     "events" => PointerMode::Events,
                     "stream" => PointerMode::Stream,
                     "tree" => PointerMode::Tree,
-                    _ => return Err(format!("--pointer {value}: expected events, stream or tree")),
+                    _ => return Err(format!("--pointer {value}: expected tree, events or stream")),
                 };
             }
             "--assets" => {

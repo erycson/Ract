@@ -8,7 +8,7 @@
 //! the protocol version it speaks (`PROTOCOL_VERSION`) and its window size, then `InputEvent`s, which the server runs through
 //! an `InputGate`. A server of another version refuses the connection with a close frame (`version_refusal`).
 //!
-//! A server in `PointerMode::Tree` sends the screen's tree in place of its display list: `Tree`, one `TreeUpdate` per
+//! A server in `PointerMode::Tree`, which is the default, sends the screen's tree in place of its display list: `Tree`, one `TreeUpdate` per
 //! screen that changed (`tree`). The client lays it out, draws it and resolves its interaction itself, and sends an `Act`
 //! only for what the app's code has to run. A paragraph's run says which of its text the app's inline elements hear the
 //! pointer over (`tree::PointerSpan`). Images and fonts travel as they do with a display list.
@@ -77,16 +77,17 @@ pub enum Resume {
     Expired,
 }
 
-/// How the input reaches the server, as the server is set up (`ract-server --pointer`). `Events` is the default: the client
-/// resolves the hover states and the selects it can, and sends the server the pointer only where a box takes it. `Stream`
-/// sends every input as it happens, and the server paints every state: the client resolves nothing itself. `Tree` sends the
-/// screen's tree, not a display list: the client runs the engine on it, and sends an `Act` where the app has a handler.
+/// How the input reaches the server, as the server is set up (`ract-server --pointer`). `Tree` is the default: the server
+/// sends the screen's tree, not a display list, and the client runs the engine on it and sends an `Act` where the app has a
+/// handler. In the other two the server sends display lists. In `Events` the client resolves the hover states and the
+/// selects it can, and sends the server the pointer only where a box takes it. `Stream` sends every input as it happens,
+/// and the server paints every state: the client resolves nothing itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PointerMode {
-    #[default]
     Events,
     Stream,
     /// Last in the enum, so the earlier modes keep their numbers on the wire.
+    #[default]
     Tree,
 }
 

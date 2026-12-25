@@ -69,6 +69,8 @@ fn main() {
 
 fn server(mode: &str, set: &[&str]) {
     let mut options = Options {
+        // What the welcome of these workers says.
+        pointer: PointerMode::Events,
         worker: WorkerCommand {
             program: std::env::current_exe().expect("the path of this program"),
             args: vec!["worker".into(), mode.into()],

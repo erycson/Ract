@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
+use ract_remote::PointerMode;
 use ract_server::{Isolation, Options, WorkerCommand};
 
 thread_local! {
@@ -10,9 +11,11 @@ thread_local! {
     pub static ISOLATION: Cell<Option<Isolation>> = const { Cell::new(None) };
 }
 
-/// The default options, for the isolation of the running test. Called on the test's own thread.
+/// The default options, for the isolation of the running test, but in events mode: the tests that use these read the frames
+/// the server sends. A test of the tree mode sets `pointer` itself. Called on the test's own thread.
 pub fn options() -> Options {
     Options {
+        pointer: PointerMode::Events,
         isolation: ISOLATION.get().expect("the thread of a test that `in_both_isolations` runs"),
         worker: WorkerCommand { program: worker(), args: vec!["--worker".into()] },
         profile_root: PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("profiles"),

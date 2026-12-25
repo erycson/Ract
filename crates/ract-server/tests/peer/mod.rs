@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link};
-use ract_remote::{decode, encode, Assembler, Button, ClientMsg, Event, InputEvent, Mirror, Resume, ServerMsg, Token, PROTOCOL_VERSION};
+use ract_remote::{decode, encode, Assembler, Button, ClientMsg, Event, InputEvent, Mirror, PointerMode, Resume, ServerMsg, Token, PROTOCOL_VERSION};
 
 /// What the server said about a connection's session in its welcome.
 pub struct Welcome {
     pub token: Token,
     pub resume: Resume,
     pub input_seq: u64,
+    pub pointer: PointerMode,
 }
 
 /// A client with no window: a connection, the mirror it draws into, and the heartbeat it keeps.
@@ -49,9 +50,9 @@ impl Peer {
         let deadline = Instant::now() + Duration::from_secs(60);
         let msg = peer.next(deadline)?.ok_or_else(|| "no welcome in time".to_string())?;
         match msg {
-            ServerMsg::Welcome { token, resume, input_seq, .. } => {
+            ServerMsg::Welcome { token, resume, input_seq, pointer } => {
                 peer.mirror.begin(resume == Resume::Resumed);
-                Ok((peer, Welcome { token, resume, input_seq }))
+                Ok((peer, Welcome { token, resume, input_seq, pointer }))
             }
             other => Err(format!("the first message was not a welcome: {other:?}")),
         }

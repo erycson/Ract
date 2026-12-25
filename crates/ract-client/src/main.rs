@@ -24,7 +24,7 @@ Server options:
                         an argument itself, which other programs can read.
   --auth-over-plain     send the credential even over ws:// to another machine, where anyone on the way can read it
 
-Options for --headless:
+Options for --headless, which measures a server run with --pointer events or stream:
   --samples N           events of each kind to measure (default 9)
   --sessions N          sessions open at once, the measured one included (default 1)
   --hold SECONDS        keep the sessions open afterwards, for sampling the server's memory (default 0)

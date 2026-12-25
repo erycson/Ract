@@ -186,7 +186,7 @@ const SELECT_APP: &str = r#"
 
 fn an_events_client_opens_a_select_itself_and_sends_nothing() {
     let mut client = connected(SELECT_APP);
-    assert_eq!(client.pointer_mode(), PointerMode::Events, "the default server is told to resolve the states in the client");
+    assert_eq!(client.pointer_mode(), PointerMode::Events, "an events server is told to resolve the states in the client");
     let (x, y) = text_centre(client.mirror().display(), "Apple  v").expect("the select is drawn");
     assert_eq!(client.input(Event::PointerDown { button: Button::Left, x, y }).unwrap(), None, "the press opens the popup");
     assert_eq!(client.input(Event::PointerUp { button: Button::Left, x, y }).unwrap(), None, "the release is the popup's");

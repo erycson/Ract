@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use peer::{reconnect, Peer};
-use ract_remote::{Resume, Token};
+use ract_remote::{PointerMode, Resume, ServerMsg, Token};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -65,8 +65,15 @@ impl Server {
         Self::start_app(name, APP, args, &[])
     }
 
-    /// As `start`, serving `app`, with `envs` in the server's environment. The app's folder also gets `WORKER`.
+    /// As `start`, serving `app`, with `envs` in the server's environment. The app's folder also gets `WORKER`. The server is
+    /// in events mode, as the tests read the frames it sends.
     fn start_app(name: &str, app: &str, args: &[&str], envs: &[(&str, &str)]) -> Self {
+        Self::launch(name, app, &[args, &["--pointer", "events"]].concat(), envs)
+    }
+
+    /// `start_app` with `args` as the only ones besides the address and the profiles' folder, so in the server's default mode
+    /// unless they say another.
+    fn launch(name: &str, app: &str, args: &[&str], envs: &[(&str, &str)]) -> Self {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("process-{name}"));
         std::fs::create_dir_all(&dir).expect("the app's folder");
         std::fs::write(dir.join("bundle.css"), "").expect("the app's CSS");
@@ -163,6 +170,30 @@ fn counting(server: &Server) -> Peer {
     let (mut peer, _) = server.connect();
     peer.wait_for_text("Count 0");
     peer
+}
+
+#[test]
+fn the_server_serves_a_tree_unless_it_is_told_events_or_stream() {
+    let cases: [(&str, &[&str], PointerMode); 4] = [
+        ("default", &[], PointerMode::Tree),
+        ("events", &["--pointer", "events"], PointerMode::Events),
+        ("stream", &["--pointer", "stream"], PointerMode::Stream),
+        ("tree", &["--pointer", "tree"], PointerMode::Tree),
+    ];
+    for (name, args, mode) in cases {
+        let server = Server::launch(&format!("mode-{name}"), APP, args, &[]);
+        let (mut peer, welcome) = server.connect();
+        assert_eq!(welcome.pointer, mode, "{name}");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let tree = loop {
+            match peer.next(deadline).expect("the connection").expect("a screen") {
+                ServerMsg::Tree(_) => break true,
+                ServerMsg::Frame(_) => break false,
+                _ => {}
+            }
+        };
+        assert_eq!(tree, mode == PointerMode::Tree, "{name}: what the screen came as");
+    }
 }
 
 #[test]

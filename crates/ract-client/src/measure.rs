@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use aura_render::{scroll, DisplayCommand};
-use ract_remote::{Button, Event};
+use ract_remote::{Button, Event, PointerMode};
 
 use crate::{Assets, Client, Received, Target};
 
@@ -52,6 +52,10 @@ pub fn run(opts: &Options) -> Result<(), String> {
     let mut client = connect(opts)?;
     let started = Instant::now();
     let first = client.wait_frame(FIRST_FRAME)?;
+    // A server in tree mode sends no display list, which is what is measured here.
+    if client.pointer_mode() == PointerMode::Tree {
+        return Err("--headless measures display lists: run ract-server with --pointer events or stream".to_string());
+    }
     let first_ms = millis(started.elapsed());
     // The server's first frame can come before the app has drawn anything, so the measurements wait for the first frame
     // with commands in it. The bytes up to it are counted too.
