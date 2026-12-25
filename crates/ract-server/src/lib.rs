@@ -65,9 +65,10 @@ const MAX_REFUSALS: usize = 4096;
 /// them, so a client that sends them faster than the app runs them does not keep the timers, the acks and the frames waiting.
 const INPUT_BATCH: usize = 64;
 
-/// How long a refused client is read after the reason was sent, so that it gets the reason: a socket closed with bytes
-/// still unread is reset, and the reset may overtake it.
-const REFUSAL_DRAIN: Duration = Duration::from_millis(500);
+/// The longest a refused client is read after the reason was sent, so that it gets the reason: a socket closed with bytes
+/// still unread, or sent to after it closed, is reset, and the reset may overtake it. A client that reads answers the close,
+/// which ends the wait at once, so only one that is busy or gone takes this long: as long as a silent one is waited for.
+const REFUSAL_DRAIN: Duration = Duration::from_secs(5);
 /// The most bytes of a reason that a close frame holds: a control frame has 125, and the code takes two.
 const MAX_REFUSAL_BYTES: usize = 123;
 
@@ -1149,6 +1150,37 @@ mod tests {
         assert_eq!(value, 7);
         assert!(left.as_deref().is_some_and(|reason| reason.starts_with("no thread")), "{left:?}");
         drop(client.join());
+    }
+
+    /// A client may be busy when it is refused, and send before it reads: input, or a ping. The socket is still open then, so
+    /// what it sends does not reset the connection and take the reason with it.
+    #[test]
+    fn a_client_that_reads_late_still_gets_the_reason_it_was_refused_for() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut link = Link::accept(listener.accept().unwrap().0).unwrap();
+            refuse_and_drain(&mut link, "the app ran out of memory");
+        });
+        let mut client = Link::connect(addr).unwrap();
+        // How late the client is, not a wait for the server.
+        thread::sleep(Duration::from_millis(1500));
+        // Twice, with time for a reset to come back from the first: the second write is the one that would fail.
+        for _ in 0..2 {
+            client.queue(vec![0]);
+            client.service().expect("the connection was reset");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let told = loop {
+            match client.recv() {
+                Ok(_) => assert!(Instant::now() < deadline, "the connection is still open"),
+                Err(e) => break e,
+            }
+            thread::sleep(IDLE);
+        };
+        assert!(matches!(&told, NetError::Refused(reason) if reason == "the app ran out of memory"), "{told}");
+        server.join().unwrap();
     }
 
     /// A client that always has one more message, and counts those taken from it before the session first serves it.
