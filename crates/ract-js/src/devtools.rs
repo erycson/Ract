@@ -43,6 +43,8 @@ pub(crate) struct DevToolsState {
     latest_memory: Mutex<DevToolsMemory>,
     latest_dom_json: Mutex<String>,
     pending_evals: Mutex<Vec<EvalRequest>>,
+    /// Wakes the engine's thread for an eval.
+    waker: crate::wake::Waker,
     server_port: Mutex<Option<u16>>,
 }
 
@@ -60,6 +62,7 @@ impl DevToolsState {
             }),
             latest_dom_json: Mutex::new("null".to_string()),
             pending_evals: Mutex::new(Vec::new()),
+            waker: crate::wake::Waker::here(),
             server_port: Mutex::new(None),
         })
     }
@@ -112,6 +115,10 @@ impl DevToolsState {
             logs,
             dom_json,
         }
+    }
+
+    pub(crate) fn evals_waiting(&self) -> bool {
+        self.pending_evals.lock().is_ok_and(|evals| !evals.is_empty())
     }
 
     pub(crate) fn poll_evals(&self, ctx: &Ctx<'_>) -> bool {
@@ -263,6 +270,7 @@ fn handle_http_client(mut stream: std::net::TcpStream, state: Arc<DevToolsState>
                     reply: tx,
                 });
             }
+            state.waker.wake();
             let payload = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
                 Ok(Ok(val)) => format!("{{\"ok\":true,\"result\":{}}}", escape_json_str(&val)),
                 Ok(Err(err)) => format!("{{\"ok\":false,\"error\":{}}}", escape_json_str(&err)),

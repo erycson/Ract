@@ -15,6 +15,7 @@ mod qjs;
 mod segmenter;
 mod service_worker;
 mod subtle;
+mod wake;
 pub mod web_apis;
 mod wasm;
 mod worker;
@@ -29,6 +30,7 @@ pub use devtools::{DevToolsMemory, DevToolsSnapshot};
 pub use limits::{on_turn, Fault, JsLimits};
 pub use native_bridge::NativeValue;
 pub use ract_css::fnv1a64;
+pub use wake::on_work;
 
 pub fn run_js_app(config: WindowConfig, css_source: &str, js_source: &str) -> Result<(), String> {
     run_tsx_app(config, css_source, js_source, "app.js")
@@ -73,6 +75,8 @@ pub fn run_tsx_app(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use aura_core::Element;
 
@@ -3440,6 +3444,64 @@ mod tests {
             .borrow_mut()
             .eval_script("if (globalThis.__loads !== 1) throw Error('onLoad ran ' + globalThis.__loads)")
             .unwrap();
+    }
+
+    /// Runs the engine as a host that sleeps does: only when `next_due` says so or another thread woke it. Returns how many
+    /// ticks it took until `done` was true.
+    fn sleep_until(engine: &Rc<RefCell<JsEngine>>, signal: &crate::wake::Signal, done: &str) -> usize {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        for ticks in 0.. {
+            let mut eng = engine.borrow_mut();
+            let is_done = eng.ctx.with(|q| q.eval::<bool, _>(done).unwrap());
+            if is_done {
+                return ticks;
+            }
+            assert!(Instant::now() < deadline, "asleep with work to do: {done}");
+            while eng.next_due().map_or(true, |due| due > Instant::now()) && Instant::now() < deadline {
+                let due = eng.next_due();
+                signal.wait(Some(due.map_or(deadline, |due| due.min(deadline))));
+            }
+            eng.tick();
+            drop(eng);
+            engine.borrow_mut().render_element(engine).unwrap();
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_host_that_sleeps_until_next_due_misses_nothing() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = start_image_fixture(std::sync::Arc::clone(&log));
+        let engine = Rc::new(RefCell::new(JsEngine::new("").unwrap()));
+        let eval = |script: &str| engine.borrow_mut().eval_script(script).unwrap();
+        eval("globalThis.seen = {}; __ract_set_root(() => Ract.createElement('p', null, 'at rest'));");
+        engine.borrow_mut().render_element(&engine).unwrap();
+        while engine.borrow_mut().tick() {
+            engine.borrow_mut().render_element(&engine).unwrap();
+        }
+        assert_eq!(engine.borrow_mut().next_due(), None, "an app at rest has something to run");
+
+        let cases = [
+            ("setTimeout(() => { seen.timer = true; }, 60);".to_string(), "seen.timer === true"),
+            ("requestAnimationFrame(() => { seen.frame = true; });".to_string(), "seen.frame === true"),
+            ("Promise.resolve().then(() => { seen.job = true; });".to_string(), "seen.job === true"),
+            (format!("fetch('{base}/a.png').then(r => r.arrayBuffer()).then(b => {{ seen.fetch = b.byteLength > 0; }});"), "seen.fetch === true"),
+            (format!("const i = new Image(); i.onload = () => {{ seen.image = true; }}; i.src = '{base}/b.png';"), "seen.image === true"),
+            (
+                "const w = new Worker('/tests/fixtures/echo-worker.js'); w.onmessage = () => { seen.worker = true; }; w.postMessage({ value: 1 });"
+                    .to_string(),
+                "seen.worker === true",
+            ),
+        ];
+        // The hook that counts is set before the work starts, as a server sets its own before the app does.
+        for (script, done) in cases {
+            let signal = std::sync::Arc::new(crate::wake::Signal::default());
+            let woken = std::sync::Arc::clone(&signal);
+            on_work(move || woken.raise());
+            eval(&format!("{{ {script} }}"));
+            let ticks = sleep_until(&engine, &signal, done);
+            assert!(ticks < 30, "{ticks} ticks for {done}");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Instant;
 
 use aura_core::{Color, Element, Style, TextMeasurer};
 use aura_core::scrolling::{ScrollAction, ScrollAlign, ScrollRequest};
@@ -264,6 +265,21 @@ impl JsEngine {
             self.devtools.update_memory(&self.rt);
         }
         fired.0 || self.is_dirty()
+    }
+
+    /// When the engine next has something to run: now if a job, a reply from another thread or a render is waiting, else when
+    /// its first timer is due (`requestAnimationFrame` is one). `None` when only an input or another thread can give it
+    /// work, and the latter says so through [`crate::on_work`]. A host may leave the engine alone until then.
+    pub fn next_due(&mut self) -> Option<Instant> {
+        if self.rt.is_job_pending() || self.is_dirty() || self.devtools.evals_waiting() {
+            return Some(Instant::now());
+        }
+        self.ctx.with(|qctx| {
+            let waiting = crate::bridge_media::images_waiting(&qctx)
+                || crate::native_bridge::waiting(&qctx)
+                || crate::worker::waiting();
+            if waiting { Some(Instant::now()) } else { crate::web_apis::next_due(&qctx) }
+        })
     }
 
     /// Starts a turn, or says why the engine runs nothing more.

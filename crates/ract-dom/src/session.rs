@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 
 use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::{ElementState, HookContext, MouseButton, Element, TextFonts, WindowEvent};
@@ -402,6 +403,12 @@ impl Session {
     /// Runs the app's timers and jobs, and any reload, as the window does on each tick. Returns whether a frame should follow.
     pub fn pump(&mut self) -> bool {
         tick_app(&self.host)
+    }
+
+    /// When `pump` next has something to do. `None` when only an input or another thread can give it work: the latter
+    /// says so through `on_work`.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.host.current().borrow_mut().next_due()
     }
 
     /// The messages that bring the client up to the app as it is now, in the order to send them: the fonts registered

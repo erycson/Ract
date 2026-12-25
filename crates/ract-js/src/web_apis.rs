@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use rquickjs::{Ctx, Function, JsLifetime, Object, Result as QjsResult, TypedArray, Value};
 use crate::qjs::{format_error, throw_err, throw_range, throw_type};
+use crate::wake::Waker;
 
 struct TimerEntry {
     id: u64,
@@ -432,6 +433,18 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     crate::audio::install(ctx)?;
     crate::service_worker::install(ctx)?;
     Ok(())
+}
+
+/// When `tick_timers` next has something to run: now if a reply or a reload is waiting, else when the first timer is due.
+/// `None` when it has nothing until another thread queues a reply.
+pub(crate) fn next_due(ctx: &Ctx<'_>) -> Option<Instant> {
+    with_state(ctx, |st| {
+        let replies = st.pending_fetches.lock().is_ok_and(|replies| !replies.is_empty());
+        if replies || st.reload_state.is_some() {
+            return Some(Instant::now());
+        }
+        st.timers.iter().map(|timer| timer.fire_at).min()
+    })
 }
 
 /// Fires any expired `setTimeout` / `setInterval` / `requestAnimationFrame` callbacks.
@@ -876,6 +889,7 @@ fn native_http_fetch<'js>(
     with_state(&ctx, |st| {
         st.fetch_cancels.insert(id, Arc::clone(&cancel));
     });
+    let waker = Waker::here();
     std::thread::spawn(move || {
         let result = perform_http_request(&url, &method, &headers, request_body, &cancel);
         if std::env::var_os("RACT_DEBUG").is_some() {
@@ -884,6 +898,7 @@ fn native_http_fetch<'js>(
         if let Ok(mut q) = queue.lock() {
             q.push(FetchReply { id, result });
         }
+        waker.wake();
     });
     Ok(())
 }
@@ -1136,6 +1151,7 @@ mod tests {
 fn native_oauth_loopback<'js>(ctx: Ctx<'js>, auth_url_template: String, timeout_ms: i32, cb_id: i32) {
     let queue = with_state(&ctx, |st| st.pending_fetches.clone());
     let cb_id = cb_id as usize;
+    let waker = Waker::here();
     std::thread::spawn(move || {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -1191,5 +1207,6 @@ fn native_oauth_loopback<'js>(ctx: Ctx<'js>, auth_url_template: String, timeout_
         if let Ok(mut q) = queue.lock() {
             q.push(FetchReply { id: cb_id, result });
         }
+        waker.wake();
     });
 }
