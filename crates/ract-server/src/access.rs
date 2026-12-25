@@ -1,19 +1,26 @@
-//! What stands between the network and a session: the server's certificate. It is all in the server's own process, and the
-//! process of a session gets none of it.
+//! What stands between the network and a session: the server's certificate, and whose the credentials of its clients
+//! are. It is all in the server's own process, and the process of a session gets none of it.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use ract_net::TlsAcceptor;
 
+use crate::auth::{Auth, Tokens};
 use crate::{Options, TlsFiles};
 
-/// How often the files of the certificate are looked at for a change, when no other time is given.
+/// How often the files of the certificate and of the credentials are looked at for a change, when no other time is given.
 pub(crate) const DEFAULT_RELOAD_EVERY: Duration = Duration::from_secs(30);
 
 pub(crate) struct Access {
     tls: Option<(TlsAcceptor, TlsFiles, Mutex<Watched>)>,
+    verifier: Option<Verifier>,
+}
+
+/// What says whose a credential is.
+enum Verifier {
+    Tokens(RwLock<Tokens>, PathBuf, Mutex<Watched>),
 }
 
 impl Access {
@@ -28,7 +35,26 @@ impl Access {
             }
             None => None,
         };
-        Ok(Self { tls })
+        let verifier = match &options.auth {
+            Auth::None => None,
+            Auth::Tokens(file) => {
+                let watched = Watched::new(vec![file.clone()], options.reload_every);
+                Some(Verifier::Tokens(RwLock::new(Tokens::read(file)?), file.clone(), Mutex::new(watched)))
+            }
+        };
+        Ok(Self { tls, verifier })
+    }
+
+    /// Whether a client has to say who it is.
+    pub(crate) fn is_restricted(&self) -> bool {
+        self.verifier.is_some()
+    }
+
+    /// Whose `credential` is. Called on the connection's own thread.
+    pub(crate) fn user_of(&self, credential: &str) -> Option<String> {
+        match self.verifier.as_ref()? {
+            Verifier::Tokens(tokens, ..) => tokens.read().unwrap_or_else(PoisonError::into_inner).user_of(credential),
+        }
     }
 
     pub(crate) fn tls(&self) -> Option<&TlsAcceptor> {
@@ -42,6 +68,14 @@ impl Access {
             reload(watched, "the certificate", || {
                 acceptor.reload_pem_files(&files.certificate, &files.key).map_err(|e| e.to_string())?;
                 Ok(format!("its SHA-256 is {}", acceptor.fingerprint()))
+            });
+        }
+        if let Some(Verifier::Tokens(tokens, file, watched)) = &self.verifier {
+            reload(watched, "the file of credentials", || {
+                let read = Tokens::read(file)?;
+                let now = format!("it has {}", read.len());
+                *tokens.write().unwrap_or_else(PoisonError::into_inner) = read;
+                Ok(now)
             });
         }
     }

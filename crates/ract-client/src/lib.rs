@@ -11,8 +11,8 @@
 //! even when the client sends it again.
 //!
 //! What another attempt would not change is final: `poll` fails with the reason, and nothing is retried. That is a server that
-//! runs another protocol version, one whose certificate the client does not accept, and one that has TLS where the client has
-//! none or the other way around.
+//! runs another protocol version, one whose certificate the client does not accept, one that does not accept the client's
+//! credential, and one that has TLS where the client has none or the other way around.
 //!
 //! `Client` is the connection without a window: the tests and the measurements use it. The binary adds a window (Windows),
 //! which draws the list with `aura-render`.
@@ -45,7 +45,7 @@ use ract_remote::{
 pub use assets::Assets;
 use assets::{parse_hosts, read_local, Fetcher};
 pub use banner::banner;
-pub use target::Target;
+pub use target::{Credential, Target};
 pub use tree::{TreeScreen, MAX_PENDING_ACTS};
 
 /// How long `Client::connect` waits for a server to answer. An app that is starting is waited for longer (`start_timeout`).
@@ -1116,7 +1116,7 @@ impl Client {
 }
 
 /// Why an attempt failed. A refusal is final, the server's (it runs another protocol version) or the client's (it does not
-/// accept the certificate): the next attempt would end in the same way. Any other failure is tried again after the backoff.
+/// accept the certificate) or both's (the credential is not one the server takes): the next attempt would end in the same way. Any other failure is tried again after the backoff.
 enum Failed {
     Retry,
     Refused(String),
@@ -1131,8 +1131,14 @@ fn refusal_message(reason: &str) -> String {
 }
 
 /// Whether a connection that was not made may be made by trying again.
-fn failed_to_connect(e: NetError) -> Failed {
+fn failed_to_connect(e: NetError, target: &Target) -> Failed {
     match e {
+        NetError::Unauthorized if target.has_credential() => {
+            Failed::Refused("the server does not accept this credential (HTTP 401)".to_string())
+        }
+        NetError::Unauthorized => {
+            Failed::Refused("the server wants a credential (HTTP 401): give one with --auth-file or RACT_AUTH".to_string())
+        }
         NetError::Certificate(_)
         | NetError::PeerSpeaksTls
         | NetError::PeerSpeaksPlain
@@ -1144,7 +1150,7 @@ fn failed_to_connect(e: NetError) -> Failed {
 
 /// One attempt: the TCP connection, the handshake, the hello, and the welcome. It runs on its own thread.
 fn attempt(target: &Target, hello: Vec<u8>, silence: Duration, timeout: Duration) -> Result<(Link, ServerMsg), Failed> {
-    let mut link = target.connect().map_err(failed_to_connect)?;
+    let mut link = target.connect().map_err(|e| failed_to_connect(e, target))?;
     link.queue(hello);
     let deadline = Instant::now() + timeout;
     loop {

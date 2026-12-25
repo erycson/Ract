@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ract_client::measure::{self, Options};
-use ract_client::{Assets, ClientOptions, Endpoint, Fingerprint, Target, TlsConnector};
+use ract_client::{Assets, ClientOptions, Credential, Endpoint, Fingerprint, Target, TlsConnector};
 
 const HELP: &str = "\
 ract-client: shows an app that a ract-server runs, in a window, or measures it with no window.
@@ -16,10 +16,13 @@ Usage:
 
 The server is wss://HOST:PORT (over TLS), ws://HOST:PORT, or HOST:PORT, which is the same as ws://.
 
-Server options, for wss:// only:
-  --tls-ca PEM          a file of certificate authorities to trust, beside those the system trusts
-  --tls-pin SHA256      accept only the certificate with this SHA-256, in hexadecimal, whoever issued it. ract-server
-                        writes it to its log.
+Server options:
+  --tls-ca PEM          for wss://, a file of certificate authorities to trust, beside those the system trusts
+  --tls-pin SHA256      for wss://, accept only the certificate with this SHA-256, in hexadecimal, whoever issued it.
+                        ract-server writes it to its log.
+  --auth-file FILE      the credential that says who you are, alone in a file. Without it, the variable RACT_AUTH. It is never
+                        an argument itself, which other programs can read.
+  --auth-over-plain     send the credential even over ws:// to another machine, where anyone on the way can read it
 
 Options for --headless:
   --samples N           events of each kind to measure (default 9)
@@ -38,7 +41,7 @@ Asset options, for fonts and images that the server names as local or as a URL (
 Window option:
   --max-asset-mib N     the largest font, image or frame taken, in MiB (default 64)
 
-A certificate that is not accepted, and a server that has TLS where this client has none or the other way, end the client:
+A certificate or a credential that is not accepted, and a server that has TLS where this client has none or the other way, end the client:
 it says why, and does not try again. ws:// hides nothing from the network: use it for a server on this machine.
 ";
 
@@ -97,8 +100,9 @@ fn run() -> Result<(), String> {
             "--width" => opts.width = positive(&value("--width")?, "--width")? as u32,
             "--height" => opts.height = positive(&value("--height")?, "--height")? as u32,
             "--scale" => opts.scale = value("--scale")?.parse().map_err(|_| "--scale expects a number".to_string())?,
+            "--auth-over-plain" => {}
             // Read by `asset_options` and `target`.
-            "--asset-dir" | "--asset-host" | "--tls-ca" | "--tls-pin" => {
+            "--asset-dir" | "--asset-host" | "--tls-ca" | "--tls-pin" | "--auth-file" => {
                 value(arg.as_str())?;
             }
             other => return Err(format!("unknown option {other}")),
@@ -114,11 +118,13 @@ fn positive(text: &str, name: &str) -> Result<usize, String> {
 /// The server that the first argument names, with the server options among the others.
 fn target(args: &[String]) -> Result<Target, String> {
     let endpoint: Endpoint = args[0].parse().map_err(|e: ract_net::NetError| e.to_string())?;
-    let (mut authorities, mut pin) = (None, None);
+    let (mut authorities, mut pin, mut credential, mut over_plain) = (None, None, None, false);
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--tls-ca" => authorities = Some(rest.next().ok_or("--tls-ca needs a file")?),
+            "--auth-file" => credential = Some(rest.next().ok_or("--auth-file needs a file")?),
+            "--auth-over-plain" => over_plain = true,
             "--tls-pin" => pin = Some(rest.next().ok_or("--tls-pin needs a SHA-256")?),
             _ => {}
         }
@@ -129,7 +135,15 @@ fn target(args: &[String]) -> Result<Target, String> {
         (None, Some(pin)) => Some(pin.parse::<Fingerprint>().and_then(TlsConnector::pinned)),
         (Some(_), Some(_)) => return Err("--tls-pin accepts one certificate, whoever issued it: leave out --tls-ca".to_string()),
     };
-    Target::new(endpoint, tls.transpose().map_err(|e| e.to_string())?)
+    let target = Target::new(endpoint, tls.transpose().map_err(|e| e.to_string())?)?;
+    let credential = match (credential, std::env::var_os("RACT_AUTH")) {
+        (Some(file), _) => Credential::from_file(Path::new(file))?,
+        (None, Some(value)) if !value.is_empty() => {
+            value.to_str().ok_or("not text".to_string()).and_then(Credential::new).map_err(|e| format!("RACT_AUTH: {e}"))?
+        }
+        (None, _) => return Ok(target),
+    };
+    target.with_credential(credential, over_plain)
 }
 
 /// The asset options among the arguments: `--asset-dir DIR` and each `--asset-host HOST[:PORT]`.

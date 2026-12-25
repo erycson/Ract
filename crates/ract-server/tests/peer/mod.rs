@@ -30,7 +30,17 @@ impl Peer {
     /// Connects, says hello with `resume`, and waits for the welcome. Fails if the server closes the connection instead, as it
     /// does for a token that is live.
     pub fn connect(addr: SocketAddr, resume: Option<Token>) -> Result<(Peer, Welcome), String> {
-        let link = Link::connect(addr).map_err(|e| e.to_string())?;
+        Self::over(Link::connect(addr).map_err(|e| e.to_string())?, resume)
+    }
+
+    /// As `connect`, with a credential.
+    pub fn connect_as(addr: SocketAddr, credential: &str, resume: Option<Token>) -> Result<(Peer, Welcome), String> {
+        let bearer = format!("Bearer {credential}");
+        let link = Link::connect_with(&addr.into(), None, &[("Authorization", &bearer)]).map_err(|e| e.to_string())?;
+        Self::over(link, resume)
+    }
+
+    fn over(link: Link, resume: Option<Token>) -> Result<(Peer, Welcome), String> {
         let mut peer = Peer { link, mirror: Mirror::default(), heartbeat: Heartbeat::default(), assembler: Assembler::new(usize::MAX) };
         let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume, max_asset_bytes: u64::MAX };
         peer.link.queue(encode(&hello).map_err(|e| e.to_string())?);

@@ -381,6 +381,76 @@ fn an_app_that_is_only_idle_outlasts_the_stall_time_with_its_client_and_without_
     again.wait_for_text("Count 1");
 }
 
+/// Runs `ract-server` with `args` until it ends, and returns its log. It must fail.
+fn failure(args: &[&str]) -> String {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("process-failure");
+    std::fs::create_dir_all(&dir).expect("the app's folder");
+    std::fs::write(dir.join("bundle.css"), "").expect("the app's CSS");
+    std::fs::write(dir.join("bundle.js"), APP).expect("the app's JS");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_ract-server"))
+        .arg(&dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("the server");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.try_wait().expect("the server's state").is_none() {
+        if Instant::now() >= deadline {
+            let _ = server.kill();
+            panic!("a server with {args:?} went on serving");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ended = server.wait_with_output().expect("the server's log");
+    assert!(!ended.status.success());
+    String::from_utf8_lossy(&ended.stderr).into_owned()
+}
+
+/// A file of credentials for the test `name`.
+fn tokens(name: &str, text: &str) -> String {
+    let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("tokens-{name}"));
+    std::fs::write(&file, text).expect("the file of credentials");
+    file.to_str().expect("a path in UTF-8").to_string()
+}
+
+#[test]
+fn a_client_that_is_refused_starts_no_session_and_no_secret_is_in_the_log() {
+    const SECRETS: [&str; 3] = ["the-known-secret", "the-wrong-secret", "the-secret-of-the-environment"];
+    let file = tokens("refused", &format!("ana:{}", SECRETS[0]));
+    let app = r#"
+        const seen = typeof process === "undefined" ? "none" : process.env.RACT_AUTH || "none";
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement("span", null, "Seen " + seen));
+    "#;
+    let args = ["--auth-tokens", &file, "--spare-workers", "0"];
+    let server = Server::start_app("refused", app, &args, &[("RACT_AUTH", SECRETS[2]), ("RACT_NODE_COMPAT", "1")]);
+    for _ in 0..5 {
+        assert!(Peer::connect(server.addr, None).err().expect("no credential").contains("401"));
+        assert!(Peer::connect_as(server.addr, SECRETS[1], None).err().expect("a wrong credential").contains("401"));
+    }
+    let log = server.log.lock().unwrap().join("\n");
+    assert!(!log.contains("session process") && !log.contains("a session starts"), "a refused client has a session: {log}");
+
+    let (mut peer, _) = Peer::connect_as(server.addr, SECRETS[0], None).expect("a session");
+    peer.wait_for_text("Seen none");
+    server.sessions(1);
+    let log = server.log.lock().unwrap().join("\n");
+    assert!(log.contains("401"), "{log}");
+    assert!(SECRETS.iter().all(|secret| !log.contains(secret)), "a secret is in the log");
+}
+
+#[test]
+fn a_server_that_would_not_keep_credentials_safe_does_not_start() {
+    let file = tokens("unsafe", "ana:hush");
+    let log = failure(&["--addr", "0.0.0.0:0", "--auth-tokens", &file]);
+    assert!(log.contains("--tls-cert") && log.contains("--auth-over-plain"), "{log}");
+    let log = failure(&["--addr", "127.0.0.1:0", "--auth-tokens", &tokens("bad", "ana:hush\nana:hush-too")]);
+    assert!(log.contains("line 2") && !log.contains("hush"), "{log}");
+    assert!(failure(&["--tls-cert", "cert.pem"]).contains("--tls-key"));
+}
+
 /// `Hoard` keeps up to 1 GiB of arrays (bounded, so that it ends without a limit too), `Wasm` calls a WebAssembly loop and
 /// `Loop` never returns, both inside `try`. `Work` and `Fill` have a worker do as `Loop` and `Hoard`. `Heavy` renders many
 /// rows, hidden so that the frame stays small.
@@ -625,35 +695,12 @@ fn a_session_process_is_given_only_the_variables_asked_for() {
 
 #[test]
 fn options_that_cannot_be_used_stop_the_server_before_it_serves() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("process-options");
-    std::fs::create_dir_all(&dir).expect("the app's folder");
-    std::fs::write(dir.join("bundle.css"), "").expect("the app's CSS");
-    std::fs::write(dir.join("bundle.js"), APP).expect("the app's JS");
     for (args, said) in [
         (["--pass-env", "AWS_*"], "not the name of one environment variable"),
         (["--js-turn-secs", "30"], "must be under the app stall time"),
         (["--js-memory-mib", "1024"], "must be under the session memory limit"),
     ] {
-        let mut server = Command::new(env!("CARGO_BIN_EXE_ract-server"))
-            .arg(&dir)
-            .args(["--addr", "127.0.0.1:0"])
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .expect("the server");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while server.try_wait().expect("the server's state").is_none() {
-            if Instant::now() >= deadline {
-                let _ = server.kill();
-                panic!("a server with {args:?} went on serving");
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let ended = server.wait_with_output().expect("the server's log");
-        let log = String::from_utf8_lossy(&ended.stderr);
-        assert!(!ended.status.success() && log.contains(said), "{log}");
+        let log = failure(&["--addr", "127.0.0.1:0", args[0], args[1]]);
+        assert!(log.contains(said), "{log}");
     }
 }

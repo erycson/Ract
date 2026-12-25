@@ -14,7 +14,10 @@ getrandom = "0.2"
 ract-dom = { path = "../ract-dom" }
 ract-net = { path = "../ract-net" }
 ract-remote = { path = "../ract-remote" }
+# The SHA-256 of a credential. It is the library that rustls uses.
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
+subtle = "2.6"
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

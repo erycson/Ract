@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ract_remote::{parse_rule, parse_source, AssetPolicy, PointerMode, Source};
 use ract_server::{
-    load_app, run_worker, serve, Isolation, Options, TlsFiles, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED,
+    load_app, run_worker, serve, Auth, Isolation, Options, TlsFiles, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PARKED,
     DEFAULT_PARK_FOR,
 };
 
@@ -16,6 +16,7 @@ const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
+                   [--auth-tokens FILE] [--auth-over-plain]
                    [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
@@ -30,6 +31,12 @@ Options:
   --tls-cert PEM        the server's certificate chain, and its private key. With them a client has to connect with wss://.
   --tls-key PEM         Both or neither. The files are read again when they change, with no restart: they are looked at when
                         a client connects, at most every 30 s. The log has the SHA-256 that ract-client --tls-pin takes.
+  --auth-tokens FILE    who may connect: a line name:secret for each client. Empty lines and those that start with # are left
+                        out. A client sends its secret (ract-client --auth-file), and one with none of them is refused
+                        with HTTP 401. The file is read again when it changes, as the certificate is. A session that is
+                        open stays open.
+  --auth-over-plain     take credentials without TLS on an address other than loopback, for a server behind a proxy that
+                        has the TLS. Without it such a server does not start.
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.
   --park-secs S         seconds a dropped client's session is kept for it to come back (default 180).
   --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
@@ -73,8 +80,8 @@ Options:
                         temporary one).
   -h, --help            show this help
 
-Security: there is no authentication yet. Anyone who can reach the address can run the app and send it input. TLS hides the
-connection and proves the server to the client, and does not say who the client is. Keep the default loopback address.
+Security: with no --auth option anyone who can reach the address can run the app and send it input: keep the default loopback
+address then. TLS hides the connection and proves the server to the client, and does not say who the client is.
 ";
 
 fn main() {
@@ -127,6 +134,8 @@ fn run() -> Result<(), String> {
             }
             "--tls-cert" => certificate = Some(PathBuf::from(rest.next().ok_or("--tls-cert needs a file")?)),
             "--tls-key" => key = Some(PathBuf::from(rest.next().ok_or("--tls-key needs a file")?)),
+            "--auth-tokens" => options.auth = Auth::Tokens(rest.next().ok_or("--auth-tokens needs a file")?.into()),
+            "--auth-over-plain" => options.auth_over_plain = true,
             "--max-connections" => {
                 let value = rest.next().ok_or("--max-connections needs a number")?;
                 options.max_connections = value
@@ -251,8 +260,12 @@ fn run() -> Result<(), String> {
     }
     let app = load_app(&folder)?;
 
-    if !addr.ip().is_loopback() {
-        eprintln!("ract-server: warning: listening on {addr}, which is not loopback; there is no authentication");
+    options.check_address(addr)?;
+    if options.auth == Auth::None && !addr.ip().is_loopback() {
+        eprintln!(
+            "ract-server: warning: listening on {addr}, which is not loopback, with no authentication: anyone who can reach \
+             it can run the app (see --auth-tokens)"
+        );
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;
     // The port the system gave, when the address leaves it to the system.

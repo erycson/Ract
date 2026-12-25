@@ -38,6 +38,9 @@ const WORKER_ENV: &[&str] = &[
     "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "RUST_BACKTRACE",
 ];
 
+/// The variable with a person's credential that `ract-client` reads. No app gets it, for all that its name starts as others do.
+const CREDENTIAL_ENV: &str = "RACT_AUTH";
+
 /// The part of the server's environment that a worker is started with: the fixed list, and the names the operator gave.
 fn worker_env(pass: &[String]) -> impl Iterator<Item = (OsString, OsString)> + '_ {
     std::env::vars_os().filter(move |(name, _)| {
@@ -46,7 +49,8 @@ fn worker_env(pass: &[String]) -> impl Iterator<Item = (OsString, OsString)> + '
         };
         // Windows does not tell names apart by case.
         let name_is = |known: &str| if cfg!(windows) { name.eq_ignore_ascii_case(known) } else { name == known };
-        name.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("RACT_")) || WORKER_ENV.iter().any(|known| name_is(known))
+        name.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("RACT_")) && !name.eq_ignore_ascii_case(CREDENTIAL_ENV)
+            || WORKER_ENV.iter().any(|known| name_is(known))
             || pass.iter().any(|passed| name_is(passed))
     })
 }

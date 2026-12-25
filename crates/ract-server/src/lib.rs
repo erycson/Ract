@@ -17,8 +17,9 @@
 //! when the places are full, the session that has waited longest is forgotten to make room for the one that just dropped.
 //! A token that is unknown, wrong or expired gets a new session, and the client is told so.
 //!
-//! With `Options::tls` the server has a certificate and speaks TLS only. There is no authentication yet. `serve` binds the
-//! listener it is given; the binary binds 127.0.0.1 unless told otherwise.
+//! With `Options::tls` the server has a certificate and speaks TLS only. With `Options::auth` a client has to say who it is
+//! before it gets anything; without it, whoever can connect can run the app. `serve` uses the listener it is given; the
+//! binary binds 127.0.0.1 unless told otherwise.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -42,6 +43,7 @@ use ract_remote::{
 use supervisor::Pool;
 
 mod access;
+mod auth;
 mod job;
 mod pipe;
 mod profile;
@@ -49,6 +51,7 @@ mod supervisor;
 mod worker;
 
 pub use ract_remote::DEFAULT_MAX_ASSET_BYTES;
+pub use auth::Auth;
 pub use worker::run_worker;
 
 /// The least between two runs of the app's timers and jobs, as the runner's window ticks. They run only when there is one to
@@ -151,8 +154,13 @@ pub struct Options {
     /// The certificate of the server. With one, a client has to use TLS. The files are read again when they change, and the
     /// connections that are open keep going.
     pub tls: Option<TlsFiles>,
-    /// How often the files of the server's certificate are looked at for a change, at most. They are looked at when a client
-    /// connects.
+    /// Who may connect.
+    pub auth: Auth,
+    /// Lets a server with `auth` and without `tls` listen on an address other than loopback, for one whose TLS ends at a proxy
+    /// in front of it. Without that proxy the credentials cross the network for anyone to read.
+    pub auth_over_plain: bool,
+    /// How often the files of the server's certificate and of its credentials are looked at for a change, at most. They are
+    /// looked at when a client connects.
     pub reload_every: Duration,
     /// Live connections served at once. A connection over the limit is closed before its handshake.
     pub max_connections: usize,
@@ -211,6 +219,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             tls: None,
+            auth: Auth::None,
+            auth_over_plain: false,
             reload_every: access::DEFAULT_RELOAD_EVERY,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             park_for: DEFAULT_PARK_FOR,
@@ -235,6 +245,17 @@ impl Default for Options {
 }
 
 impl Options {
+    /// Why a server with these options is not to listen on `addr`, if it is not. `serve` fails with the same.
+    pub fn check_address(&self, addr: SocketAddr) -> Result<(), String> {
+        if self.auth != Auth::None && self.tls.is_none() && !self.auth_over_plain && !addr.ip().to_canonical().is_loopback() {
+            return Err(format!(
+                "on {addr} the credentials of the clients would cross the network unprotected: give the server a certificate \
+                 (--tls-cert and --tls-key), or --auth-over-plain if a proxy in front of it has the TLS"
+            ));
+        }
+        Ok(())
+    }
+
     /// The limits of each session's JavaScript, or why the options cannot be used.
     pub fn js_limits(&self) -> Result<JsLimits, String> {
         for name in &self.pass_env {
@@ -316,6 +337,7 @@ enum Runner {
 /// closed at once, before its handshake. An error from `accept` is logged, and the loop goes on after a short pause, so a
 /// listener that fails for a moment does not end the server.
 pub fn serve(listener: TcpListener, app: AppSpec, options: Options) -> io::Result<()> {
+    options.check_address(listener.local_addr()?).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     serve_from(|| listener.accept(), app, options)
 }
 
@@ -541,7 +563,13 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
     // The handshakes and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
     let tls = shared.access.tls();
     let deadline = Instant::now() + if tls.is_some() { TLS_HELLO_TIMEOUT } else { HELLO_TIMEOUT };
-    let mut link = Link::accept_with(stream, tls, deadline).map_err(|e| e.to_string())?;
+    // A client that is nobody ends here, before anything is set aside for it.
+    let accepted = if shared.access.is_restricted() {
+        Link::accept_verified(stream, tls, deadline, |credential| shared.access.user_of(credential)).map(|(link, _)| link)
+    } else {
+        Link::accept_with(stream, tls, deadline)
+    };
+    let mut link = accepted.map_err(|e| e.to_string())?;
     let waiter = Arc::new(Waiter::new().map_err(|e| format!("nothing to wait on: {e}"))?);
     let (width, height, scale, resume, limit) = match first_message(&mut link, &waiter, deadline)? {
         ClientMsg::Hello { version, width, height, scale, resume, max_asset_bytes } => {
