@@ -57,7 +57,7 @@ Options:
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.
   --park-secs S         seconds a dropped client's session is kept for it to come back (default 180).
   --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
-  --pointer MODE        how the input reaches the server: events (default) or stream. Events: the client resolves the hover
+  --pointer MODE        how the input reaches the server: events (default), stream or tree. Events: the client resolves the hover
                         states and selects it can, and sends the pointer only where a box takes it. Stream: every input is
                         sent as it happens, and the server paints every state. Tree: the client is sent the screen's elements,
                         and lays them out, paints them and scrolls them itself. A tree screen has limits: 200000 elements,

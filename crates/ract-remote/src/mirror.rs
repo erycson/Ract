@@ -189,6 +189,9 @@ fn shift(cmd: &mut DisplayCommand, by: f32) -> bool {
 /// Client side, one per connection. `apply` takes each message the server sends, in order. Fonts and the sans family are
 /// queued until the renderer takes them (`take_fonts`, `take_sans`), and `display` is the list to draw.
 ///
+/// In `PointerMode::Tree` the server sends no display list: the mirror holds the fonts and images only, and the client's
+/// own screen lays out the tree and runs its input. What follows is about the other modes.
+///
 /// The hover state is resolved here, with no round trip: `pointer` moves the pointer over the frame's hover regions, and
 /// each local slot's quad takes the style that the server's paint would give it. `needs_pointer` says whether the server
 /// has to hear the pointer, which it does only for slots the client cannot resolve.
