@@ -101,10 +101,20 @@ impl Client {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !self.shows(text) {
             assert!(Instant::now() < deadline, "no {text:?}: {:?}", self.texts());
-            if let Some(ServerMsg::Tree(update)) = self.peer.next(deadline).expect("the connection") {
-                self.store.apply(update).expect("an update of the tree held");
-            }
+            self.read(deadline);
         }
+    }
+
+    /// Takes the next thing the server sends, if it comes before `deadline`.
+    fn read(&mut self, deadline: Instant) {
+        if let Some(ServerMsg::Tree(update)) = self.peer.next(deadline).expect("the connection") {
+            self.store.apply(update).expect("an update of the tree held");
+        }
+    }
+
+    /// Runs `work` while this client goes on reading.
+    fn meanwhile<T: Send>(&mut self, work: impl FnOnce() -> T + Send) -> T {
+        peer::meanwhile(|| self.read(Instant::now() + Duration::from_millis(50)), work)
     }
 
     fn find<T>(&self, pick: impl Fn(&Node) -> Option<T>) -> T {
@@ -194,6 +204,13 @@ fn assert_untouched(client: &Client) {
 fn an_act_that_names_nothing_or_the_wrong_closure_runs_nothing() {
     let addr = start(common::options());
     let mut other = Client::connect(addr);
+    other.meanwhile(|| send_what_names_nothing(addr));
+    other.click();
+    other.wait_text("Count 1.");
+    assert_untouched(&other);
+}
+
+fn send_what_names_nothing(addr: SocketAddr) {
     let mut hostile = Client::connect(addr);
     let (click, hide, gone) = (hostile.button(0), hostile.button(1), hostile.button(2));
     let (change, key) = hostile.input();
@@ -227,10 +244,6 @@ fn an_act_that_names_nothing_or_the_wrong_closure_runs_nothing() {
     hostile.act(click, CLICK);
     hostile.wait_text("Count 1.");
     assert_untouched(&hostile);
-
-    other.click();
-    other.wait_text("Count 1.");
-    assert_untouched(&other);
 }
 
 fn a_choice_that_does_not_match_its_option_runs_nothing() {
@@ -287,7 +300,7 @@ fn raw_events_and_scrolls_of_no_view_run_nothing() {
 fn a_message_that_breaks_the_protocol_ends_its_own_session_only() {
     let addr = start(common::options());
     let mut other = Client::connect(addr);
-    let messages: [&dyn Fn(&mut Client) -> Vec<u8>; 5] = [
+    let messages: [&(dyn Fn(&mut Client) -> Vec<u8> + Sync); 5] = [
         &|client| {
             let button = client.button(0);
             client.act_bytes(button, ActKind::Click { x: f32::NAN, y: 0.0, width: 1.0, height: 1.0 })
@@ -300,21 +313,24 @@ fn a_message_that_breaks_the_protocol_ends_its_own_session_only() {
         &|client| client.input_bytes(Event::Resize { width: 0, height: u32::MAX, scale: 1.0 }),
         &|_| vec![0xff; 64],
     ];
-    for (n, message) in messages.iter().enumerate() {
-        let mut hostile = Client::connect(addr);
-        let bytes = message(&mut hostile);
-        assert!(hostile.burst(vec![bytes], "Count 1.").is_some(), "message {n} was taken");
-    }
+    other.meanwhile(|| {
+        for (n, message) in messages.iter().enumerate() {
+            let mut hostile = Client::connect(addr);
+            let bytes = message(&mut hostile);
+            assert!(hostile.burst(vec![bytes], "Count 1.").is_some(), "message {n} was taken");
+        }
+    });
     other.click();
     other.wait_text("Count 1.");
     assert_untouched(&other);
 }
 
 fn a_flood_of_acts_edits_or_scrolls_ends_its_own_session_with_the_reason() {
-    let options = Options { max_message_rate: 50, flood_patience: Duration::from_secs(1), ..common::options() };
+    // A rate the server keeps up with when the machine is loaded: one that is slower than the rate is never flooded.
+    let options = Options { max_message_rate: 5, flood_patience: Duration::from_secs(1), ..common::options() };
     let addr = start(options);
     let mut other = Client::connect(addr);
-    let kinds: [(&str, &dyn Fn(&mut Client) -> Vec<u8>); 3] = [
+    let kinds: [(&str, &(dyn Fn(&mut Client) -> Vec<u8> + Sync)); 3] = [
         ("acts", &|client| {
             let button = client.button(0);
             client.act_bytes(button, CLICK)
@@ -326,9 +342,12 @@ fn a_flood_of_acts_edits_or_scrolls_ends_its_own_session_with_the_reason() {
         ("scrolls", &|client| client.input_bytes(Event::Scroll { id: "list".into(), offset: 1.0 })),
     ];
     for (count, (name, message)) in (1..).zip(kinds) {
-        let mut hostile = Client::connect(addr);
-        let messages: Vec<Vec<u8>> = (0..500).map(|_| message(&mut hostile)).collect();
-        match hostile.burst(messages, "never shown") {
+        let end = other.meanwhile(|| {
+            let mut hostile = Client::connect(addr);
+            let messages: Vec<Vec<u8>> = (0..500).map(|_| message(&mut hostile)).collect();
+            hostile.burst(messages, "never shown")
+        });
+        match end {
             Some(NetError::Refused(reason)) => assert!(reason.contains("too many messages"), "{name}: {reason}"),
             end => panic!("{name}: not refused with a reason: {end:?}"),
         }
