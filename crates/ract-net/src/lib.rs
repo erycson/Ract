@@ -20,6 +20,7 @@ mod certs;
 mod endpoint;
 mod stream;
 mod tls;
+mod wait;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -42,6 +43,7 @@ use stream::{Stream, TlsStream, Unfinished, HANDSHAKE_POLL};
 
 pub use endpoint::Endpoint;
 pub use tls::{CertificateFault, Fingerprint, TlsAcceptor, TlsConnector};
+pub use wait::{Waiter, Waker};
 
 /// How long a handshake may take before it is abandoned.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -190,6 +192,10 @@ pub struct Link {
     outbox: VecDeque<Vec<u8>>,
     /// Whether the library holds bytes of the last message written that the socket has not taken yet.
     in_flight: bool,
+    /// Whether the last flush left bytes the socket had no room for, and whether the last read found nothing more. A
+    /// `Waiter` waits for either to change.
+    blocked: bool,
+    drained: bool,
     /// When anything last arrived from the peer: a message, a ping or a pong.
     heard: Instant,
     /// When this side last sent a ping.
@@ -296,7 +302,7 @@ impl Link {
 
     fn start(ws: WebSocket<Stream>) -> Self {
         let now = Instant::now();
-        Self { ws, outbox: VecDeque::new(), in_flight: false, heard: now, pinged: now }
+        Self { ws, outbox: VecDeque::new(), in_flight: false, blocked: false, drained: false, heard: now, pinged: now }
     }
 
     /// Whether the connection is over TLS.
@@ -306,6 +312,13 @@ impl Link {
     /// How long the peer has been silent: since its last message, ping or pong.
     pub fn silent_for(&self) -> Duration {
         self.heard.elapsed()
+    }
+
+    /// How long until `keep_alive` has a ping to send, or the peer has been silent for as long as it may. A peer that is
+    /// not being read (`reading` is false) is not silent.
+    pub fn next_beat(&self, heartbeat: Heartbeat, reading: bool) -> Duration {
+        let ping = heartbeat.every.saturating_sub(self.pinged.elapsed());
+        if reading { ping.min(heartbeat.silence.saturating_sub(self.heard.elapsed())) } else { ping }
     }
 
     /// Sends a ping if one is due under `heartbeat`. The peer's library answers it with a pong, which counts as the peer being
@@ -325,11 +338,17 @@ impl Link {
         }
         // `write` only buffers the frame. Flushing sends it now, rather than at the next `service`; a full socket keeps it for
         // the next flush.
-        match self.ws.flush() {
-            Ok(()) => Ok(()),
-            Err(e) if is_would_block(&e) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        self.flush().map(|_| ())
+    }
+
+    /// Writes what the library holds. False when the socket has no room for all of it.
+    fn flush(&mut self) -> Result<bool, NetError> {
+        self.blocked = match self.ws.flush() {
+            Ok(()) => false,
+            Err(e) if is_would_block(&e) => true,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(!self.blocked)
     }
 
     /// Queues one binary message. It goes out on the next `service` calls, one message at a time.
@@ -346,11 +365,10 @@ impl Link {
     /// Writes queued messages as far as the socket takes them, without blocking. It also sends any pong the library owes.
     pub fn service(&mut self) -> Result<(), NetError> {
         loop {
-            match self.ws.flush() {
-                Ok(()) => self.in_flight = false,
-                Err(e) if is_would_block(&e) => return Ok(()),
-                Err(e) => return Err(e.into()),
+            if !self.flush()? {
+                return Ok(());
             }
+            self.in_flight = false;
             let Some(bytes) = self.outbox.pop_front() else {
                 return Ok(());
             };
@@ -388,7 +406,9 @@ impl Link {
     /// more than one of them, so a peer that floods them does not keep the caller here. A close from the peer
     /// is `NetError::Closed`, a close with a refusal's reason is `NetError::Refused`, and any text message is a protocol error.
     pub fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
-        match self.ws.read() {
+        let read = self.ws.read();
+        self.drained = matches!(&read, Err(e) if is_would_block(e));
+        match read {
             Ok(Message::Binary(bytes)) => {
                 self.heard = Instant::now();
                 return Ok(Some(bytes.into()));

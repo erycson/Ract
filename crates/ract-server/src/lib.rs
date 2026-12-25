@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 
 use pipe::Start;
 use ract_dom::session::Session;
-use ract_dom::{Fault, JsLimits};
-use ract_net::{Heartbeat, Link, NetError};
+use ract_dom::{Fault, JsLimits, STACK_BYTES};
+use ract_net::{Heartbeat, Link, NetError, Waiter, Waker};
 use ract_remote::{
     check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
     PointerMode, Resume, ServerMsg, Token, MAX_FRAME_COMMANDS, PROTOCOL_VERSION, TOKEN_BYTES,
@@ -49,13 +49,14 @@ mod worker;
 pub use ract_remote::DEFAULT_MAX_ASSET_BYTES;
 pub use worker::run_worker;
 
-/// How often the app's timers and jobs are run, as the runner's window ticks.
+/// The least between two runs of the app's timers and jobs, as the runner's window ticks. They run only when there is one to
+/// run (`Session::next_due`), so an app at rest is not run at all.
 const TICK: Duration = Duration::from_millis(16);
 /// How long a client has to connect, do the WebSocket handshake and send its `Hello`, all together. The limit is total, not per
 /// read, so a client that trickles its bytes is cut off at it too.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the loop sleeps when there was nothing to read, run or send.
-const IDLE: Duration = Duration::from_millis(1);
+/// How often the end of a session's process is looked for once its pipe has closed.
+const EXIT_LOOK: Duration = Duration::from_millis(1);
 /// How long the accept loop waits after an error from `accept`, before it tries again.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// The refusals of requests that wait to go out at once. Only a client that makes digests up, or repeats itself, sends such
@@ -79,9 +80,6 @@ pub const DEFAULT_MAX_MESSAGE_RATE: u32 = 2000;
 pub const DEFAULT_FLOOD_PATIENCE: Duration = Duration::from_secs(10);
 /// A client that has stayed within its rate for this long has stopped flooding.
 const FLOOD_OVER_AFTER: Duration = Duration::from_secs(1);
-/// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
-/// recurses deeply when it runs a real app.
-const CONNECTION_STACK: usize = 16 << 20;
 /// The stack of a connection's thread when the session is in another process, and no JS runs here.
 const RELAY_STACK: usize = 1 << 20;
 
@@ -315,7 +313,7 @@ fn serve_from(
     let limit = options.max_connections;
     let stack = match options.isolation {
         Isolation::Process => RELAY_STACK,
-        Isolation::Thread => CONNECTION_STACK,
+        Isolation::Thread => STACK_BYTES,
     };
     let runner = Arc::new(match options.isolation {
         Isolation::Process => Runner::Process(Pool::start(&app, &options)?),
@@ -517,7 +515,8 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
     // The handshake and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
     let deadline = Instant::now() + HELLO_TIMEOUT;
     let mut link = Link::accept_by(stream, deadline).map_err(|e| e.to_string())?;
-    let (width, height, scale, resume, limit) = match first_message(&mut link, deadline)? {
+    let waiter = Arc::new(Waiter::new().map_err(|e| format!("nothing to wait on: {e}"))?);
+    let (width, height, scale, resume, limit) = match first_message(&mut link, &waiter, deadline)? {
         ClientMsg::Hello { version, width, height, scale, resume, max_asset_bytes } => {
             if version != PROTOCOL_VERSION {
                 // The client is told this server's version, so it can say which two versions met. Then the connection ends.
@@ -563,7 +562,10 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
     // Said as the supervisor says it, so that the log tells where each session runs.
     eprintln!("ract-server: a session starts in process {}", std::process::id());
     // The app starts and draws its first frame before the welcome, which may take long.
-    let started = while_starting(&mut link, shared.options.heartbeat, thread::Builder::new(), || -> Result<_, String> {
+    let waker = waiter.waker();
+    ract_dom::on_work(move || waker.wake());
+    let heartbeat = shared.options.heartbeat;
+    let started = while_starting(&mut link, &waiter, heartbeat, thread::Builder::new(), || -> Result<_, String> {
         let limits = shared.options.js_limits()?;
         let mut session = Session::with_limits(&app.css, &app.source, &app.filename, width, height, scale, limits)?;
         session.set_pointer_mode(shared.options.pointer);
@@ -585,7 +587,7 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
         (_, Some(why)) => return Err(format!("the client left while the app started: {why}")),
     };
     shared.insert_live(&token);
-    own((link, slot, limit), session, first, token, kind, shared)
+    own((link, slot, limit), waiter, session, first, token, kind, shared)
 }
 
 /// Runs `start` on this thread, which a session is pinned to, while another tends the connection: it pings, so that the
@@ -593,15 +595,17 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
 /// nothing between its Hello and the welcome.
 fn while_starting<T>(
     link: &mut Link,
+    waiter: &Waiter,
     heartbeat: Heartbeat,
     keeper: thread::Builder,
     start: impl FnOnce() -> T,
 ) -> (T, Option<String>) {
     /// Ends the keeper however `start` ends, a panic included.
-    struct Done<'a>(&'a AtomicBool);
+    struct Done<'a>(&'a AtomicBool, Waker);
     impl Drop for Done<'_> {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
+            self.1.wake();
         }
     }
 
@@ -620,11 +624,11 @@ fn while_starting<T>(
                 if link.silent_for() >= heartbeat.silence {
                     return Some("no answer".to_string());
                 }
-                thread::sleep(IDLE);
+                waiter.wait(Some((&*link, true)), link.next_beat(heartbeat, true));
             }
             None
         });
-        let finish = Done(&done);
+        let finish = Done(&done, waiter.waker());
         let value = start();
         drop(finish);
         let left = match keeper {
@@ -640,6 +644,7 @@ fn while_starting<T>(
 /// connection. Returns when the session ends for good.
 fn own(
     connection: Handoff,
+    waiter: Arc<Waiter>,
     mut session: Session,
     mut first: Vec<ServerMsg>,
     token: Vec<u8>,
@@ -647,7 +652,7 @@ fn own(
     shared: &Shared,
 ) -> Result<(), String> {
     let (link, slot, mut limit) = connection;
-    let mut client = Client::new(link, &shared.options);
+    let mut client = Client::new(link, &shared.options, Arc::clone(&waiter));
     let mut slot = Some(slot);
     // The files the session has named to its client, which are the only ones it may ask for. It outlives a connection, as the
     // session does.
@@ -673,7 +678,7 @@ fn own(
             },
             Err(_) => return Ok(()),
         };
-        client = Client::new(handoff.0, &shared.options);
+        client = Client::new(handoff.0, &shared.options, Arc::clone(&waiter));
         slot = Some(handoff.1);
         limit = handoff.2;
         kind = Resume::Resumed;
@@ -708,7 +713,7 @@ fn new_token() -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn first_message(link: &mut Link, deadline: Instant) -> Result<ClientMsg, String> {
+fn first_message(link: &mut Link, waiter: &Waiter, deadline: Instant) -> Result<ClientMsg, String> {
     loop {
         if let Some(bytes) = link.recv().map_err(|e| e.to_string())? {
             return decode(&bytes).map_err(|e| e.to_string());
@@ -716,7 +721,7 @@ fn first_message(link: &mut Link, deadline: Instant) -> Result<ClientMsg, String
         if Instant::now() >= deadline {
             return Err("no Hello in time".to_string());
         }
-        thread::sleep(IDLE);
+        waiter.wait(Some((&*link, true)), deadline.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -734,6 +739,10 @@ trait Transport {
     fn alive(&mut self) -> Result<(), Stop> {
         Ok(())
     }
+    /// Waits until the client may have something for `recv`, its socket may take more, the engine is given work by
+    /// another thread, the transport has something of its own to do, or `until` comes. It may return early. Called
+    /// after a turn of the loop in which `recv` came to its end and nothing was done.
+    fn wait(&mut self, until: Option<Instant>);
     /// Closes the connection with a reason the client is told. What was queued and not yet sent does not go out.
     fn refuse(&mut self, reason: &str);
 }
@@ -744,16 +753,27 @@ struct Client {
     heartbeat: Heartbeat,
     allowance: MessageAllowance,
     patience: Duration,
+    waiter: Arc<Waiter>,
 }
 
 impl Client {
-    fn new(link: Link, options: &Options) -> Self {
+    fn new(link: Link, options: &Options, waiter: Arc<Waiter>) -> Self {
         Self {
             link,
             heartbeat: options.heartbeat,
             allowance: MessageAllowance::new(options.max_message_rate),
             patience: options.flood_patience,
+            waiter,
         }
+    }
+
+    /// Waits for the client, for the next thing the connection itself needs, for a wake, or for `limit`. With `read`
+    /// unset the client's messages are left alone and do not end the wait.
+    fn wait_for(&mut self, read: bool, limit: Duration) {
+        let refill = self.allowance.refill();
+        let read = read && refill.is_none();
+        let limit = limit.min(self.link.next_beat(self.heartbeat, read)).min(refill.unwrap_or(limit));
+        self.waiter.wait(Some((&self.link, read)), limit);
     }
 
     /// Pings the client when a ping is due. This is all that is done for a client whose messages are left unread, which is
@@ -800,6 +820,10 @@ impl Transport for Client {
         self.link.service().map_err(|_| Stop::Dropped)
     }
 
+    fn wait(&mut self, until: Option<Instant>) {
+        self.wait_for(true, until.map_or(Duration::MAX, |until| until.saturating_duration_since(Instant::now())));
+    }
+
     fn refuse(&mut self, reason: &str) {
         refuse_and_drain(&mut self.link, reason);
     }
@@ -814,9 +838,10 @@ fn within_limits(client: &mut impl Transport, session: &Session) -> Result<(), S
     Err(Stop::Failed(fault.message().to_string()))
 }
 
-/// The session loop, on one connection. Input is always read and run, whatever the client's backlog. Timers run every
-/// `TICK`. A frame is made only when one is due and the last frame has gone out, so a client that lags receives the newest
-/// state and never a queue of stale frames, and an idle app sends nothing.
+/// The session loop, on one connection. Input is always read and run, whatever the client's backlog. Timers run when they
+/// are due, at most every `TICK`, and between two things to do the thread sleeps (`Transport::wait`). A frame is made only
+/// when one is due and the last frame has gone out, so a client that lags receives the newest state and never a queue of
+/// stale frames, and an idle app sends nothing.
 ///
 /// A tree (`PointerMode::Tree`) is held to the same rule for another reason. Each `TreeUpdate` carries only what the ones before
 /// it did not, so one that was made cannot be dropped or replaced by a newer one: the client would lack its nodes for good.
@@ -921,7 +946,7 @@ fn serve_session(
                 break;
             }
         }
-        if last_tick.elapsed() >= TICK {
+        if last_tick.elapsed() >= TICK && session.next_due().is_some_and(|at| at <= Instant::now()) {
             last_tick = Instant::now();
             if session.pump() {
                 due = true;
@@ -1012,14 +1037,20 @@ fn serve_session(
                 }
             }
         }
+        let full = !client.is_idle();
         if let Err(stop) = client.service() {
             return stop;
         }
-        if !busy {
-            thread::sleep(IDLE);
+        // The last of it may just have gone, and what waited for that goes now.
+        let freed = full && client.is_idle();
+        if !busy && !freed {
+            client.wait(session.next_due().map(|at| at.max(last_tick + TICK)));
         }
     }
 }
+
+/// The least a client over its rate is left alone for.
+const MIN_REFILL: Duration = Duration::from_millis(1);
 
 /// The messages a connection may still send: a bucket that holds two seconds' worth and fills at the rate.
 struct MessageAllowance {
@@ -1050,6 +1081,13 @@ impl MessageAllowance {
         };
         self.over = Some((since, now));
         Some(now.duration_since(since))
+    }
+
+    /// How long until a message may be read, or None when one may be now. A tick of the clock at the least, so that a client
+    /// at its limit is not waited for once for each message.
+    fn refill(&self) -> Option<Duration> {
+        let left = self.left + self.at.elapsed().as_secs_f64() * self.rate;
+        (left < 1.0).then(|| Duration::try_from_secs_f64((1.0 - left) / self.rate).unwrap_or(TICK).clamp(MIN_REFILL, TICK))
     }
 
     /// Takes one message from the allowance, once `over` has said it may be read.
@@ -1146,7 +1184,7 @@ mod tests {
         let mut link = Link::accept(listener.accept().unwrap().0).unwrap();
         // No system reserves a stack of this size.
         let builder = thread::Builder::new().stack_size(usize::MAX / 4);
-        let (value, left) = while_starting(&mut link, Heartbeat::default(), builder, || 7);
+        let (value, left) = while_starting(&mut link, &Waiter::new().unwrap(), Heartbeat::default(), builder, || 7);
         assert_eq!(value, 7);
         assert!(left.as_deref().is_some_and(|reason| reason.starts_with("no thread")), "{left:?}");
         drop(client.join());
@@ -1177,7 +1215,7 @@ mod tests {
                 Ok(_) => assert!(Instant::now() < deadline, "the connection is still open"),
                 Err(e) => break e,
             }
-            thread::sleep(IDLE);
+            thread::sleep(EXIT_LOOK);
         };
         assert!(matches!(&told, NetError::Refused(reason) if reason == "the app ran out of memory"), "{told}");
         server.join().unwrap();
@@ -1206,6 +1244,8 @@ mod tests {
         fn service(&mut self) -> Result<(), Stop> {
             Err(Stop::Dropped)
         }
+
+        fn wait(&mut self, _until: Option<Instant>) {}
 
         fn refuse(&mut self, _reason: &str) {}
     }
@@ -1253,6 +1293,8 @@ mod tests {
         updates: usize,
         /// The most trees that were on their way at once.
         most: usize,
+        /// Whether the link came free and the loop has not looked at it since.
+        freed: std::cell::Cell<bool>,
         refused: Option<String>,
     }
 
@@ -1306,6 +1348,7 @@ mod tests {
         }
 
         fn is_idle(&self) -> bool {
+            self.freed.set(false);
             self.link.is_empty()
         }
 
@@ -1315,6 +1358,7 @@ mod tests {
                 return Ok(());
             }
             self.waited = 0;
+            self.freed.set(!self.link.is_empty());
             for bytes in std::mem::take(&mut self.link) {
                 match decode::<ServerMsg>(&bytes).expect("a message") {
                     ServerMsg::Tree(update) => {
@@ -1329,9 +1373,92 @@ mod tests {
             if self.answered == Self::CLICKS { Err(Stop::Dropped) } else { Ok(()) }
         }
 
+        fn wait(&mut self, _until: Option<Instant>) {
+            assert!(!self.freed.get(), "asleep on a link that came free");
+        }
+
         fn refuse(&mut self, reason: &str) {
             self.refused = Some(reason.to_string());
         }
+    }
+
+    /// A client that sends nothing, waits on a real `Waiter`, and leaves once it was given `leave_after` messages or
+    /// `patience` is over.
+    struct Quiet {
+        waiter: Waiter,
+        waits: usize,
+        queued: usize,
+        leave_after: usize,
+        until: Instant,
+    }
+
+    impl Quiet {
+        fn new(leave_after: usize, patience: Duration) -> Self {
+            let waiter = Waiter::new().unwrap();
+            let waker = waiter.waker();
+            ract_dom::on_work(move || waker.wake());
+            Self { waiter, waits: 0, queued: 0, leave_after, until: Instant::now() + patience }
+        }
+
+        /// Serves `source` until this client leaves.
+        fn sit_through(&mut self, source: &str) {
+            let mut session = Session::new("", source, "App.tsx", 400, 300, 1.0).expect("a session");
+            let first = session.next_frame();
+            self.waits = 0;
+            let stop = serve_session(self, &mut session, &mut HashSet::new(), first, usize::MAX);
+            assert!(matches!(stop, Stop::Dropped));
+        }
+    }
+
+    impl Transport for Quiet {
+        fn recv(&mut self) -> Result<Option<Vec<u8>>, Stop> {
+            if self.queued >= self.leave_after || Instant::now() >= self.until { Err(Stop::Dropped) } else { Ok(None) }
+        }
+
+        fn queue(&mut self, _bytes: Vec<u8>) {
+            self.queued += 1;
+        }
+
+        fn is_idle(&self) -> bool {
+            true
+        }
+
+        fn service(&mut self) -> Result<(), Stop> {
+            Ok(())
+        }
+
+        fn wait(&mut self, until: Option<Instant>) {
+            self.waits += 1;
+            let until = until.map_or(self.until, |until| until.min(self.until));
+            self.waiter.wait(None, until.saturating_duration_since(Instant::now()));
+        }
+
+        fn refuse(&mut self, _reason: &str) {}
+    }
+
+    #[test]
+    fn a_session_at_rest_sleeps() {
+        let mut client = Quiet::new(usize::MAX, Duration::from_secs(3));
+        client.sit_through(APP);
+        // The app's own start may leave a few timers.
+        assert!(client.waits < 20, "{} waits in a session with nothing to do", client.waits);
+    }
+
+    #[test]
+    fn a_timer_ends_the_sleep_of_its_session() {
+        let source = r#"
+            function App() {
+                const [text, setText] = React.useState("before");
+                React.useEffect(() => { setTimeout(() => setText("after"), 400); }, []);
+                return <span>{text}</span>;
+            }
+            ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+        "#;
+        // The first screen is a message or more, and what the timer drew is the next.
+        let mut client = Quiet::new(2, Duration::from_secs(20));
+        client.sit_through(source);
+        assert!(Instant::now() < client.until, "the timer did not draw");
+        assert!(client.waits < 20, "{} waits for one timer", client.waits);
     }
 
     #[test]

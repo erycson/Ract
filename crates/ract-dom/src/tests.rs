@@ -58,6 +58,7 @@ fn host_refs_observe_native_parent_geometry() {
         rect: aura_core::ComputedRect { x: 12.0, y: 18.0, width: 420.0, height: 90.0 },
         padding: [5.0, 0.0, 8.0, 0.0],
         border: [1.0; 4],
+        scroll: Default::default(),
     };
     on_layout(layout);
     let mut js = engine.borrow_mut();
@@ -96,6 +97,7 @@ fn a_moved_box_renders_only_the_component_that_read_it() {
         rect: aura_core::ComputedRect { x: 0.0, y: 0.0, width, height: 30.0 },
         padding: [0.0; 4],
         border: [0.0; 4],
+        scroll: Default::default(),
     };
     engine.borrow_mut().eval_script(HOLD_DELAYED_TIMERS).unwrap();
     let Element::Measured(_, on_layout) = engine.borrow_mut().render_element(&engine).unwrap() else {
@@ -748,7 +750,7 @@ fn canvas_2d_renders_pixels_and_exports_png_data_url() {
 /// comes back wrapped in `Element::Measured`.
 fn unwrap_measured(el: &Element) -> &Element {
     match el {
-        Element::Measured(inner, _) | Element::Pointer(inner, _) => inner.as_ref(),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => inner.as_ref(),
         other => other,
     }
 }
@@ -942,7 +944,7 @@ fn clicks_without_imperative_listeners_inject_no_native_handler() {
 /// The element under every wrapper the bridge puts around it (measured, pointer, background).
 fn unwrap_wrappers(el: &Element) -> &Element {
     match el {
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => unwrap_wrappers(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => unwrap_wrappers(inner),
         other => other,
     }
 }
@@ -1407,7 +1409,7 @@ fn contains_button(el: &Element) -> bool {
         Element::Div { children, .. } | Element::Fragment(children) => {
             children.iter().any(contains_button)
         }
-        Element::Measured(inner, _) | Element::Pointer(inner, _) => contains_button(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => contains_button(inner),
         _ => false,
     }
 }
@@ -1418,7 +1420,7 @@ fn element_text(el: &Element) -> String {
         Element::Span { text, .. } => text.clone(),
         Element::Paragraph { runs, .. } => runs.iter().map(|run| run.text.as_str()).collect(),
         Element::Div { children, .. } | Element::Fragment(children) => children.iter().map(element_text).collect(),
-        Element::Measured(inner, _) | Element::Pointer(inner, _) => element_text(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => element_text(inner),
         _ => String::new(),
     }
 }
@@ -1494,7 +1496,7 @@ fn geometry_is_measured_only_for_hosts_that_were_read() {
     let Element::Measured(_, on_layout) = &children[0] else {
         panic!("A read must request measurement for the next frame")
     };
-    let mut layout = aura_core::element::LayoutBox { rect: Default::default(), padding: [0.0; 4], border: [0.0; 4] };
+    let mut layout = aura_core::element::LayoutBox { rect: Default::default(), padding: [0.0; 4], border: [0.0; 4], scroll: Default::default() };
     layout.rect.width = 120.0;
     layout.rect.height = 30.0;
     on_layout(layout);
@@ -2592,7 +2594,7 @@ fn probe_color(engine: &Rc<RefCell<JsEngine>>) -> aura_core::Color {
         match el {
             Element::Div { style, .. } => Some(style.color),
             Element::Fragment(children) => children.iter().find_map(first_div_color),
-            Element::Measured(inner, _) | Element::Pointer(inner, _) => first_div_color(inner),
+            Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => first_div_color(inner),
             _ => None,
         }
     }
@@ -2759,7 +2761,7 @@ fn find_box_style<'a>(el: &'a Element, matches: &dyn Fn(&aura_core::Style) -> bo
             }
             children.iter().find_map(|child| find_box_style(child, matches))
         }
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => find_box_style(inner, matches),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => find_box_style(inner, matches),
         Element::Fragment(items) => items.iter().find_map(|item| find_box_style(item, matches)),
         _ => None,
     }
@@ -2847,7 +2849,7 @@ fn find_paragraph(el: &Element) -> Option<&Element> {
     match el {
         Element::Paragraph { .. } => Some(el),
         Element::Div { children, .. } | Element::Button { children, .. } => children.iter().find_map(find_paragraph),
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => find_paragraph(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => find_paragraph(inner),
         Element::Fragment(items) => items.iter().find_map(find_paragraph),
         _ => None,
     }
@@ -3088,7 +3090,7 @@ fn first_click(el: &Element) -> Option<aura_core::ClickHandler> {
         Element::Div { on_click: Some(handler), .. } => Some(handler.clone()),
         Element::Div { children, .. } => children.iter().find_map(first_click),
         Element::Fragment(items) => items.iter().find_map(first_click),
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => first_click(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => first_click(inner),
         _ => None,
     }
 }
@@ -3156,7 +3158,7 @@ fn find_span_style<'a>(el: &'a Element, text: &str) -> Option<&'a aura_core::Sty
     match el {
         Element::Span { style, text: span_text } if span_text == text => Some(style),
         Element::Div { children, .. } | Element::Button { children, .. } => children.iter().find_map(|child| find_span_style(child, text)),
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => find_span_style(inner, text),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => find_span_style(inner, text),
         Element::Fragment(items) => items.iter().find_map(|item| find_span_style(item, text)),
         _ => None,
     }
@@ -3344,4 +3346,405 @@ fn table_rows_read_their_offsets_synchronously() {
         if (groupHeight !== row1Height + 2 + row2Height) throw Error("the row group spans its rows: " + groupHeight);
     "#);
     assert!(engine.is_ok(), "{}", engine.err().unwrap_or_default());
+}
+
+/// The texts a frame paints for `el`, in paint order, with their boxes.
+fn painted_text_boxes(el: &Element) -> Vec<(String, aura_core::ComputedRect)> {
+    aura_core::runner::layout_text_boxes(el, 600.0, 400.0, &mut |t: &str, _: f32, _: u16, _: f32, _: f32, max: Option<f32>| wrapped_text_size(t, max))
+}
+
+fn painted_string(el: &Element) -> String {
+    painted_text_boxes(el).into_iter().map(|(text, _)| text).collect()
+}
+
+#[test]
+fn display_none_inline_children_paint_nothing() {
+    let css = ".gone { display: none }";
+    let cases = [
+        r#"h("p", null, "Shown ", h("span", { className: "gone" }, "X"))"#,
+        r#"h("p", null, "Shown ", h("span", { style: { display: "none" } }, "X"))"#,
+        r#"h("p", null, "Shown ", h("span", { hidden: true }, "X"))"#,
+        r#"h("p", null, h("span", { className: "gone" }, "X"), "Shown ")"#,
+        r#"h("p", null, "Shown ", h("span", null, h("span", { className: "gone" }, "X")))"#,
+        r#"h("p", null, "Shown ", h("strong", { className: "gone" }, "X"))"#,
+        r#"h("p", null, h("b", null, "Shown "), h("span", { className: "gone" }, "X"), "too")"#,
+        r#"h("p", { className: "gone" }, "Shown ", h("span", null, "X"))"#,
+        r#"h("div", null, "Shown ", h("span", { className: "gone" }, "X"))"#,
+        r#"h("div", null, "Shown ", h("span", { className: "gone" }, "X"), h("div", null, "Block"))"#,
+        r#"h("button", null, "Shown ", h("span", { className: "gone" }, "X"))"#,
+        r#"h("span", null, "Shown ", h("em", { className: "gone" }, "X"))"#,
+        r#"h("div", null, "Shown ", h("input", { className: "gone", value: "X" }))"#,
+    ];
+    for case in cases {
+        let js = format!(
+            "function App() {{ const h = React.createElement; return {case}; }}
+             ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App));"
+        );
+        let engine = create_react_engine(css, &js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let painted = painted_string(&el);
+        assert!(!painted.contains('X'), "{case} painted {painted:?}");
+        assert_eq!(painted.contains("Shown"), !case.starts_with(r#"h("p", { className: "gone" }"#), "{case} painted {painted:?}");
+    }
+}
+
+#[test]
+fn a_class_change_shows_and_hides_an_inline_child() {
+    let js = r#"
+        function App() {
+            const [gone, setGone] = React.useState(true);
+            globalThis.setGone = setGone;
+            const h = React.createElement;
+            return h("p", null, "Shown ", h("span", { className: gone ? "gone" : "" }, "X"));
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+    "#;
+    let engine = create_react_engine(".gone { display: none }", js).unwrap();
+    engine.borrow_mut().render_element(&engine).unwrap();
+    for (gone, expected) in [(true, "Shown "), (false, "Shown X"), (true, "Shown ")] {
+        engine.borrow_mut().eval_script(&format!("globalThis.setGone({gone});")).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        assert_eq!(painted_string(&el), expected);
+    }
+}
+
+/// 10px per character and 20px per line, the fonts ignored.
+struct FixedText;
+
+impl aura_core::runner::FrameText for FixedText {
+    fn load_font(&mut self, _font: FontFile) {}
+    fn use_sans_family(&mut self, _family: &str) {}
+    fn measure(&mut self, text: &str, _size: f32, _weight: u16, _line_height: f32, _spacing: f32, _max_width: Option<f32>) -> (f32, f32) {
+        (text.chars().count() as f32 * 10.0, 20.0)
+    }
+}
+
+/// An app drawn as a window draws it, 400 x 300, with its scroll requests applied by the frame.
+struct Page {
+    host: Rc<AppHost>,
+    frame: aura_core::runner::FrameState,
+    root: Box<dyn FnMut(&mut HookContext, f64, f64, f64) -> Element>,
+}
+
+impl Page {
+    fn new(css: &str, source: &str) -> Self {
+        let app = AppSource {
+            css: css.to_string(),
+            source: source.to_string(),
+            filename: "app.tsx".to_string(),
+            limits: JsLimits::default(),
+            setup: Box::new(|_| Ok(())),
+        };
+        let host = AppHost::start_at(app, (400.0, 300.0, 1.0)).unwrap();
+        let frame = aura_core::runner::FrameState::new();
+        let measure: aura_core::TextMeasurer = Box::new(|text: &str, _: f32, _: u16, _: f32, _: f32, _: Option<f32>| {
+            (text.chars().count() as f32 * 10.0, 20.0)
+        });
+        host.attach_window(measure, Rc::clone(&frame.interaction.scroll_offsets), Rc::clone(&frame.fonts));
+        let root = Box::new(engine_root(Rc::clone(&host)));
+        let mut page = Self { host, frame, root };
+        page.settle();
+        page
+    }
+
+    fn draw(&mut self) {
+        self.frame.draw(&mut self.root, &mut FixedText, (400, 300), 1.0);
+    }
+
+    /// Runs timers and draws until nothing asks for a frame.
+    fn settle(&mut self) {
+        self.draw();
+        for _ in 0..10 {
+            if !tick_app(&self.host) {
+                return;
+            }
+            self.draw();
+        }
+    }
+
+    /// Runs `script` as an event handler would; it throws to fail.
+    fn run(&mut self, script: &str) {
+        self.host.current().borrow_mut().eval_script(script).unwrap();
+    }
+
+    fn offset(&self, id: &str) -> f32 {
+        self.frame.interaction.scroll_offsets.borrow().get(id).copied().unwrap_or(0.0)
+    }
+
+    /// Runs an event as the window does when no paint comes between it and the one before it.
+    fn event(&mut self, event: aura_core::WindowEvent) {
+        let mut is_stale = || self.host.current().borrow_mut().is_dirty();
+        self.frame.settle(&event, &mut is_stale, &mut self.root, &mut FixedText, (400, 300), 1.0);
+        self.frame.input(&event);
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, delta_y: f32) {
+        self.frame.input(&aura_core::WindowEvent::CursorMoved { x, y });
+        self.frame.input(&aura_core::WindowEvent::MouseWheel { delta_x: 0.0, delta_y });
+    }
+}
+
+#[test]
+fn input_that_comes_between_two_paints_of_a_window_each_sees_what_the_one_before_it_did() {
+    use aura_core::{ElementState, MouseButton, WindowEvent};
+    let mut page = Page::new(
+        "input { height: 40px; width: 200px } button { height: 40px; width: 100px }",
+        r#"
+        function App() {
+            const [text, setText] = React.useState("");
+            const [count, setCount] = React.useState(0);
+            globalThis.count = count;
+            return <div>
+                <input value={text} onChange={e => setText(e.target.value)}
+                    onKeyDown={e => { if (e.key === "Enter") { (globalThis.sent ??= []).push(text); setText(""); } }} />
+                <button onClick={() => setCount(count + 1)}>Add</button>
+            </div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+        "#,
+    );
+    let click = |page: &mut Page, x: f32, y: f32| {
+        for state in [ElementState::Pressed, ElementState::Released] {
+            page.event(WindowEvent::MouseInput { button: MouseButton::Left, state, x, y });
+        }
+    };
+    click(&mut page, 20.0, 20.0);
+    page.settle();
+    for word in ["one", "two"] {
+        word.chars().for_each(|ch| page.event(WindowEvent::CharInput(ch)));
+        page.event(WindowEvent::KeyInput { virtual_key: 0x0D, state: ElementState::Pressed });
+    }
+    for _ in 0..3 {
+        click(&mut page, 20.0, 60.0);
+    }
+    page.settle();
+    page.run(r#"if (sent.join() !== "one,two" || count !== 3) throw new Error(`${sent.join()} ${count}`);"#);
+}
+
+const SCROLL_CSS: &str = ".list { height: 100px; overflow: auto } .row { height: 30px; flex-shrink: 0 } \
+    .outer { height: 100px; overflow: auto } .inner { height: 80px; overflow: auto; flex-shrink: 0 } \
+    .gap { height: 60px; flex-shrink: 0 } .tall { height: 200px; flex-shrink: 0 } .plain { height: 40px }";
+
+/// Ten 30px rows in a 100px list: the content and the 12px after it are 312px, so it scrolls 212px.
+const LIST_APP: &str = r#"
+    function App() {
+        return <div>
+            <div className="list" ref={el => { globalThis.list = el; }} onScroll={e => (globalThis.seen ??= []).push(e.target.scrollTop)}>
+                {Array.from({ length: 10 }, (_, i) => <div key={i} className="row" ref={el => { (globalThis.rows ??= [])[i] = el; }}>row</div>)}
+            </div>
+            <div className="plain" ref={el => { globalThis.plain = el; }}><div className="row">x</div></div>
+        </div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+const CHECK: &str = "function eq(a, b) { if (a !== b) throw new Error(`got ${a}, want ${b}`); }\n";
+
+#[test]
+fn an_app_writes_and_reads_scroll_offsets_clamped_to_the_content() {
+    let mut page = Page::new(SCROLL_CSS, LIST_APP);
+    page.run(CHECK);
+    page.run("eq(list.scrollTop, 0); eq(list.scrollHeight, 312); eq(list.clientHeight, 100); eq(list.scrollWidth, list.clientWidth);");
+
+    // Read back before any frame: the value the next frame will have.
+    page.run("list.scrollTop = 50; eq(list.scrollTop, 50);");
+    assert_eq!(page.offset("list"), 0.0);
+    page.settle();
+    assert_eq!(page.offset("list"), 50.0);
+
+    page.run("list.scrollTop = 99999; eq(list.scrollTop, 212);");
+    page.settle();
+    assert_eq!(page.offset("list"), 212.0);
+    page.run("list.scrollBy(0, -12); eq(list.scrollTop, 200);");
+    page.settle();
+    page.run("list.scrollBy({ top: -1000 });");
+    page.settle();
+    assert_eq!(page.offset("list"), 0.0);
+    page.run("list.scrollTo({ top: 40, behavior: 'smooth' });");
+    page.settle();
+    assert_eq!(page.offset("list"), 40.0);
+    page.run("list.scroll(0, -5); list.scrollLeft = 30; eq(list.scrollLeft, 0);");
+    page.settle();
+    assert_eq!(page.offset("list"), 0.0);
+}
+
+#[test]
+fn a_frame_applies_each_request_once_and_the_user_scroll_after_it_stays() {
+    let mut page = Page::new(SCROLL_CSS, LIST_APP);
+    page.run("list.scrollTop = 100; list.scrollTop = 60;");
+    assert!(tick_app(&page.host));
+    page.draw();
+    let applied = page.frame.applied_scrolls();
+    assert_eq!(applied.len(), 2);
+    assert!(applied[0].seq < applied[1].seq);
+    assert_eq!(page.offset("list"), 60.0);
+    page.wheel(10.0, 10.0, -30.0);
+    page.settle();
+    page.draw();
+    assert!(page.frame.applied_scrolls().is_empty());
+    assert_eq!(page.offset("list"), 90.0);
+}
+
+#[test]
+fn scroll_into_view_lines_a_row_up_as_asked() {
+    let mut page = Page::new(SCROLL_CSS, LIST_APP);
+    for (from, call, to) in [
+        (0, "rows[5].scrollIntoView()", 150.0),
+        (0, "rows[5].scrollIntoView({ block: 'start' })", 150.0),
+        (0, "rows[5].scrollIntoView({ block: 'center' })", 115.0),
+        (0, "rows[5].scrollIntoView({ block: 'end' })", 80.0),
+        (0, "rows[5].scrollIntoView(false)", 80.0),
+        (0, "rows[5].scrollIntoView({ block: 'nearest' })", 80.0),
+        (212, "rows[5].scrollIntoView({ block: 'nearest' })", 150.0),
+        (100, "rows[5].scrollIntoView({ block: 'nearest' })", 100.0),
+        (100, "rows[9].scrollIntoView({ block: 'start' })", 212.0),
+    ] {
+        page.run(&format!("list.scrollTop = {from};"));
+        page.settle();
+        page.run(call);
+        page.settle();
+        assert_eq!(page.offset("list"), to, "{call} from {from}");
+    }
+}
+
+#[test]
+fn scroll_into_view_moves_every_view_around_the_element() {
+    let app = r#"
+        function App() {
+            return <div className="outer">
+                <div className="gap" />
+                <div className="inner">
+                    {Array.from({ length: 10 }, (_, i) => <div key={i} className="row" ref={el => { (globalThis.rows ??= [])[i] = el; }}>row</div>)}
+                </div>
+                <div className="tall" />
+            </div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+    let mut page = Page::new(SCROLL_CSS, app);
+    page.run("rows[5].scrollIntoView();");
+    page.settle();
+    assert_eq!((page.offset("inner"), page.offset("outer")), (150.0, 60.0));
+    page.run("rows[0].scrollIntoView({ block: 'end' });");
+    page.settle();
+    assert_eq!((page.offset("inner"), page.offset("outer")), (0.0, 0.0));
+}
+
+#[test]
+fn a_chat_that_grows_and_scrolls_in_one_commit_reaches_the_new_end() {
+    for scroll in [
+        "list.current.scrollTop = list.current.scrollHeight",
+        "list.current.scrollTo({ top: list.current.scrollHeight, behavior: 'smooth' })",
+        "end.current.scrollIntoView({ behavior: 'smooth' })",
+        "list.current.scrollTop = 1e9",
+    ] {
+        let app = r#"
+            function App() {
+                const [count, setCount] = React.useState(5);
+                const list = React.useRef(null);
+                const end = React.useRef(null);
+                globalThis.add = () => setCount(c => c + 3);
+                React.useEffect(() => { SCROLL; }, [count]);
+                return <div className="list" ref={list}>
+                    {Array.from({ length: count }, (_, i) => <div key={i} className="row">message</div>)}
+                    <div ref={end} />
+                </div>;
+            }
+            ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+        "#
+        .replace("SCROLL", scroll);
+        let mut page = Page::new(SCROLL_CSS, &app);
+        // The effect of the mount runs before any frame has named the boxes, and its scroll is made all the same.
+        page.settle();
+        assert_eq!(page.offset("list"), 5.0 * 30.0 + 12.0 - 100.0, "{scroll} at the mount");
+        for rows in [8.0, 11.0] {
+            page.run("add();");
+            page.settle();
+            // The end marker lines up with the view's top or stops at the last offset, which is the same here.
+            assert_eq!(page.offset("list"), rows * 30.0 + 12.0 - 100.0, "{scroll}");
+        }
+    }
+}
+
+#[test]
+fn the_scroll_event_fires_for_the_user_and_for_the_app() {
+    let mut page = Page::new(SCROLL_CSS, LIST_APP);
+    page.run("globalThis.heard = []; list.addEventListener('scroll', () => heard.push(list.scrollTop));");
+    page.settle();
+    page.wheel(10.0, 10.0, -30.0);
+    page.draw();
+    page.settle();
+    page.run("list.scrollTop = 70;");
+    page.settle();
+    page.run("if (String(seen) !== '30,70' || String(heard) !== '30,70') throw new Error(seen + ' / ' + heard);");
+}
+
+#[test]
+fn an_element_that_does_not_scroll_ignores_scrolling() {
+    let mut page = Page::new(SCROLL_CSS, LIST_APP);
+    page.run(CHECK);
+    page.run("plain.scrollTop = 20; plain.scrollBy(0, 20); window.scrollTo(0, 50); eq(plain.scrollTop, 0);");
+    page.settle();
+    page.run("eq(plain.scrollTop, 0); eq(plain.scrollHeight, plain.clientHeight); eq(list.scrollTop, 0);");
+    assert!(page.frame.interaction.scroll_offsets.borrow().is_empty());
+}
+
+#[test]
+fn two_views_with_one_class_scroll_apart_and_the_window_scrolls_a_root_view() {
+    let two = r#"
+        ReactDOM.createRoot(document.getElementById("root")).render(<div>
+            {[0, 1].map(n => <div key={n} className="list" ref={el => { (globalThis.lists ??= [])[n] = el; }}>
+                <div className="tall" />
+            </div>)}
+        </div>);
+    "#;
+    let mut page = Page::new(SCROLL_CSS, two);
+    page.run("lists[1].scrollTop = 20;");
+    page.settle();
+    page.run("if (lists[0].scrollTop !== 0 || lists[1].scrollTop !== 20) throw new Error('shared offset');");
+
+    let root = r#"ReactDOM.createRoot(document.getElementById("root")).render(<div className="list"><div className="tall" /></div>);"#;
+    let mut page = Page::new(SCROLL_CSS, root);
+    page.run("window.scrollTo({ top: 25 });");
+    page.settle();
+    assert_eq!(page.offset("list"), 25.0);
+    page.run("document.documentElement.scrollTop = 0;");
+    page.settle();
+    assert_eq!(page.offset("list"), 0.0);
+}
+
+#[test]
+fn visibility_hidden_keeps_its_space_and_paints_nothing() {
+    let css = ".inv { visibility: hidden } .seen { visibility: visible }";
+    let render = |case: &str| {
+        let js = format!(
+            "function App() {{ const h = React.createElement; return {case}; }}
+             ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App));"
+        );
+        let engine = create_react_engine(css, &js).unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        painted_text_boxes(&el)
+    };
+    let after = |boxes: &[(String, aura_core::ComputedRect)]| {
+        boxes.iter().find(|(text, _)| text.contains("after")).map(|(_, rect)| (rect.x, rect.y)).expect("the text after is painted")
+    };
+    for (shown, hidden) in [
+        (r#"h("p", null, "a ", h("span", { style: { color: "red" } }, "X"), " after")"#, r#"h("p", null, "a ", h("span", { className: "inv" }, "X"), " after")"#),
+        (r#"h("div", null, h("div", null, h("p", null, "X")), h("div", null, "after"))"#, r#"h("div", null, h("div", { className: "inv" }, h("p", null, "X")), h("div", null, "after"))"#),
+        (r#"h("div", null, h("p", null, "X ", h("b", null, "X")), h("div", null, "after"))"#, r#"h("div", null, h("p", { className: "inv" }, "X ", h("b", null, "X")), h("div", null, "after"))"#),
+        (r#"h("div", null, h("span", null, "X"), h("div", null, "after"))"#, r#"h("div", null, h("span", { style: { visibility: "hidden" } }, "X"), h("div", null, "after"))"#),
+    ] {
+        let (shown, boxes) = (render(shown), render(hidden));
+        assert!(boxes.iter().all(|(text, _)| !text.contains('X')), "{hidden} painted {boxes:?}");
+        assert_eq!(after(&boxes), after(&shown), "{hidden} keeps the space");
+    }
+    // A descendant that sets `visible` is painted inside a hidden box.
+    for case in [
+        r#"h("div", { className: "inv" }, h("div", null, "X"), h("div", { className: "seen" }, "after"))"#,
+        r#"h("p", { className: "inv" }, "X ", h("span", { className: "seen" }, "after"))"#,
+    ] {
+        let boxes = render(case);
+        assert!(boxes.iter().all(|(text, _)| !text.contains('X')), "{case} painted {boxes:?}");
+        after(&boxes);
+    }
 }

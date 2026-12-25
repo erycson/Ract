@@ -11,6 +11,7 @@ use taffy::compute_leaf_layout;
 use taffy::prelude::*;
 
 use crate::element::Element;
+use crate::scrolling::{self, ScrollRequest};
 use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
 use crate::hooks::HookContext;
 use crate::inline::{layout_paragraph, Measure, WrapMode};
@@ -34,7 +35,7 @@ where
     T: FnMut() -> bool + 'static,
     F: FnMut(&mut HookContext) -> Element + 'static,
 {
-    run_app_with_viewport(config, on_tick, move |cx, _, _, _| root_component(cx), |_, _, _| {})
+    run_app_with_viewport(config, on_tick, || false, move |cx, _, _, _| root_component(cx), |_, _, _| {})
 }
 
 /// A font file an app's @font-face loaded: its bytes, and the file in the app's folder they came from, if any. A font
@@ -55,16 +56,24 @@ pub struct FontInbox {
     pub sans_family: Option<String>,
 }
 
+/// The most frames drawn before an input runs on them (see `FrameState::settle`). One is enough unless an effect of the
+/// render sets state, which asks for another. An app whose every render asks for the next would never be done.
+const SETTLE_DRAWS: usize = 4;
+
+/// `is_stale` says whether the app's state is ahead of its last render, for an app that keeps state outside the hooks.
+///
 /// `on_measurer` receives the window's text measure, scroll offsets and font inbox once the renderer exists, before the
 /// first frame.
-pub fn run_app_with_viewport<T, F, M>(
+pub fn run_app_with_viewport<T, S, F, M>(
     config: WindowConfig,
     mut on_tick: T,
+    mut is_stale: S,
     mut root_component: F,
     on_measurer: M,
 ) -> Result<(), String>
 where
     T: FnMut() -> bool + 'static,
+    S: FnMut() -> bool + 'static,
     F: FnMut(&mut HookContext, f64, f64, f64) -> Element + 'static,
     M: FnOnce(TextMeasurer, ScrollOffsets, Rc<RefCell<FontInbox>>) + 'static,
 {
@@ -111,8 +120,12 @@ where
             let input_start = std::time::Instant::now();
             let is_input = !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Tick);
             // Pointer, wheel, text and key input runs against the last frame's targets. A hover or scroll names the area it changed.
+            // The window is not painted between two of them, so the closures are first made those of the app as it is now.
+            let settled = start_time.is_some()
+                && frame.settle(&event, &mut is_stale, &mut root_component, &mut renderer, win_size, scale);
             let (input_redraw, hint) = frame.input(&event);
-            needs_redraw |= input_redraw;
+            needs_redraw |= input_redraw || settled;
+            let hint = if settled { None } else { hint };
             match event {
                 WindowEvent::Resized {
                     width,
@@ -263,6 +276,8 @@ pub struct FrameState {
     hits: Vec<HitTarget>,
     scrolls: Vec<ScrollTarget>,
     inputs: Vec<TextInputTarget>,
+    /// The scroll requests the last frame drawn applied.
+    applied_scrolls: Vec<ScrollRequest>,
 }
 
 impl FrameState {
@@ -277,7 +292,13 @@ impl FrameState {
             hits: Vec::new(),
             scrolls: Vec::new(),
             inputs: Vec::new(),
+            applied_scrolls: Vec::new(),
         }
+    }
+
+    /// The scroll requests the last frame drawn applied, in order. A host that mirrors this one can send them on.
+    pub fn applied_scrolls(&self) -> &[ScrollRequest] {
+        &self.applied_scrolls
     }
 
     /// The hit targets of the last frame drawn.
@@ -302,6 +323,36 @@ impl FrameState {
         for input in self.inputs.iter_mut().filter(|input| input.id == id) {
             input.value = value.to_string();
         }
+    }
+
+    /// Before a press, a release, a key or a character: draws the app again while its state is ahead of its last render, as
+    /// `is_stale` or the root's hooks say, so that the event runs the closures of what the one before it left. The other
+    /// events change nothing here. Returns whether it drew. What it drew is not on screen, so the whole window wants a frame.
+    pub fn settle<T: FrameText>(
+        &mut self,
+        event: &WindowEvent,
+        is_stale: &mut dyn FnMut() -> bool,
+        root_component: &mut dyn FnMut(&mut HookContext, f64, f64, f64) -> Element,
+        text: &mut T,
+        size: (u32, u32),
+        scale: f32,
+    ) -> bool {
+        let discrete = matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::CharInput(_)
+                | WindowEvent::KeyInput { state: ElementState::Pressed, .. }
+        );
+        let mut draws = 0;
+        while discrete && draws < SETTLE_DRAWS && (self.dirty.get() || is_stale()) {
+            let (_, refocus) = self.draw(root_component, text, size, scale);
+            // Focus that moved while painting is on the targets of the next frame.
+            if refocus {
+                self.draw(root_component, text, size, scale);
+            }
+            draws += 1;
+        }
+        draws > 0
     }
 
     /// Runs a pointer, wheel, text or key event against the last frame's targets. Returns whether the frame has to be
@@ -490,6 +541,11 @@ impl FrameState {
         let layout_start = std::time::Instant::now();
         let reused = self.frame_layout.update(root_el, self.cx.root_unchanged(), vp, scale, &mut measure_fn);
         crate::perf::note("layout_reused", u8::from(reused));
+        // Scrolls are applied to this frame's layout before it is painted, so they are clamped to what it holds.
+        self.applied_scrolls = self.cx.take_scroll_requests();
+        if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
+            scrolling::apply(taffy, root_node, &self.applied_scrolls, &self.interaction.scroll_offsets);
+        }
         if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
             crate::perf::note_ms("layout_ms", layout_start);
             let paint_start = std::time::Instant::now();
@@ -502,7 +558,9 @@ impl FrameState {
                 inputs: &mut self.inputs,
                 measure_text: &mut measure_fn,
                 hit_counter: 0,
+                hidden: false,
                 layers: Layers::default(),
+                boxes: Vec::new(),
             };
             paint_root(&mut cctx, root_node);
             self.interaction.finish_selects(&mut commands, &self.hits, &self.scrolls, &self.inputs);
@@ -530,11 +588,13 @@ impl FrameState {
         let vp = (size.0 as f32 / scale, size.1 as f32 / scale);
         let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, ls: f32, mw: Option<f32>| text.measure(t, fs, fw, lh, ls, mw);
         self.frame_layout.update(root_el, self.cx.root_unchanged(), vp, scale, &mut measure_fn);
-        let mut views = Vec::new();
+        self.applied_scrolls = self.cx.take_scroll_requests();
         if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
-            deliver_boxes(taffy, root_node, 0.0, 0.0, &self.interaction.scroll_offsets.borrow(), &mut views);
+            let offsets = &self.interaction.scroll_offsets;
+            scrolling::apply(taffy, root_node, &self.applied_scrolls, offsets);
+            return deliver_boxes(taffy, root_node, offsets);
         }
-        views
+        Vec::new()
     }
 }
 
@@ -552,9 +612,25 @@ pub fn layout_text_boxes_scrolled(
     measure_text: &mut Measure<'_>,
     scroll_offsets: &ScrollOffsets,
 ) -> Vec<(String, ComputedRect)> {
+    layout_text_boxes_requested(root, width, height, measure_text, scroll_offsets, &[])
+}
+
+/// `layout_text_boxes_scrolled` as the frame will be once it has applied `requests`. `scroll_offsets` is left as it is.
+pub fn layout_text_boxes_requested(
+    root: &Element,
+    width: f32,
+    height: f32,
+    measure_text: &mut Measure<'_>,
+    scroll_offsets: &ScrollOffsets,
+    requests: &[ScrollRequest],
+) -> Vec<(String, ComputedRect)> {
     let Some((taffy, root_node)) = layout_frame(root, width, height, measure_text) else { return Vec::new() };
     let mut interaction = InteractionState::default();
     interaction.scroll_offsets = Rc::clone(scroll_offsets);
+    if !requests.is_empty() {
+        interaction.scroll_offsets = Rc::new(RefCell::new(scroll_offsets.borrow().clone()));
+        scrolling::apply(&taffy, &root_node, requests, &interaction.scroll_offsets);
+    }
     let (mut commands, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut cctx = CollectCtx {
         tree: &taffy,
@@ -565,7 +641,9 @@ pub fn layout_text_boxes_scrolled(
         inputs: &mut inputs,
         measure_text,
         hit_counter: 0,
+        hidden: false,
         layers: Layers::default(),
+        boxes: Vec::new(),
     };
     paint_root(&mut cctx, &root_node);
     commands
@@ -611,6 +689,7 @@ pub(crate) fn layout_frame(
             taffy_id,
             on_layout: None,
             on_pointer: None,
+            scroll_key: None,
             background: None,
             kind: BuiltKind::Quad {
                 style: root_style,

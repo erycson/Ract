@@ -11,10 +11,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ract_net::{Waiter, Waker};
+
 use crate::job::Job;
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, MAX_FROM_WORKER};
 use crate::profile::{Profile, Profiles};
-use crate::{clip, AppSpec, Client, Forget, Handoff, Options, Shared, Stop, Transport, IDLE, TICK};
+use crate::{clip, AppSpec, Client, Forget, Handoff, Options, Shared, Stop, Transport, EXIT_LOOK};
 
 /// Set in the environment of every worker, and so of what a worker starts: a server there starts no workers of its own.
 const WORKER_MARK: &str = "RACT_SESSION_WORKER";
@@ -58,8 +60,9 @@ const MAX_UNTAKEN: usize = 1 << 20;
 const HUNG_AFTER: Duration = Duration::from_secs(30);
 /// The messages of a worker relayed before the client is read again.
 const RELAY_BURST: usize = 64;
-/// How often a parked worker is looked at, for its end and for what it still had to say.
-const PARKED_LOOK: Duration = Duration::from_millis(50);
+/// How often a worker is looked at for what does not wake its relay: a refused allocation, an app that does not return, and
+/// everything a parked one says. What a worker sends its client wakes the relay at once.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// The least `Options::app_stall` is taken as: a few of a worker's signs of life.
 pub(crate) const MIN_APP_STALL: Duration = Duration::from_secs(3);
 /// The least time an app has to start: as long as `ract-client` waits for the welcome of a new session.
@@ -196,19 +199,20 @@ impl Starter {
                 return Err(io::Error::other("a session process with no pipes"));
             };
             let untaken = Arc::new(AtomicUsize::new(0));
-            let to = write_to(stdin, Arc::clone(&untaken))?;
+            let waiter = Arc::new(Waiter::new()?);
+            let to = write_to(stdin, Arc::clone(&untaken), waiter.waker())?;
             let pulse = Pulse::default();
-            let from = read_from(stdout, Arc::clone(&pulse))?;
-            Ok((job, untaken, to, from, pulse))
+            let from = read_from(stdout, Arc::clone(&pulse), waiter.waker())?;
+            Ok((job, untaken, to, from, pulse, waiter))
         };
-        let (job, untaken, to, from, pulse) = match set_up() {
+        let (job, untaken, to, from, pulse, waiter) = match set_up() {
             Ok(parts) => parts,
             Err(e) => {
                 end(&mut child);
                 return Err(e);
             }
         };
-        let worker = Worker { child, to, untaken, from, pulse, over_memory: false, job, _profile: profile };
+        let worker = Worker { child, to, untaken, from, pulse, waiter, over_memory: false, job, _profile: profile };
         eprintln!("ract-server: session process {} started", worker.child.id());
         worker.push(self.init.clone());
         Ok(worker)
@@ -216,7 +220,12 @@ impl Starter {
 }
 
 /// Writes to a worker on a thread of its own, since a worker that runs JS does not read. `untaken` is what waits for it.
-fn write_to(mut pipe: impl Write + Send + 'static, untaken: Arc<AtomicUsize>) -> io::Result<mpsc::Sender<Vec<u8>>> {
+/// The relay is woken when that is no longer too much for the client to be read.
+fn write_to(
+    mut pipe: impl Write + Send + 'static,
+    untaken: Arc<AtomicUsize>,
+    relay: Waker,
+) -> io::Result<mpsc::Sender<Vec<u8>>> {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     thread::Builder::new().name("ract-to-worker".to_string()).stack_size(PIPE_STACK).spawn(move || {
         for bytes in rx {
@@ -224,7 +233,10 @@ fn write_to(mut pipe: impl Write + Send + 'static, untaken: Arc<AtomicUsize>) ->
             if pipe.write_all(&bytes).and_then(|()| pipe.flush()).is_err() {
                 return;
             }
-            untaken.fetch_sub(bytes.len(), Ordering::SeqCst);
+            let before = untaken.fetch_sub(bytes.len(), Ordering::SeqCst);
+            if before >= MAX_UNTAKEN && before - bytes.len() < MAX_UNTAKEN {
+                relay.wake();
+            }
         }
     })?;
     Ok(tx)
@@ -291,11 +303,21 @@ fn relay_output(mut from: impl BufRead, mut now: impl FnMut() -> Instant, mut sa
 type Pulse = Arc<Mutex<Option<Instant>>>;
 
 /// Reads a worker on a thread of its own. The channel is short, so a worker whose messages are not taken blocks. Its signs
-/// of life go to `pulse` and no further.
-fn read_from(pipe: impl Read + Send + 'static, pulse: Pulse) -> io::Result<mpsc::Receiver<FromWorker>> {
+/// of life go to `pulse` and no further. The relay is woken for each message, and for the end.
+fn read_from(pipe: impl Read + Send + 'static, pulse: Pulse, relay: Waker) -> io::Result<mpsc::Receiver<FromWorker>> {
+    /// Closes the channel, then says so.
+    struct Sending(Option<mpsc::SyncSender<FromWorker>>, Waker);
+    impl Drop for Sending {
+        fn drop(&mut self) {
+            self.0 = None;
+            self.1.wake();
+        }
+    }
     let (tx, rx) = mpsc::sync_channel(READ_AHEAD);
+    let to = Sending(Some(tx), relay);
     thread::Builder::new().name("ract-from-worker".to_string()).stack_size(PIPE_STACK).spawn(move || {
         let mut pipe = BufReader::new(pipe);
+        let Sending(Some(tx), relay) = &to else { return };
         let waiting = |since| *pulse.lock().unwrap_or_else(PoisonError::into_inner) = since;
         loop {
             waiting(Some(Instant::now()));
@@ -306,6 +328,7 @@ fn read_from(pipe: impl Read + Send + 'static, pulse: Pulse) -> io::Result<mpsc:
                     if tx.send(msg).is_err() {
                         return;
                     }
+                    relay.wake();
                 }
                 Ok(None) => return,
                 Err(e) => {
@@ -346,6 +369,8 @@ struct Worker {
     /// Closed when the process ends.
     from: mpsc::Receiver<FromWorker>,
     pulse: Pulse,
+    /// What the relay waits on. The threads that read and write the process wake it.
+    waiter: Arc<Waiter>,
     /// Whether the process has asked for more memory than it may have.
     over_memory: bool,
     /// Dropped before the profile, whose files the processes in it may hold.
@@ -383,7 +408,7 @@ impl Worker {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Some(status);
             }
-            thread::sleep(IDLE);
+            thread::sleep(EXIT_LOOK);
         }
         None
     }
@@ -413,7 +438,7 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
     eprintln!("ract-server: a session starts in process {pid}");
     let mut connection = 1;
     let mut opening = ToWorker::Start { connection, limit: limit as u64, start };
-    let mut client = Client::new(link, &shared.options);
+    let mut client = Client::new(link, &shared.options, Arc::clone(&worker.waiter));
     let _forget = Forget(shared, token.clone());
     loop {
         worker.send(&opening).map_err(|e| e.to_string())?;
@@ -435,7 +460,7 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
         let Some((link, new_slot, limit)) = wait_parked(&mut worker, connection, &token, shared)? else {
             return Ok(());
         };
-        client = Client::new(link, &shared.options);
+        client = Client::new(link, &shared.options, Arc::clone(&worker.waiter));
         slot = Some(new_slot);
         connection += 1;
         opening = ToWorker::Resume { connection, limit: limit as u64 };
@@ -452,8 +477,8 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
     // None for a time past what the clock counts to, which does not come.
     let deadline = Instant::now().checked_add(shared.options.park_for);
     loop {
-        let left = deadline.map_or(PARKED_LOOK, |deadline| deadline.saturating_duration_since(Instant::now()));
-        match waiting.recv_timeout(left.min(PARKED_LOOK)) {
+        let left = deadline.map_or(LOOK_EVERY, |deadline| deadline.saturating_duration_since(Instant::now()));
+        match waiting.recv_timeout(left.min(LOOK_EVERY)) {
             Ok(handoff) => return Ok(Some(handoff)),
             // Forgotten, to make room for another.
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
@@ -525,7 +550,7 @@ impl Relay {
                 Ok(busy) => busy,
                 Err(stop) => return stop,
             };
-            if looked.elapsed() >= TICK {
+            if looked.elapsed() >= LOOK_EVERY {
                 looked = Instant::now();
                 // The app may go on after a refused allocation, but in no state anyone meant.
                 if worker.over_memory() {
@@ -538,11 +563,15 @@ impl Relay {
                     return Stop::Failed(reason.to_string());
                 }
             }
+            let full = !client.is_idle();
             if let Err(stop) = client.service() {
                 return stop;
             }
-            if !busy {
-                thread::sleep(IDLE);
+            // Once the last of it has gone, the worker is told so.
+            let freed = full && client.is_idle();
+            if !busy && !freed {
+                // A client that is left unread is not waited for.
+                client.wait_for(self.full_since.is_none(), LOOK_EVERY.saturating_sub(looked.elapsed()));
             }
         }
     }
@@ -698,7 +727,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         while pool.starter.spares().is_empty() {
             assert!(Instant::now() < deadline, "no spare since the one that did not start");
-            thread::sleep(IDLE);
+            thread::sleep(EXIT_LOOK);
         }
         drop((taken, pool));
         let _ = std::fs::remove_dir_all(dir);

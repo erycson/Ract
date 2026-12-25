@@ -8,7 +8,8 @@ use aura_core::{
     runner::{run_app_with_viewport, FontFile, FontInbox},
     Element, HookContext, Style, TextMeasurer, WindowConfig,
 };
-pub use ract_js::{on_turn, Fault, JsEngine, JsLimits, NativeValue};
+pub use aura_core::depth::STACK_BYTES;
+pub use ract_js::{on_turn, on_work, Fault, JsEngine, JsLimits, NativeValue};
 
 mod screen_tree;
 pub mod session;
@@ -613,6 +614,10 @@ fn engine_root(host: Rc<AppHost>) -> impl FnMut(&mut HookContext, f64, f64, f64)
             aura_core::perf::note("css_rebuilds", counts.1.saturating_sub(perf_counts.1));
             perf_counts = counts;
         }
+        // The scrolls the script has asked for are applied to the frame that draws this element.
+        for (key, action) in borrowed.take_scroll_requests() {
+            cx.request_scroll(key, action);
+        }
         cached_element = Some(el.clone());
         cached_generation = generation;
         el
@@ -626,10 +631,12 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
         config.sans_serif_family = sans_family;
     }
     let tick_host = Rc::clone(&host);
+    let stale_host = Rc::clone(&host);
     let measure_host = Rc::clone(&host);
     run_app_with_viewport(
         config,
         move || tick_app(&tick_host),
+        move || stale_host.current().borrow_mut().is_dirty(),
         engine_root(host),
         // The window's measure, scroll offsets and font inbox serve the engine. They are set before the first frame.
         move |measure, scroll, inbox| measure_host.attach_window(measure, scroll, inbox),
@@ -680,7 +687,7 @@ fn dump_element_tree(el: &Element, depth: usize, out: &mut String) {
                 dump_element_tree(child, depth + 1, out);
             }
         }
-        Element::Measured(inner, _) | Element::Pointer(inner, _) => {
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => {
             out.push_str(&format!("{pad}Measured\n"));
             dump_element_tree(inner, depth + 1, out);
         }
@@ -749,6 +756,9 @@ fn debug_struct_fields(debug: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_depth;
 
 #[cfg(test)]
 mod tests_location;

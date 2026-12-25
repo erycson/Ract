@@ -26,6 +26,17 @@ pub(crate) enum Stream {
     Tls(Box<TlsStream>),
 }
 
+impl Stream {
+    /// The socket under it, for a `Waiter`. Over TLS too it is what to wait on once a read has found nothing more, since
+    /// the library then holds nothing of the peer's that is ready to be read.
+    pub(crate) fn socket(&self) -> &TcpStream {
+        match self {
+            Stream::Plain(stream) => stream,
+            Stream::Tls(stream) => &stream.sock,
+        }
+    }
+}
+
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {

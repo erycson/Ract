@@ -253,11 +253,13 @@ fn invoke_async_js<'js>(
     match dispatch {
         Dispatch::Async(handler, pending) => {
             let arg = payload.take().unwrap();
+            let waker = crate::wake::Waker::here();
             std::thread::spawn(move || {
                 let res = handler(arg);
                 if let Ok(mut q) = pending.lock() {
                     q.push((cb_id, res));
                 }
+                waker.wake();
             });
         }
         Dispatch::SyncImmediate(res, pending) => {
@@ -272,6 +274,14 @@ fn invoke_async_js<'js>(
         }
     }
     Ok(())
+}
+
+/// Whether `poll` has a result to deliver.
+pub(crate) fn waiting(ctx: &Ctx<'_>) -> bool {
+    COMMANDS.with(|c| {
+        let commands = c.borrow();
+        commands.get(&rt_key(ctx)).is_some_and(|cmds| cmds.pending.lock().is_ok_and(|queue| !queue.is_empty()))
+    })
 }
 
 pub(crate) fn poll(ctx: &Ctx<'_>) -> bool {

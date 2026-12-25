@@ -7,17 +7,21 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::limits::{Fault, JsLimits, Watch};
 use crate::qjs::{eval_sloppy, format_error, throw_err};
+use crate::wake::{Signal, Waker};
 use rquickjs::qjs;
 use rquickjs::{Array, ArrayBuffer, Context, Ctx, Function, Result as QjsResult, Value};
 
 struct Worker {
-    input: Sender<WorkerMessage>,
+    /// None once the worker is being dropped.
+    input: Option<Sender<WorkerMessage>>,
+    /// Raised for each message, and once more when there will be none.
+    signal: Arc<Signal>,
     output: Receiver<Result<WorkerMessage, String>>,
     native: bool,
     /// Stops the worker's script once the page no longer has the worker.
@@ -27,6 +31,27 @@ struct Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.input = None;
+        self.signal.raise();
+    }
+}
+
+/// Where a worker's thread sends its messages and its end.
+#[derive(Clone)]
+struct Output {
+    to: Sender<Result<WorkerMessage, String>>,
+    /// `Workers::unread` of the thread that started the worker, and what wakes it.
+    unread: Arc<AtomicBool>,
+    waker: Waker,
+}
+
+impl Output {
+    /// False when the page no longer has the worker.
+    fn send(&self, message: Result<WorkerMessage, String>) -> bool {
+        let sent = self.to.send(message).is_ok();
+        self.unread.store(true, Ordering::SeqCst);
+        self.waker.wake();
+        sent
     }
 }
 
@@ -34,12 +59,14 @@ impl Drop for Worker {
 struct Workers {
     next_id: Cell<u32>,
     active: RefCell<HashMap<u32, Worker>>,
+    /// Set after a worker sent something, and cleared before the messages are taken.
+    unread: Arc<AtomicBool>,
 }
 
 struct WorkerScope {
     root: PathBuf,
     script: PathBuf,
-    output: Sender<Result<WorkerMessage, String>>,
+    output: Output,
 }
 
 thread_local! {
@@ -353,15 +380,21 @@ fn block<'js>(
     }
 }
 
+/// The least a worker's thread sleeps for its timers. A message ends the sleep at once.
+const MIN_NAP: Duration = Duration::from_millis(4);
+
 fn worker_main(
     root: PathBuf,
     script: PathBuf,
     url: String,
     scope: Option<String>,
-    input: Receiver<WorkerMessage>,
-    output: Sender<Result<WorkerMessage, String>>,
+    (input, signal): (Receiver<WorkerMessage>, Arc<Signal>),
+    output: Output,
     watch: Arc<Watch>,
 ) {
+    // The replies of the worker's own fetches, and the messages of the workers it starts.
+    let own = Arc::clone(&signal);
+    crate::wake::on_work(move || own.raise());
     let result = (|| -> Result<(), String> {
         SCOPE.with(|state| {
             *state.borrow_mut() = Some(WorkerScope {
@@ -371,7 +404,7 @@ fn worker_main(
             });
         });
         let rt = crate::limits::runtime(&watch, true).map_err(|e| e.to_string())?;
-        rt.set_max_stack_size(8 * 1024 * 1024);
+        rt.set_max_stack_size(aura_core::depth::SCRIPT_STACK);
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         ctx.with(|qctx| -> Result<(), String> {
             // Workers may block in Atomics.wait; the main thread may not (as in browsers).
@@ -407,7 +440,7 @@ fn worker_main(
                 if let Some(fault) = watch.fault() {
                     break Err(fault.message().to_string());
                 }
-                match input.recv_timeout(Duration::from_millis(10)) {
+                match input.try_recv() {
                     Ok(message) => {
                         let Some(_turn) = watch.enter() else { continue };
                         let (json, blobs, shared) =
@@ -415,8 +448,12 @@ fn worker_main(
                         call_global(&qctx, "__ract_worker_receive", (json, blobs, shared))
                             .map_err(|e| format_error(&qctx, e))?;
                     }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break Ok(()),
+                    Err(TryRecvError::Empty) => {
+                        let due = if waiting() { Some(Instant::now()) } else { crate::web_apis::next_due(&qctx) };
+                        // A script that sets one timer after another gets the least delay a browser gives them.
+                        signal.wait(due.map(|due| due.max(Instant::now() + MIN_NAP)));
+                    }
+                    Err(TryRecvError::Disconnected) => break Ok(()),
                 }
             }
         })
@@ -426,19 +463,23 @@ fn worker_main(
         let error = match watch.fault() {
             Some(Fault::Memory) => "the worker ran out of memory".to_string(),
             Some(Fault::Turn) => "the worker ran too long without yielding".to_string(),
-            None => error,
+            // Only a screen has a depth.
+            Some(Fault::Depth) | None => error,
         };
         if watch.fault().is_some() {
             eprintln!("Ract Worker ended: {error}");
         }
-        let _ = output.send(Err(error));
+        output.send(Err(error));
     }
 }
+
+/// How often the process of a native worker is looked at, for its end.
+const NATIVE_HOST_LOOK: Duration = Duration::from_millis(250);
 
 fn native_worker_main(
     entry: PathBuf,
     input: Receiver<WorkerMessage>,
-    output: Sender<Result<WorkerMessage, String>>,
+    output: Output,
 ) {
     let result = (|| -> std::io::Result<()> {
         let mut command = Command::new("node");
@@ -458,13 +499,13 @@ fn native_worker_main(
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
-                if response.send(Ok(WorkerMessage::text(line))).is_err() {
+                if !response.send(Ok(WorkerMessage::text(line))) {
                     break;
                 }
             }
         });
         loop {
-            match input.recv_timeout(Duration::from_millis(25)) {
+            match input.recv_timeout(NATIVE_HOST_LOOK) {
                 Ok(message) => {
                     // Native hosts speak JSON lines only; worker.js never sends them blobs or shared memory.
                     if writeln!(stdin, "{}", message.json).is_err() {
@@ -496,10 +537,10 @@ fn native_worker_main(
     })();
     match result {
         Ok(()) => {
-            let _ = output.send(Err("Native Worker host exited".into()));
+            output.send(Err("Native Worker host exited".into()));
         }
         Err(error) => {
-            let _ = output.send(Err(format!("Native Worker host failed: {error}")));
+            output.send(Err(format!("Native Worker host failed: {error}")));
         }
     }
 }
@@ -532,13 +573,16 @@ fn start_thread(ctx: &Ctx<'_>, path: String, url: String, scope: Option<String>)
     let cancelled = Arc::new(AtomicBool::new(false));
     let watch = Watch::new(limits, Arc::clone(&cancelled));
     let (send, input) = mpsc::channel();
-    let (output, receive) = mpsc::channel();
+    let (to, receive) = mpsc::channel();
+    let output = Output { to, unread: WORKERS.with(|w| Arc::clone(&w.borrow().unread)), waker: Waker::here() };
+    let signal = Arc::new(Signal::default());
+    let woken = Arc::clone(&signal);
     std::thread::Builder::new()
         .name("ract-worker".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || match host {
             Some(entry) => native_worker_main(entry, input, output),
-            None => worker_main(root, script, url, scope, input, output, watch),
+            None => worker_main(root, script, url, scope, (input, woken), output, watch),
         })
         .map_err(|error| script_error(&ctx, error.to_string()))?;
     let id = WORKERS.with(|w| {
@@ -548,7 +592,8 @@ fn start_thread(ctx: &Ctx<'_>, path: String, url: String, scope: Option<String>)
         workers.active.borrow_mut().insert(
             id,
             Worker {
-                input: send,
+                input: Some(send),
+                signal,
                 output: receive,
                 native,
                 cancelled,
@@ -580,7 +625,10 @@ fn send<'js>(
     let message = outgoing(&ctx, json, blobs, shared, transfer)?;
     WORKERS.with(|w| {
         if let Some(worker) = w.borrow().active.borrow().get(&id) {
-            let _ = worker.input.send(message);
+            if let Some(input) = &worker.input {
+                let _ = input.send(message);
+            }
+            worker.signal.raise();
         }
     });
     Ok(())
@@ -603,7 +651,7 @@ fn reply<'js>(
     let message = outgoing(&ctx, json, blobs, shared, transfer)?;
     SCOPE.with(|scope| {
         if let Some(scope) = scope.borrow().as_ref() {
-            let _ = scope.output.send(Ok(message));
+            scope.output.send(Ok(message));
         }
     });
     Ok(())
@@ -652,7 +700,13 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a worker of this thread has sent something that `poll` has not taken.
+pub(crate) fn waiting() -> bool {
+    WORKERS.with(|w| w.borrow().unread.load(Ordering::SeqCst))
+}
+
 pub(crate) fn poll(ctx: &Ctx<'_>) -> bool {
+    WORKERS.with(|w| w.borrow().unread.store(false, Ordering::SeqCst));
     let messages: Vec<_> = WORKERS.with(|w| {
         w.borrow()
             .active

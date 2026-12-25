@@ -21,7 +21,7 @@ use ract_server::{serve, AppSpec, Options};
 
 const CSS: &str = "
     .list { height: 60px; overflow-y: auto; }
-    .row { height: 30px; }
+    .row { height: 30px; flex-shrink: 0; }
     input { width: 200px; height: 24px; }
 ";
 
@@ -221,16 +221,91 @@ fn a_scroll_moves_the_client_at_once_and_the_app_measures_it_there() {
     assert_eq!(window.centre("Row 1"), place, "the answer leaves the list where the user put it");
 }
 
-fn a_scroll_the_app_writes_does_nothing_as_in_a_local_window() {
+fn a_scroll_of_the_app_moves_the_client_which_tells_the_app_where_it_stands() {
     let mut window = Window::open(start(APP, common::options()));
     window.until_shown("Top ?");
-    wheel(&mut window);
     let place = window.centre("Row 1");
+    // The app writes 45 twice and then shows the first row, so the list ends at its top wherever the user had it.
+    wheel(&mut window);
     window.click("Jump");
-    window.until_shown("Top jumped");
-    assert_eq!(window.centre("Row 1"), place, "the engine has no scrolling by the app, here or in a local window");
+    window.until("the scroll", |w| w.shows("Top jumped") && w.centre("Row 1") == place);
+    // The app reads the place the user leaves it at after that, and no scroll of its own comes back.
+    let moved = wheel(&mut window);
+    window.click("Measure");
+    window.until_shown(&format!("Top {}", -moved.round()));
+    window.poll_for(Duration::from_millis(200));
+    assert_eq!(window.centre("Row 1").1, place.1 - moved);
 }
 
+/// A chat: each message is added at the end and scrolled to, as such apps do.
+const CHAT: &str = r#"
+    function App() {
+        const [messages, setMessages] = React.useState(Array.from({ length: 10 }, (_, i) => i + 1));
+        const [shown, setShown] = React.useState(true);
+        const [heard, setHeard] = React.useState(-1);
+        const list = React.useRef(null);
+        const third = React.useRef(null);
+        React.useEffect(() => { if (list.current) list.current.scrollTop = list.current.scrollHeight; }, [messages]);
+        const late = () => {
+            setShown(false);
+            // The list has no box yet when it is scrolled, and the same commit gives it one.
+            setTimeout(() => { setShown(true); setMessages((all) => [...all, all.length + 1]); }, 50);
+        };
+        return (
+            <div>
+                <button onClick={() => setMessages([...messages, messages.length + 1])}>Add</button>
+                <button onClick={() => third.current.scrollIntoView({ block: "start" })}>Third</button>
+                <button onClick={late}>Late</button>
+                <span>{`Heard ${heard}`}</span>
+                {shown && <div className="list" ref={list} onScroll={(e) => setHeard(Math.round(e.currentTarget.scrollTop))}>
+                    {messages.map((n) => <div className="row" key={n} ref={n === 3 ? third : null}>{`Message ${n}`}</div>)}
+                </div>}
+            </div>
+        );
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+/// How far down the row `label` is, if it is on the screen or clipped off it.
+fn row_at(window: &mut Window, label: &str) -> Option<f32> {
+    let commands = window.draw();
+    text_centre(&commands, label).map(|(_, y)| y)
+}
+
+fn a_chat_stays_at_its_end_and_leaves_the_user_where_they_scroll() {
+    let proxy = Proxy::start(start(CHAT, Options { park_for: Duration::from_secs(30), ..common::options() }));
+    let mut window = Window::open(proxy.addr);
+    // Ten rows of 30 and the tail of 12, in a view of 60.
+    window.until_shown("Heard 252");
+    let end = row_at(&mut window, "Message 10").unwrap();
+    window.click("Add");
+    window.until("the new message at the end", |w| w.shows("Heard 282") && row_at(w, "Message 11") == Some(end));
+
+    window.click("Third");
+    window.until_shown("Heard 60");
+    let top = row_at(&mut window, "Message 3").unwrap();
+    assert!(top < end);
+
+    // What the user does after a scroll of the app stays.
+    let (x, y) = window.centre("Message 3");
+    window.client.send(Event::Wheel { x, y, dx: 0.0, dy: -7.0 }).expect("a wheel turn");
+    window.until("the user's scroll", |w| row_at(w, "Message 3").is_some_and(|at| at < top) && !w.shows("Heard 60"));
+    let place = row_at(&mut window, "Message 3");
+    window.poll_for(Duration::from_millis(200));
+    assert_eq!(row_at(&mut window, "Message 3"), place);
+
+    // Nor does a resume make an old scroll again.
+    drop_connection(&proxy, &mut window);
+    proxy.set(Mode::Forward);
+    window.until("the resume", |w| w.client.state() == ConnState::Online);
+    window.poll_for(Duration::from_millis(200));
+    assert_eq!(row_at(&mut window, "Message 3"), place);
+
+    // A scroll in the commit that brings its view back finds the view there.
+    window.click("Late");
+    // The view is gone for 50 ms, which a loaded machine may not show: the message only a new view has says it came back.
+    window.until("the list at its end again", |w| row_at(w, "Message 12") == Some(end));
+}
 /// A 2x2 PNG.
 const PNG: [u8; 134] = [
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02,
@@ -467,9 +542,14 @@ const GREEDY: &str = r#"
 
 /// Presses `button`, then "Click" before any answer, and expects the session to be ended for `reason`, alone.
 fn is_ended_alone(button: &str, reason: &str) {
+    ended_alone(GREEDY, button, reason);
+}
+
+/// `is_ended_alone` for the app `source`.
+fn ended_alone(source: &str, button: &str, reason: &str) {
     // To start is a turn too, and a debug build on a loaded machine must get through it.
     let options = Options { js_turn: Some(Duration::from_secs(8)), js_memory_bytes: Some(128 << 20), ..common::options() };
-    let addr = start(GREEDY, options);
+    let addr = start(source, options);
     let mut other = Window::open(addr);
     other.until_shown("Count 0");
     let mut greedy = Window::open(addr);
@@ -506,7 +586,47 @@ fn an_app_that_passes_its_memory_in_an_act_is_ended_with_that_reason() {
     is_ended_alone("Memory", "the app ran out of memory");
 }
 
+/// Boxes of every kind, one in another, as many as its buttons say.
+const DEEP: &str = r#"
+    const TAGS = ["table", "tbody", "tr", "td", "div", "div", "button", "div"];
+    const STYLES = { 4: { display: "grid" }, 5: { overflowY: "auto", height: "90%" }, 6: { display: "flex" } };
+    function App() {
+        const [count, setCount] = React.useState(0);
+        const [levels, setLevels] = React.useState(1);
+        let node = <span>Inside</span>;
+        for (let i = levels - 1; i >= 0; i--) node = React.createElement(TAGS[i % 8], { style: STYLES[i % 8] }, node);
+        return <div>
+            <span>{`Count ${count}`}</span>
+            <span>{`Levels ${levels}`}</span>
+            <button onClick={() => setCount(count + 1)}>Click</button>
+            <button onClick={() => setLevels(440)}>Deep</button>
+            <button onClick={() => setLevels(700)}>Deeper</button>
+            {node}
+        </div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+fn a_screen_near_the_depth_limit_is_drawn_by_both_ends() {
+    let options = common::options();
+    let run = move || {
+        let mut window = Window::open(start(DEEP, options));
+        window.until_shown("Levels 1");
+        window.click("Deep");
+        window.until_shown("Levels 440");
+        window.click("Click");
+        window.until_shown("Count 1");
+    };
+    thread::Builder::new().stack_size(aura_core::depth::STACK_BYTES).spawn(run).unwrap().join().unwrap();
+}
+
+fn an_app_with_a_screen_past_the_depth_limit_is_ended_with_that_reason() {
+    ended_alone(DEEP, "Deeper", "nested too deep");
+}
+
 in_both_isolations!(
+    a_screen_near_the_depth_limit_is_drawn_by_both_ends,
+    an_app_with_a_screen_past_the_depth_limit_is_ended_with_that_reason,
     an_app_that_does_not_yield_in_the_closure_of_an_act_is_ended_with_that_reason,
     an_app_that_does_not_yield_in_a_render_between_two_acts_is_ended_with_that_reason,
     an_app_that_does_not_yield_when_it_is_measured_is_ended_with_that_reason,
@@ -515,7 +635,8 @@ in_both_isolations!(
     typing_shows_at_once_while_the_answers_are_held_and_the_app_gets_all_of_it,
     a_choice_in_a_select_opened_by_the_client_reaches_the_app,
     a_scroll_moves_the_client_at_once_and_the_app_measures_it_there,
-    a_scroll_the_app_writes_does_nothing_as_in_a_local_window,
+    a_scroll_of_the_app_moves_the_client_which_tells_the_app_where_it_stands,
+    a_chat_stays_at_its_end_and_leaves_the_user_where_they_scroll,
     an_image_the_client_has_no_file_of_is_asked_for_and_drawn,
     a_resumed_session_keeps_the_place_and_runs_what_was_done_while_away_once,
     acts_that_arrive_together_each_see_what_the_one_before_them_did,

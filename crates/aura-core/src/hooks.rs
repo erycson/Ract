@@ -4,6 +4,8 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::scrolling::{ScrollAction, ScrollRequest};
+
 struct EffectSlot {
     deps_hash: u64,
     cleanup: Option<Box<dyn FnOnce()>>,
@@ -16,6 +18,9 @@ pub struct HookContext {
     dirty: Rc<Cell<bool>>,
     /// Set by a root that returns the element it returned last frame, so the window keeps the layout it made for it.
     root_unchanged: bool,
+    /// Scrolls the root asked for that no frame has applied yet, and the sequence number of the last one.
+    scroll_requests: Vec<ScrollRequest>,
+    scroll_seq: u64,
 }
 
 impl HookContext {
@@ -26,6 +31,8 @@ impl HookContext {
             cursor: 0,
             dirty,
             root_unchanged: false,
+            scroll_requests: Vec::new(),
+            scroll_seq: 0,
         }
     }
 
@@ -43,6 +50,17 @@ impl HookContext {
     /// Whether the root returned the element it returned last frame, as `mark_root_unchanged` says.
     pub fn root_unchanged(&self) -> bool {
         self.root_unchanged
+    }
+
+    /// Asks the frame being drawn to scroll, once it is laid out.
+    pub fn request_scroll(&mut self, key: u64, action: ScrollAction) {
+        self.scroll_seq += 1;
+        self.scroll_requests.push(ScrollRequest { seq: self.scroll_seq, key, action });
+    }
+
+    /// The scrolls no frame has applied yet. A host that lays nothing out takes them, to have them applied elsewhere.
+    pub fn take_scroll_requests(&mut self) -> Vec<ScrollRequest> {
+        std::mem::take(&mut self.scroll_requests)
     }
 
     pub fn flush_effects(&mut self) {

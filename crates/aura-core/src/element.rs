@@ -4,7 +4,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use aura_layout::{ComputedRect, Style};
+use aura_layout::{ComputedRect, DisplayMode, Style};
 
 /// A closure of an element, and the key that names it. A clone is the same closure under the same key.
 ///
@@ -88,6 +88,7 @@ pub struct LayoutBox {
     pub padding: [f32; 4],
     /// Top, right, bottom, left.
     pub border: [f32; 4],
+    pub scroll: crate::scrolling::ScrollMetrics,
 }
 
 /// What a pointer handler hears. The discriminant is the kind's bit index in a `PointerSpec::kinds` mask.
@@ -215,6 +216,8 @@ pub enum Element {
     Background(Box<Element>, ImageProps),
     /// The element's box hears the pointer: its enter, leave, over, out and move, as its spec asks.
     Pointer(Box<Element>, PointerSpec),
+    /// The element's box can be named by a scroll request (see `scrolling`), by this key.
+    Anchor(Box<Element>, u64),
 }
 
 impl Element {
@@ -246,6 +249,32 @@ impl Element {
             children,
             select: None,
         }
+    }
+
+    /// The levels of the tree, 1 for an element that holds no other.
+    pub fn depth(&self) -> usize {
+        self.levels(&|_| 1)
+    }
+
+    /// The levels its layout goes down: a table is two.
+    pub(crate) fn stack_levels(&self) -> usize {
+        self.levels(&|element| match element {
+            Self::Div { style, .. } | Self::Button { style, .. } if style.display == DisplayMode::Table => 2,
+            _ => 1,
+        })
+    }
+
+    /// The most that the elements from here down to a leaf add up to.
+    fn levels(&self, own: &dyn Fn(&Self) -> usize) -> usize {
+        let below = match self {
+            Self::Div { children, .. } | Self::Button { children, .. } | Self::Fragment(children) => children.as_slice(),
+            Self::ScrollView(props) => props.children.as_slice(),
+            Self::Measured(inner, _) | Self::Background(inner, _) | Self::Pointer(inner, _) | Self::Anchor(inner, _) => {
+                std::slice::from_ref(&**inner)
+            }
+            Self::Span { .. } | Self::Paragraph { .. } | Self::TextInput(_) | Self::Image(_) => &[],
+        };
+        own(self) + below.iter().map(|child| child.levels(own)).max().unwrap_or(0)
     }
 }
 

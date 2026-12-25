@@ -971,6 +971,9 @@
     const set = isCapture(options) ? sets.capture : sets.bubble;
     if (set.has(listener)) return;
     set.add(listener);
+    // A host hears its scroll from its layout, so it is measured from now on.
+    const scrolled = type === "scroll" ? hostGeometry.get(target) : null;
+    if (scrolled) requestBounds(scrolled);
     if (isClickType(type) && ++clickListeners === 1) global.__ract_dirty = true;
     if (pointerBefore === 0) global.__ract_dirty = true;
   }
@@ -1678,6 +1681,7 @@
       observers: null, attributes: null, attrBase: null, classOverride: undefined,
       classBase: undefined, styleOverride: undefined, styleBase: null, classList: null, style: null, dataset: null,
       imp: NO_ITEMS, clickFn: null, wantsBounds: false, readers: null, unownedRead: false,
+      scrollKeyed: false, scrollNamed: false, scrollState: null,
       inputKey: null, uncontrolled: false,
       sheet: undefined, sheetCss: "", pointerFn: null,
     };
@@ -2167,12 +2171,99 @@
     requestBounds(record);
     noteBoundsRead(record);
     const scroll = global.__ract_scroll_stamp();
-    if (!rendering && (record.measuredGen !== mutationGen || record.measuredScroll !== scroll)) {
+    const stale = record.measuredGen !== mutationGen || record.measuredScroll !== scroll
+      || record.measuredWrites !== scrollWrites;
+    if (!rendering && stale) {
       syncLayout();
       record.measuredGen = lastCommitGen;
       record.measuredScroll = scroll;
+      record.measuredWrites = scrollWrites;
     }
     return record.bounds ?? null;
+  }
+
+  // App-driven scrolling. A write records [key, kind, a, b], which the host takes with the next frame and applies once,
+  // clamped to that frame's layout. The key is the record's id, or 0 for the document. Kind 0 is an offset (top, left,
+  // NaN for an axis left alone), kind 1 an alignment (block, inline).
+  let scrollRequests = [];
+  // The records of the pending requests whose box no commit has named yet.
+  const scrollUnnamed = new Map();
+  let scrollWrites = 0;
+  const SCROLL_ALIGN = { start: 0, center: 1, end: 2, nearest: 3 };
+  const NO_METRICS = [0, 0, 0, 0];
+  function requestScroll(record, kind, a, b) {
+    // The next commit names the element's box, so the host can find it.
+    if (record) record.scrollKeyed = true;
+    scrollRequests.push([record ? record.id : 0, kind, a, b]);
+    if (record && !record.scrollNamed) scrollUnnamed.set(record.id, record);
+    scrollWrites++;
+    markFrameDirty();
+  }
+  global.__ract_peek_scroll_requests = () => scrollRequests;
+  global.__ract_take_scroll_requests = () => {
+    // An effect that runs after its frame's commit, as at the mount, asks for a box that frame does not name. Its request
+    // and those after it wait for the next frame, which the request has already asked for.
+    const waits = ([id]) => {
+      const record = scrollUnnamed.get(id);
+      return record !== undefined && !record.scrollNamed && record.host.isConnected === true;
+    };
+    const first = scrollUnnamed.size ? scrollRequests.findIndex(waits) : -1;
+    const taken = scrollRequests;
+    scrollRequests = first < 0 ? [] : taken.splice(first);
+    if (first < 0) scrollUnnamed.clear();
+    return taken;
+  };
+
+  // [client width, client height, scroll height, scroll top] as of the last layout, pending scrolls applied.
+  function scrollMetrics(host) {
+    const record = recordOf(host);
+    if (!record) return NO_METRICS;
+    boundsOf(record);
+    return record.scrollState ?? NO_METRICS;
+  }
+
+  // scrollTo(x, y) and scrollTo({ top, left }) as [top, left].
+  const scrollArgs = (x, y) => (x !== null && typeof x === "object" ? [x.top, x.left] : [y, x]);
+  const offsetArg = value => (value === undefined ? NaN : Number(value) || 0);
+
+  function scrollHost(host, top, left) {
+    const record = recordOf(host);
+    if (!record) return;
+    let y = offsetArg(top);
+    // shortcut: no layout can run during a render or an effect, so scrollHeight there is the last frame's. Writing that
+    // value back means "to the end", which is the end of the new content. Arithmetic on it stays stale; upgrade when
+    // effects run outside the native render.
+    if (rendering && y === record.heightRead) y = Infinity;
+    requestScroll(record, 0, y, offsetArg(left));
+    const state = record.scrollState;
+    if (state && !Number.isNaN(y)) {
+      record.scrollState = [state[0], state[1], state[2], Math.max(0, Math.min(y, state[2] - state[1]))];
+    }
+  }
+
+  global.scrollTo = global.scroll = (x, y) => {
+    const [top, left] = scrollArgs(x, y);
+    requestScroll(null, 0, offsetArg(top), offsetArg(left));
+  };
+
+  // The scroll event of a host whose offset moved, by the user or by the app. It comes after the layout that showed it.
+  function queueScrollEvent(record) {
+    if (record.scrollQueued) return;
+    record.scrollQueued = true;
+    global.setTimeout(() => {
+      record.scrollQueued = false;
+      const host = record.host;
+      if (!host || host.isConnected !== true) return;
+      const event = new global.Event("scroll", { bubbles: false });
+      Object.assign(event, { target: host, currentTarget: host });
+      event.nativeEvent = event;
+      try {
+        record.props.onScroll?.(event);
+      } catch (e) {
+        if (typeof console !== "undefined") console.error("SCROLL_THROW:", e && e.stack ? e.stack : String(e));
+      }
+      dispatchThrough(host, event);
+    }, 0);
   }
 
   // A read belongs to the component that makes it (its render, or the effect it queued), so a box that moves re-renders
@@ -2286,14 +2377,33 @@
     set _connected(_value) {},
     getAttribute(name) { return readAttribute(recordOf(this), name); },
     setAttribute(name, value) { writeAttribute(recordOf(this), name, String(value)); },
-    // shortcut: no programmatic scrolling yet (ScrollView offsets are native-only); these keep
-    // apps from crashing and report an unscrolled element. Upgrade by plumbing an offset to ScrollView.
-    scrollTo() {},
-    scroll() {},
-    scrollBy() {},
-    scrollIntoView() {},
-    scrollTop: 0,
-    scrollLeft: 0,
+    // Scrolling, which the host applies to the next frame (see requestScroll). Views scroll vertically only, so the left
+    // offset is always 0, and `behavior: "smooth"` is instant.
+    scrollTo(x, y) { scrollHost(this, ...scrollArgs(x, y)); },
+    scroll(x, y) { scrollHost(this, ...scrollArgs(x, y)); },
+    scrollBy(x, y) {
+      const [top, left] = scrollArgs(x, y);
+      if (top !== undefined) scrollHost(this, scrollMetrics(this)[3] + (Number(top) || 0), left);
+    },
+    scrollIntoView(arg) {
+      const record = recordOf(this);
+      if (!record) return;
+      const options = arg !== null && typeof arg === "object" ? arg : { block: arg === false ? "end" : "start" };
+      requestScroll(record, 1, SCROLL_ALIGN[options.block] ?? 0, SCROLL_ALIGN[options.inline] ?? 3);
+    },
+    get scrollTop() { return scrollMetrics(this)[3]; },
+    set scrollTop(value) { scrollHost(this, value, undefined); },
+    get scrollLeft() { return 0; },
+    set scrollLeft(value) { scrollHost(this, undefined, value); },
+    get scrollHeight() {
+      const height = scrollMetrics(this)[2];
+      const record = recordOf(this);
+      if (rendering && record) record.heightRead = height;
+      return height;
+    },
+    get scrollWidth() { return scrollMetrics(this)[0]; },
+    get clientWidth() { return scrollMetrics(this)[0]; },
+    get clientHeight() { return scrollMetrics(this)[1]; },
     removeAttribute(name) { writeAttribute(recordOf(this), name, null); },
     hasAttribute(name) { return readAttribute(recordOf(this), name) !== null; },
     getAttributeNames() {
@@ -2577,6 +2687,10 @@
           if (node.clickId !== undefined) committedProps = { ...committedProps, __onClickId: node.clickId };
         }
         if (node.layoutId !== undefined) committedProps = { ...committedProps, __onLayoutId: node.layoutId };
+        if (record.scrollKeyed) {
+          committedProps = { ...committedProps, __scrollKey: record.id };
+          record.scrollNamed = true;
+        }
         // A host that a React pointer prop or a pointer listener serves gets a pointer callback, on the node as click's is. A
         // host with neither gets nothing, so native makes no box for it.
         const pointerKinds = pointerKindsOf(record, props);
@@ -2611,7 +2725,7 @@
           record.ref = ref;
           attach.push(() => setHostRef(ref, record.host));
         }
-        if (ref || props.__ractExistingRef || record.observers?.size || record.wantsBounds) {
+        if (ref || props.__ractExistingRef || record.observers?.size || record.wantsBounds || props.onScroll) {
           measure(node, record);
           if (parent) measure(parent.node, parent.record);
         }
@@ -2636,9 +2750,18 @@
     function measure(node, record) {
       if (node.layoutId !== undefined) return;
       const gen = mutationGen;
-      node.layoutId = registerCallback(bounds => {
+      node.layoutId = registerCallback(numbers => {
         record.measuredGen = gen;
         record.measuredScroll = global.__ract_scroll_stamp();
+        record.measuredWrites = scrollWrites;
+        // The box, then the scroll metrics, which move no box: a new offset or content height renders nothing.
+        const bounds = numbers.slice(0, 12);
+        record.scrollState = numbers.slice(12);
+        const top = record.scrollState[3] ?? 0;
+        if (top !== (record.scrollSeen ?? 0)) {
+          record.scrollSeen = top;
+          queueScrollEvent(record);
+        }
         if (record.bounds?.every((value, index) => value === bounds[index])) return;
         record.bounds = bounds;
         markBoxMoved(record);

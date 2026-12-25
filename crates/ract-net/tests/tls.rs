@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use certs::{Authority, Identity};
-use ract_net::{CertificateFault, Endpoint, Heartbeat, Link, NetError, TlsAcceptor, TlsConnector};
+use ract_net::{CertificateFault, Endpoint, Heartbeat, Link, NetError, TlsAcceptor, TlsConnector, Waiter};
 use ract_remote::{MAX_CLIENT_MESSAGE_BYTES, MAX_MESSAGE_BYTES};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -788,4 +788,42 @@ fn a_link_may_be_moved_to_another_thread_and_an_acceptor_shared() {
     sent::<Link>();
     shared::<TlsAcceptor>();
     shared::<TlsConnector>();
+}
+
+/// A `Waiter` looks at the socket alone, so nothing may be left behind in the TLS library when it sleeps: neither what it
+/// has decrypted nor what the socket had no room for.
+#[test]
+fn both_ends_may_sleep_until_the_socket_has_something() {
+    const ROUNDS: usize = 12;
+    let (server, client) = any_pair();
+    // Small ones, and ones that fill the socket. A server takes only small ones.
+    let run = |mut link: Link, large: usize, theirs: usize| {
+        let size = move |round: usize, large: usize| if round % 3 == 2 { large } else { 1 + round };
+        move || {
+            let waiter = Waiter::new().unwrap();
+            let began = Instant::now();
+            for round in 0..ROUNDS {
+                link.queue(vec![round as u8; size(round, large)]);
+                let mut got = false;
+                while !got || !link.is_idle() {
+                    link.service().unwrap();
+                    if !got {
+                        if let Some(bytes) = link.recv().unwrap() {
+                            assert!(bytes.len() == size(round, theirs) && bytes.iter().all(|byte| *byte == round as u8));
+                            got = true;
+                            continue;
+                        }
+                    }
+                    if !got || !link.is_idle() {
+                        waiter.wait(Some((&link, !got)), PATIENCE);
+                    }
+                    assert!(began.elapsed() < PATIENCE, "asleep in round {round}");
+                }
+            }
+            link
+        }
+    };
+    let (large, small) = (6 << 20, MAX_CLIENT_MESSAGE_BYTES);
+    let (server, client) = (thread::spawn(run(server, large, small)), thread::spawn(run(client, small, large)));
+    drop((server.join().unwrap(), client.join().unwrap()));
 }

@@ -12,6 +12,7 @@ use rquickjs::{Ctx, Function, JsLifetime, Object, Result as QjsResult, TypedArra
 
 use crate::bridge::RenderState;
 use crate::qjs::{arr_get, arr_len, format_error, get_str, throw_err, throw_type, val_to_f64, val_to_str};
+use crate::wake::Waker;
 
 impl RenderState {
     /// `mount` is the element's mount id (0 for none), which `remote_image` asks to load a missing image. A background
@@ -775,9 +776,11 @@ fn native_image_bytes<'js>(ctx: Ctx<'js>, url: String, content_type: String, byt
         .ok_or_else(|| throw_err(&ctx, "Detached Uint8Array"))?
         .to_vec();
     let queue = with_images(&ctx, |c| Arc::clone(&c.queue));
+    let waker = Waker::here();
     std::thread::spawn(move || {
         let decoded = decode_remote_image(&data, &content_type);
         push_reply(&queue, ImageReply { url, decoded });
+        waker.wake();
     });
     Ok(())
 }
@@ -814,6 +817,11 @@ fn push_reply(queue: &Mutex<Vec<ImageReply>>, reply: ImageReply) {
     if let Ok(mut q) = queue.lock() {
         q.push(reply);
     }
+}
+
+/// Whether `tick_images` has something to do.
+pub(crate) fn images_waiting(ctx: &Ctx<'_>) -> bool {
+    with_images(ctx, |c| c.flush || c.queue.lock().is_ok_and(|queue| !queue.is_empty()))
 }
 
 /// Settles the loads that finished since the last tick and delivers the events web_apis.js queued. JsEngine::tick

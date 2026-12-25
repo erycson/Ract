@@ -645,6 +645,7 @@ fn apply_visual_property(style: &mut Style, prop: &str, val: &str) -> bool {
         }
         "visibility" => {
             style.visibility_hidden = val == "hidden" || val == "collapse";
+            style.visibility_visible = val == "visible" || val == "initial";
         }
         "transform" => {
             if let Some(start) = val.find("rotate(") {

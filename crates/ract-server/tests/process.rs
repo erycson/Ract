@@ -486,6 +486,42 @@ fn an_app_that_passes_its_javascript_memory_is_ended_with_that_reason() {
     }
 }
 
+/// Boxes of every kind, one in another, as many as its buttons say.
+const DEEP_APP: &str = r#"
+    const e = React.createElement;
+    const sheet = document.createElement("style");
+    sheet.textContent = ".b::before { content: 'x'; display: block } .grid { display: grid } .view { overflow-y: auto; height: 90% }";
+    document.head.appendChild(sheet);
+    const TAGS = ["table", "tbody", "tr", "td", "div", "div", "button", "div"];
+    const NAMES = ["b", "b", "b", "b", "b grid", "b view", "b", "b"];
+    function App() {
+        const [count, setCount] = React.useState(0);
+        const [levels, setLevels] = React.useState(1);
+        let node = e("span", null, "Inside");
+        for (let i = levels - 1; i >= 0; i--) node = e(TAGS[i % 8], { className: NAMES[i % 8] }, node);
+        return e("div", null,
+            e("span", null, "Count " + count),
+            e("span", null, "Levels " + levels),
+            e("button", { onClick: () => setCount(count + 1) }, "Click"),
+            e("button", { onClick: () => setLevels(440) }, "Deep"),
+            e("button", { onClick: () => setLevels(700) }, "Deeper"),
+            node);
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(e(App));
+"#;
+
+#[test]
+fn an_app_with_a_screen_near_the_depth_limit_draws_and_one_past_it_is_ended_with_that_reason() {
+    for mode in MODES {
+        let server = Server::start_app(&format!("deep-{mode}"), DEEP_APP, &["--isolation", mode], &[]);
+        let mut deep = counting(&server);
+        deep.click(1, "Deep");
+        deep.wait_for_text("Levels 440");
+        drop(deep);
+        ends_alone(&server, "Deeper", "nested too deep");
+    }
+}
+
 #[test]
 fn an_app_that_does_not_yield_is_ended_after_the_turn_limit() {
     for mode in MODES {

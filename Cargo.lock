@@ -232,6 +232,7 @@ dependencies = [
  "aura-pal-desktop",
  "aura-pal-win32",
  "aura-render",
+ "serde",
  "taffy",
  "windows 0.58.0",
 ]
@@ -3284,6 +3285,7 @@ dependencies = [
  "rustls",
  "rustls-platform-verifier",
  "tungstenite",
+ "windows 0.58.0",
 ]
 
 [[package]]

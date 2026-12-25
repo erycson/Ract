@@ -4,12 +4,16 @@
 use std::collections::HashMap;
 
 use aura_core::events::HitTarget;
+use aura_core::scrolling::{ScrollAction, ScrollAlign, ScrollRequest};
 use aura_core::{
     ClickHandler, ComputedRect, Element, Handler, ImageProps, PointerHandler, PointerKind, SelectInfo, Style, TextChangeHandler,
 };
 use ract_remote::tree::{ActKind, Image, Node, NodeHash, Run, Select, Target, Tree, TreeBuilder};
-use ract_remote::tree::{PointerKind as WireKind, StyleId};
+use ract_remote::tree::{PointerKind as WireKind, Scroll, ScrollAction as WireAction, ScrollAlign as WireAlign, StyleId};
 use ract_remote::{AssetPolicy, ImageSender, ServerMsg};
+
+// The deepest screen drawn is the deepest tree a client takes.
+const _: () = assert!(aura_core::depth::MAX_DEPTH == ract_remote::tree::MAX_TREE_DEPTH as usize);
 
 /// A closure of the screen, with what its call needs from the server's side.
 enum Action {
@@ -138,6 +142,23 @@ fn contents(style: &Style) -> bool {
     style.display == aura_core::DisplayMode::Contents
 }
 
+/// A scroll of the app's as the client gets it. An offset may be any number of the app's: one that is none is 0 to a browser,
+/// and an infinite one is past the end.
+pub(crate) fn wire_scroll(request: &ScrollRequest) -> Scroll {
+    let offset = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(f32::MIN, f32::MAX) };
+    let align = |align| match align {
+        ScrollAlign::Start => WireAlign::Start,
+        ScrollAlign::Center => WireAlign::Center,
+        ScrollAlign::End => WireAlign::End,
+        ScrollAlign::Nearest => WireAlign::Nearest,
+    };
+    let action = match request.action {
+        ScrollAction::To { top, left } => WireAction::To { top: top.map(offset), left: left.map(offset) },
+        ScrollAction::IntoView { block, inline } => WireAction::IntoView { block: align(block), inline: align(inline) },
+    };
+    Scroll { seq: request.seq, key: request.key, action }
+}
+
 impl Walk<'_> {
     /// Adds `el` and all it holds. None when the engine makes no box of it.
     fn node(&mut self, el: &Element) -> Option<NodeHash> {
@@ -241,6 +262,7 @@ impl Walk<'_> {
                 let make = || Action::Pointer(spec.handler.clone(), spec.kinds);
                 Node::Pointer { child, key: spec.key, kinds: spec.kinds, target: self.handlers.add(&spec.handler, same, make) }
             }
+            Element::Anchor(inner, key) => Node::Anchor { child: self.node(inner)?, key: *key },
         };
         Some(self.builder.node(node))
     }

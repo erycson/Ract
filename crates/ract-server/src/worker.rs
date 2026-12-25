@@ -9,11 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_dom::session::Session;
-use ract_dom::{Fault, JsLimits};
+use ract_dom::{Fault, JsLimits, STACK_BYTES};
+use ract_net::Waiter;
 use ract_remote::Resume;
 
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, ALIVE_EVERY};
-use crate::{first_screen, serve_session, welcome, Stop, Transport, CONNECTION_STACK};
+use crate::{first_screen, serve_session, welcome, Stop, Transport};
 
 /// The messages of the supervisor read ahead of the session. Past them they wait in the pipe, and then in the supervisor.
 const READ_AHEAD: usize = 64;
@@ -27,6 +28,8 @@ const TURN_PULSE_EVERY: Duration = Duration::from_millis(100);
 pub fn run_worker() -> Result<(), String> {
     let (stdin, stdout) = take_pipes().map_err(|e| format!("no pipes to the server: {e}"))?;
     let (tx, rx) = mpsc::sync_channel(READ_AHEAD);
+    let waiter = Waiter::new().map_err(|e| format!("nothing to wait on: {e}"))?;
+    let arrived = waiter.waker();
     let spawned = thread::Builder::new().name("ract-from-server".to_string()).spawn(move || {
         let mut stdin = BufReader::new(stdin);
         loop {
@@ -35,6 +38,7 @@ pub fn run_worker() -> Result<(), String> {
                     if tx.send(msg).is_err() {
                         return;
                     }
+                    arrived.wake();
                 }
                 // The server is gone, so the session is over, whatever its app is doing.
                 Ok(None) => std::process::exit(0),
@@ -46,7 +50,7 @@ pub fn run_worker() -> Result<(), String> {
         }
     });
     spawned.map_err(|e| format!("no thread for the pipe: {e}"))?;
-    let session = thread::Builder::new().name("ract-session".to_string()).stack_size(CONNECTION_STACK);
+    let session = thread::Builder::new().name("ract-session".to_string()).stack_size(STACK_BYTES);
     let ran = session.spawn(move || {
         // Each turn of the app's JavaScript is within its limit, which is below the supervisor's patience; several in
         // one round of the session loop need not be. So the supervisor also hears of the thread between turns.
@@ -59,7 +63,10 @@ pub fn run_worker() -> Result<(), String> {
                 let _ = pipe::write(&mut pulse, &FromWorker::Alive);
             }
         });
+        let waker = waiter.waker();
+        ract_dom::on_work(move || waker.wake());
         let mut client = PipeEnd {
+            waiter,
             from: rx,
             to: BufWriter::new(stdout),
             outbox: VecDeque::new(),
@@ -135,6 +142,8 @@ fn to_usize(limit: u64) -> usize {
 
 /// The pipe to the supervisor, which stands for the client. The supervisor keeps the client's heartbeat and its rate.
 struct PipeEnd {
+    /// Woken by the thread that reads the pipe, and by the engine's other threads.
+    waiter: Waiter,
     from: mpsc::Receiver<ToWorker>,
     to: BufWriter<File>,
     outbox: VecDeque<Vec<u8>>,
@@ -201,6 +210,12 @@ impl Transport for PipeEnd {
             pipe::write(&mut self.to, &FromWorker::Alive).map_err(|e| Stop::Failed(e.to_string()))?;
         }
         Ok(())
+    }
+
+    fn wait(&mut self, until: Option<Instant>) {
+        let alive = ALIVE_EVERY.saturating_sub(self.said_alive.elapsed());
+        let limit = until.map_or(alive, |until| alive.min(until.saturating_duration_since(Instant::now())));
+        self.waiter.wait(None, limit);
     }
 
     fn refuse(&mut self, reason: &str) {

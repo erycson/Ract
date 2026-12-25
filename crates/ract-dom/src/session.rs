@@ -9,15 +9,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 
 use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::{ElementState, HookContext, MouseButton, Element, TextFonts, WindowEvent};
 use ract_remote::{
-    tree::{ActKind, Tree, TreeSender},
+    tree::{ActKind, Scroll, Tree, TreeSender, MAX_UPDATE_SCROLLS},
     Act, AssetPolicy, Button, Cmd, Digest, Event, FrameSender, ImageSender, InputEvent, InputGate, PointerMode, ServerMsg, WireError,
 };
 
-use crate::screen_tree::{screen_of, Handlers};
+use crate::screen_tree::{screen_of, wire_scroll, Handlers};
 use crate::{
     engine_root, find_asset, read_asset_at, startup_fonts, tick_app, AppHost, AppSource, Fault, JsEngine, JsLimits,
 };
@@ -67,6 +68,8 @@ pub struct Session {
     handlers: Handlers,
     /// Whether the app reads the box of a node of the last screen, so the session lays it out.
     measured: bool,
+    /// The scrolls the app has asked for since the last `next_tree`, which sends them with its tree.
+    scrolls: Vec<Scroll>,
     /// The images met in the renders since the last `next_tree`, which sends them ahead of its tree.
     tree_images: Vec<ServerMsg>,
     /// The highest input number a `TreeUpdate` or an `Ack` has told the client of.
@@ -196,6 +199,7 @@ impl Session {
             tree: None,
             handlers: Handlers::default(),
             measured: false,
+            scrolls: Vec::new(),
             tree_images: Vec::new(),
             acked: 0,
             scrolled: false,
@@ -251,7 +255,8 @@ impl Session {
     }
 
     /// Starts the connection again from nothing, as a resumed client needs it: every font is sent again, every image is
-    /// sent again, and the next frame is a full one. The app's state is kept, and so is the input gate.
+    /// sent again, and the next frame is a full one. The app's state is kept, and so is the input gate. A scroll the app asked
+    /// for is sent once, so one that went out before is not sent again, and one that did not goes with the next tree.
     pub fn resync(&mut self) {
         self.images = ImageSender::default();
         self.frames = FrameSender::default();
@@ -400,6 +405,12 @@ impl Session {
         tick_app(&self.host)
     }
 
+    /// When `pump` next has something to do. `None` when only an input or another thread can give it work: the latter
+    /// says so through `on_work`.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.host.current().borrow_mut().next_due()
+    }
+
     /// The messages that bring the client up to the app as it is now, in the order to send them: the fonts registered
     /// since the last call (all of them after `resync`), the images the client has not been sent yet, and the frame. The frame is numbered even when
     /// nothing changed, so the client never sees a gap. Call it only when the messages will be sent: each call moves the
@@ -451,7 +462,7 @@ impl Session {
         let mut out = self.assets_first(images);
         let ran = self.gate.last();
         let tree = self.tree.as_ref().expect("built above when there was none");
-        match self.trees.update(tree, ran) {
+        match self.trees.update_and_scroll(tree, ran, std::mem::take(&mut self.scrolls)) {
             Ok(Some(update)) => out.push(ServerMsg::Tree(update)),
             Ok(None) if ran > self.acked => out.push(ServerMsg::Ack { seq: ran }),
             Ok(None) => {}
@@ -484,11 +495,17 @@ impl Session {
             }
         }
         if self.measured && (changed || self.scrolled) {
-            // Only the boxes are wanted, so nothing is painted: the hover, the focus and the targets are the client's.
+            // Only the boxes are wanted, so nothing is painted: the hover, the focus and the targets are the client's. The app's
+            // scrolls are made here too, so that the app reads where they lead before the client has answered with the place.
             let views = self.frame.measure(&root, &mut text, self.size, self.scale);
             self.scroll_limits = views.into_iter().collect();
             self.frame.interaction.scroll_offsets.borrow_mut().retain(|id, _| self.scroll_limits.contains_key(id));
+            self.scrolls.extend(self.frame.applied_scrolls().iter().map(wire_scroll));
+        } else {
+            self.scrolls.extend(self.frame.cx.take_scroll_requests().iter().map(wire_scroll));
         }
+        let over = self.scrolls.len().saturating_sub(MAX_UPDATE_SCROLLS);
+        self.scrolls.drain(..over);
         self.scrolled = false;
     }
 

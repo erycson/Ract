@@ -20,6 +20,7 @@
 //! | encoding of a style, image URLs apart | `MAX_STYLE_BYTES`, 16 KiB |
 //! | `before_style` levels of a style | `MAX_STYLE_LEVELS`, 64 |
 //! | new styles of an update | `MAX_UPDATE_STYLES`, 65 536 |
+//! | scrolls of an update, past which the oldest are dropped | `MAX_UPDATE_SCROLLS`, 1024 |
 //!
 //! From the client, a text inserted by one act is at most `MAX_CHANGE_BYTES` (60 KiB; a longer paste goes in several acts),
 //! and so is the value of an option chosen; a key name is at most `MAX_KEY_BYTES`.
@@ -65,6 +66,8 @@ const _: () = assert!(size_of::<Style>() as u64 <= STYLE_BYTES);
 /// The most nodes and styles of one update.
 pub const MAX_UPDATE_NODES: usize = MAX_TREE_ITEMS as usize;
 pub const MAX_UPDATE_STYLES: usize = 65_536;
+/// The most scrolls of one update.
+pub const MAX_UPDATE_SCROLLS: usize = 1024;
 /// The largest encoding of a style without its image URLs, and the most `before_style` levels of one. The bytes leave room
 /// for a long `grid-template-areas` or some 350 gradients, and bound the recursion of the decoder (see `wire_styles`).
 pub const MAX_STYLE_BYTES: usize = 16 * 1024;
@@ -176,10 +179,8 @@ pub enum Node {
         children: Vec<NodeHash>,
         select: Option<Select>,
     },
-    /// The client owns where a view stands, and tells the server with `Event::Scroll`.
-    /// shortcut: a scroll the app writes (`scrollTop`, `scrollIntoView`) does nothing in the engine, in a local window too, so
-    /// none is sent. When the engine has it, send the offset here with the number of the write, and have the client apply each
-    /// number once: a later screen with the same number then leaves the user's own scrolling alone.
+    /// The client owns where a view stands, and tells the server with `Event::Scroll`. A scroll the app asks for is no part of
+    /// the view, as it moves it once: it goes in `TreeUpdate::scrolls`.
     ScrollView {
         id: String,
         style: StyleId,
@@ -214,6 +215,11 @@ pub enum Node {
         kinds: u8,
         target: Target,
     },
+    /// The box a scroll request names by `key`.
+    Anchor {
+        child: NodeHash,
+        key: u64,
+    },
 }
 
 /// Calls `$f` on each style id of a node, in a fixed order. A macro, so that it serves `&Node` and `&mut Node`.
@@ -247,7 +253,7 @@ macro_rules! visit_styles {
                 let Image { style, .. } = image;
                 $f(style);
             }
-            Node::Fragment(_) | Node::Measured { .. } | Node::Pointer { .. } => {}
+            Node::Fragment(_) | Node::Measured { .. } | Node::Pointer { .. } | Node::Anchor { .. } => {}
         }
     };
 }
@@ -260,9 +266,10 @@ impl Node {
             | Node::Button { children, .. }
             | Node::ScrollView { children, .. }
             | Node::Fragment(children) => children,
-            Node::Measured { child, .. } | Node::Background { child, .. } | Node::Pointer { child, .. } => {
-                std::slice::from_ref(child)
-            }
+            Node::Measured { child, .. }
+            | Node::Background { child, .. }
+            | Node::Pointer { child, .. }
+            | Node::Anchor { child, .. } => std::slice::from_ref(child),
             Node::Span { .. } | Node::Paragraph { .. } | Node::TextInput { .. } | Node::Image(_) => &[],
         }
     }
@@ -513,7 +520,45 @@ fn finite_sides<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f32; 4], 
     sides.iter().all(|v| v.is_finite()).then_some(sides).ok_or_else(|| D::Error::custom("a number that is not finite"))
 }
 
-/// An update of the client's screen tree: what it lacks of the tree under `root`.
+/// One scroll the app asked for (`aura_core::scrolling::ScrollRequest`), as the app asked for it: an offset past the end of
+/// the content, or a box to show. The client resolves it, as only its layout has the sizes the user sees.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Scroll {
+    /// Grows with each scroll of a session. The client applies a number once.
+    pub seq: u64,
+    /// The `Node::Anchor` the scroll names, or 0 for the document.
+    pub key: u64,
+    pub action: ScrollAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ScrollAction {
+    To {
+        #[serde(deserialize_with = "finite_offset")]
+        top: Option<f32>,
+        #[serde(deserialize_with = "finite_offset")]
+        left: Option<f32>,
+    },
+    IntoView {
+        block: ScrollAlign,
+        inline: ScrollAlign,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollAlign {
+    Start,
+    Center,
+    End,
+    Nearest,
+}
+
+fn finite_offset<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f32>, D::Error> {
+    let offset = Option::<f32>::deserialize(deserializer)?;
+    offset.is_none_or(f32::is_finite).then_some(offset).ok_or_else(|| D::Error::custom("a number that is not finite"))
+}
+
+/// An update of the client's screen tree: what it lacks of the tree under `root`, and the scrolls to make on it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TreeUpdate {
     /// The number of this screen, one more each time, which an `Act` names as its `frame`.
@@ -530,6 +575,10 @@ pub struct TreeUpdate {
     /// The nodes the client lacks, each after its children.
     #[serde(deserialize_with = "bounded::<_, _, MAX_UPDATE_NODES>")]
     pub nodes: Vec<(NodeHash, Node)>,
+    /// The scrolls the app asked for since the last update, in order. The client makes each one once, on its first layout of
+    /// this screen. An update that carries one may change nothing else.
+    #[serde(deserialize_with = "bounded::<_, _, MAX_UPDATE_SCROLLS>")]
+    pub scrolls: Vec<Scroll>,
 }
 
 /// `Style` holds a `Box<Style>` (`before_style`), so decoding one recurses as deep as its bytes say. Each style therefore
@@ -888,7 +937,12 @@ impl TreeSender {
     /// must get every update returned, in order: an update that cannot be sent is followed by `reset`. A tree that breaks a
     /// limit is an error and changes nothing. `acked` goes in the update as it is.
     pub fn update(&mut self, tree: &Tree, acked: u64) -> Result<Option<TreeUpdate>, WireError> {
-        if !self.reset && self.held.roots.back() == Some(&tree.root) {
+        self.update_and_scroll(tree, acked, Vec::new())
+    }
+
+    /// `update` with the scrolls the app asked for, which go out even when the screen is the same.
+    pub fn update_and_scroll(&mut self, tree: &Tree, acked: u64, scrolls: Vec<Scroll>) -> Result<Option<TreeUpdate>, WireError> {
+        if scrolls.is_empty() && !self.reset && self.held.roots.back() == Some(&tree.root) {
             return Ok(None);
         }
         // A tree adds at most as many styles as it has: ids that would run out start again.
@@ -965,7 +1019,7 @@ impl TreeSender {
         debug_assert!(self.ids.iter().all(|(hash, id)| self.held.styles[id].0.hash == *hash));
         self.seq += 1;
         let reset = std::mem::take(&mut self.reset);
-        Ok(Some(TreeUpdate { seq: self.seq, reset, acked, root: tree.root, styles: new_styles, nodes }))
+        Ok(Some(TreeUpdate { seq: self.seq, reset, acked, root: tree.root, styles: new_styles, nodes, scrolls }))
     }
 
     /// How many nodes the client holds.
@@ -989,7 +1043,7 @@ pub struct TreeStore {
 impl TreeStore {
     /// Takes the next update. A refused update changes nothing.
     pub fn apply(&mut self, update: TreeUpdate) -> Result<(), WireError> {
-        let TreeUpdate { seq, reset, acked: _, root, styles, nodes } = update;
+        let TreeUpdate { seq, reset, acked: _, root, styles, nodes, scrolls } = update;
         if reset {
             let mut fresh = Retained::default();
             fresh.admit(root, styles, nodes).map_err(WireError::BadTree)?;
@@ -999,7 +1053,7 @@ impl TreeStore {
             if seq != expected {
                 return Err(WireError::OutOfOrder { expected, got: seq });
             }
-            if self.held.roots.back() == Some(&root) {
+            if scrolls.is_empty() && self.held.roots.back() == Some(&root) {
                 return Err(WireError::BadTree("an update that changes nothing"));
             }
             self.held.admit(root, styles, nodes).map_err(WireError::BadTree)?;
@@ -1099,6 +1153,7 @@ mod tests {
             Node::Measured { child: H, layout: T },
             Node::Background { child: H, image },
             Node::Pointer { child: H, key: 7, kinds: 3, target: T },
+            Node::Anchor { child: H, key: 7 },
         ]
     }
 
@@ -1249,6 +1304,7 @@ mod tests {
                     edit(&|n| *n = Node::Pointer { child: H, key: 7, kinds: 1, target: T });
                     edit(&|n| *n = Node::Pointer { child: H, key: 7, kinds: 3, target: Target(1) });
                 }
+                Node::Anchor { .. } => edit(&|n| *n = Node::Anchor { child: H, key: 8 }),
             }
         }
         let hashes: HashSet<NodeHash> = all.iter().map(|n| hash_of(n.clone(), &Style::default(), &red())).collect();
@@ -1389,6 +1445,27 @@ mod tests {
         let back = send(&mut sender, &mut store, &first).unwrap();
         assert!(back.nodes.is_empty());
         assert_shows(&store, &first);
+    }
+
+    #[test]
+    fn a_scroll_goes_with_a_screen_that_did_not_change() {
+        let (mut sender, mut store) = (TreeSender::default(), TreeStore::default());
+        let tree = rows_tree(2, |_| "row".into());
+        send(&mut sender, &mut store, &tree);
+        let scrolls = vec![
+            Scroll { seq: 1, key: 4, action: ScrollAction::To { top: Some(9.5), left: None } },
+            Scroll { seq: 2, key: 0, action: ScrollAction::IntoView { block: ScrollAlign::End, inline: ScrollAlign::Nearest } },
+        ];
+        let update = sender.update_and_scroll(&tree, 0, scrolls.clone()).unwrap().expect("the scrolls");
+        let back: TreeUpdate = decode(&encode(&update).unwrap()).unwrap();
+        assert_eq!((back.nodes.len(), &back.scrolls), (0, &scrolls));
+        store.apply(back).unwrap();
+        assert_shows(&store, &tree);
+
+        let refused = |scrolls| decode::<TreeUpdate>(&encode(&TreeUpdate { scrolls, ..update.clone() }).unwrap()).is_err();
+        assert!(refused(vec![Scroll { seq: 1, key: 4, action: ScrollAction::To { top: Some(f32::NAN), left: None } }]));
+        assert!(refused(vec![Scroll { seq: 1, key: 4, action: ScrollAction::To { top: None, left: Some(f32::INFINITY) } }]));
+        assert!(refused(vec![scrolls[0]; MAX_UPDATE_SCROLLS + 1]));
     }
 
     #[test]
@@ -1562,7 +1639,7 @@ mod tests {
 
     fn update(root: u8, styles: &[u32], nodes: Vec<(NodeHash, Node)>) -> TreeUpdate {
         let styles = styles.iter().map(|id| (StyleId(*id), Style::default())).collect();
-        TreeUpdate { seq: 2, reset: false, acked: 0, root: NodeHash([root; 16]), styles, nodes }
+        TreeUpdate { seq: 2, reset: false, acked: 0, root: NodeHash([root; 16]), styles, nodes, scrolls: Vec::new() }
     }
 
     #[test]
@@ -1629,7 +1706,7 @@ mod tests {
             nodes.iter_mut().for_each(|(_, node)| node.for_each_style_mut(|id| *id = StyleId(1)));
             let below = |hash: &NodeHash| std::iter::successors(Some(hash), |at| tree.nodes[*at].children().first()).count();
             nodes.sort_by_key(|(hash, _)| below(hash));
-            let update = TreeUpdate { seq: 1, reset: true, acked: 0, root, styles, nodes };
+            let update = TreeUpdate { seq: 1, reset: true, acked: 0, root, styles, nodes, scrolls: Vec::new() };
             let bytes = encode(&update).unwrap();
             assert!(bytes.len() < 20_000, "{name}: {} bytes", bytes.len());
             let mut store = TreeStore::default();

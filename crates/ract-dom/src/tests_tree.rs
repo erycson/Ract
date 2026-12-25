@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use aura_core::{ClickHandler, DisplayMode, Element, ImageProps, ScrollViewProps, Style, TextInputProps};
-use ract_remote::tree::{ActKind, Image, Node, NodeHash, PointerKind, StyleId, Target, TreeSender, TreeStore};
+use ract_remote::tree::{ActKind, Image, Node, NodeHash, PointerKind, Scroll, ScrollAction, ScrollAlign, StyleId, Target, TreeSender, TreeStore};
 use ract_remote::{encode, Act, AssetPolicy, Event, ImageSender, InputEvent, PointerMode, ServerMsg, TextEdit, TreeUpdate};
 
 use crate::create_react_engine_with_filename;
@@ -194,6 +194,10 @@ fn assert_same(el: &Element, store: &TreeStore, hash: &NodeHash) {
         }
         (Element::Pointer(inner, spec), Node::Pointer { child, key, kinds, .. }) => {
             assert_eq!((spec.key, spec.kinds), (*key, *kinds));
+            assert_same(inner, store, child);
+        }
+        (Element::Anchor(inner, key), Node::Anchor { child, key: sent }) => {
+            assert_eq!(key, sent);
             assert_same(inner, store, child);
         }
         (_, node) => panic!("another kind of node: {node:?}"),
@@ -596,6 +600,88 @@ fn a_scroll_is_kept_for_a_view_of_the_screen_and_raw_pointer_events_do_not_run()
     assert_eq!(session.layouts(), 0);
     assert_eq!(session.scroll_offset(&id), Some(12.0));
     assert_eq!(session.scroll_offset("no such view"), None);
+}
+
+/// Two buttons that scroll, one to an offset past the end and one to itself, in a view of a page nothing measures.
+const SCROLLER: &str = r#"
+    function App() {
+        return <div className="list">
+            <button onClick={(e) => e.currentTarget.parentElement.scrollTo(NaN, Infinity)}>End</button>
+            <button onClick={(e) => e.currentTarget.scrollIntoView({ block: "center" })}>Here</button>
+            <div>a</div><div>b</div><div>c</div>
+        </div>;
+    }
+"#;
+
+fn anchors(client: &Client) -> Vec<u64> {
+    let key = |node: &Node| match node {
+        Node::Anchor { key, .. } => Some(*key),
+        _ => None,
+    };
+    client.nodes().iter().filter_map(key).collect()
+}
+
+#[test]
+fn a_scroll_of_the_app_goes_once_with_the_box_it_names() {
+    let mut session = session(SCROLLER);
+    let mut client = Client::default();
+    assert!(client.take(&mut session).unwrap().scrolls.is_empty());
+
+    let (end, here) = (client.button(0), client.button(1));
+    client.act(&mut session, end, CLICK);
+    let first = client.take(&mut session).expect("a tree with the scroll").scrolls;
+    let [Scroll { seq, key, action: ScrollAction::To { top, .. } }] = first[..] else { panic!("{first:?}") };
+    assert_eq!((seq, top), (1, Some(f32::MAX)), "a number, as far as the wire goes");
+    assert_eq!(anchors(&client), [key]);
+    assert!(client.take(&mut session).is_none(), "sent once");
+
+    // The screen has the box marked by now, so the next scroll of it goes with no other change.
+    client.act(&mut session, end, CLICK);
+    client.act(&mut session, here, CLICK);
+    let update = client.take(&mut session).unwrap();
+    assert_eq!(update.scrolls.iter().map(|scroll| scroll.seq).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(update.scrolls[1].action, ScrollAction::IntoView { block: ScrollAlign::Center, inline: ScrollAlign::Nearest });
+    client.act(&mut session, end, CLICK);
+    let update = client.take(&mut session).unwrap();
+    assert_eq!((update.nodes.len(), update.scrolls.len()), (0, 1), "a scroll with nothing else changed");
+    assert_eq!(session.layouts(), 0, "the client makes the scrolls, so the server lays nothing out");
+}
+
+#[test]
+fn a_new_connection_gets_the_scrolls_that_did_not_go_out_and_no_other() {
+    let mut session = session(SCROLLER);
+    let mut client = Client::default();
+    client.take(&mut session);
+    let end = client.button(0);
+    client.act(&mut session, end, CLICK);
+    assert_eq!(client.take(&mut session).unwrap().scrolls.len(), 1);
+    session.resync();
+    assert!(client.take(&mut session).unwrap().scrolls.is_empty(), "the old scroll is not made again");
+    client.act(&mut session, end, CLICK);
+    session.resync();
+    assert_eq!(client.take(&mut session).unwrap().scrolls.len(), 1);
+}
+
+#[test]
+fn an_app_that_measures_reads_where_its_scroll_led_before_the_client_answers() {
+    let mut session = session(
+        r#"function App() {
+            const list = React.useRef(null);
+            const [at, setAt] = React.useState("?");
+            return <div><button onClick={() => { list.current.scrollTop = 1e6; }}>End</button>
+                <button onClick={() => setAt(Math.round(list.current.scrollTop))}>Read</button><span>{`At ${at}`}</span>
+                <div className="list" ref={list}><div style={{ height: 100, flexShrink: 0 }}>a</div></div></div>;
+        }"#,
+    );
+    let mut client = Client::default();
+    client.take(&mut session);
+    let (end, read) = (client.button(0), client.button(1));
+    client.act(&mut session, end, CLICK);
+    assert_eq!(client.take(&mut session).unwrap().scrolls.len(), 1);
+    client.act(&mut session, read, CLICK);
+    client.take(&mut session);
+    // 100 px of content and the 12 of the view's tail, in a view of 40.
+    assert!(client.texts().contains(&"At 72".to_string()), "{:?}", client.texts());
 }
 
 #[test]

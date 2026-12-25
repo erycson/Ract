@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link};
-use ract_remote::{decode, encode, Button, ClientMsg, Event, InputEvent, Mirror, Resume, ServerMsg, Token, PROTOCOL_VERSION};
+use ract_remote::{decode, encode, Assembler, Button, ClientMsg, Event, InputEvent, Mirror, Resume, ServerMsg, Token, PROTOCOL_VERSION};
 
 /// What the server said about a connection's session in its welcome.
 pub struct Welcome {
@@ -23,6 +23,7 @@ pub struct Peer {
     pub link: Link,
     pub mirror: Mirror,
     pub heartbeat: Heartbeat,
+    assembler: Assembler,
 }
 
 impl Peer {
@@ -30,7 +31,7 @@ impl Peer {
     /// does for a token that is live.
     pub fn connect(addr: SocketAddr, resume: Option<Token>) -> Result<(Peer, Welcome), String> {
         let link = Link::connect(addr).map_err(|e| e.to_string())?;
-        let mut peer = Peer { link, mirror: Mirror::default(), heartbeat: Heartbeat::default() };
+        let mut peer = Peer { link, mirror: Mirror::default(), heartbeat: Heartbeat::default(), assembler: Assembler::new(usize::MAX) };
         let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume, max_asset_bytes: u64::MAX };
         peer.link.queue(encode(&hello).map_err(|e| e.to_string())?);
         // The app starts before the welcome, and may take the whole of its turn limit to do it. `ract-client` waits longer.
@@ -45,7 +46,7 @@ impl Peer {
         }
     }
 
-    /// The next message from the server, or `None` if none came before `deadline`. The socket is serviced and the heartbeat
+    /// The next whole message from the server, or `None` if none came before `deadline`. The socket is serviced and the heartbeat
     /// kept on every call, as a live client does.
     pub fn next(&mut self, deadline: Instant) -> Result<Option<ServerMsg>, String> {
         loop {
@@ -53,7 +54,10 @@ impl Peer {
             self.link.keep_alive(self.heartbeat).map_err(|e| e.to_string())?;
             if let Some(bytes) = self.link.recv().map_err(|e| e.to_string())? {
                 let msg: ServerMsg = decode(&bytes).map_err(|e| e.to_string())?;
-                return Ok(Some(msg));
+                match self.assembler.take(msg).map_err(|e| e.to_string())? {
+                    Some(msg) => return Ok(Some(msg)),
+                    None => continue,
+                }
             }
             if Instant::now() >= deadline {
                 return Ok(None);

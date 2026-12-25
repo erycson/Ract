@@ -62,6 +62,8 @@ pub(crate) struct BuiltNode {
     pub taffy_id: NodeId,
     pub on_layout: Option<LayoutHandler>,
     pub on_pointer: Option<PointerSpec>,
+    /// The key a scroll request names this box by.
+    pub scroll_key: Option<u64>,
     pub background: Option<ImageProps>,
     pub kind: BuiltKind,
     pub children: Vec<BuiltNode>,
@@ -103,6 +105,15 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
             if let [node] = nodes.as_mut_slice() {
                 if !is_contents(element) {
                     box_node(node, element).on_pointer = Some(spec.clone());
+                }
+            }
+            nodes
+        }
+        Element::Anchor(element, key) => {
+            let mut nodes = build_taffy_node(tree, element, vp);
+            if let [node] = nodes.as_mut_slice() {
+                if !is_contents(element) {
+                    box_node(node, element).scroll_key = Some(*key);
                 }
             }
             nodes
@@ -206,6 +217,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                 taffy_id,
                 on_layout: None,
                 on_pointer: None,
+                scroll_key: None,
                 background: None,
                 kind: BuiltKind::Quad {
                     style: style.clone(),
@@ -234,6 +246,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                 taffy_id,
                 on_layout: None,
                 on_pointer: None,
+                scroll_key: None,
                 background: None,
                 kind: BuiltKind::Scroll {
                     id: props.id.clone(),
@@ -268,6 +281,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                 taffy_id,
                 on_layout: None,
                 on_pointer: None,
+                scroll_key: None,
                 background: None,
                 kind: BuiltKind::TextInput {
                     id: props.id.clone(),
@@ -314,6 +328,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                 taffy_id,
                 on_layout: None,
                 on_pointer: None,
+                scroll_key: None,
                 background: None,
                 kind: BuiltKind::Image {
                     key: props.key,
@@ -364,6 +379,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                 taffy_id,
                 on_layout: None,
                 on_pointer: None,
+                scroll_key: None,
                 background: None,
                 kind: BuiltKind::Paragraph {
                     style: style.clone(),
@@ -408,6 +424,7 @@ pub(crate) fn build_taffy_node(tree: &mut CalcTree<TextMeasure>, el: &Element, v
                 taffy_id,
                 on_layout: None,
                 on_pointer: None,
+                scroll_key: None,
                 background: None,
                 kind: BuiltKind::Text {
                     text: text.clone(),
@@ -553,6 +570,7 @@ fn contents_text_style(style: &Style) -> Style {
         text_overflow_ellipsis: style.text_overflow_ellipsis,
         white_space_nowrap: style.white_space_nowrap,
         visibility_hidden: style.visibility_hidden,
+        visibility_visible: style.visibility_visible,
         ..Style::default()
     }
 }
@@ -567,7 +585,7 @@ fn element_style(el: &Element) -> Option<&Style> {
         Element::ScrollView(props) => Some(&props.style),
         Element::TextInput(props) => Some(&props.style),
         Element::Image(props) => Some(&props.style),
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => element_style(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => element_style(inner),
         Element::Fragment(_) => None,
     }
 }
@@ -575,7 +593,7 @@ fn element_style(el: &Element) -> Option<&Style> {
 fn children_of(el: &Element) -> &[Element] {
     match el {
         Element::Div { children, .. } | Element::Button { children, .. } => children,
-        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Background(inner, _) => children_of(inner),
+        Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) | Element::Background(inner, _) => children_of(inner),
         _ => &[],
     }
 }
@@ -798,13 +816,13 @@ fn align_cell(tree: &mut CalcTree<TextMeasure>, id: NodeId, align: Align) {
 /// A paragraph cell is two boxes. The box keeps the cell's padding, border, background and size, is a column, and is
 /// what the vertical-align centres. The text inside it keeps the inline layout and paints no box of its own.
 fn split_paragraph_cell(tree: &mut CalcTree<TextMeasure>, node: BuiltNode) -> BuiltNode {
-    let BuiltNode { taffy_id: text_id, on_layout, on_pointer, background, kind, children } = node;
+    let BuiltNode { taffy_id: text_id, on_layout, on_pointer, scroll_key, background, kind, children } = node;
     let BuiltKind::Paragraph { style, runs, on_click } = kind else {
-        return BuiltNode { taffy_id: text_id, on_layout, on_pointer, background, kind, children };
+        return BuiltNode { taffy_id: text_id, on_layout, on_pointer, scroll_key, background, kind, children };
     };
     let Ok(mut text) = tree.style(text_id).cloned() else {
         let kind = BuiltKind::Paragraph { style, runs, on_click };
-        return BuiltNode { taffy_id: text_id, on_layout, on_pointer, background, kind, children };
+        return BuiltNode { taffy_id: text_id, on_layout, on_pointer, scroll_key, background, kind, children };
     };
     let zero = taffy::style::LengthPercentage::length(0.0);
     let zero_auto = taffy::style::LengthPercentageAuto::length(0.0);
@@ -832,6 +850,7 @@ fn split_paragraph_cell(tree: &mut CalcTree<TextMeasure>, node: BuiltNode) -> Bu
         taffy_id: text_id,
         on_layout: None,
         on_pointer: None,
+        scroll_key: None,
         background: None,
         kind: BuiltKind::Paragraph { style: text_style, runs, on_click: None },
         children: Vec::new(),
@@ -840,6 +859,7 @@ fn split_paragraph_cell(tree: &mut CalcTree<TextMeasure>, node: BuiltNode) -> Bu
         taffy_id: box_id,
         on_layout,
         on_pointer,
+        scroll_key,
         background,
         kind: BuiltKind::Quad { style, hover_style: None, ancestor_hover_style: None, hover_anchor: false, on_click, select: None },
         children: vec![text_node],
@@ -865,6 +885,7 @@ struct PartBox<'a> {
     background: Option<&'a ImageProps>,
     on_layout: Option<&'a LayoutHandler>,
     on_pointer: Option<&'a PointerSpec>,
+    scroll_key: Option<u64>,
 }
 
 fn part_box(el: &Element) -> Option<PartBox<'_>> {
@@ -883,7 +904,9 @@ fn part_box(el: &Element) -> Option<PartBox<'_>> {
             background: None,
             on_layout: None,
             on_pointer: None,
+            scroll_key: None,
         }),
+        Element::Anchor(inner, key) => part_box(inner).map(|part| PartBox { scroll_key: Some(*key), ..part }),
         Element::Background(inner, image) => part_box(inner).map(|part| PartBox { background: Some(image), ..part }),
         Element::Measured(inner, handler) => part_box(inner).map(|part| PartBox { on_layout: Some(handler), ..part }),
         Element::Pointer(inner, spec) => part_box(inner).map(|part| PartBox { on_pointer: Some(spec), ..part }),
@@ -916,7 +939,7 @@ fn part_box_node(
     // A box a layout callback or a pointer handler watches is kept even when it paints nothing, so a synchronous read of the
     // row gets its rect, and the pointer finds its box.
     let paints = paints_box(part.style) || part.background.is_some() || part.on_click.is_some() || part.hover_style.is_some();
-    if !paints && part.on_layout.is_none() && part.on_pointer.is_none() {
+    if !paints && part.on_layout.is_none() && part.on_pointer.is_none() && part.scroll_key.is_none() {
         return None;
     }
     let taffy_id = tree.new_leaf(taffy::Style::default()).unwrap();
@@ -925,6 +948,7 @@ fn part_box_node(
         taffy_id,
         on_layout: part.on_layout.cloned(),
         on_pointer: part.on_pointer.cloned(),
+        scroll_key: part.scroll_key,
         background: part.background.cloned(),
         kind: BuiltKind::Quad {
             style: part.style.clone(),
@@ -993,6 +1017,7 @@ fn shrink_table(tree: &mut CalcTree<TextMeasure>, style: &Style, table: BuiltNod
         taffy_id,
         on_layout: None,
         on_pointer: None,
+        scroll_key: None,
         background: None,
         kind: BuiltKind::Quad {
             select: None,
@@ -1026,6 +1051,7 @@ fn block_table(
         taffy_id,
         on_layout: None,
         on_pointer: None,
+        scroll_key: None,
         background: None,
         kind: BuiltKind::Quad {
             select: None,
@@ -1216,6 +1242,7 @@ fn build_table<'a>(
         taffy_id,
         on_layout: None,
         on_pointer: None,
+        scroll_key: None,
         background: None,
         kind: BuiltKind::Quad {
             select: None,
@@ -1315,7 +1342,9 @@ mod table_tests {
             inputs: &mut inputs,
             measure_text: &mut measure_fn,
             hit_counter: 0,
+            hidden: false,
             layers: Layers::default(),
+            boxes: Vec::new(),
         };
         paint_root(&mut cctx, &root);
         match hits.iter().rev().find(|h| h.rect.contains(x, y)) {

@@ -105,6 +105,9 @@ pub struct Style {
     pub scale_y: f32,
     pub transition_ms: f32,
     pub visibility_hidden: bool,
+    /// `visibility: visible` was set, so a hidden ancestor does not hide this box. With neither flag, the box takes its
+    /// parent's visibility when it paints.
+    pub visibility_visible: bool,
     /// `list-style-type`. None is unset, so an item takes its list's value.
     pub list_style: Option<ListStyle>,
     /// `list-style-position: inside`. False is outside, the browser default: a marker hangs in its list's indent.
@@ -193,6 +196,7 @@ impl Default for Style {
             scale_y: 1.0,
             transition_ms: 0.0,
             visibility_hidden: false,
+            visibility_visible: false,
             list_style: None,
             list_inside: false,
         }

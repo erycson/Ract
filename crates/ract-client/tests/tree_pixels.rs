@@ -50,7 +50,7 @@ fn out_dir() -> PathBuf {
 
 /// The bundles nest their calls deeper than a test's stack allows, as they do in the client's window.
 fn on_a_deep_stack(run: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
+    std::thread::Builder::new().stack_size(aura_core::depth::STACK_BYTES).spawn(run).unwrap().join().unwrap();
 }
 
 /// What a connection in tree mode has on the client's side.
@@ -386,7 +386,7 @@ fn whole_screen(store: &ract_remote::tree::TreeStore) -> Vec<u8> {
     styles.sort_by_key(|id| id.0);
     styles.dedup();
     let styles = styles.into_iter().map(|id| (id, store.style(id).unwrap().clone())).collect();
-    encode(&ServerMsg::Tree(TreeUpdate { seq: store.seq(), acked: 0, reset: true, root, styles, nodes })).unwrap()
+    encode(&ServerMsg::Tree(TreeUpdate { seq: store.seq(), acked: 0, reset: true, root, styles, nodes, scrolls: Vec::new() })).unwrap()
 }
 
 /// The cost today: the same app and the same click with the server's drawing commands.
@@ -504,6 +504,9 @@ fn the_apps_draw_the_same_pixels_on_both_sides() {
                 .env("RACT_PUBLIC_DIR", repo().join(dir))
                 .env("RACT_PROFILE_DIR", &profile)
                 .env("RACT_OFFSCREEN", "1");
+            // With no console of the parent's to share, the child would open a terminal window.
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut child, 0x0800_0000); // CREATE_NO_WINDOW
             if commands {
                 child.env("RACT_TREE_COMMANDS", "1");
             }
@@ -527,6 +530,9 @@ fn a_small_app_draws_the_same_pixels_on_both_sides() {
         .card:hover { background-color: #ffd0d0; }
         .list { height: 90px; overflow-y: auto; }
         .row { height: 30px; opacity: 0.7; }
+        .inv { visibility: hidden; }
+        .seen { visibility: visible; }
+        .flip .inv { visibility: visible; }
         input { width: 200px; height: 24px; }";
     const APP: &str = r##"
         const dot = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10" fill="teal"/></svg>');
@@ -536,6 +542,7 @@ fn a_small_app_draws_the_same_pixels_on_both_sides() {
                 <h1>Title with <b>bold</b> and <i style={{ color: "#c00" }}>red</i></h1>
                 <button onClick={() => setOpen(true)}>Open</button>
                 {open && <div className="card">Now open <img src={dot} width="24" height="24" /></div>}
+                <div className={open ? "flip" : ""}><div className="card inv">Hidden at first <b className="seen">but not this</b></div></div>
                 <input defaultValue="Typed" /><input placeholder="Empty" />
                 <select defaultValue="b"><option value="a">First</option><option value="b">Second</option></select>
                 <div className="list">{[1, 2, 3, 4, 5].map((n) => <div className="row card" key={n}>{`Row ${n}`}</div>)}</div>
@@ -545,5 +552,88 @@ fn a_small_app_draws_the_same_pixels_on_both_sides() {
     on_a_deep_stack(|| {
         let mut session = Session::new(CSS, APP, "App.tsx", 1280, 800, 1.0).unwrap();
         assert_eq!(compare_screens("Small", &mut session, "Open", Duration::from_millis(300)), 0);
+    });
+}
+
+/// Draws `source` in a session of frames, where the engine's own draw makes the app's scrolls, and in one of trees, where the
+/// client makes them. The two share nothing but the source, and each button is pressed in both.
+#[test]
+fn a_scroll_of_the_app_draws_the_same_pixels_on_both_sides() {
+    const CSS: &str = "
+        .list { height: 90px; width: 300px; overflow-y: auto; border: 1px solid #335; }
+        .inner { height: 50px; flex-shrink: 0; overflow-y: auto; background-color: #e0e8ff; }
+        .row { height: 30px; flex-shrink: 0; }";
+    const APP: &str = r##"
+        function App() {
+            const [rows, setRows] = React.useState(6);
+            const list = React.useRef(null);
+            const deep = React.useRef(null);
+            React.useEffect(() => { list.current.scrollTop = list.current.scrollHeight; }, [rows]);
+            const all = Array.from({ length: rows }, (_, i) => i + 1);
+            return <div>
+                <button onClick={() => setRows(rows + 5)}>Add</button>
+                <button onClick={() => deep.current.scrollIntoView({ block: "center" })}>Deep</button>
+                <div className="list" ref={list}>
+                    {all.map((n) => <div className="row" key={n}>{`Row ${n}`}</div>)}
+                    <div className="inner">{all.map((n) => <div className="row" key={n} ref={n === 4 ? deep : null}>{`Inner ${n}`}</div>)}</div>
+                    {all.map((n) => <div className="row" key={n}>{`After ${n}`}</div>)}
+                </div>
+            </div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"##;
+    on_a_deep_stack(|| {
+        let ((w, h), scale) = ((800, 600), 1.0);
+        let open = || Session::new(CSS, APP, "App.tsx", w, h, scale).unwrap();
+        let (mut trees, mut frames) = (open(), open());
+        trees.set_pointer_mode(PointerMode::Tree);
+        let mut remote = Remote::new((w, h), scale);
+        let mut mirror = Mirror::default();
+        let mut renderer = Renderer::headless(scale);
+        renderer.resize(w, h, scale);
+        let mut seq = 0;
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for label in ["", "Add", "Deep"] {
+            if !label.is_empty() {
+                let (x, y) = centre(&remote.draw((w, h), scale), label).unwrap();
+                remote.screen.input(&WindowEvent::CursorMoved { x, y });
+                for state in [ElementState::Pressed, ElementState::Released] {
+                    remote.screen.input(&WindowEvent::MouseInput { button: MouseButton::Left, state, x, y });
+                }
+                remote.send(&mut trees);
+                for event in [
+                    Event::PointerMove { x, y },
+                    Event::PointerDown { button: ract_remote::Button::Left, x, y },
+                    Event::PointerUp { button: ract_remote::Button::Left, x, y },
+                ] {
+                    seq += 1;
+                    frames.apply(&InputEvent { seq, event }).unwrap();
+                }
+            }
+            remote.settle(&mut trees, Duration::from_millis(300), (w, h), scale);
+            for _ in 0..20 {
+                frames.pump();
+                for msg in frames.next_frame() {
+                    mirror.apply(decode(&encode(&msg).unwrap()).unwrap()).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for font in mirror.take_fonts() {
+                renderer.register_font_bytes(font);
+            }
+            if let Some(family) = mirror.take_sans() {
+                renderer.set_sans_serif_family(&family);
+            }
+            let mine = remote.draw((w, h), scale);
+            let shot = |renderer: &mut Renderer, commands: &[DisplayCommand], side: &str| {
+                let path = out_dir().join(format!("Scrolled-{label}-{side}.png"));
+                renderer.render_and_save_png(commands, Color::WHITE, path.to_str().unwrap());
+                aura_render::decode_image_bytes(&std::fs::read(&path).unwrap()).unwrap().2.to_vec()
+            };
+            let own = shot(&mut renderer, mirror.display(), "local");
+            let client = shot(&mut remote.renderer, &mine, "client");
+            assert!(own == client, "{label:?}: the two differ, see target/tree-pixels/Scrolled-{label}-*.png");
+            assert!(!seen.contains(&own), "{label:?} moved nothing");
+            seen.push(own);
+        }
     });
 }
