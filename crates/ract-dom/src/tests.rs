@@ -3748,3 +3748,98 @@ fn visibility_hidden_keeps_its_space_and_paints_nothing() {
         after(&boxes);
     }
 }
+
+/// The lines a frame paints for `jsx`, a child of the root, with the texts of one line joined. `e` is an empty string.
+fn painted_lines(jsx: &str) -> Vec<String> {
+    let js = format!(
+        r#"function App() {{ const e = "", ana = "ana"; return <div>{jsx}</div>; }}
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+    );
+    let engine = create_react_engine_with_filename("", &js, "App.tsx").unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    let mut lines: Vec<(f32, String)> = Vec::new();
+    for (text, rect) in painted_text_boxes(&el) {
+        match lines.last_mut() {
+            Some((y, line)) if *y == rect.y => line.push_str(&text),
+            _ => lines.push((rect.y, text)),
+        }
+    }
+    lines.into_iter().map(|(_, line)| line).collect()
+}
+
+#[test]
+fn a_fragment_inside_text_does_not_break_the_line() {
+    for tag in ["div", "span", "p", "button", "li style={{ listStyle: 'none' }}"] {
+        let name = tag.split(' ').next().unwrap();
+        for (children, line) in [
+            ("User [{e}]", "User []"),
+            ("User [<></>]", "User []"),
+            ("User [<><></>{e}</>]", "User []"),
+            ("a <>b</> c", "a b c"),
+            ("a <>b<>{ana}</></> c", "a bana c"),
+            ("a {[\"b\", \"d\"]} c", "a bd c"),
+            ("a <><b>b</b></> c", "a b c"),
+            // These never had a fragment between texts.
+            ("{`User [${e}]`}", "User []"),
+            ("User [{null}]", "User []"),
+            ("User [{false}]", "User []"),
+            ("User [{0}]", "User [0]"),
+            ("User [{ana}]", "User [ana]"),
+            ("{e}User []", "User []"),
+            ("User []{e}", "User []"),
+            ("User [{e}<b>x</b>]", "User [x]"),
+        ] {
+            assert_eq!(painted_lines(&format!("<{tag}>{children}</{name}>")), [line], "<{tag}>{children}");
+        }
+    }
+}
+
+#[test]
+fn a_block_inside_a_fragment_still_ends_the_line_before_it() {
+    assert_eq!(painted_lines("<div>a<><div>block</div>c</></div>"), ["a", "block", "c"]);
+    assert_eq!(painted_lines("<div>a <><b>b</b><div>block</div>c</> <b>d</b></div>"), ["a b", "block", "c d"]);
+    // The same as with no fragment.
+    assert_eq!(painted_lines("<div>a <>{ana}<div>block</div>c</></div>"), painted_lines("<div>a {ana}<div>block</div>c</div>"));
+    assert_eq!(painted_lines("<div><><div>one</div></><><div>two</div></></div>"), ["one", "two"]);
+}
+
+#[test]
+fn the_children_of_keyed_fragments_keep_their_state_and_handler_when_the_list_is_reordered() {
+    let js = r#"
+        globalThis.clicked = [];
+        function Name({ id }) {
+            const [first] = React.useState(id + globalThis.round);
+            return <button onClick={() => clicked.push(first)}>{first}</button>;
+        }
+        globalThis.round = 1;
+        function App() {
+            const [ids, setIds] = React.useState(["a", "b", "c"]);
+            globalThis.setIds = setIds;
+            return <div>{ids.map(id => <React.Fragment key={id}>{id}:<Name id={id} />{""};</React.Fragment>)}</div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    "#;
+    fn buttons(el: &Element, out: &mut Vec<(String, aura_core::ClickHandler)>) {
+        match el {
+            Element::Button { children, on_click, .. } => {
+                out.push((children.iter().map(element_text).collect(), on_click.clone().expect("a handler")));
+            }
+            Element::Div { children, .. } | Element::Fragment(children) => children.iter().for_each(|c| buttons(c, out)),
+            Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => buttons(inner, out),
+            _ => {}
+        }
+    }
+    let engine = create_react_engine_with_filename("", js, "App.tsx").unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    assert_eq!(painted_string(&el), "a:a1;b:b1;c:c1;");
+    engine.borrow_mut().eval_script(r#"round = 2; setIds(["c", "a", "d", "b"]);"#).unwrap();
+    let el = engine.borrow_mut().render_element(&engine).unwrap();
+    assert_eq!(painted_string(&el), "c:c1;a:a1;d:d2;b:b1;");
+    let mut found = Vec::new();
+    buttons(&el, &mut found);
+    assert_eq!(found.len(), 4);
+    for (_, click) in &found {
+        click();
+    }
+    engine.borrow_mut().eval_script(r#"if (clicked.join() !== "c1,a1,d2,b1") throw Error(clicked.join());"#).unwrap();
+}

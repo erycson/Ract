@@ -175,6 +175,9 @@ impl RenderState {
         );
         if tag != "__fragment__" {
             self.fieldset = Fieldset { legend: around.legend.filter(|_| tag != "legend"), ..around };
+            // A fragment has no box: its children are laid out as this box's own, and an empty one, such as an empty string,
+            // is nothing between the texts around it. Their paths, and so their state and handlers, are given already.
+            children = flatten_fragments(children);
         }
 
         let has_before = style.before_style.is_some();
