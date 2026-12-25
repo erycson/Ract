@@ -3471,10 +3471,54 @@ impl Page {
         self.frame.interaction.scroll_offsets.borrow().get(id).copied().unwrap_or(0.0)
     }
 
+    /// Runs an event as the window does when no paint comes between it and the one before it.
+    fn event(&mut self, event: aura_core::WindowEvent) {
+        let mut is_stale = || self.host.current().borrow_mut().is_dirty();
+        self.frame.settle(&event, &mut is_stale, &mut self.root, &mut FixedText, (400, 300), 1.0);
+        self.frame.input(&event);
+    }
+
     fn wheel(&mut self, x: f32, y: f32, delta_y: f32) {
         self.frame.input(&aura_core::WindowEvent::CursorMoved { x, y });
         self.frame.input(&aura_core::WindowEvent::MouseWheel { delta_x: 0.0, delta_y });
     }
+}
+
+#[test]
+fn input_that_comes_between_two_paints_of_a_window_each_sees_what_the_one_before_it_did() {
+    use aura_core::{ElementState, MouseButton, WindowEvent};
+    let mut page = Page::new(
+        "input { height: 40px; width: 200px } button { height: 40px; width: 100px }",
+        r#"
+        function App() {
+            const [text, setText] = React.useState("");
+            const [count, setCount] = React.useState(0);
+            globalThis.count = count;
+            return <div>
+                <input value={text} onChange={e => setText(e.target.value)}
+                    onKeyDown={e => { if (e.key === "Enter") { (globalThis.sent ??= []).push(text); setText(""); } }} />
+                <button onClick={() => setCount(count + 1)}>Add</button>
+            </div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+        "#,
+    );
+    let click = |page: &mut Page, x: f32, y: f32| {
+        for state in [ElementState::Pressed, ElementState::Released] {
+            page.event(WindowEvent::MouseInput { button: MouseButton::Left, state, x, y });
+        }
+    };
+    click(&mut page, 20.0, 20.0);
+    page.settle();
+    for word in ["one", "two"] {
+        word.chars().for_each(|ch| page.event(WindowEvent::CharInput(ch)));
+        page.event(WindowEvent::KeyInput { virtual_key: 0x0D, state: ElementState::Pressed });
+    }
+    for _ in 0..3 {
+        click(&mut page, 20.0, 60.0);
+    }
+    page.settle();
+    page.run(r#"if (sent.join() !== "one,two" || count !== 3) throw new Error(`${sent.join()} ${count}`);"#);
 }
 
 const SCROLL_CSS: &str = ".list { height: 100px; overflow: auto } .row { height: 30px; flex-shrink: 0 } \

@@ -35,7 +35,7 @@ where
     T: FnMut() -> bool + 'static,
     F: FnMut(&mut HookContext) -> Element + 'static,
 {
-    run_app_with_viewport(config, on_tick, move |cx, _, _, _| root_component(cx), |_, _, _| {})
+    run_app_with_viewport(config, on_tick, || false, move |cx, _, _, _| root_component(cx), |_, _, _| {})
 }
 
 /// A font file an app's @font-face loaded: its bytes, and the file in the app's folder they came from, if any. A font
@@ -56,16 +56,24 @@ pub struct FontInbox {
     pub sans_family: Option<String>,
 }
 
+/// The most frames drawn before an input runs on them (see `FrameState::settle`). One is enough unless an effect of the
+/// render sets state, which asks for another. An app whose every render asks for the next would never be done.
+const SETTLE_DRAWS: usize = 4;
+
+/// `is_stale` says whether the app's state is ahead of its last render, for an app that keeps state outside the hooks.
+///
 /// `on_measurer` receives the window's text measure, scroll offsets and font inbox once the renderer exists, before the
 /// first frame.
-pub fn run_app_with_viewport<T, F, M>(
+pub fn run_app_with_viewport<T, S, F, M>(
     config: WindowConfig,
     mut on_tick: T,
+    mut is_stale: S,
     mut root_component: F,
     on_measurer: M,
 ) -> Result<(), String>
 where
     T: FnMut() -> bool + 'static,
+    S: FnMut() -> bool + 'static,
     F: FnMut(&mut HookContext, f64, f64, f64) -> Element + 'static,
     M: FnOnce(TextMeasurer, ScrollOffsets, Rc<RefCell<FontInbox>>) + 'static,
 {
@@ -112,8 +120,12 @@ where
             let input_start = std::time::Instant::now();
             let is_input = !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Tick);
             // Pointer, wheel, text and key input runs against the last frame's targets. A hover or scroll names the area it changed.
+            // The window is not painted between two of them, so the closures are first made those of the app as it is now.
+            let settled = start_time.is_some()
+                && frame.settle(&event, &mut is_stale, &mut root_component, &mut renderer, win_size, scale);
             let (input_redraw, hint) = frame.input(&event);
-            needs_redraw |= input_redraw;
+            needs_redraw |= input_redraw || settled;
+            let hint = if settled { None } else { hint };
             match event {
                 WindowEvent::Resized {
                     width,
@@ -311,6 +323,36 @@ impl FrameState {
         for input in self.inputs.iter_mut().filter(|input| input.id == id) {
             input.value = value.to_string();
         }
+    }
+
+    /// Before a press, a release, a key or a character: draws the app again while its state is ahead of its last render, as
+    /// `is_stale` or the root's hooks say, so that the event runs the closures of what the one before it left. The other
+    /// events change nothing here. Returns whether it drew. What it drew is not on screen, so the whole window wants a frame.
+    pub fn settle<T: FrameText>(
+        &mut self,
+        event: &WindowEvent,
+        is_stale: &mut dyn FnMut() -> bool,
+        root_component: &mut dyn FnMut(&mut HookContext, f64, f64, f64) -> Element,
+        text: &mut T,
+        size: (u32, u32),
+        scale: f32,
+    ) -> bool {
+        let discrete = matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::CharInput(_)
+                | WindowEvent::KeyInput { state: ElementState::Pressed, .. }
+        );
+        let mut draws = 0;
+        while discrete && draws < SETTLE_DRAWS && (self.dirty.get() || is_stale()) {
+            let (_, refocus) = self.draw(root_component, text, size, scale);
+            // Focus that moved while painting is on the targets of the next frame.
+            if refocus {
+                self.draw(root_component, text, size, scale);
+            }
+            draws += 1;
+        }
+        draws > 0
     }
 
     /// Runs a pointer, wheel, text or key event against the last frame's targets. Returns whether the frame has to be

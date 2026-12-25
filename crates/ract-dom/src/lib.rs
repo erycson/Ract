@@ -631,10 +631,12 @@ fn run_engine_loop(mut config: WindowConfig, host: Rc<AppHost>) -> Result<(), St
         config.sans_serif_family = sans_family;
     }
     let tick_host = Rc::clone(&host);
+    let stale_host = Rc::clone(&host);
     let measure_host = Rc::clone(&host);
     run_app_with_viewport(
         config,
         move || tick_app(&tick_host),
+        move || stale_host.current().borrow_mut().is_dirty(),
         engine_root(host),
         // The window's measure, scroll offsets and font inbox serve the engine. They are set before the first frame.
         move |measure, scroll, inbox| measure_host.attach_window(measure, scroll, inbox),

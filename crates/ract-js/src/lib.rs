@@ -49,11 +49,13 @@ pub fn run_tsx_app(
     engine.eval_source(source, filename)?;
     let engine_rc = Rc::new(RefCell::new(engine));
     let tick_eng = Rc::clone(&engine_rc);
+    let stale_eng = Rc::clone(&engine_rc);
     let measure_eng = Rc::clone(&engine_rc);
 
     run_app_with_viewport(
         config,
         move || tick_eng.borrow_mut().tick(),
+        move || stale_eng.borrow_mut().is_dirty(),
         move |_cx, width, height, _scale| {
             let eng = Rc::clone(&engine_rc);
             let mut borrowed = eng.borrow_mut();
