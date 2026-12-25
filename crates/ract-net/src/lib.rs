@@ -221,6 +221,8 @@ pub struct Link {
     heard: Instant,
     /// When this side last sent a ping.
     pinged: Instant,
+    /// When it sent the first one since the peer was last heard.
+    asked: Option<Instant>,
 }
 
 impl Link {
@@ -373,7 +375,7 @@ impl Link {
 
     fn start(ws: WebSocket<Stream>) -> Self {
         let now = Instant::now();
-        Self { ws, outbox: VecDeque::new(), in_flight: false, blocked: false, drained: false, heard: now, pinged: now }
+        Self { ws, outbox: VecDeque::new(), in_flight: false, blocked: false, drained: false, heard: now, pinged: now, asked: None }
     }
 
     /// Whether the connection is over TLS.
@@ -385,11 +387,26 @@ impl Link {
         self.heard.elapsed()
     }
 
-    /// How long until `keep_alive` has a ping to send, or the peer has been silent for as long as it may. A peer that is
+    /// How long the peer has left this side's pings unanswered: since the first that `keep_alive` sent after the peer was last
+    /// heard, and zero when there is none. It is not silent for want of a ping, as when this side's thread did not get to run.
+    pub fn unanswered_for(&self) -> Duration {
+        self.asked.map_or(Duration::ZERO, |asked| asked.elapsed())
+    }
+
+    /// How long until `keep_alive` has a ping to send, or one has gone unanswered for as long as it may. A peer that is
     /// not being read (`reading` is false) is not silent.
     pub fn next_beat(&self, heartbeat: Heartbeat, reading: bool) -> Duration {
         let ping = heartbeat.every.saturating_sub(self.pinged.elapsed());
-        if reading { ping.min(heartbeat.silence.saturating_sub(self.heard.elapsed())) } else { ping }
+        match self.asked {
+            Some(asked) if reading => ping.min(heartbeat.silence.saturating_sub(asked.elapsed())),
+            _ => ping,
+        }
+    }
+
+    /// Something arrived from the peer.
+    fn hear(&mut self) {
+        self.heard = Instant::now();
+        self.asked = None;
     }
 
     /// Sends a ping if one is due under `heartbeat`. The peer's library answers it with a pong, which counts as the peer being
@@ -404,9 +421,13 @@ impl Link {
             Err(tungstenite::Error::WriteBufferFull(_)) => return Ok(()),
             // Over its write buffer the library writes to the socket at once. A full socket says so, with the frame already
             // queued: a slow peer, not a failed connection.
-            Err(e) if is_would_block(&e) => return Ok(()),
+            Err(e) if is_would_block(&e) => {
+                self.asked.get_or_insert(self.pinged);
+                return Ok(());
+            }
             Err(e) => return Err(e.into()),
         }
+        self.asked.get_or_insert(self.pinged);
         // `write` only buffers the frame. Flushing sends it now, rather than at the next `service`; a full socket keeps it for
         // the next flush.
         self.flush().map(|_| ())
@@ -488,7 +509,7 @@ impl Link {
         self.drained = matches!(&read, Err(e) if is_would_block(e));
         match read {
             Ok(Message::Binary(bytes)) => {
-                self.heard = Instant::now();
+                self.hear();
                 return Ok(Some(bytes.into()));
             }
             Ok(Message::Text(_)) => return Err(NetError::Protocol("a text message".to_string())),
@@ -498,7 +519,7 @@ impl Link {
             Ok(Message::Close(_)) => return Err(NetError::Closed),
             Ok(_) => {
                 // A ping, or a pong answering ours: the peer is there.
-                self.heard = Instant::now();
+                self.hear();
                 return Ok(None);
             }
             Err(e) if is_would_block(&e) => return Ok(None),
@@ -874,6 +895,7 @@ mod tests {
 
         thread::sleep(Duration::from_millis(100));
         assert!(server.silent_for() >= Duration::from_millis(100), "a silent peer is not silent");
+        assert_eq!(server.unanswered_for(), Duration::ZERO, "nothing was asked of it");
         // Whether `link` has heard its peer since `moment`. In this order, so that a pause between the two cannot pass for it.
         let heard_since = |link: &Link, moment: Instant| {
             let since = moment.elapsed();
@@ -889,6 +911,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(heard_since(&server, pinged), "the ping was not heard");
+        assert!(client.unanswered_for() > Duration::ZERO, "a ping with no answer yet");
         // The library's pong goes out on the next write.
         let answered = Instant::now();
         server.service().unwrap();

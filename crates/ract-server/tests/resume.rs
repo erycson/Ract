@@ -175,20 +175,20 @@ fn the_parked_sessions_are_capped_and_the_oldest_makes_room_for_the_newest() {
 }
 
 fn a_silent_client_is_dropped_by_the_heartbeat_and_its_session_waits_for_it() {
-    let heartbeat = Heartbeat { every: Duration::from_millis(100), silence: Duration::from_millis(500) };
-    let addr = start(Options { heartbeat, ..options() });
+    // The limit holds for the client before it stops too, and for the one that comes back. It is the one that real clients
+    // get: beside the other tests on few processors, a client that is well may not get to run for over a second.
+    let Heartbeat { silence, .. } = Heartbeat::default();
+    let addr = start(options());
     let (mut quiet, welcome) = Peer::connect(addr, None).expect("a first session");
-    quiet.heartbeat = heartbeat;
     quiet.wait_for_text("Count 0");
 
-    // The client stops: it neither reads nor pings, and it does not close. The server hears nothing and drops the connection.
-    thread::sleep(Duration::from_millis(1500));
-    let closed = quiet.next(Instant::now() + Duration::from_secs(2));
-    assert!(closed.is_err(), "the server kept a silent connection open: {closed:?}");
-    drop(quiet);
-
+    // The client stops: it neither reads nor pings, and it does not close. The server hears nothing and drops the connection,
+    // and until it has it does not give the session to another.
+    thread::sleep(silence);
     let (_back, resumed) = reconnect(addr, &welcome.token);
     assert_eq!(resumed.resume, Resume::Resumed, "a silent client's session was not kept for it");
+    let closed = quiet.next(Instant::now() + Duration::from_secs(2));
+    assert!(closed.is_err(), "the server kept a silent connection open: {closed:?}");
 }
 
 /// The options with two users, whose credentials are `ana-secret` and `bia-secret`.
@@ -307,7 +307,8 @@ fn a_client_that_was_away_when_its_session_ended_is_told_why_once() {
     let token = end_unheard(addr, "any");
     let told = told_on_return(addr, "any", &token);
     assert!(told.ends_with("refused: the app ran out of memory"), "{told}");
-    let (_, back) = Peer::connect(addr, Some(token)).expect("a session of its own");
+    // The server forgets the reason when it has the client's answer, which may be a moment after the client is gone.
+    let (_, back) = reconnect(addr, &token);
     assert_eq!(back.resume, Resume::Expired, "the reason was told and is still kept");
 }
 

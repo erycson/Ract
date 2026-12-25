@@ -986,7 +986,7 @@ fn while_starting<T>(
                 if let Err(e) = link.service().and_then(|()| link.keep_alive(heartbeat)) {
                     return Some(e.to_string());
                 }
-                if link.silent_for() >= heartbeat.silence {
+                if link.unanswered_for() >= heartbeat.silence {
                     return Some("no answer".to_string());
                 }
                 waiter.wait(Some((&*link, true)), link.next_beat(heartbeat, true));
@@ -1202,7 +1202,7 @@ impl Transport for Client {
                 self.allowance.take();
                 Ok(Some(bytes))
             }
-            Ok(None) if self.link.silent_for() >= self.heartbeat.silence => Err(Stop::Dropped),
+            Ok(None) if self.link.unanswered_for() >= self.heartbeat.silence => Err(Stop::Dropped),
             Ok(None) => self.keep_alive().map(|()| None),
             Err(NetError::Protocol(e)) => Err(Stop::Failed(e)),
             Err(_) => Err(Stop::Dropped),
@@ -1608,6 +1608,24 @@ mod tests {
         assert_eq!(value, 7);
         assert!(left.as_deref().is_some_and(|reason| reason.starts_with("no thread")), "{left:?}");
         drop(client.join());
+    }
+
+    /// As when the thread that pings does not get to run: it has heard nothing for longer than the limit, and asked nothing.
+    #[test]
+    fn a_client_that_was_not_pinged_is_not_dropped_for_its_silence() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || Link::connect(addr).unwrap());
+        let mut link = Link::accept(listener.accept().unwrap().0).unwrap();
+        let _client = client.join().unwrap();
+        let starting = |link: &mut Link, every| {
+            let heartbeat = Heartbeat { every, silence: Duration::from_millis(50) };
+            let start = || thread::sleep(Duration::from_millis(500));
+            while_starting(link, &Waiter::new().unwrap(), heartbeat, thread::Builder::new(), start).1
+        };
+        assert_eq!(starting(&mut link, Duration::from_secs(60)), None);
+        // The client is there and nothing reads for it, so a ping has no answer.
+        assert_eq!(starting(&mut link, Duration::from_millis(10)).as_deref(), Some("no answer"));
     }
 
     /// The sessions of a server whose options are `options`, with those of `tokens` recorded.
