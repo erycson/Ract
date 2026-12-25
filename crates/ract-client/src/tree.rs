@@ -12,8 +12,8 @@ use aura_core::events::current_click_rect;
 use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::scrolling::{ScrollAction, ScrollAlign};
 use aura_core::{
-    ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, LayoutHandler, PointerHandler, PointerKind, PointerSpec,
-    ScrollViewProps, SelectInfo, Style, TextChangeHandler, TextInputProps, WindowEvent,
+    ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, LayoutHandler, PointerHandler, PointerKind, PointerSpan,
+    PointerSpec, ScrollViewProps, SelectInfo, Style, TextChangeHandler, TextInputProps, WindowEvent,
 };
 use aura_render::DisplayCommand;
 use ract_remote::tree::{self, Act, ActKind, Node, NodeHash, Scroll, StyleId, Target, TreeStore, TreeUpdate};
@@ -577,6 +577,8 @@ fn fits(kind: &ActKind) -> bool {
 }
 
 const _: () = assert!(size_of::<Element>() as u64 <= tree::ELEMENT_BYTES && size_of::<InlineRun>() as u64 <= tree::RUN_BYTES);
+// The blocks a span and a host take are counted with room for the allocator's part and the host's closure.
+const _: () = assert!(size_of::<PointerSpan>() as u64 + 32 <= tree::SPAN_BYTES && size_of::<PointerSpec>() as u64 + 128 <= tree::HOST_BYTES);
 
 /// Turns the nodes of a store back into the elements they were made of.
 struct Builder<'a> {
@@ -625,15 +627,7 @@ impl Builder<'_> {
             Node::Span { style, text } => Element::Span { style: self.style(*style)?, text: text.clone() },
             Node::Paragraph { style, runs, click } => Element::Paragraph {
                 style: self.style(*style)?,
-                runs: runs
-                    .iter()
-                    .map(|run| {
-                        // shortcut: the tree has no pointer handlers of runs, so a tree session does not hear an element
-                        // inside a paragraph, upgrade when `tree::Run` carries them.
-                        let (style, on_click) = (self.style(run.style)?, self.click(run.click));
-                        Ok(InlineRun { text: run.text.clone(), style, on_click, pointer: Box::default() })
-                    })
-                    .collect::<Result<_, WireError>>()?,
+                runs: runs.iter().map(|run| self.run(run)).collect::<Result<_, _>>()?,
                 on_click: self.click(*click),
             },
             Node::ScrollView { id, style, .. } => Element::ScrollView(ScrollViewProps {
@@ -707,6 +701,21 @@ impl Builder<'_> {
             style: self.style(image.style)?,
             on_click: self.click(image.click),
             file: None,
+        })
+    }
+
+    fn run(&self, run: &tree::Run) -> Result<InlineRun, WireError> {
+        let host = |host: &tree::PointerHost| PointerSpec { key: host.key, kinds: host.kinds, handler: self.pointer(host.target) };
+        // The store takes only spans that the text has.
+        let span = |span: &tree::PointerSpan| PointerSpan {
+            range: span.start as usize..span.end as usize,
+            specs: span.hosts.iter().map(host).collect(),
+        };
+        Ok(InlineRun {
+            text: run.text.clone(),
+            style: self.style(run.style)?,
+            on_click: self.click(run.click),
+            pointer: run.pointer.iter().map(span).collect(),
         })
     }
 

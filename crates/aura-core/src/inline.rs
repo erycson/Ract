@@ -163,7 +163,11 @@ fn measure_drawn(text: &str, style: &aura_layout::Style, measure: &mut Measure<'
     ((spaced - bare).max(0.0), height)
 }
 
+/// A segment longer than this measures each span boundary from the one before, and not from its start.
+const MAX_WHOLE_PREFIX: usize = 4096;
+
 /// The area each pointer span of `run` covers on `segment`, whose pieces are `pieces`, as `layout_paragraph` lists them.
+/// The pieces and the spans are both in the order of the text.
 fn pointer_areas(
     segment: &Segment,
     pieces: &[(usize, usize, usize)],
@@ -171,20 +175,35 @@ fn pointer_areas(
     measure: &mut Measure<'_>,
 ) -> Vec<(usize, f32, f32)> {
     let mut areas = Vec::new();
-    for (index, span) in run.pointer.iter().enumerate() {
-        // The bytes of the segment's text that are in the span.
-        let held = pieces.iter().filter_map(|&(source, at, len)| {
+    let (Some(&(first, ..)), Some(&(last, _, len))) = (pieces.first(), pieces.last()) else { return areas };
+    let skipped = run.pointer.partition_point(|span| span.range.end <= first);
+    // The last boundary measured, and its `x`.
+    let mut known = (0, 0.0);
+    let mut x_of = |end: usize| {
+        if end == segment.text.len() {
+            return segment.width;
+        }
+        let from = if segment.text.len() > MAX_WHOLE_PREFIX { known } else { (0, 0.0) };
+        if end > from.0 {
+            known = (end, from.1 + measure_drawn(&segment.text[from.0..end], &run.style, measure).0);
+            known.1
+        } else {
+            from.1
+        }
+    };
+    for (index, span) in run.pointer.iter().enumerate().skip(skipped) {
+        if span.range.start >= last + len {
+            break;
+        }
+        // The bytes of the segment's text that are in the span: from the first piece it reaches to the last.
+        let reached = pieces.partition_point(|&(source, _, len)| source + len <= span.range.start);
+        let held = pieces[reached..].iter().take_while(|&&(source, ..)| source < span.range.end).map(|&(source, at, len)| {
             let (from, to) = (span.range.start.max(source), span.range.end.min(source + len));
-            (from < to).then(|| (at + from - source, at + to - source))
+            (at + from - source, at + to - source)
         });
-        let Some((from, to)) = held.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else { continue };
-        let mut x_of = |end: usize| match end {
-            0 => 0.0,
-            end if end == segment.text.len() => segment.width,
-            end => measure_drawn(&segment.text[..end], &run.style, measure).0,
-        };
-        let (left, right) = (x_of(from), x_of(to));
-        areas.push((index, segment.x + left, right - left));
+        let Some((from, to)) = held.reduce(|a, b| (a.0, b.1)) else { continue };
+        let left = x_of(from);
+        areas.push((index, segment.x + left, x_of(to) - left));
     }
     areas
 }

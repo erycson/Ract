@@ -6,9 +6,10 @@ use std::collections::HashMap;
 use aura_core::events::HitTarget;
 use aura_core::scrolling::{ScrollAction, ScrollAlign, ScrollRequest};
 use aura_core::{
-    ClickHandler, ComputedRect, Element, Handler, ImageProps, PointerHandler, PointerKind, SelectInfo, Style, TextChangeHandler,
+    ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, PointerHandler, PointerKind, PointerSpec, SelectInfo, Style,
+    TextChangeHandler,
 };
-use ract_remote::tree::{ActKind, Image, Node, NodeHash, Run, Select, Target, Tree, TreeBuilder};
+use ract_remote::tree::{ActKind, Image, Node, NodeHash, PointerHost, PointerSpan, Run, Select, Target, Tree, TreeBuilder};
 use ract_remote::tree::{PointerKind as WireKind, Scroll, ScrollAction as WireAction, ScrollAlign as WireAlign, StyleId};
 use ract_remote::{AssetPolicy, ImageSender, ServerMsg};
 
@@ -199,10 +200,7 @@ impl Walk<'_> {
                 }
                 Node::Paragraph {
                     style: self.builder.style(style),
-                    runs: runs
-                        .iter()
-                        .map(|run| Run { text: run.text.clone(), style: self.builder.style(&run.style), click: self.click(&run.on_click) })
-                        .collect(),
+                    runs: runs.iter().map(|run| self.run(run)).collect(),
                     click: self.click(on_click),
                 }
             }
@@ -258,9 +256,7 @@ impl Walk<'_> {
             }
             Element::Pointer(inner, spec) => {
                 let child = self.node(inner)?;
-                let same = |a: &Action| matches!(a, Action::Pointer(other, _) if other.ptr_eq(&spec.handler));
-                let make = || Action::Pointer(spec.handler.clone(), spec.kinds);
-                Node::Pointer { child, key: spec.key, kinds: spec.kinds, target: self.handlers.add(&spec.handler, same, make) }
+                Node::Pointer { child, key: spec.key, kinds: spec.kinds, target: self.pointer(spec) }
             }
             Element::Anchor(inner, key) => Node::Anchor { child: self.node(inner)?, key: *key },
         };
@@ -273,6 +269,22 @@ impl Walk<'_> {
 
     fn optional(&mut self, style: &Option<Style>) -> Option<StyleId> {
         style.as_ref().map(|style| self.builder.style(style))
+    }
+
+    fn run(&mut self, run: &InlineRun) -> Run {
+        let mut pointer = Vec::with_capacity(run.pointer.len());
+        for span in run.pointer.iter() {
+            let hosts = span.specs.iter().map(|spec| PointerHost { key: spec.key, kinds: spec.kinds, target: self.pointer(spec) });
+            // A run's text is far shorter than 4 GiB: a message that carries it is at most 8 MiB.
+            pointer.push(PointerSpan { start: span.range.start as u32, end: span.range.end as u32, hosts: hosts.collect() });
+        }
+        Run { text: run.text.clone(), style: self.builder.style(&run.style), click: self.click(&run.on_click), pointer }
+    }
+
+    fn pointer(&mut self, spec: &PointerSpec) -> Target {
+        let same = |a: &Action| matches!(a, Action::Pointer(other, _) if other.ptr_eq(&spec.handler));
+        let make = || Action::Pointer(spec.handler.clone(), spec.kinds);
+        self.handlers.add(&spec.handler, same, make)
     }
 
     fn click(&mut self, handler: &Option<ClickHandler>) -> Option<Target> {

@@ -13,14 +13,18 @@
 //!
 //! | What | Limit |
 //! |---|---|
-//! | nodes, paragraph runs and select options of a screen, repeats included | `MAX_TREE_ITEMS`, 200 000 |
+//! | nodes, paragraph runs, elements around pointer spans and select options, repeats included | `MAX_TREE_ITEMS`, 200 000 |
 //! | memory of the built elements (at least 3 KiB each, so about 80 000 of them) | `MAX_TREE_BYTES`, 256 MiB |
 //! | levels | `MAX_TREE_DEPTH`, 512 |
-//! | children of a node, runs of a paragraph, options of a select | `MAX_CHILDREN`, 65 536 |
+//! | children of a node, runs of a paragraph, pointer spans of a run, options of a select | `MAX_CHILDREN`, 65 536 |
+//! | elements around one pointer span | `MAX_TREE_DEPTH`, 512 |
 //! | encoding of a style, image URLs apart | `MAX_STYLE_BYTES`, 16 KiB |
 //! | `before_style` levels of a style | `MAX_STYLE_LEVELS`, 64 |
 //! | new styles of an update | `MAX_UPDATE_STYLES`, 65 536 |
 //! | scrolls of an update, past which the oldest are dropped | `MAX_UPDATE_SCROLLS`, 1024 |
+//!
+//! The pointer spans of a run are in order, apart from each other, not empty, within its text and on its character
+//! boundaries, each with an element around it. A tree that says otherwise is refused.
 //!
 //! From the client, a text inserted by one act is at most `MAX_CHANGE_BYTES` (60 KiB; a longer paste goes in several acts),
 //! and so is the value of an option chosen; a key name is at most `MAX_KEY_BYTES`.
@@ -38,7 +42,7 @@ use crate::edit::TextEdit;
 use crate::frame::bounded;
 use crate::WireError;
 
-/// The most children of one node, runs of one paragraph, and options of one select.
+/// The most children of one node, runs of one paragraph, pointer spans of one run, and options of one select.
 pub const MAX_CHILDREN: usize = 65_536;
 /// The longest text a `Change` inserts and the longest value a `Choose` names, in bytes. It leaves room for the rest of a client message.
 pub const MAX_CHANGE_BYTES: usize = 60 * 1024;
@@ -59,6 +63,10 @@ pub const MAX_TREE_BYTES: u64 = 256 * 1024 * 1024;
 pub const STYLE_BYTES: u64 = 1024;
 pub const ELEMENT_BYTES: u64 = 3 * STYLE_BYTES + 256;
 pub const RUN_BYTES: u64 = STYLE_BYTES + 64;
+/// A pointer span of a run, and each element around it with the closure the client makes for it.
+pub const SPAN_BYTES: u64 = 96;
+pub const HOST_BYTES: u64 = 192;
+const MAX_SPAN_HOSTS: usize = MAX_TREE_DEPTH as usize;
 const OPTION_BYTES: u64 = 64;
 /// What the allocator adds to a block, at most.
 const BLOCK_BYTES: u64 = 32;
@@ -125,6 +133,26 @@ pub struct Run {
     pub text: String,
     pub style: StyleId,
     pub click: Option<Target>,
+    #[serde(deserialize_with = "bounded::<_, _, MAX_CHILDREN>")]
+    pub pointer: Vec<PointerSpan>,
+}
+
+/// The bytes `start..end` of a run's text that inline elements with pointer handlers hold, as `aura_core::PointerSpan`,
+/// with those elements from the outermost in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PointerSpan {
+    pub start: u32,
+    pub end: u32,
+    #[serde(deserialize_with = "bounded::<_, _, MAX_SPAN_HOSTS>")]
+    pub hosts: Vec<PointerHost>,
+}
+
+/// One such element, as `aura_core::PointerSpec` and `Node::Pointer`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PointerHost {
+    pub key: u64,
+    pub kinds: u8,
+    pub target: Target,
 }
 
 /// What a `<select>` needs to open, as `aura_core::SelectInfo`.
@@ -272,6 +300,34 @@ impl Node {
             | Node::Anchor { child, .. } => std::slice::from_ref(child),
             Node::Span { .. } | Node::Paragraph { .. } | Node::TextInput { .. } | Node::Image(_) => &[],
         }
+    }
+
+    /// Whether its lists are within `MAX_CHILDREN` and the pointer spans of its runs are what the module says they are.
+    fn check_lists(&self) -> Result<(), &'static str> {
+        let listed = match self {
+            Node::Paragraph { runs, .. } => runs.len(),
+            Node::Button { select: Some(select), .. } => select.options.len(),
+            _ => 0,
+        };
+        if self.children().len() > MAX_CHILDREN || listed > MAX_CHILDREN {
+            return Err("a node with too many children");
+        }
+        let Node::Paragraph { runs, .. } = self else { return Ok(()) };
+        for run in runs {
+            if run.pointer.len() > MAX_CHILDREN {
+                return Err("a run with too many pointer spans");
+            }
+            let mut past = 0;
+            for span in &run.pointer {
+                let (start, end) = (span.start as usize, span.end as usize);
+                let in_text = run.text.is_char_boundary(start) && run.text.is_char_boundary(end);
+                if start < past || end <= start || !in_text || span.hosts.is_empty() || span.hosts.len() > MAX_SPAN_HOSTS {
+                    return Err("a pointer span that its text does not have");
+                }
+                past = end;
+            }
+        }
+        Ok(())
     }
 
     pub fn for_each_style(&self, mut f: impl FnMut(StyleId)) {
@@ -653,6 +709,10 @@ trait Shape {
     fn items(&self) -> u64;
     /// The memory of what a client builds for it, without its children and without what its styles hold (`Heft`).
     fn bytes(&self) -> u64;
+    /// What a node that came from the peer must be.
+    fn check(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 /// The memory of a list of `len` items of `T`, or of a text of `len` bytes.
@@ -672,9 +732,16 @@ impl Shape for Node {
         self.for_each_style(f);
     }
 
+    fn check(&self) -> Result<(), &'static str> {
+        self.check_lists()
+    }
+
     fn items(&self) -> u64 {
         1 + match self {
-            Node::Paragraph { runs, .. } => runs.len() as u64,
+            Node::Paragraph { runs, .. } => {
+                let hosts = |run: &Run| run.pointer.iter().map(|span| span.hosts.len() as u64).sum::<u64>();
+                runs.iter().map(|run| 1 + hosts(run)).sum()
+            }
             Node::Button { select: Some(select), .. } => select.options.len() as u64,
             _ => 0,
         }
@@ -685,7 +752,10 @@ impl Shape for Node {
         ELEMENT_BYTES
             + match self {
                 Node::Span { text: content, .. } => text(content),
-                Node::Paragraph { runs, .. } => runs.iter().map(|run| RUN_BYTES + text(&run.text)).sum(),
+                Node::Paragraph { runs, .. } => {
+                    let span = |span: &PointerSpan| SPAN_BYTES + span.hosts.len() as u64 * HOST_BYTES;
+                    runs.iter().map(|run| RUN_BYTES + text(&run.text) + run.pointer.iter().map(span).sum::<u64>()).sum()
+                }
                 // The handler of a select has the values too.
                 Node::Button { select: Some(select), .. } => {
                     select.options.iter().map(|(value, label)| OPTION_BYTES + 2 * text(value) + text(label)).sum()
@@ -788,6 +858,7 @@ impl<N: Shape, S: Heft> Retained<N, S> {
             if self.nodes.contains_key(hash) || staged.contains_key(hash) {
                 return Err("a node that is already held");
             }
+            node.check()?;
             let (mut depth, mut items, mut bytes) = (1, node.items(), node.bytes());
             for child in node.children() {
                 let (d, i, b) = if let Some(new) = staged.get_mut(child) {
@@ -996,9 +1067,7 @@ impl TreeSender {
             if too_big {
                 return Err(WireError::BadTree("a style too large"));
             }
-            if node.children().len() > MAX_CHILDREN || node.items() > MAX_CHILDREN as u64 + 1 {
-                return Err(WireError::BadTree("a node with too many children"));
-            }
+            node.check_lists().map_err(WireError::BadTree)?;
             let outline = Outline {
                 children: node.children().into(),
                 styles: styles.into(),
@@ -1111,6 +1180,52 @@ mod tests {
         Style { background_color: Color::hex("#f00"), ..Style::default() }
     }
 
+    /// A span over each of `ranges`, with one element around it.
+    fn spans(ranges: &[(u32, u32)]) -> Vec<PointerSpan> {
+        let hosts = vec![PointerHost { key: 7, kinds: 3, target: T }];
+        ranges.iter().map(|&(start, end)| PointerSpan { start, end, hosts: hosts.clone() }).collect()
+    }
+
+    #[test]
+    fn a_pointer_span_that_its_text_does_not_have_is_refused() {
+        let update = |pointer: Vec<PointerSpan>| {
+            let mut b = TreeBuilder::new();
+            let style = b.style(&red());
+            let run = Run { text: "olá mundo".into(), style, click: None, pointer };
+            let root = b.node(Node::Paragraph { style, runs: vec![run], click: None });
+            let tree = b.finish(root);
+            TreeSender::default().update(&tree, 0)
+        };
+        let good = update(spans(&[(0, 2), (2, 4), (5, 10)])).expect("spans of the text").expect("a first screen");
+        let mut store = TreeStore::default();
+        store.apply(good.clone()).expect("a client takes them");
+
+        let mut no_host = spans(&[(0, 2)]);
+        no_host[0].hosts.clear();
+        let mut too_deep = spans(&[(0, 2)]);
+        too_deep[0].hosts = vec![too_deep[0].hosts[0].clone(); MAX_SPAN_HOSTS + 1];
+        for bad in [
+            spans(&[(0, 11)]),
+            spans(&[(11, 12)]),
+            spans(&[(0, u32::MAX)]),
+            spans(&[(4, 2)]),
+            spans(&[(2, 2)]),
+            spans(&[(0, 3)]),
+            spans(&[(3, 5)]),
+            spans(&[(0, 4), (2, 6)]),
+            spans(&[(5, 6), (0, 2)]),
+            no_host,
+            too_deep,
+        ] {
+            assert!(update(bad.clone()).is_err(), "the sender took {bad:?}");
+            // A peer that sends it anyway.
+            let mut update = good.clone();
+            let Node::Paragraph { runs, .. } = &mut update.nodes[0].1 else { panic!("the paragraph") };
+            runs[0].pointer = bad.clone();
+            assert!(TreeStore::default().apply(update).is_err(), "the store took {bad:?}");
+        }
+    }
+
     /// One node of each variant, with every optional field set and styles 0 and 1.
     fn samples() -> Vec<Node> {
         let (a, b) = (StyleId(0), StyleId(1));
@@ -1125,7 +1240,7 @@ mod tests {
                 children: vec![H, H],
             },
             Node::Span { style: a, text: "olá".into() },
-            Node::Paragraph { style: a, runs: vec![Run { text: "r".into(), style: b, click: Some(T) }], click: Some(T) },
+            Node::Paragraph { style: a, runs: vec![Run { text: "r".into(), style: b, click: Some(T), pointer: spans(&[(0, 1)]) }], click: Some(T) },
             Node::Button {
                 style: a,
                 hover_style: Some(b),
