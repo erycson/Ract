@@ -73,6 +73,9 @@ impl RenderState {
             s.font_weight = inherited_style.font_weight;
             s.letter_spacing = inherited_style.letter_spacing;
             s.text_align = inherited_style.text_align;
+            // Marks a text node of a flex or grid box for `join_flex_texts`, which clears it. An element there is blockified,
+            // so none has the flag.
+            s.inline = is_flex_or_grid(inherited_style.display);
             return Element::span(s, text);
         }
 
@@ -178,6 +181,9 @@ impl RenderState {
             // A fragment has no box: its children are laid out as this box's own, and an empty one, such as an empty string,
             // is nothing between the texts around it. Their paths, and so their state and handlers, are given already.
             children = flatten_fragments(children);
+            if is_flex_or_grid(style.display) {
+                children = join_flex_texts(children);
+            }
         }
 
         let has_before = style.before_style.is_some();
@@ -697,6 +703,36 @@ fn text_box(item: &Style) -> Style {
         white_space_nowrap: item.white_space_nowrap,
         ..Style::default()
     }
+}
+
+fn is_flex_or_grid(display: aura_layout::DisplayMode) -> bool {
+    matches!(display, aura_layout::DisplayMode::Flex | aura_layout::DisplayMode::Grid)
+}
+
+/// The text nodes that follow one another in a flex or grid box are one anonymous item, as in a browser. An element
+/// between them ends it, unless it is `display: none`.
+fn join_flex_texts(children: Vec<Element>) -> Vec<Element> {
+    let mut out: Vec<Element> = Vec::new();
+    let mut open = None;
+    for child in children {
+        match child {
+            Element::Span { mut style, text } if style.inline => match open.and_then(|i: usize| out.get_mut(i)) {
+                Some(Element::Span { text: first, .. }) => first.push_str(&text),
+                _ => {
+                    style.inline = false;
+                    open = Some(out.len());
+                    out.push(Element::Span { style, text });
+                }
+            },
+            other => {
+                if !is_gone(&other) {
+                    open = None;
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
 }
 
 /// Boxes whose children are inline content: blocks, and table cells and captions.
