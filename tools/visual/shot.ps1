@@ -16,9 +16,23 @@ public struct RECT { public int L, T, R, B; } }
 [W]::SetProcessDPIAware() | Out-Null
 # The runner opens the window off the desktop, unactivated and out of the taskbar; the move below is a fallback.
 $env:RACT_OFFSCREEN = '1'
-$args2 = @{ FilePath = $Exe; ArgumentList = @($Css, $Js, $Title); PassThru = $true }
-if ($Log) { $args2.RedirectStandardError = $Log }
-$p = Start-Process @args2
+# The runner is a console program. Start-Process would give it a console of its own, which opens a terminal window that
+# stays open when the process is killed.
+$start = New-Object System.Diagnostics.ProcessStartInfo
+$start.FileName = $Exe
+$start.Arguments = (@($Css, $Js, $Title) | ForEach-Object { "`"$_`"" }) -join ' '
+$start.WorkingDirectory = (Get-Location).ProviderPath
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.RedirectStandardError = [bool]$Log
+$start.RedirectStandardOutput = $true
+$p = [System.Diagnostics.Process]::Start($start)
+# What the app prints is read and dropped: a full pipe would stop it.
+$printed = $p.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+if ($Log) {
+  $logFile = [System.IO.File]::Create($Log)
+  $logCopy = $p.StandardError.BaseStream.CopyToAsync($logFile)
+}
 # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE: move it off-screen as soon as it exists.
 $h = [IntPtr]::Zero
 for ($i = 0; $i -lt 400 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 25; $p.Refresh(); $h = $p.MainWindowHandle }
@@ -34,3 +48,4 @@ if ($Out) {
   $bmp.Save($Out); "saved $w x $hh"
 }
 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+if ($Log) { $logCopy.Wait(5000) | Out-Null; $logFile.Dispose() }

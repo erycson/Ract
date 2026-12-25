@@ -504,6 +504,9 @@ fn the_apps_draw_the_same_pixels_on_both_sides() {
                 .env("RACT_PUBLIC_DIR", repo().join(dir))
                 .env("RACT_PROFILE_DIR", &profile)
                 .env("RACT_OFFSCREEN", "1");
+            // With no console of the parent's to share, the child would open a terminal window.
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut child, 0x0800_0000); // CREATE_NO_WINDOW
             if commands {
                 child.env("RACT_TREE_COMMANDS", "1");
             }
