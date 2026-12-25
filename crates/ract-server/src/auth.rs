@@ -18,7 +18,7 @@ pub enum Auth {
     /// again when it changes.
     Tokens(PathBuf),
     /// The address of a login service, `https://`, or `http://` on this machine. It gets a `POST` with the client's credential in
-    /// the same header, and has 5 s to answer 200 with `{"user": "name"}`. A status 4xx refuses the client with 401. After
+    /// the same header, and has 5 s to answer 200 with `{"user": "name"}`. Status 401 or 403 refuses the client with 401. After
     /// any other answer, or none, the client gets 503 and tries again later. A credential that it took is not asked about again for 60 s.
     Url(String),
 }

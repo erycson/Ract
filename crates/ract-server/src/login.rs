@@ -83,8 +83,8 @@ impl Login {
             request.header("Authorization", bearer).send_empty().map_err(|e| failed(&e.to_string()))?;
         match answer.status().as_u16() {
             200 => {}
-            // With another status than 401 the address given for the service may be wrong, so the log has it.
-            status @ 400..=499 => {
+            // Only these two are a no to the credential. The other 4xx are about the request, its address or its rate.
+            status @ (401 | 403) => {
                 return Err(Denied::Nobody(format!(
                     "the credential is not accepted (HTTP 401): the login service answered with status {status}"
                 )))

@@ -279,6 +279,9 @@ fn login(credential: &str) -> (&'static str, &'static str, Duration) {
     let (status, body) = match credential {
         "good" | "slow" => ("200 OK", ANA),
         "unknown" => ("401 Unauthorized", ANA),
+        "forbidden" => ("403 Forbidden", ANA),
+        "timeout" => ("408 Request Timeout", ANA),
+        "too-many" => ("429 Too Many Requests", ANA),
         "broken" => ("500 Internal Server Error", ANA),
         "moved" => ("302 Found\r\nLocation: /other", ANA),
         "created" => ("201 Created", ANA),
@@ -303,7 +306,7 @@ fn a_login_service_says_who_may_have_a_session() {
     connect(with(addr.into(), "good"));
     assert_eq!(service.requests().len(), 1, "the service was asked again");
 
-    for credential in ["unknown", "absent"] {
+    for credential in ["unknown", "forbidden"] {
         let error = refused(with(addr.into(), credential));
         assert!(error.contains("401"), "{credential}: {error}");
     }
@@ -315,7 +318,8 @@ fn a_login_service_says_who_may_have_a_session() {
 
     // What is neither a yes nor a no is a service that does not work.
     let once = ClientOptions { backoff: Duration::from_secs(60), backoff_max: Duration::from_secs(60), ..Default::default() };
-    for (n, credential) in ["broken", "moved", "created", "no-json", "no-user", "no-name"].into_iter().enumerate() {
+    let failing = ["broken", "moved", "created", "no-json", "no-user", "no-name", "absent", "timeout", "too-many"];
+    for (n, credential) in failing.into_iter().enumerate() {
         wait_unchecked(&mut Client::start(with(addr.into(), credential), 400, 300, 1.0, once));
         assert_eq!(service.requests().len(), 5 + n, "{credential}: a redirect was followed");
     }
@@ -353,7 +357,7 @@ fn a_login_service_that_is_slow_or_gone_keeps_the_client_waiting_and_holds_up_no
 fn a_client_gets_its_session_once_the_login_service_is_back_and_an_outage_is_no_wrong_credential() {
     let works = Arc::new(AtomicBool::new(false));
     let now = Arc::clone(&works);
-    let service = Service::start(move |credential| login(if now.load(Ordering::SeqCst) { credential } else { "broken" }));
+    let service = Service::start(move |credential| login(if now.load(Ordering::SeqCst) { credential } else { "too-many" }));
     let addr = start(Options { auth: Auth::Url(service.url.clone()), auth_failures_per_ip: 1, ..common::options() });
     let quick = ClientOptions { backoff: Duration::from_millis(20), backoff_max: Duration::from_millis(20), ..Default::default() };
     let mut client = Client::start(with(addr.into(), "good"), 400, 300, 1.0, quick);

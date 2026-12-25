@@ -37,7 +37,7 @@ Options:
                         open stays open.
   --auth-url URL        ask a login service who may connect, instead of a file: https://, or http:// on this machine. For each
                         client it gets a POST with the header Authorization: Bearer <credential>, and has 5 s to answer 200
-                        with {\"user\": \"name\"}. With a status 4xx the client is refused with HTTP 401. Any other answer, or
+                        with {\"user\": \"name\"}. With status 401 or 403 the client is refused with HTTP 401. Any other answer, or
                         none, is a service that does not work: the client gets HTTP 503, and tries again after a while. A
                         credential that it took is not asked about again for 60 s.
                         In both the app finds the user's name in ract.user, and only that user can resume the session.
