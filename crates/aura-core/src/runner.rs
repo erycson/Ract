@@ -605,6 +605,37 @@ impl FrameState {
                 boxes: Vec::new(),
             };
             paint_root(&mut cctx, root_node);
+            // A hover that changed the measure of a text lays the frame out again and paints it once more.
+            let reflow = self.interaction.take_reflow();
+            if !reflow.is_empty() {
+                commands.clear();
+                self.hits.clear();
+                self.scrolls.clear();
+                self.inputs.clear();
+                self.interaction.begin_selects(vp);
+                if let Some(built) = &mut self.frame_layout.built {
+                    retained::reflow(built, reflow, vp, &mut measure_fn);
+                    self.frame_layout.count += 1;
+                }
+                if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
+                    let mut cctx = CollectCtx {
+                        tree: taffy,
+                        interaction: &self.interaction,
+                        commands: &mut commands,
+                        hits: &mut self.hits,
+                        scrolls: &mut self.scrolls,
+                        inputs: &mut self.inputs,
+                        measure_text: &mut measure_fn,
+                        hit_counter: 0,
+                        hidden: false,
+                        layers: Layers::default(),
+                        boxes: Vec::new(),
+                    };
+                    paint_root(&mut cctx, root_node);
+                    // What it finds now would only go round again.
+                    self.interaction.take_reflow();
+                }
+            }
             self.interaction.finish_selects(&mut commands, &self.hits, &self.scrolls, &self.inputs);
             crate::perf::note_ms("paint_ms", paint_start);
             if std::env::var_os("RACT_DEBUG").is_some() {

@@ -119,6 +119,28 @@ pub struct PointerSpec {
     pub key: u64,
     pub kinds: u8,
     pub handler: PointerHandler,
+    /// The `:hover` styles of an inline element, for the runs of the paragraph it joins. A box outside a paragraph ignores it.
+    pub hover: Option<Rc<InlineHover>>,
+}
+
+/// The `:hover` styles of one inline element: its own style with no hover, with the element hovered and with only an ancestor
+/// hovered.
+#[derive(PartialEq)]
+pub struct InlineHover {
+    pub base: Style,
+    pub hovered: Option<Style>,
+    pub within: Option<Style>,
+}
+
+/// The `:hover` styles of one run of a paragraph, worked out from the inline elements around it and the anchors above.
+#[derive(Clone, PartialEq)]
+pub struct RunHover {
+    /// The elements with a `:hover` state, outermost first, each named by a number its paragraph does not give to another.
+    pub keys: Vec<u64>,
+    /// The run's style while the pointer is on `keys[n]` and the elements around it, one for each key.
+    pub styles: Vec<Style>,
+    /// The run's style while only a box above the paragraph that a `:hover` rule names is hovered.
+    pub within: Option<Style>,
 }
 
 /// What a `<select>` needs to open: its options as (value, label), the selected one, and the handler a choice calls. A select
@@ -176,6 +198,8 @@ pub struct InlineRun {
     pub on_click: Option<ClickHandler>,
     /// The parts of `text` that inline elements with pointer handlers hold, in order.
     pub pointer: Box<[PointerSpan]>,
+    /// Set when a `:hover` rule restyles this run.
+    pub hover: Option<Box<RunHover>>,
 }
 
 /// A part of a run's text that hears the pointer: its bytes in the text, and the inline elements around them that take a

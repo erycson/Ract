@@ -10,7 +10,7 @@ use aura_render::scroll;
 use aura_render::select::{self, SelectPopup, SelectSlot};
 use aura_render::DisplayCommand;
 
-use crate::element::{ClickHandler, PointerHandler, PointerKind, PointerSpec, TextChangeHandler};
+use crate::element::{ClickHandler, InlineRun, PointerHandler, PointerKind, PointerSpec, TextChangeHandler};
 
 /// Scroll offsets by ScrollView id. The window's frame and a synchronous layout share one map.
 pub type ScrollOffsets = Rc<RefCell<HashMap<String, f32>>>;
@@ -70,6 +70,9 @@ fn overlaps(a: ComputedRect, b: ComputedRect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
+/// Paragraphs, each with the runs a hover gives it.
+pub(crate) type Reflows = Vec<(taffy::NodeId, Rc<Vec<InlineRun>>)>;
+
 #[derive(Default)]
 pub struct InteractionState {
     pub hovered_index: Option<usize>,
@@ -82,6 +85,9 @@ pub struct InteractionState {
     // (quad index, rect) of every element with a hover style, in paint order. Filled by paint.
     // Kept apart from HitTarget: an element's hover must not depend on whether it is clickable.
     hover_regions: RefCell<Vec<(usize, ComputedRect)>>,
+    // The hover ids whose change measures a text again, and the paragraphs paint found measured with other runs.
+    reflow_ids: RefCell<HashSet<usize>>,
+    reflow: RefCell<Reflows>,
     // The ids of the hover-anchor ancestors of the quad paint is at, outermost first. Filled by paint.
     hover_anchors: RefCell<Vec<usize>>,
     hovered: HashSet<usize>,
@@ -207,6 +213,10 @@ impl InteractionState {
                     || Some(*index) == self.hovered_index
             });
             self.repaint_hint = moved.fold(None, |area, (_, rect)| Some(union_rect(area, *rect)));
+            // A hover that changes the measure of a text moves what is around it, so no one box holds the change.
+            if self.reflow_ids.borrow().iter().any(|id| hovered.contains(id) != self.hovered.contains(id)) {
+                self.repaint_hint = None;
+            }
         }
         drop(regions);
         self.hovered = hovered;
@@ -314,6 +324,21 @@ impl InteractionState {
     /// Paint calls this when the first quad of a pass starts, so regions never outlive their frame.
     pub(crate) fn begin_hover_pass(&self) {
         self.hover_regions.borrow_mut().clear();
+        self.reflow_ids.borrow_mut().clear();
+    }
+
+    /// The hover ids whose change measures a text again.
+    pub(crate) fn note_reflow_ids(&self, ids: impl IntoIterator<Item = usize>) {
+        self.reflow_ids.borrow_mut().extend(ids);
+    }
+
+    /// Paint found a paragraph that the hover states give other runs than its box was measured with.
+    pub(crate) fn note_reflow(&self, node: taffy::NodeId, runs: Vec<InlineRun>) {
+        self.reflow.borrow_mut().push((node, Rc::new(runs)));
+    }
+
+    pub(crate) fn take_reflow(&self) -> Reflows {
+        self.reflow.take()
     }
 
     pub(crate) fn add_hover_region(&self, index: usize, rect: ComputedRect) {
@@ -641,7 +666,7 @@ mod tests {
             calls.borrow_mut().push((key, kind, target));
             redraw
         });
-        PointerSpec { key, kinds, handler }
+        PointerSpec { key, kinds, handler, hover: None }
     }
 
     const EVERY_KIND: u8 = 0b1_1111;

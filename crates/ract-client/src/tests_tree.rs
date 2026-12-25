@@ -19,6 +19,8 @@ const CSS: &str = r#"
     .list { height: 60px; overflow-y: auto; }
     .row { height: 30px; }
     input { width: 200px; height: 24px; }
+    .hot:hover { color: #ff0000; }
+    .big:hover { font-size: 32px; }
 "#;
 
 const SIZE: (u32, u32) = (400, 300);
@@ -285,6 +287,39 @@ fn hover_and_scroll_change_the_screen_with_no_act_and_no_layout() {
     // A wheel that turns on while that one is unanswered waits, and the server hears the last place.
     rig.event(WindowEvent::MouseWheel { delta_x: 0.0, delta_y: -10.0 });
     assert_eq!(rig.up.len(), 1);
+}
+
+#[test]
+fn a_run_of_a_paragraph_hovers_here_also_after_a_resume() {
+    let mut rig = Rig::new(
+        r#"function App() { return <div><p>aa <b className="hot">bold</b> cc <b className="big">grow</b></p><div>below</div></div>; }"#,
+    );
+    let ink = |rig: &mut Rig, label: &str| {
+        let commands = rig.draw();
+        let found = commands.iter().find_map(|cmd| match cmd {
+            DisplayCommand::Text { text, color, rect, .. } if text.trim() == label => Some((color.r > 0.9, *rect)),
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("no {label:?} in {:?}", texts(&commands)))
+    };
+    let (red, bold) = ink(&mut rig, "bold");
+    assert!(!red);
+    rig.event(WindowEvent::CursorMoved { x: bold.x + 2.0, y: bold.y + 2.0 });
+    assert!(ink(&mut rig, "bold").0);
+    assert!(rig.up.is_empty(), "a hover is no message");
+    rig.resume(&[]);
+    rig.deliver();
+    assert!(ink(&mut rig, "bold").0, "the new screen is under the same pointer");
+
+    let (_, below) = ink(&mut rig, "below");
+    let (_, grow) = ink(&mut rig, "grow");
+    rig.event(WindowEvent::CursorMoved { x: grow.x + 2.0, y: grow.y + 2.0 });
+    assert!(!ink(&mut rig, "bold").0);
+    assert!(ink(&mut rig, "grow").1.height > grow.height);
+    assert!(ink(&mut rig, "below").1.y > below.y, "the paragraph was measured again");
+    rig.event(WindowEvent::CursorMoved { x: 390.0, y: 290.0 });
+    assert_eq!(ink(&mut rig, "below").1.y, below.y);
+    assert!(rig.up.is_empty());
 }
 
 #[test]

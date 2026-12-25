@@ -331,7 +331,7 @@ mod tests {
     }
 
     fn run(text: &str) -> InlineRun {
-        InlineRun { text: text.to_string(), style: aura_layout::Style::default(), on_click: None, pointer: Box::default() }
+        InlineRun { text: text.to_string(), style: aura_layout::Style::default(), on_click: None, pointer: Box::default(), hover: None }
     }
 
     fn link(text: &str) -> InlineRun {

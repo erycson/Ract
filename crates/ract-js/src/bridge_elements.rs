@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use aura_core::{
-    ClickHandler, Color, Edges, Element, InlineRun, LayoutHandler, OverflowMode, PointerHandler, PointerSpan, PointerSpec,
-    ScrollViewProps, Style, TextChangeHandler, Val,
+    ClickHandler, Color, Edges, Element, InlineHover, InlineRun, LayoutHandler, OverflowMode, PointerHandler, PointerSpan,
+    PointerSpec, RunHover, ScrollViewProps, Style, TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
 use ract_css::HoverStyles;
@@ -22,6 +22,7 @@ enum HandlerKind {
     KeyDown,
     Layout,
     Pointer,
+    Hover,
 }
 
 /// The key of a node's handler (see `aura_core::Handler`): the same in every render for the same node. The runtime's slot
@@ -85,6 +86,8 @@ impl RenderState {
             self.arena.node(node_path, &tag, props.as_ref(), &self.stylesheet.used_attr_keys)
         };
         let (mut style, hover) = self.resolve_node_style(ctx, &tag, props.as_ref(), inherited_style, idx);
+        // The style the hover styles are compared with, for the runs of an inline element.
+        let hover_base = (hover.hovered.is_some() || hover.within.is_some() || hover.anchor).then(|| style.clone());
         // shortcut: <sub> and <sup> keep a block box because Style has no baseline shift, and <mark>
         // has no default highlight. <u> and <s> decorate runs inside a paragraph only, since a standalone
         // box paints no text decoration. Upgrade when Style gains vertical-align and box decorations.
@@ -245,11 +248,14 @@ impl RenderState {
         } else {
             None
         };
+        // An `Element::Paragraph` has no `:hover` state, so a box with one stays a box around its paragraph.
+        let wrapped = paragraph.is_some() && !style.inline && (hover.hovered.is_some() || hover.within.is_some() || hover.anchor);
+        let paragraph = paragraph.filter(|_| !wrapped);
         // Inline children beside a block child form anonymous paragraphs, so the block ends the text before it.
         if paragraph.is_none()
             && is_block_container(style.display)
             && paragraph_allowed(&tag, &style, is_ce)
-            && has_block_child(&children)
+            && (wrapped || has_block_child(&children))
         {
             children = group_inline_children(&style, children, &on_click, false);
         }
@@ -409,9 +415,19 @@ impl RenderState {
         // The hover style is the cascade with the element's own hover state forced on, from the pre-cascade base so
         // inherit and currentColor resolve as they do normally. Only Div and Button carry it. The inline flag is read
         // here, after the adjustments above: an inline box takes none, because a paragraph's runs need hover_style None,
-        // and a blockified flex child keeps its hover style.
-        // shortcut: an inline box (a link in running text, for one) gets no hover paint, because a paragraph's runs need hover_style None; upgrade when runs carry hover regions.
+        // and a blockified flex child keeps its hover style. The runs of an inline element carry its hover styles instead,
+        // by way of the pointer wrapper below.
+        // shortcut: an inline box that joins no paragraph (beside an image or an input) gets no hover paint, upgrade when paragraph runs can hold atoms.
         // shortcut: the hover styles are cut from the cascade alone, so layout-only adjustments (grid fill, spans) are absent from them; paint reads only paint fields from them, upgrade when paint reads layout fields.
+        let joins_runs = match &element {
+            Element::Span { style, .. } | Element::Div { style, .. } | Element::Button { style, .. } => {
+                style.inline && style.display != aura_layout::DisplayMode::None
+            }
+            _ => false,
+        };
+        let mut run_hover = hover_base.filter(|_| joins_runs).map(|base| {
+            Rc::new(InlineHover { base, hovered: hover.hovered.clone(), within: hover.within.clone() })
+        });
         if let Element::Div { style: final_style, hover_style: slot, ancestor_hover_style: within_slot, hover_anchor: anchor_slot, .. }
         | Element::Button { style: final_style, hover_style: slot, ancestor_hover_style: within_slot, hover_anchor: anchor_slot, .. } = &mut element
         {
@@ -460,7 +476,13 @@ impl RenderState {
                 eng.is_dirty()
             });
             let handler = handler.with_key(handler_key(obj, node_path, HandlerKind::Pointer));
-            element = Element::Pointer(Box::new(element), PointerSpec { key: key as u64, kinds, handler });
+            element = Element::Pointer(Box::new(element), PointerSpec { key: key as u64, kinds, handler, hover: run_hover.take() });
+        }
+        // A wrapper that hears nothing: it only takes the hover styles to the paragraph the element joins.
+        if let Some(hover) = run_hover {
+            let handler = PointerHandler::new(|_, _, _, _| false);
+            let key = handler_key(obj, node_path, HandlerKind::Hover);
+            element = Element::Pointer(Box::new(element), PointerSpec { key, kinds: 0, handler, hover: Some(hover) });
         }
         if let Some(key) = props.as_ref().and_then(|props| get_num(props, "__scrollKey")) {
             element = Element::Anchor(Box::new(element), key as u64);
@@ -797,7 +819,8 @@ fn paragraph_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>>
     // of an inline wrapper such as a span count as the block's own.
     let leaves = inline_leaves(children);
     let linked = leaves.len() > 1 && leaves.iter().any(|leaf| matches!(leaf, Element::Button { .. }));
-    (runs.len() > 1 || linked).then_some(runs)
+    // A run with a `:hover` state needs a paragraph to paint it.
+    (runs.len() > 1 || linked || runs.iter().any(|run| run.hover.is_some())).then_some(runs)
 }
 
 /// The runs of `children` in a block of `style`. None when an atom is present or there is no text.
@@ -807,6 +830,7 @@ fn inline_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>> {
         style: Style { background_color: Color::TRANSPARENT, ..style.clone() },
         on_click: None,
         pointer: Vec::new(),
+        hover: Vec::new(),
     };
     let mut runs = Vec::new();
     let text_only = children.iter().all(|child| collect_runs(child, &ctx, &mut runs));
@@ -831,7 +855,7 @@ fn has_block_child(children: &[Element]) -> bool {
 /// lays out text beside a block. Fragments have no box, so they are looked through. With `keep_boxes`, a group with an
 /// element that `needs_box` finds is left as it is.
 fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Option<ClickHandler>, keep_boxes: bool) -> Vec<Element> {
-    let ctx = InlineCtx { style: style.clone(), on_click: None, pointer: Vec::new() };
+    let ctx = InlineCtx { style: style.clone(), on_click: None, pointer: Vec::new(), hover: Vec::new() };
     let mut out = Vec::new();
     let mut group = Vec::new();
     for child in flatten_fragments(children) {
@@ -905,6 +929,8 @@ struct InlineCtx {
     on_click: Option<ClickHandler>,
     /// Outermost first.
     pointer: Vec<PointerSpec>,
+    /// The `:hover` styles of all of them, by key, outermost first.
+    hover: Vec<(u64, Rc<InlineHover>)>,
 }
 
 /// Appends the runs of one inline node. Returns false at the first atom: an image, input, a boxed
@@ -931,6 +957,7 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
                 style: inherit_text(style, &ctx.style),
                 on_click: on_click.clone().or_else(|| ctx.on_click.clone()),
                 pointer: ctx.pointer.clone(),
+                hover: ctx.hover.clone(),
             };
             children.iter().all(|child| collect_runs(child, &inner, runs))
         }
@@ -942,9 +969,18 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
         // the empty box, at the cost of splitting the paragraph around it; upgrade when runs carry a box.
         Element::Measured(inner, _) | Element::Anchor(inner, _) => !is_gone(inner) && collect_runs(inner, ctx, runs),
         Element::Pointer(inner, spec) => {
-            let mut pointer = ctx.pointer.clone();
-            pointer.push(spec.clone());
-            let inner_ctx = InlineCtx { style: ctx.style.clone(), on_click: ctx.on_click.clone(), pointer };
+            let mut inner_ctx = InlineCtx {
+                style: ctx.style.clone(),
+                on_click: ctx.on_click.clone(),
+                pointer: ctx.pointer.clone(),
+                hover: ctx.hover.clone(),
+            };
+            if spec.kinds != 0 {
+                inner_ctx.pointer.push(spec.clone());
+            }
+            if let Some(hover) = &spec.hover {
+                inner_ctx.hover.push((spec.key, Rc::clone(hover)));
+            }
             !is_gone(inner) && collect_runs(inner, &inner_ctx, runs)
         }
         _ => false,
@@ -1039,8 +1075,9 @@ fn push_run(runs: &mut Vec<InlineRun>, style: Style, text: &str, ctx: &InlineCtx
         return;
     }
     let text = if style.text_uppercase { text.to_uppercase() } else { text.to_string() };
+    let hover = run_hover(&style, &ctx.hover);
     if let Some(last) = runs.last_mut() {
-        if last.style == style && same_handler(&last.on_click, &ctx.on_click) {
+        if last.style == style && same_handler(&last.on_click, &ctx.on_click) && last.hover == hover {
             let start = last.text.len();
             last.text.push_str(&text);
             push_pointer_span(&mut last.pointer, start..last.text.len(), &ctx.pointer);
@@ -1049,7 +1086,51 @@ fn push_run(runs: &mut Vec<InlineRun>, style: Style, text: &str, ctx: &InlineCtx
     }
     let mut pointer = Box::default();
     push_pointer_span(&mut pointer, 0..text.len(), &ctx.pointer);
-    runs.push(InlineRun { text, style, on_click: ctx.on_click.clone(), pointer });
+    runs.push(InlineRun { text, style, on_click: ctx.on_click.clone(), pointer, hover });
+}
+
+/// What a run of `style`, inside the elements of `chain`, looks like under the pointer. None when no `:hover` rule changes it.
+fn run_hover(style: &Style, chain: &[(u64, Rc<InlineHover>)]) -> Option<Box<RunHover>> {
+    if chain.is_empty() {
+        return None;
+    }
+    // The run with the pointer on the element at `at` and the ones around it, or with None only on a box above them all.
+    // An element inside is applied first, so its own rules win over what it would inherit.
+    let with = |at: Option<usize>| {
+        let mut out = style.clone();
+        for (index, (_, hover)) in chain.iter().enumerate().rev() {
+            let own = hover.hovered.as_ref().filter(|_| at.is_some_and(|at| index <= at));
+            if let Some(variant) = own.or(hover.within.as_ref()) {
+                take_text(&mut out, &hover.base, variant, index + 1 == chain.len());
+            }
+        }
+        out
+    };
+    let styles: Vec<Style> = (0..chain.len()).map(|at| with(Some(at))).collect();
+    let within = Some(with(None)).filter(|within| within != style);
+    if within.is_none() && styles.iter().all(|hovered| hovered == style) {
+        return None;
+    }
+    Some(Box::new(RunHover { keys: chain.iter().map(|(key, _)| *key).collect(), styles, within }))
+}
+
+/// Gives a run the text properties that `variant` changes from `base`, the style of one element around it, where the run
+/// still has the element's own. The innermost element's background is over any the run has.
+// shortcut: hover changes of text-transform, padding and border are not applied to a run, upgrade when runs carry them.
+fn take_text(run: &mut Style, base: &Style, variant: &Style, innermost: bool) {
+    macro_rules! take {
+        ($($field:ident),*) => {$(
+            if variant.$field != base.$field && run.$field == base.$field {
+                run.$field = variant.$field;
+            }
+        )*};
+    }
+    take!(color, font_size, font_weight, line_height, letter_spacing, font_italic, text_underline, text_line_through);
+    take!(visibility_hidden, visibility_visible, opacity);
+    let unset = run.background_color == base.background_color || run.background_color.a <= 0.01;
+    if variant.background_color != base.background_color && (innermost || unset) {
+        run.background_color = variant.background_color;
+    }
 }
 
 /// Notes that the bytes `range` of a run hear the pointer through `specs`, if any.

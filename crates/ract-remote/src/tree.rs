@@ -66,7 +66,7 @@ pub const MAX_TREE_BYTES: u64 = 256 * 1024 * 1024;
 /// checks those of `aura_core` when it is compiled.
 pub const STYLE_BYTES: u64 = 1024;
 pub const ELEMENT_BYTES: u64 = 3 * STYLE_BYTES + 256;
-pub const RUN_BYTES: u64 = STYLE_BYTES + 64;
+pub const RUN_BYTES: u64 = STYLE_BYTES + 96;
 /// A pointer span of a run, and each element around it with the closure the client makes for it.
 pub const SPAN_BYTES: u64 = 96;
 pub const HOST_BYTES: u64 = 192;
@@ -153,6 +153,17 @@ pub struct Run {
     pub click: Option<Target>,
     #[serde(deserialize_with = "bounded::<_, _, MAX_CHILDREN>")]
     pub pointer: Vec<PointerSpan>,
+    pub hover: Option<RunHover>,
+}
+
+/// The `:hover` styles of a run, as `aura_core::RunHover`: one style for each key, at most `MAX_SPAN_HOSTS` of them.
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
+pub struct RunHover {
+    #[serde(deserialize_with = "bounded::<_, _, MAX_SPAN_HOSTS>")]
+    pub keys: Vec<u64>,
+    #[serde(deserialize_with = "bounded::<_, _, MAX_SPAN_HOSTS>")]
+    pub styles: Vec<StyleId>,
+    pub within: Option<StyleId>,
 }
 
 /// The bytes `start..end` of a run's text that inline elements with pointer handlers hold, as `aura_core::PointerSpan`,
@@ -278,8 +289,16 @@ macro_rules! visit_styles {
             Node::Paragraph { style, runs, .. } => {
                 $f(style);
                 for run in runs {
-                    let Run { style, .. } = run;
+                    let Run { style, hover, .. } = run;
                     $f(style);
+                    if let Some(RunHover { styles, within, .. }) = hover {
+                        for id in styles {
+                            $f(id);
+                        }
+                        if let Some(id) = within {
+                            $f(id);
+                        }
+                    }
                 }
             }
             Node::TextInput { focused_style, placeholder_style, style, .. } => {
@@ -335,6 +354,10 @@ impl Node {
         }
         let Node::Paragraph { runs, .. } = self else { return Ok(()) };
         for run in runs {
+            let hover_fits = |hover: &RunHover| hover.keys.len() == hover.styles.len() && hover.keys.len() <= MAX_SPAN_HOSTS;
+            if !run.hover.as_ref().is_none_or(hover_fits) {
+                return Err("a run whose hover styles do not match its keys");
+            }
             if run.pointer.len() > MAX_CHILDREN {
                 return Err("a run with too many pointer spans");
             }
@@ -809,7 +832,8 @@ impl Node {
         1 + match self {
             Node::Paragraph { runs, .. } => {
                 let hosts = |run: &Run| run.pointer.iter().map(|span| span.hosts.len() as u64).sum::<u64>();
-                runs.iter().map(|run| 1 + hosts(run)).sum()
+                let styles = |run: &Run| run.hover.as_ref().map_or(0, |hover| hover.styles.len() as u64 + 1);
+                runs.iter().map(|run| 1 + hosts(run) + styles(run)).sum()
             }
             Node::Button { select: Some(select), .. } => select.options.len() as u64,
             _ => 0,
@@ -823,7 +847,13 @@ impl Node {
                 Node::Span { text: content, .. } => text(content),
                 Node::Paragraph { runs, .. } => {
                     let span = |span: &PointerSpan| SPAN_BYTES + span.hosts.len() as u64 * HOST_BYTES;
-                    runs.iter().map(|run| RUN_BYTES + text(&run.text) + run.pointer.iter().map(span).sum::<u64>()).sum()
+                    // A client keeps each hover style of each run whole, with the one for a hovered box above.
+                    let hover = |hover: &RunHover| (hover.styles.len() as u64 + 1) * (STYLE_BYTES + 8);
+                    let run = |run: &Run| {
+                        let spans = run.pointer.iter().map(span).sum::<u64>();
+                        RUN_BYTES + text(&run.text) + spans + run.hover.as_ref().map_or(0, hover)
+                    };
+                    runs.iter().map(run).sum()
                 }
                 // The handler of a select has the values too.
                 Node::Button { select: Some(select), .. } => {
@@ -1667,7 +1697,7 @@ mod tests {
     #[test]
     fn a_pointer_span_that_its_text_does_not_have_is_refused() {
         let update = |pointer: Vec<PointerSpan>| {
-            let run = |style| Run { text: "olá mundo".into(), style, click: None, pointer: pointer.clone() };
+            let run = |style| Run { text: "olá mundo".into(), style, click: None, pointer: pointer.clone(), hover: None };
             let mut tree = tree_of(&red(), |style| Node::Paragraph { style, runs: vec![run(style)], click: None });
             TreeSender::default().update(&mut tree, 0)
         };
@@ -1700,10 +1730,37 @@ mod tests {
     }
 
     #[test]
+    fn hover_styles_that_do_not_match_their_keys_or_the_table_are_refused() {
+        let update = |hover: RunHover| {
+            let run = |style| Run { text: "r".into(), style, click: None, pointer: Vec::new(), hover: Some(hover.clone()) };
+            let mut tree = tree_of(&red(), |style| Node::Paragraph { style, runs: vec![run(style)], click: None });
+            TreeSender::default().update(&mut tree, 0)
+        };
+        let good_hover = RunHover { keys: vec![1], styles: vec![StyleId(0)], within: Some(StyleId(0)) };
+        let good = update(good_hover.clone()).expect("a style for each key").expect("a first screen");
+        TreeStore::default().apply(good.clone()).expect("a client takes it");
+
+        let too_many = MAX_SPAN_HOSTS + 1;
+        for bad in [
+            RunHover { keys: Vec::new(), ..good_hover.clone() },
+            RunHover { keys: vec![1, 2], ..good_hover.clone() },
+            RunHover { keys: vec![1; too_many], styles: vec![StyleId(0); too_many], within: None },
+            RunHover { styles: vec![StyleId(99)], ..good_hover.clone() },
+            RunHover { within: Some(StyleId(99)), ..good_hover.clone() },
+        ] {
+            let mut update = good.clone();
+            let Node::Paragraph { runs, .. } = &mut update.nodes[0].0 else { panic!("the paragraph") };
+            runs[0].hover = Some(bad.clone());
+            assert!(TreeStore::default().apply(update).is_err(), "the store took {bad:?}");
+        }
+    }
+
+    #[test]
     fn every_variant_round_trips() {
         let (a, b) = (StyleId(0), StyleId(1));
         let image = Image { key: 3, width: 4, height: 5, style: a, click: Some(T) };
-        let run = Run { text: "r".into(), style: b, click: Some(T), pointer: spans(&[(0, 1)]) };
+        let hover = Some(RunHover { keys: vec![9], styles: vec![a], within: Some(b) });
+        let run = Run { text: "r".into(), style: b, click: Some(T), pointer: spans(&[(0, 1)]), hover };
         let select = Select { options: vec![("v".into(), "l".into())], selected: 0, choose: Some(T) };
         let nodes = [
             Node::Div { style: a, hover_style: Some(b), ancestor_hover_style: Some(a), hover_anchor: true, click: Some(T) },

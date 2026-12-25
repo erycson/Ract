@@ -9,6 +9,7 @@ use aura_layout::{DisplayMode, Style};
 
 use crate::calc_tree::{CalcTree, Tags};
 use crate::element::{Element, InlineRun};
+use crate::events::Reflows;
 use crate::inline::Measure;
 use crate::layout_tree::{built_style, contents_text_style, BuiltKind, BuiltNode, Seen, TextMeasure};
 use crate::runner::{build_frame, compute_frame, measure_text_leaf};
@@ -51,6 +52,17 @@ pub(crate) fn patch((tree, root): &mut Built, mut changes: HashMap<u32, Element>
 pub(crate) fn lay_out_again((tree, root): &mut Built, vp: (f32, f32), measure: &mut Measure<'_>) {
     let reserved = tree.unreserve();
     compute_frame(tree, root, vp.0, vp.1, measure, &reserved);
+}
+
+/// Measures paragraphs with other runs, which a hover gave them, and lays the boxes out again.
+pub(crate) fn reflow(built: &mut Built, runs: Reflows, vp: (f32, f32), measure: &mut Measure<'_>) {
+    let mut resized = false;
+    for (id, runs) in runs {
+        resized |= retext(&mut built.0, id, measure, |old| old.paragraph = Some(runs));
+    }
+    if resized {
+        lay_out_again(built, vp, measure);
+    }
 }
 
 /// Makes `node` the box of `element`, when it is a box of that shape. Returns whether its size may have changed.

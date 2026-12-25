@@ -996,6 +996,13 @@ pub(crate) fn propagate_text_style(parent_style: &Style, children: Vec<Element>)
                 let kids = propagate_text_style(&style, children);
                 Element::Div { style, hover_style, ancestor_hover_style, hover_anchor, on_click, children: kids }
             }
+            Element::Pointer(inner, spec) if spec.kinds == 0 => {
+                let mut inner = propagate_text_style(parent_style, vec![*inner]);
+                match inner.pop() {
+                    Some(inner) => Element::Pointer(Box::new(inner), spec),
+                    None => Element::Fragment(inner),
+                }
+            }
             other => other,
         })
         .collect()
