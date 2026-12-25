@@ -15,6 +15,7 @@ const CSS: &str = "
     .card { width: 120px; padding: 4px; }
     .half { width: 50%; }
     .narrow { width: 70px; }
+    .view { height: 40px; overflow-y: auto; }
 ";
 const SIZE: (u32, u32) = (400, 300);
 
@@ -210,4 +211,131 @@ fn a_frame_that_was_read_shows_what_was_written_after_the_read() {
     let sent = format!("{:?}", session.next_tree().unwrap());
     assert!(sent.contains("Seen 128"));
     assert!(sent.contains("77.0"), "{sent}");
+}
+
+/// An app that shows the last `onLayout` of an element as "x y width height", and counts the calls. `body` renders with
+/// `size`, which `grow()` changes.
+fn layout_app(body: &str) -> String {
+    mount(&format!(
+        r#"function App() {{
+            const [size, setSize] = React.useState(20);
+            const [seen, setSeen] = React.useState("never");
+            const calls = React.useRef(0);
+            globalThis.grow = () => setSize(50);
+            const heard = ({{ nativeEvent: {{ layout: l }} }}) =>
+                setSeen(`${{++calls.current}}: ${{[l.x, l.y, l.width, l.height].map(Math.round).join(" ")}}`);
+            return <div>{body}<span>{{`Seen ${{seen}}`}}</span></div>;
+        }}
+        globalThis.setTimeout(() => grow(), 0);"#
+    ))
+}
+
+/// The last thing shown after everything due has run.
+fn settled(session: &mut Session, mut last: String) -> String {
+    for _ in 0..20 {
+        session.pump();
+        if let Some(now) = seen(session) {
+            last = now;
+        }
+    }
+    last
+}
+
+const MODES: [PointerMode; 3] = [PointerMode::Events, PointerMode::Stream, PointerMode::Tree];
+
+#[test]
+fn on_layout_is_called_for_the_first_frame_and_again_only_when_the_box_changes() {
+    let source = layout_app(
+        r#"<div style={{ height: 10 }} /><div style={{ padding: 5 }}><div className="half" onLayout={heard}><div style={{ height: size }} /></div></div>"#,
+    );
+    let texts = window(&source);
+    assert!(texts.contains(&"Seen 1: 5 5 195 20".to_string()), "{texts:?}");
+    for mode in MODES {
+        let mut session = session(&source, mode);
+        assert_eq!(seen(&mut session).as_deref(), Some("1: 5 5 195 20"), "{mode:?}");
+        // The content grows, and then nothing changes.
+        assert_eq!(settled(&mut session, String::new()), "2: 5 5 195 50", "{mode:?}");
+        let resize = InputEvent { seq: 1, event: Event::Resize { width: 600, height: 300, scale: 1.0 } };
+        assert!(session.apply(&resize).unwrap());
+        assert_eq!(settled(&mut session, String::new()), "3: 5 5 295 50", "{mode:?}");
+        session.resync();
+        assert_eq!(settled(&mut session, String::new()), "3: 5 5 295 50", "{mode:?}: a new connection is no new layout");
+    }
+}
+
+#[test]
+fn on_layout_of_an_inline_element_is_the_union_of_its_lines_inside_its_parent() {
+    let source = layout_app(r#"<div style={{ height: 10 }} /><p style={{ width: size === 20 ? 300 : 40, margin: 0 }}>aaaa <b onLayout={heard}>bbbb cccc</b></p>"#);
+    assert!(window(&source).iter().any(|text| text.starts_with("Seen 1: ")));
+    for mode in MODES {
+        let mut session = session(&source, mode);
+        let parts = |seen: &str| seen.split([':', ' ']).filter(|part| !part.is_empty()).map(|part| part.parse().unwrap()).collect::<Vec<i32>>();
+        let one = parts(&seen(&mut session).unwrap());
+        let wrapped = parts(&settled(&mut session, String::new()));
+        assert_eq!((one[0], wrapped[0]), (1, 2), "{mode:?}: {one:?} {wrapped:?}");
+        assert!(one[1] > 0 && one[2] == 0, "{mode:?}: beside the words before it, at the top of its parent: {one:?}");
+        assert!(wrapped[1] == 0 && wrapped[2] > 0 && wrapped[4] >= one[4] * 2, "{mode:?}: on two lines: {wrapped:?}");
+    }
+}
+
+#[test]
+fn an_on_layout_that_always_changes_the_box_does_not_hold_the_frame() {
+    let source = mount(
+        r#"function App() {
+            const [width, setWidth] = React.useState(10);
+            return <div><div style={{ width, height: 5 }} onLayout={(e) => setWidth(e.nativeEvent.layout.width + 1)} /><span>{`Seen ${width}`}</span></div>;
+        }"#,
+    );
+    assert!(window(&source).contains(&"Seen 13".to_string()), "{:?}", window(&source));
+    for mode in MODES {
+        let mut session = session(&source, mode);
+        assert_eq!(seen(&mut session).as_deref(), Some("13"), "{mode:?}: the frame shows after its renders");
+        assert!(session.pump(), "{mode:?}: the rest is left to the next frame");
+        assert_eq!(seen(&mut session).as_deref(), Some("17"), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_box_measured_only_for_on_layout_renders_the_app_no_more() {
+    let source = mount(
+        r#"function App() {
+            const renders = React.useRef(0);
+            globalThis.count = () => renders.current;
+            return <div><div className="card" onLayout={() => {}}>Card</div><span>{`Seen ${++renders.current}`}</span></div>;
+        }"#,
+    );
+    let mut session = session(&source, PointerMode::Tree);
+    assert_eq!(seen(&mut session).as_deref(), Some("1"));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert!(!session.pump());
+    assert_eq!(seen(&mut session), None);
+}
+
+#[test]
+fn a_scroll_moves_no_box_inside_its_view() {
+    let source = mount(
+        r#"function App() {
+            const list = React.useRef(null);
+            const item = React.useRef(null);
+            const [heard, setHeard] = React.useState("never");
+            const [at, setAt] = React.useState("");
+            const calls = React.useRef(0);
+            React.useEffect(() => {
+                setTimeout(() => { list.current.scrollTop = 30; }, 0);
+                setTimeout(() => setAt(Math.round(item.current.getBoundingClientRect().top - list.current.getBoundingClientRect().top)), 100);
+            }, []);
+            return <div><div ref={list} className="view">
+                <div ref={item} style={{ height: 50, flexShrink: 0 }} onLayout={(e) => setHeard(`${++calls.current}: ${Math.round(e.nativeEvent.layout.y)}`)} />
+                <div style={{ height: 90, flexShrink: 0 }} /></div><span>{`Seen ${heard} at ${at}`}</span></div>;
+        }"#,
+    );
+    for mode in MODES {
+        let mut session = session(&source, mode);
+        let mut shown = seen(&mut session).unwrap();
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            shown = settled(&mut session, shown);
+        }
+        assert_eq!(shown, "1: 0 at -30", "{mode:?}");
+    }
 }

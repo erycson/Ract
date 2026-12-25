@@ -2338,6 +2338,54 @@
     if (feedbackMax === null) feedbackMax = global.setTimeout(flushFeedback, FEEDBACK_MAX_MS);
   }
 
+  // `onLayout`: the records whose box, relative to their parent's, may differ from the one their handler last had.
+  const layoutQueue = [];
+  let layoutTimer = null;
+  // Set by a commit that holds a host with `onLayout`, so the frame lays out and the handlers run before it shows.
+  let hearsLayout = false;
+
+  // A box is delivered after its parent's, which the same commit measured. A scrolled parent moves its children's boxes
+  // without moving them inside it, so its offset is taken back.
+  function noteLayout(record, box) {
+    const parent = record.layoutParent;
+    const from = parent?.bounds;
+    record.layoutRect = [box[0] - (from?.[0] ?? 0), box[1] - (from?.[1] ?? 0) + (parent?.scrollState?.[3] ?? 0), box[2], box[3]];
+    if (record.layoutQueued || sameNumbers(record.layoutSent, record.layoutRect)) return;
+    record.layoutQueued = true;
+    layoutQueue.push(record);
+    scheduleLayoutEvents();
+  }
+
+  const sameNumbers = (a, b) => a !== undefined && a.every((value, index) => value === b[index]);
+
+  // A layout made outside a render, by a paint, a resize or a read, is heard on the next tick. One made by a frame for
+  // itself is heard there, and the timer finds nothing left.
+  function scheduleLayoutEvents() {
+    if (rendering || layoutTimer !== null) return;
+    layoutTimer = global.setTimeout(() => {
+      layoutTimer = null;
+      sendLayoutEvents();
+    }, 0);
+  }
+
+  function sendLayoutEvents() {
+    for (const record of layoutQueue.splice(0)) {
+      record.layoutQueued = false;
+      const handler = record.props.onLayout;
+      // The box may be back where it was, and the element or its handler may be gone.
+      if (typeof handler !== "function" || record.host.isConnected !== true) continue;
+      if (sameNumbers(record.layoutSent, record.layoutRect)) continue;
+      record.layoutSent = record.layoutRect;
+      const [x, y, width, height] = record.layoutRect;
+      try {
+        handler({ nativeEvent: { layout: { x, y, width, height } } });
+      } catch (e) {
+        if (typeof console !== "undefined") console.error("LAYOUT_THROW:", e && e.stack ? e.stack : String(e));
+      }
+    }
+    if (layoutQueue.length) scheduleLayoutEvents();
+  }
+
   // The native renders and lays the tree out, then returns each measured host's box. The frame's callbacks are
   // restored afterwards, so the ids that the frame on screen holds still reach their own closures.
   function syncLayout() {
@@ -2680,6 +2728,7 @@
     // [mount id, src] pairs for image elements, applied once the tree is committed.
     const imageOps = [];
     const seq = ++commitSeq;
+    hearsLayout = false;
     const inject = clickListeners > 0;
     const pointerNext = new Map();
     let order = 0;
@@ -2701,6 +2750,7 @@
           hostGeometry.set(record.host, record);
         }
         record.seq = seq;
+        record.boundsRead = false;
         record.props = props;
         record.inputKey = node.inputKey ?? null;
         record.uncontrolled = node.uncontrolled === true;
@@ -2753,9 +2803,15 @@
           record.ref = ref;
           attach.push(() => setHostRef(ref, record.host));
         }
-        if (ref || props.__ractExistingRef || record.observers?.size || record.wantsBounds || props.onScroll) {
-          measure(node, record);
-          if (parent) measure(parent.node, parent.record);
+        // A box measured only for `onLayout` asks for no frame when it moves: the handler hears of it, and no more.
+        const read = !!(ref || props.__ractExistingRef || record.observers?.size || record.wantsBounds || props.onScroll);
+        const heard = typeof props.onLayout === "function";
+        record.layoutParent = parent?.record ?? null;
+        if (!heard) record.layoutSent = undefined;
+        if (read || heard) {
+          hearsLayout ||= heard;
+          if (parent) measure(parent.node, parent.record, read);
+          measure(node, record, read);
         }
         record.index = ++order;
         record.texts = null;
@@ -2775,7 +2831,8 @@
         }
       }
     }
-    function measure(node, record) {
+    function measure(node, record, read) {
+      record.boundsRead ||= read;
       record.layoutSeq = seq;
       if (node.layoutId !== undefined) return;
       node.layoutId = registerCallback(numbers => {
@@ -2791,9 +2848,10 @@
           record.scrollSeen = top;
           queueScrollEvent(record);
         }
+        if (typeof record.props.onLayout === "function") noteLayout(record, bounds);
         if (record.bounds?.every((value, index) => value === bounds[index])) return;
         record.bounds = bounds;
-        markBoxMoved(record);
+        if (record.boundsRead || record.wantsBounds) markBoxMoved(record);
         if (record.observers) for (const observer of record.observers) observer.schedule();
       });
       node.props = { ...node.props, __onLayoutId: node.layoutId };
@@ -2939,6 +2997,14 @@
     }
     layoutPhase = false;
     if (frameWrites) commitTree();
+    // What an `onLayout` sets is rendered before the frame shows, as what a layout effect sets is.
+    if (hearsLayout) {
+      layOutCommit();
+      layoutPhase = true;
+      sendLayoutEvents();
+      layoutPhase = false;
+      if (frameWrites) commitTree();
+    }
     settling = false;
     return committedRoot;
   };
