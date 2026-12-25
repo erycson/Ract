@@ -40,7 +40,8 @@ impl Peer {
         Self::over(link, resume)
     }
 
-    fn over(link: Link, resume: Option<Token>) -> Result<(Peer, Welcome), String> {
+    /// `connect`, over a connection that is already open.
+    pub fn over(link: Link, resume: Option<Token>) -> Result<(Peer, Welcome), String> {
         let mut peer = Peer { link, mirror: Mirror::default(), heartbeat: Heartbeat::default(), assembler: Assembler::new(usize::MAX) };
         let hello = ClientMsg::Hello { version: PROTOCOL_VERSION, width: 400, height: 300, scale: 1.0, resume, max_asset_bytes: u64::MAX };
         peer.link.queue(encode(&hello).map_err(|e| e.to_string())?);

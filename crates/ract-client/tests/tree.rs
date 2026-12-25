@@ -1,8 +1,12 @@
 //! A server in `PointerMode::Tree` and a client with no window, over loopback: the server sends the tree of each screen, and
 //! the client lays it out, runs its input and sends the acts back.
 
+#[path = "../../ract-net/tests/certs/mod.rs"]
+mod certs;
 #[path = "../../ract-server/tests/common/mod.rs"]
 mod common;
+#[path = "../../ract-server/tests/peer/mod.rs"]
+mod peer;
 mod proxy;
 
 use std::net::{SocketAddr, TcpListener};
@@ -13,11 +17,13 @@ use std::time::{Duration, Instant};
 
 use aura_core::TextFonts;
 use aura_render::DisplayCommand;
+use certs::Authority;
+use peer::{Peer, Welcome};
 use proxy::{Mode, Proxy};
-use ract_client::{text_centre, texts, Assets, Client, ClientOptions, ConnState, Delivery};
-use ract_net::Heartbeat;
-use ract_remote::{AssetPolicy, Button, Event, PointerMode, Source};
-use ract_server::{serve, AppSpec, Options};
+use ract_client::{text_centre, texts, Assets, Client, ClientOptions, ConnState, Credential, Delivery, Endpoint, Fingerprint, Target, TlsConnector};
+use ract_net::{Heartbeat, Link, TlsAcceptor};
+use ract_remote::{AssetPolicy, Button, Event, PointerMode, Resume, ServerMsg, Source, Token};
+use ract_server::{serve, AppSpec, Auth, Options, TlsFiles};
 
 const CSS: &str = "
     .list { height: 60px; overflow-y: auto; }
@@ -727,7 +733,119 @@ fn a_first_screen_over_a_limit_is_refused_with_that_reason() {
     assert!(told.contains("a style too large"), "{told}");
 }
 
+/// A server with TLS and two users, its address and how a client of `ana` or `bia` reaches it through `through`.
+struct Secured {
+    addr: SocketAddr,
+    pin: TlsConnector,
+}
+
+impl Secured {
+    fn start(test: &str) -> Self {
+        let identity = Authority::new("ract test authority").issue("127.0.0.1");
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("tree-tls-{test}-{:?}", common::options().isolation));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let tls = TlsFiles { certificate: dir.join("cert.pem"), key: dir.join("key.pem") };
+        std::fs::write(&tls.certificate, &identity.certificate).expect("the certificate");
+        std::fs::write(&tls.key, &identity.key).expect("the key");
+        let tokens = dir.join("tokens");
+        std::fs::write(&tokens, "ana:ana-secret\nbia:bia-secret\n").expect("the file of credentials");
+        let park_for = Duration::from_secs(30);
+        let addr = start(APP, Options { tls: Some(tls), auth: Auth::Tokens(tokens), park_for, ..common::options() });
+        let acceptor = TlsAcceptor::from_pem(identity.certificate.as_bytes(), identity.key.as_bytes()).expect("a certificate");
+        let pin: Fingerprint = acceptor.fingerprint().to_string().parse().expect("a fingerprint");
+        Self { addr, pin: TlsConnector::pinned(pin).expect("a connector") }
+    }
+
+    fn endpoint(addr: SocketAddr) -> Endpoint {
+        format!("wss://{addr}").parse().expect("an endpoint")
+    }
+
+    /// A raw client of the user `credential`, with what the server told it and its first screen taken.
+    fn peer(&self, credential: &str, resume: Option<Token>) -> (Peer, Welcome) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let bearer = format!("Bearer {credential}");
+        loop {
+            let headers = [("Authorization", bearer.as_str())];
+            let link = Link::connect_with(&Self::endpoint(self.addr), Some(&self.pin), &headers).expect("a connection");
+            // A token is refused for as long as the server holds its old connection.
+            match Peer::over(link, resume.clone()) {
+                Ok((mut peer, welcome)) => {
+                    let first = peer.next(deadline).expect("the connection");
+                    assert!(matches!(first, Some(ServerMsg::Tree(_))), "not a screen: {first:?}");
+                    return (peer, welcome);
+                }
+                Err(e) => assert!(Instant::now() < deadline, "no welcome: {e}"),
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn a_session_over_tls_is_resumed_with_its_place_and_focus_and_each_act_runs_once() {
+    let server = Secured::start("resume");
+    let proxy = Proxy::start(server.addr);
+    let target = Target::new(Secured::endpoint(proxy.addr), Some(server.pin.clone())).expect("a target");
+    let target = target.with_credential(Credential::new("ana-secret").expect("a credential"), false).expect("over TLS");
+    let mut window = Window::with(Client::start(target, SIZE.0, SIZE.1, 1.0, options()));
+    window.until_shown("Count 0");
+    let moved = wheel(&mut window);
+    let place = window.centre("Row 1");
+
+    // The act never reaches the server, so it is sent again.
+    proxy.set(Mode::LoseUp);
+    assert!(matches!(window.click("Click"), Delivery::Sent(_)));
+    window.poll_for(Duration::from_millis(200));
+    drop_connection(&proxy, &mut window);
+    proxy.set(Mode::Forward);
+    window.until("the click sent again", |w| w.client.state() == ConnState::Online && w.shows("Count 1"));
+    assert_eq!(window.centre("Row 1"), place, "the list stands where it was");
+
+    // The same for what is typed, with the focus on the input when the connection drops.
+    window.press((20.0, 12.0));
+    window.typed("a");
+    window.until_shown("Hello a.");
+    proxy.set(Mode::LoseUp);
+    window.typed("b");
+    window.poll_for(Duration::from_millis(200));
+    drop_connection(&proxy, &mut window);
+    proxy.set(Mode::Forward);
+    window.until("the edit sent again", |w| w.client.state() == ConnState::Online && w.shows("Hello ab."));
+    // With no press: the input still has the focus.
+    window.typed("c");
+    window.until_shown("Hello abc.");
+    assert_eq!(window.centre("Row 1"), place);
+
+    // The act runs and its answer is lost, so it is not run again.
+    proxy.set(Mode::LoseDown);
+    assert!(matches!(window.click("Click"), Delivery::Sent(_)));
+    window.poll_for(Duration::from_millis(500));
+    drop_connection(&proxy, &mut window);
+    proxy.set(Mode::Forward);
+    window.until("the resume", |w| w.client.state() == ConnState::Online && w.shows("Count 2"));
+    // Acts run in order, so a second run of the click would show before the answer to this one.
+    window.click("Measure");
+    window.until_shown(&format!("Top {}", -moved.round()));
+    assert!(window.shows("Count 2"), "the click ran twice: {:?}", texts(&window.draw()));
+}
+
+fn the_token_of_a_tree_session_is_nothing_to_another_user() {
+    let server = Secured::start("users");
+    let (ana, welcome) = server.peer("ana-secret", None);
+    // With its client there and without it.
+    let (_bia, back) = server.peer("bia-secret", Some(welcome.token.clone()));
+    assert_eq!(back.resume, Resume::Expired);
+    assert_ne!(back.token, welcome.token);
+    drop(ana);
+    thread::sleep(Duration::from_millis(300));
+    let (_bia, back) = server.peer("bia-secret", Some(welcome.token.clone()));
+    assert_eq!(back.resume, Resume::Expired);
+    let (_ana, back) = server.peer("ana-secret", Some(welcome.token));
+    assert_eq!(back.resume, Resume::Resumed);
+}
+
 in_both_isolations!(
+    a_session_over_tls_is_resumed_with_its_place_and_focus_and_each_act_runs_once,
+    the_token_of_a_tree_session_is_nothing_to_another_user,
     a_tree_over_one_message_arrives_whole,
     a_tree_over_the_byte_limit_ends_the_session_with_that_reason,
     a_style_too_large_to_send_ends_the_session_with_that_reason,

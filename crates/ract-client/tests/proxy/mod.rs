@@ -1,5 +1,5 @@
 //! A TCP proxy that a test can break: `Freeze` holds the bytes both ways (the connection stays open and silent), `Refuse`
-//! closes each new connection at once, and `cut` closes the live ones.
+//! closes each new connection at once, `LoseUp` and `LoseDown` throw away the bytes of one way, and `cut` closes the live ones.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -12,6 +12,11 @@ pub enum Mode {
     Forward,
     Freeze,
     Refuse,
+    // Not every test program that has a proxy loses bytes.
+    #[allow(dead_code)]
+    LoseUp,
+    #[allow(dead_code)]
+    LoseDown,
 }
 
 /// A TCP relay between the client and the server.
@@ -44,9 +49,9 @@ impl Proxy {
                 };
                 live_for_accept.lock().unwrap_or_else(|e| e.into_inner()).push(keep);
                 let up = Arc::clone(&mode_for_accept);
-                thread::spawn(move || pump(client, to_server, up));
+                thread::spawn(move || pump(client, to_server, up, Mode::LoseUp));
                 let down = Arc::clone(&mode_for_accept);
-                thread::spawn(move || pump(server, to_client, down));
+                thread::spawn(move || pump(server, to_client, down, Mode::LoseDown));
             }
         });
         Proxy { addr, mode, live }
@@ -69,7 +74,7 @@ fn current(mode: &Mutex<Mode>) -> Mode {
 }
 
 /// Copies bytes from one socket to the other, holding them while the mode is `Freeze`. When either side ends, both close.
-fn pump(mut from: TcpStream, mut to: TcpStream, mode: Arc<Mutex<Mode>>) {
+fn pump(mut from: TcpStream, mut to: TcpStream, mode: Arc<Mutex<Mode>>, lost: Mode) {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let n = match from.read(&mut buf) {
@@ -78,6 +83,9 @@ fn pump(mut from: TcpStream, mut to: TcpStream, mode: Arc<Mutex<Mode>>) {
         };
         while current(&mode) == Mode::Freeze {
             thread::sleep(Duration::from_millis(5));
+        }
+        if current(&mode) == lost {
+            continue;
         }
         if to.write_all(&buf[..n]).is_err() {
             break;
