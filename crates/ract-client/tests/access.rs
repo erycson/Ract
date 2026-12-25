@@ -307,8 +307,13 @@ impl Service {
 
 /// Polls a client that is to try again until it says that its credential could not be checked.
 fn wait_unchecked(client: &mut Client) {
+    wait_state(client, ConnState::Unchecked);
+}
+
+/// Polls a client that is to go on until it is in `state`.
+fn wait_state(client: &mut Client, state: ConnState) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while client.state() != ConnState::Unchecked {
+    while client.state() != state {
         client.poll().expect("the client goes on");
         assert!(Instant::now() < deadline, "the client is {:?}", client.state());
         thread::sleep(Duration::from_millis(2));
@@ -504,6 +509,17 @@ fn an_address_has_only_so_many_connections_that_have_not_said_hello() {
     drop(connect_while(&mut open, addr.into()));
 }
 
+fn a_client_closed_for_a_limit_before_tls_says_so_and_tries_again() {
+    let identity = Authority::new("ract test authority").issue("127.0.0.1");
+    let files = Files::new("busy", &identity);
+    let addr = start(Options { tls: Some(files.tls.clone()), pending_per_ip: 2, ..common::options() });
+    let silent = [TcpStream::connect(addr).unwrap(), TcpStream::connect(addr).unwrap()];
+    let mut client = Client::start(pinned(addr, &identity), 400, 300, 1.0, ClientOptions::default());
+    wait_state(&mut client, ConnState::Busy);
+    drop(silent);
+    wait_state(&mut client, ConnState::Online);
+}
+
 fn a_client_that_stops_in_its_tls_handshake_is_dropped_in_time() {
     let identity = Authority::new("ract test authority").issue("127.0.0.1");
     let files = Files::new("silent", &identity);
@@ -529,6 +545,7 @@ fn a_client_that_stops_in_its_tls_handshake_is_dropped_in_time() {
 in_both_isolations!(
     an_address_with_too_many_wrong_credentials_is_shut_out_for_a_while,
     an_address_has_only_so_many_connections_that_have_not_said_hello,
+    a_client_closed_for_a_limit_before_tls_says_so_and_tries_again,
     a_client_that_stops_in_its_tls_handshake_is_dropped_in_time,
     a_login_service_says_who_may_have_a_session,
     a_login_service_that_is_slow_or_gone_keeps_the_client_waiting_and_holds_up_no_other,

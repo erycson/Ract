@@ -75,6 +75,9 @@ pub enum ConnState {
     /// The server is there and cannot tell now whose the client's credential is, as its login service does not answer. The
     /// client keeps trying.
     Unchecked,
+    /// The server closes the connection before it says anything: it is busy, or it has all the connections it takes, in all or
+    /// from this address. The client keeps trying. Known only over TLS.
+    Busy,
     /// The server no longer had the session, so it started a new one. Shown until the new session's first frame.
     Expired,
 }
@@ -324,6 +327,7 @@ impl Client {
                 let server = client.target.endpoint();
                 let why = match client.state {
                     ConnState::Unchecked => ": it cannot check the credential now (HTTP 503)",
+                    ConnState::Busy => ": it refuses the connection, as it is busy or at its limit of connections",
                     _ => "",
                 };
                 return Err(format!("no connection to {server} within {} s{why}", CONNECT_WAIT.as_secs()));
@@ -1057,11 +1061,16 @@ impl Client {
         }
         self.next_attempt = Instant::now() + self.wait.mul_f64(spread());
         self.wait = (self.wait * 2).min(self.options.backoff_max);
-        if matches!(failed, Failed::Unchecked) {
-            self.set_state(ConnState::Unchecked);
+        let told = match failed {
+            Failed::Unchecked => Some(ConnState::Unchecked),
+            Failed::Busy => Some(ConnState::Busy),
+            _ => None,
+        };
+        if let Some(state) = told {
+            self.set_state(state);
             return;
         }
-        if self.state == ConnState::Unchecked {
+        if matches!(self.state, ConnState::Unchecked | ConnState::Busy) {
             self.set_state(if self.had_session { ConnState::Reconnecting } else { ConnState::Connecting });
         }
         if matches!(self.state, ConnState::Connecting | ConnState::Reconnecting)
@@ -1153,6 +1162,8 @@ enum Failed {
     GivenUp,
     /// To be tried again too: the server cannot check the credential now.
     Unchecked,
+    /// To be tried again too: the server closed the connection before it said anything.
+    Busy,
     Refused(String),
 }
 
@@ -1182,6 +1193,7 @@ fn failed_to_connect(e: NetError, target: &Target) -> Failed {
             Failed::Refused("the server wants a credential (HTTP 401): give one with --auth-file or RACT_AUTH".to_string())
         }
         NetError::Unavailable => Failed::Unchecked,
+        NetError::TurnedAway => Failed::Busy,
         NetError::Certificate(_)
         | NetError::PeerSpeaksTls
         | NetError::PeerSpeaksPlain

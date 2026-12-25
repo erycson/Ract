@@ -130,6 +130,9 @@ pub enum NetError {
     Unauthorized,
     /// The server cannot tell now whose the client's credential is. Both sides get this. Trying again later may help.
     Unavailable,
+    /// The server closed the connection before it said anything, over TLS. One that is busy, or that has all the connections it
+    /// takes, does so, since an answer would cost it a handshake. Trying again later may help.
+    TurnedAway,
     /// The peer speaks TLS and this side does not.
     PeerSpeaksTls,
     /// This side speaks TLS and the peer does not.
@@ -147,6 +150,9 @@ impl fmt::Display for NetError {
             NetError::Closed => write!(f, "the connection is closed"),
             NetError::Unauthorized => write!(f, "the credential is missing or not accepted (HTTP 401)"),
             NetError::Unavailable => write!(f, "the credential cannot be checked now (HTTP 503)"),
+            NetError::TurnedAway => {
+                write!(f, "the server closed the connection before it said anything: it is busy, or at a limit of connections")
+            }
             NetError::Protocol(e) => write!(f, "protocol: {e}"),
             NetError::Refused(reason) => write!(f, "refused: {reason}"),
             NetError::Address(e) => write!(f, "address: {e}"),
@@ -634,11 +640,8 @@ fn unfinished(why: Unfinished) -> NetError {
         Unfinished::Late => late(),
         Unfinished::Tls(e) => e.into(),
         Unfinished::Plain => NetError::PeerSpeaksPlain,
+        Unfinished::Socket { heard: false, .. } => NetError::TurnedAway,
         Unfinished::Socket { error, heard: true } => NetError::Handshake(format!("TLS: {error}")),
-        // A server with no TLS may do this, and so does one that is full.
-        Unfinished::Socket { error, heard: false } => {
-            NetError::Handshake(format!("TLS: the peer closed the connection before it answered: {error}"))
-        }
     }
 }
 
