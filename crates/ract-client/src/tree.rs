@@ -13,7 +13,7 @@ use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::scrolling::{ScrollAction, ScrollAlign};
 use aura_core::{
     ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, LayoutHandler, PointerHandler, PointerKind, PointerSpan,
-    PointerSpec, RunHover, ScrollViewProps, SelectInfo, Style, Tags, TextChangeHandler, TextInputProps, WindowEvent,
+    PointerSpec, RunBox, RunHover, ScrollViewProps, SelectInfo, Style, Tags, TextChangeHandler, TextInputProps, WindowEvent,
 };
 use aura_render::DisplayCommand;
 use ract_remote::tree::{self, Act, ActKind, Changes, Node, NodeId, Op, Scroll, StyleId, Target, TreeStore, TreeUpdate};
@@ -791,6 +791,7 @@ impl Builder<'_> {
             on_click: self.click(run.click),
             pointer: run.pointer.iter().map(span).collect(),
             hover: run.hover.as_ref().map(|hover| self.run_hover(hover)).transpose()?,
+            boxes: run.anchors.iter().map(|key| RunBox::Anchor(*key)).collect(),
         })
     }
 

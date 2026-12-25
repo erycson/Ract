@@ -200,6 +200,27 @@ pub struct InlineRun {
     pub pointer: Box<[PointerSpan]>,
     /// Set when a `:hover` rule restyles this run.
     pub hover: Option<Box<RunHover>>,
+    /// The inline elements around this run that the app measures or scrolls to, outermost first.
+    pub boxes: Box<[RunBox]>,
+}
+
+/// An inline element the app measures or scrolls to. It has no box of its own: it is where its runs are.
+#[derive(Clone)]
+pub enum RunBox {
+    Measure(LayoutHandler),
+    /// The key of `Element::Anchor`.
+    Anchor(u64),
+}
+
+impl RunBox {
+    /// Whether both are of one element.
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Measure(a), Self::Measure(b)) => a.ptr_eq(b),
+            (Self::Anchor(a), Self::Anchor(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// A part of a run's text that hears the pointer: its bytes in the text, and the inline elements around them that take a

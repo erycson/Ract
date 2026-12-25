@@ -4,13 +4,16 @@
 //! Views scroll vertically only, so a `left` offset and an `inline` alignment are carried but move nothing. A scroll is
 //! always instant, `behavior: "smooth"` included.
 
+use aura_layout::ComputedRect;
 use serde::{Deserialize, Serialize};
 use taffy::NodeId;
 
 use crate::calc_tree::CalcTree;
 use crate::events::ScrollOffsets;
 use crate::layout_tree::{built_style, BuiltKind, BuiltNode, TextMeasure};
-use crate::paint::content_bottom;
+use crate::element::RunBox;
+use crate::inline::Measure;
+use crate::paint::{content_bottom, paragraph_run_boxes};
 
 /// The key of the document: the scroll view the root of the page is, if it is one. Element keys start at 1.
 pub const DOCUMENT: u64 = 0;
@@ -85,7 +88,10 @@ pub(crate) fn metrics(tree: &CalcTree<TextMeasure>, node: &BuiltNode, offsets: &
 /// Puts the nodes from `node` down to the box with `key` in `path`. False, with `path` as it was, when no box has it.
 fn find<'n>(node: &'n BuiltNode, key: u64, path: &mut Vec<&'n BuiltNode>) -> bool {
     path.push(node);
-    if node.scroll_key == Some(key) || node.children.iter().any(|child| find(child, key, path)) {
+    // An inline element is found in its paragraph, which has no key of its own for it.
+    let in_runs = matches!(&node.kind, BuiltKind::Paragraph { runs, .. }
+        if runs.iter().any(|run| run.boxes.iter().any(|b| b.same(&RunBox::Anchor(key)))));
+    if node.scroll_key == Some(key) || in_runs || node.children.iter().any(|child| find(child, key, path)) {
         return true;
     }
     path.pop();
@@ -136,12 +142,13 @@ fn aligned(align: ScrollAlign, top: f32, height: f32, start: f32, end: f32, curr
 }
 
 /// Moves each scroll view around the last node of `path`, the innermost first, so an outer view sees where the box went.
-fn into_view(tree: &CalcTree<TextMeasure>, path: &[&BuiltNode], block: ScrollAlign, offsets: &ScrollOffsets) {
+/// `part` is the top and height of what to show in that node's box, when it is not all of it.
+fn into_view(tree: &CalcTree<TextMeasure>, path: &[&BuiltNode], part: Option<(f32, f32)>, block: ScrollAlign, offsets: &ScrollOffsets) {
     let location = |id: NodeId| tree.layout(id).map_or(0.0, |l| l.location.y);
     let Some(target) = path.last() else { return };
-    let Ok(height) = tree.layout(target.taffy_id).map(|l| l.size.height) else { return };
+    let Ok(whole) = tree.layout(target.taffy_id).map(|l| l.size.height) else { return };
     // The box's top below the top of the box of the node the loop is at.
-    let mut top = 0.0;
+    let (mut top, height) = part.unwrap_or((0.0, whole));
     for pair in path.windows(2).rev() {
         let (view, child) = (pair[0], pair[1]);
         top += location(child.taffy_id);
@@ -162,7 +169,13 @@ fn into_view(tree: &CalcTree<TextMeasure>, path: &[&BuiltNode], block: ScrollAli
 
 /// Applies `requests` in order to the views under `root`, which is laid out. A request whose element has no box, or whose
 /// view does not scroll, changes nothing.
-pub(crate) fn apply(tree: &CalcTree<TextMeasure>, root: &BuiltNode, requests: &[ScrollRequest], offsets: &ScrollOffsets) {
+pub(crate) fn apply(
+    tree: &CalcTree<TextMeasure>,
+    root: &BuiltNode,
+    requests: &[ScrollRequest],
+    offsets: &ScrollOffsets,
+    measure_text: &mut Measure<'_>,
+) {
     for request in requests {
         if request.key == DOCUMENT {
             if let (Some(view), ScrollAction::To { top, .. }) = (document_view(root), request.action) {
@@ -174,13 +187,21 @@ pub(crate) fn apply(tree: &CalcTree<TextMeasure>, root: &BuiltNode, requests: &[
         if !find(root, request.key, &mut path) {
             continue;
         }
+        let Some(&node) = path.last() else { continue };
+        let inline = node.scroll_key != Some(request.key);
         match request.action {
-            ScrollAction::To { top, .. } => {
-                if let Some(node) = path.last() {
-                    scroll_to(tree, node, top, offsets);
-                }
+            // An inline element has no content to scroll.
+            ScrollAction::To { top, .. } if !inline => scroll_to(tree, node, top, offsets),
+            ScrollAction::To { .. } => {}
+            ScrollAction::IntoView { block, .. } => {
+                let part = tree.layout(node.taffy_id).ok().filter(|_| inline).and_then(|layout| {
+                    let own = ComputedRect { x: 0.0, y: 0.0, width: layout.size.width, height: layout.size.height };
+                    let boxes = paragraph_run_boxes(tree, node, own, measure_text);
+                    let found = boxes.iter().find(|(b, _)| b.same(&RunBox::Anchor(request.key)));
+                    found.map(|(_, rect)| (rect.y, rect.height))
+                });
+                into_view(tree, &path, part, block, offsets);
             }
-            ScrollAction::IntoView { block, .. } => into_view(tree, &path, block, offsets),
         }
     }
 }

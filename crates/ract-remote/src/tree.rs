@@ -154,6 +154,9 @@ pub struct Run {
     #[serde(deserialize_with = "bounded::<_, _, MAX_CHILDREN>")]
     pub pointer: Vec<PointerSpan>,
     pub hover: Option<RunHover>,
+    /// The keys of the scrolled-to inline elements around the run (see `Node::Anchor`), at most `MAX_SPAN_HOSTS`.
+    #[serde(deserialize_with = "bounded::<_, _, MAX_SPAN_HOSTS>")]
+    pub anchors: Vec<u64>,
 }
 
 /// The `:hover` styles of a run, as `aura_core::RunHover`: one style for each key, at most `MAX_SPAN_HOSTS` of them.
@@ -355,7 +358,7 @@ impl Node {
         let Node::Paragraph { runs, .. } = self else { return Ok(()) };
         for run in runs {
             let hover_fits = |hover: &RunHover| hover.keys.len() == hover.styles.len() && hover.keys.len() <= MAX_SPAN_HOSTS;
-            if !run.hover.as_ref().is_none_or(hover_fits) {
+            if !run.hover.as_ref().is_none_or(hover_fits) || run.anchors.len() > MAX_SPAN_HOSTS {
                 return Err("a run whose hover styles do not match its keys");
             }
             if run.pointer.len() > MAX_CHILDREN {
@@ -851,7 +854,9 @@ impl Node {
                     let hover = |hover: &RunHover| (hover.styles.len() as u64 + 1) * (STYLE_BYTES + 8);
                     let run = |run: &Run| {
                         let spans = run.pointer.iter().map(span).sum::<u64>();
-                        RUN_BYTES + text(&run.text) + spans + run.hover.as_ref().map_or(0, hover)
+                        // What a client keeps of each scrolled-to element around a run.
+                        let anchors = run.anchors.len() as u64 * 32;
+                        RUN_BYTES + text(&run.text) + spans + anchors + run.hover.as_ref().map_or(0, hover)
                     };
                     runs.iter().map(run).sum()
                 }
@@ -1697,7 +1702,7 @@ mod tests {
     #[test]
     fn a_pointer_span_that_its_text_does_not_have_is_refused() {
         let update = |pointer: Vec<PointerSpan>| {
-            let run = |style| Run { text: "olá mundo".into(), style, click: None, pointer: pointer.clone(), hover: None };
+            let run = |style| Run { text: "olá mundo".into(), style, click: None, pointer: pointer.clone(), hover: None, anchors: Vec::new() };
             let mut tree = tree_of(&red(), |style| Node::Paragraph { style, runs: vec![run(style)], click: None });
             TreeSender::default().update(&mut tree, 0)
         };
@@ -1732,7 +1737,7 @@ mod tests {
     #[test]
     fn hover_styles_that_do_not_match_their_keys_or_the_table_are_refused() {
         let update = |hover: RunHover| {
-            let run = |style| Run { text: "r".into(), style, click: None, pointer: Vec::new(), hover: Some(hover.clone()) };
+            let run = |style| Run { text: "r".into(), style, click: None, pointer: Vec::new(), hover: Some(hover.clone()), anchors: vec![7] };
             let mut tree = tree_of(&red(), |style| Node::Paragraph { style, runs: vec![run(style)], click: None });
             TreeSender::default().update(&mut tree, 0)
         };
@@ -1753,6 +1758,10 @@ mod tests {
             runs[0].hover = Some(bad.clone());
             assert!(TreeStore::default().apply(update).is_err(), "the store took {bad:?}");
         }
+        let mut update = good.clone();
+        let Node::Paragraph { runs, .. } = &mut update.nodes[0].0 else { panic!("the paragraph") };
+        runs[0].anchors = vec![1; too_many];
+        assert!(TreeStore::default().apply(update).is_err(), "the store took more anchors than boxes can nest");
     }
 
     #[test]
@@ -1760,7 +1769,7 @@ mod tests {
         let (a, b) = (StyleId(0), StyleId(1));
         let image = Image { key: 3, width: 4, height: 5, style: a, click: Some(T) };
         let hover = Some(RunHover { keys: vec![9], styles: vec![a], within: Some(b) });
-        let run = Run { text: "r".into(), style: b, click: Some(T), pointer: spans(&[(0, 1)]), hover };
+        let run = Run { text: "r".into(), style: b, click: Some(T), pointer: spans(&[(0, 1)]), hover, anchors: vec![4] };
         let select = Select { options: vec![("v".into(), "l".into())], selected: 0, choose: Some(T) };
         let nodes = [
             Node::Div { style: a, hover_style: Some(b), ancestor_hover_style: Some(a), hover_anchor: true, click: Some(T) },

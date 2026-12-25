@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use aura_core::events::HitTarget;
 use aura_core::scrolling::{ScrollAction, ScrollAlign, ScrollRequest};
 use aura_core::{
-    ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, PointerHandler, PointerKind, PointerSpec, SelectInfo, Style,
+    ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, RunBox, PointerHandler, PointerKind, PointerSpec, SelectInfo, Style,
     TextChangeHandler,
 };
 use ract_remote::tree::{ActKind, RunHover, Image, Node, PointerHost, PointerSpan, Run, Select, Target, Tree, TreeBuilder};
@@ -313,7 +313,16 @@ impl Walk<'_> {
             styles: hover.styles.iter().map(|style| self.builder.style(style)).collect(),
             within: self.optional(&hover.within),
         });
-        Run { text: run.text.clone(), style: self.builder.style(&run.style), click: self.click(&run.on_click), pointer, hover }
+        // The server lays the runs out and calls the measured ones itself, as for a measured node: the client hears only of
+        // the keys it may have to scroll to.
+        let mut anchors = Vec::new();
+        for run_box in run.boxes.iter() {
+            match run_box {
+                RunBox::Measure(_) => self.measured = true,
+                RunBox::Anchor(key) => anchors.push(*key),
+            }
+        }
+        Run { text: run.text.clone(), style: self.builder.style(&run.style), click: self.click(&run.on_click), pointer, hover, anchors }
     }
 
     fn pointer(&mut self, spec: &PointerSpec) -> Target {

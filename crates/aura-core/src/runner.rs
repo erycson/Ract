@@ -586,7 +586,7 @@ impl FrameState {
         // Scrolls are applied to this frame's layout before it is painted, so they are clamped to what it holds.
         self.applied_scrolls = self.cx.take_scroll_requests();
         if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
-            scrolling::apply(taffy, root_node, &self.applied_scrolls, &self.interaction.scroll_offsets);
+            scrolling::apply(taffy, root_node, &self.applied_scrolls, &self.interaction.scroll_offsets, &mut measure_fn);
         }
         if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
             crate::perf::note_ms("layout_ms", layout_start);
@@ -664,8 +664,8 @@ impl FrameState {
         self.applied_scrolls = self.cx.take_scroll_requests();
         if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
             let offsets = &self.interaction.scroll_offsets;
-            scrolling::apply(taffy, root_node, &self.applied_scrolls, offsets);
-            return deliver_boxes(taffy, root_node, offsets);
+            scrolling::apply(taffy, root_node, &self.applied_scrolls, offsets, &mut measure_fn);
+            return deliver_boxes(taffy, root_node, offsets, &mut measure_fn);
         }
         Vec::new()
     }
@@ -702,7 +702,7 @@ pub fn layout_text_boxes_requested(
     interaction.scroll_offsets = Rc::clone(scroll_offsets);
     if !requests.is_empty() {
         interaction.scroll_offsets = Rc::new(RefCell::new(scroll_offsets.borrow().clone()));
-        scrolling::apply(&taffy, &root_node, requests, &interaction.scroll_offsets);
+        scrolling::apply(&taffy, &root_node, requests, &interaction.scroll_offsets, measure_text);
     }
     let (mut commands, mut hits, mut scrolls, mut inputs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut cctx = CollectCtx {

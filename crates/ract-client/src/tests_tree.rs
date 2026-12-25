@@ -323,6 +323,26 @@ fn a_run_of_a_paragraph_hovers_here_also_after_a_resume() {
 }
 
 #[test]
+fn an_inline_element_of_a_paragraph_is_measured_and_scrolled_to() {
+    let mut rig = Rig::new(
+        r#"function App() {
+            const word = React.useRef(null);
+            const [width, setWidth] = React.useState(0);
+            return <div><button onClick={() => { setWidth(Math.round(word.current.getBoundingClientRect().width)); word.current.scrollIntoView(); }}>Go</button>
+                <div className="list"><div style={{ height: 90 }}>top</div><p>a <b ref={word}>word</b> here</p><div style={{ height: 90 }} /></div>
+                <div>{`width ${width > 10 && width < 100 ? true : width}`}</div></div>;
+        }"#,
+    );
+    rig.settle();
+    let before = crate::text_centre(&rig.draw(), "word");
+    rig.press_on("Go");
+    rig.settle();
+    let after = centre(&rig.draw(), "word");
+    assert!(rig.shows("width true"), "{:?}", texts(&rig.draw()));
+    assert!(before.is_none_or(|before| after.1 < before.1), "{before:?} {after:?}");
+}
+
+#[test]
 fn a_popup_opens_here_and_a_choice_is_one_act() {
     let mut rig = Rig::new(EVERYTHING);
     rig.press_on("First  v");

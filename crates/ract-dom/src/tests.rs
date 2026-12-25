@@ -4083,7 +4083,6 @@ fn a_hover_that_changes_the_size_of_a_text_measures_its_paragraph_again() {
 }
 
 #[test]
-#[ignore = "a run has no box, so a ref inside a paragraph measures nothing"]
 fn a_ref_inside_a_paragraph_is_measured() {
     let mut page = Page::new("", r#"function App() {
             return <p>a <b ref={(el) => { globalThis.measured = el; }}>bcd</b></p>;
@@ -4252,4 +4251,60 @@ fn a_client_of_frames_hovers_a_run_without_the_server_unless_its_measure_changes
     assert!(inks(&mirror).iter().all(|run| !run.2), "{:?}", inks(&mirror));
 
     assert!(client(r#"a <b className="big">b</b> c"#).needs_pointer(), "only the server can measure the text again");
+}
+
+/// A page of `jsx` beside a block, whose elements with `ref={keep("name")}` are `globalThis.name`.
+fn kept_page(css: &str, jsx: &str) -> Page {
+    let js = format!(
+        r#"const keeps = {{}};
+        const keep = (name) => keeps[name] ??= (el) => {{ globalThis[name] = el; }};
+        function App() {{ return <div>{jsx}<div ref={{keep("below")}}>block</div></div>; }}
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+    );
+    let mut page = Page::new(css, &js);
+    page.settle();
+    page
+}
+
+/// Checks the box of `globalThis.<name>`, as "x y width height".
+fn rect_is(page: &mut Page, name: &str, expected: &str) {
+    page.run(&format!(
+        "(() => {{ const r = {name}.getBoundingClientRect(); const got = [r.x, r.y, r.width, r.height].map(Math.round).join(' ');
+        if (got !== '{expected}') throw Error('{name} is ' + got); }})()"
+    ));
+}
+
+#[test]
+fn a_measured_inline_element_that_wraps_has_the_union_of_its_lines() {
+    let mut page = kept_page("", r#"<div style={{ width: 100 }}>aaaa <b ref={keep("b")}>bbbb cccc</b> dd</div>"#);
+    rect_is(&mut page, "b", "0 0 90 40");
+    rect_is(&mut page, "below", "0 40 400 20");
+}
+
+#[test]
+fn nested_measured_inline_elements_stay_on_their_line() {
+    let mut page = kept_page("", r#"x <span ref={keep("o")}>out <b ref={keep("i")}>in</b></span> z"#);
+    rect_is(&mut page, "o", "20 0 60 20");
+    rect_is(&mut page, "i", "60 0 20 20");
+    rect_is(&mut page, "below", "0 20 400 20");
+}
+
+#[test]
+fn a_measured_inline_element_in_a_list_item_has_its_own_box() {
+    let mut page = kept_page("ul { margin: 0; padding: 0; list-style: none; }", r#"<ul><li>a <b ref={keep("b")}>bcd</b></li></ul>"#);
+    rect_is(&mut page, "b", "20 0 30 20");
+}
+
+#[test]
+fn a_view_scrolls_to_an_inline_element_of_a_paragraph() {
+    let mut page = kept_page(
+        ".s { width: 100px; height: 40px; overflow-y: auto; }",
+        r#"<div className="s"><div>aaaa bbbb cccc dddd eeee <b ref={keep("b")}>ffff</b> gggg hhhh</div></div>"#,
+    );
+    rect_is(&mut page, "b", "50 40 40 20");
+    page.run("b.scrollIntoView()");
+    page.settle();
+    page.draw();
+    assert_eq!(page.offset("s"), 40.0);
+    rect_is(&mut page, "b", "50 0 40 20");
 }

@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use aura_core::{
-    ClickHandler, Color, Edges, Element, InlineHover, InlineRun, LayoutHandler, OverflowMode, PointerHandler, PointerSpan,
+    ClickHandler, Color, Edges, Element, InlineHover, InlineRun, LayoutHandler, OverflowMode, PointerHandler, PointerSpan, RunBox,
     PointerSpec, RunHover, ScrollViewProps, Style, TextChangeHandler, Val,
 };
 use rquickjs::{Ctx, Object, Value};
@@ -831,6 +831,7 @@ fn inline_runs(style: &Style, children: &[Element]) -> Option<Vec<InlineRun>> {
         on_click: None,
         pointer: Vec::new(),
         hover: Vec::new(),
+        boxes: Vec::new(),
     };
     let mut runs = Vec::new();
     let text_only = children.iter().all(|child| collect_runs(child, &ctx, &mut runs));
@@ -855,7 +856,7 @@ fn has_block_child(children: &[Element]) -> bool {
 /// lays out text beside a block. Fragments have no box, so they are looked through. With `keep_boxes`, a group with an
 /// element that `needs_box` finds is left as it is.
 fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Option<ClickHandler>, keep_boxes: bool) -> Vec<Element> {
-    let ctx = InlineCtx { style: style.clone(), on_click: None, pointer: Vec::new(), hover: Vec::new() };
+    let ctx = InlineCtx { style: style.clone(), on_click: None, pointer: Vec::new(), hover: Vec::new(), boxes: Vec::new() };
     let mut out = Vec::new();
     let mut group = Vec::new();
     for child in flatten_fragments(children) {
@@ -875,7 +876,7 @@ fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Optio
 fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, keep_boxes: bool, group: Vec<Element>, out: &mut Vec<Element>) {
     // Several texts are one line even when they merge into one run, as `a {x}` does, so as not to stack beside the block.
     let several = group.iter().filter(|child| inline_runs(style, std::slice::from_ref(*child)).is_some()).count() > 1;
-    // shortcut: a measured element has a box only outside a paragraph, so a group with one still stacks when its runs merge, and always in a list item, upgrade when runs are measured.
+    // shortcut: a measured element with no text has a box only outside a paragraph, so a group with one still stacks when its runs merge, and always in a list item, upgrade when a run can be of no text.
     let boxed = group.iter().any(needs_box);
     let runs = match (boxed, several) {
         (true, _) if keep_boxes => None,
@@ -888,10 +889,13 @@ fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, keep_boxes:
     }
 }
 
-/// Whether an inline element, or one inside it, is measured or scrolled to, which a run cannot be.
+/// Whether an element, or one inside it, is measured or scrolled to and has no text for a run to carry that.
 fn needs_box(element: &Element) -> bool {
     match element {
-        Element::Measured(..) | Element::Anchor(..) => true,
+        Element::Measured(inner, _) | Element::Anchor(inner, _) => {
+            inline_runs(&Style::default(), std::slice::from_ref(&**inner)).is_none_or(|runs| runs.iter().all(|run| run.text.trim().is_empty()))
+                || needs_box(inner)
+        }
         Element::Pointer(inner, _) => needs_box(inner),
         Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => children.iter().any(needs_box),
         _ => false,
@@ -931,6 +935,8 @@ struct InlineCtx {
     pointer: Vec<PointerSpec>,
     /// The `:hover` styles of all of them, by key, outermost first.
     hover: Vec<(u64, Rc<InlineHover>)>,
+    /// The ones around that are measured or scrolled to, outermost first.
+    boxes: Vec<RunBox>,
 }
 
 /// Appends the runs of one inline node. Returns false at the first atom: an image, input, a boxed
@@ -958,22 +964,24 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
                 on_click: on_click.clone().or_else(|| ctx.on_click.clone()),
                 pointer: ctx.pointer.clone(),
                 hover: ctx.hover.clone(),
+                boxes: ctx.boxes.clone(),
             };
             children.iter().all(|child| collect_runs(child, &inner, runs))
         }
-        // A fragment has no box, so its children join the paragraph that holds it. A measured inline element keeps its
-        // runs; its layout callback has no box to read here. A pointer handler hears the pointer over those runs.
-        // shortcut: a link inside a paragraph is not measured, so its onLayout callback never fires, upgrade when runs carry a box.
+        // A fragment has no box, so its children join the paragraph that holds it. A measured or scrolled-to inline
+        // element keeps its runs, which carry its callback or key. A pointer handler hears the pointer over those runs.
         Element::Fragment(items) => items.iter().all(|item| collect_runs(item, ctx, runs)),
         // shortcut: a measured or pointer element that is `display: none` stays an element, so its callback still hears
-        // the empty box, at the cost of splitting the paragraph around it; upgrade when runs carry a box.
-        Element::Measured(inner, _) | Element::Anchor(inner, _) => !is_gone(inner) && collect_runs(inner, ctx, runs),
+        // the empty box, at the cost of splitting the paragraph around it; upgrade when a run can be of no text.
+        Element::Measured(inner, handler) => !is_gone(inner) && collect_boxed(inner, RunBox::Measure(handler.clone()), ctx, runs),
+        Element::Anchor(inner, key) => !is_gone(inner) && collect_boxed(inner, RunBox::Anchor(*key), ctx, runs),
         Element::Pointer(inner, spec) => {
             let mut inner_ctx = InlineCtx {
                 style: ctx.style.clone(),
                 on_click: ctx.on_click.clone(),
                 pointer: ctx.pointer.clone(),
                 hover: ctx.hover.clone(),
+                boxes: ctx.boxes.clone(),
             };
             if spec.kinds != 0 {
                 inner_ctx.pointer.push(spec.clone());
@@ -985,6 +993,19 @@ fn collect_runs(el: &Element, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> boo
         }
         _ => false,
     }
+}
+
+/// The runs of an inline element inside `run_box`, a measured or scrolled-to one.
+fn collect_boxed(inner: &Element, run_box: RunBox, ctx: &InlineCtx, runs: &mut Vec<InlineRun>) -> bool {
+    let mut inner_ctx = InlineCtx {
+        style: ctx.style.clone(),
+        on_click: ctx.on_click.clone(),
+        pointer: ctx.pointer.clone(),
+        hover: ctx.hover.clone(),
+        boxes: ctx.boxes.clone(),
+    };
+    inner_ctx.boxes.push(run_box);
+    collect_runs(inner, &inner_ctx, runs)
 }
 
 /// Whether an element is `display: none` and has no wrapper that waits for its box.
@@ -1077,7 +1098,7 @@ fn push_run(runs: &mut Vec<InlineRun>, style: Style, text: &str, ctx: &InlineCtx
     let text = if style.text_uppercase { text.to_uppercase() } else { text.to_string() };
     let hover = run_hover(&style, &ctx.hover);
     if let Some(last) = runs.last_mut() {
-        if last.style == style && same_handler(&last.on_click, &ctx.on_click) && last.hover == hover {
+        if last.style == style && same_handler(&last.on_click, &ctx.on_click) && last.hover == hover && same_boxes(&last.boxes, &ctx.boxes) {
             let start = last.text.len();
             last.text.push_str(&text);
             push_pointer_span(&mut last.pointer, start..last.text.len(), &ctx.pointer);
@@ -1086,7 +1107,7 @@ fn push_run(runs: &mut Vec<InlineRun>, style: Style, text: &str, ctx: &InlineCtx
     }
     let mut pointer = Box::default();
     push_pointer_span(&mut pointer, 0..text.len(), &ctx.pointer);
-    runs.push(InlineRun { text, style, on_click: ctx.on_click.clone(), pointer, hover });
+    runs.push(InlineRun { text, style, on_click: ctx.on_click.clone(), pointer, hover, boxes: ctx.boxes.clone().into() });
 }
 
 /// What a run of `style`, inside the elements of `chain`, looks like under the pointer. None when no `:hover` rule changes it.
@@ -1147,6 +1168,10 @@ fn push_pointer_span(spans: &mut Box<[PointerSpan]>, range: std::ops::Range<usiz
     let mut grown = std::mem::take(spans).into_vec();
     grown.push(PointerSpan { range, specs: specs.to_vec() });
     *spans = grown.into();
+}
+
+fn same_boxes(a: &[RunBox], b: &[RunBox]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same(b))
 }
 
 fn same_handler(a: &Option<ClickHandler>, b: &Option<ClickHandler>) -> bool {
