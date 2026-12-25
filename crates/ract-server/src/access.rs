@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ract_net::TlsAcceptor;
 
 use crate::auth::{Auth, Tokens};
+use crate::login::Login;
 use crate::{Options, TlsFiles};
 
 /// How often the files of the certificate and of the credentials are looked at for a change, when no other time is given.
@@ -21,6 +22,7 @@ pub(crate) struct Access {
 /// What says whose a credential is.
 enum Verifier {
     Tokens(RwLock<Tokens>, PathBuf, Mutex<Watched>),
+    Service(Login),
 }
 
 impl Access {
@@ -41,6 +43,7 @@ impl Access {
                 let watched = Watched::new(vec![file.clone()], options.reload_every);
                 Some(Verifier::Tokens(RwLock::new(Tokens::read(file)?), file.clone(), Mutex::new(watched)))
             }
+            Auth::Url(url) => Some(Verifier::Service(Login::new(url)?)),
         };
         Ok(Self { tls, verifier })
     }
@@ -50,10 +53,11 @@ impl Access {
         self.verifier.is_some()
     }
 
-    /// Whose `credential` is. Called on the connection's own thread.
-    pub(crate) fn user_of(&self, credential: &str) -> Option<String> {
+    /// Whose `credential` is. Called on the connection's own thread, which may wait for the answer until `deadline`.
+    pub(crate) fn user_of(&self, credential: &str, deadline: Instant) -> Option<String> {
         match self.verifier.as_ref()? {
             Verifier::Tokens(tokens, ..) => tokens.read().unwrap_or_else(PoisonError::into_inner).user_of(credential),
+            Verifier::Service(login) => login.user_of(credential, deadline),
         }
     }
 

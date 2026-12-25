@@ -3312,8 +3312,11 @@ dependencies = [
  "ract-net",
  "ract-remote",
  "ring",
+ "rustls",
  "serde",
+ "serde_json",
  "subtle",
+ "ureq",
  "windows 0.58.0",
 ]
 

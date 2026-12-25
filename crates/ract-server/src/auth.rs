@@ -17,9 +17,13 @@ pub enum Auth {
     /// A file with a line `name:secret` for each credential. Empty lines and those that start with `#` are left out. It is read
     /// again when it changes.
     Tokens(PathBuf),
+    /// The address of a login service, `https://`, or `http://` on this machine. It gets a `POST` with the client's credential in
+    /// the same header, and has 5 s to answer 200 with `{"user": "name"}`. After any other answer, or none, the client is
+    /// refused. A credential that it took is not asked about again for 60 s.
+    Url(String),
 }
 
-type Hash = [u8; SHA256_OUTPUT_LEN];
+pub(crate) type Hash = [u8; SHA256_OUTPUT_LEN];
 
 pub(crate) fn hash(credential: &str) -> Hash {
     let mut hash = Hash::default();

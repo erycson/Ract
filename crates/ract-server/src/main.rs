@@ -16,7 +16,7 @@ const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
-                   [--auth-tokens FILE] [--auth-over-plain]
+                   [--auth-tokens FILE | --auth-url URL] [--auth-over-plain]
                    [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
@@ -35,6 +35,10 @@ Options:
                         out. A client sends its secret (ract-client --auth-file), and one with none of them is refused
                         with HTTP 401. The file is read again when it changes, as the certificate is. A session that is
                         open stays open.
+  --auth-url URL        ask a login service who may connect, instead of a file: https://, or http:// on this machine. For each
+                        client it gets a POST with the header Authorization: Bearer <credential>, and has 5 s to answer 200
+                        with {\"user\": \"name\"}. Any other answer, or none, refuses the client. A credential that it took is
+                        not asked about again for 60 s.
   --auth-over-plain     take credentials without TLS on an address other than loopback, for a server behind a proxy that
                         has the TLS. Without it such a server does not start.
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.
@@ -134,7 +138,18 @@ fn run() -> Result<(), String> {
             }
             "--tls-cert" => certificate = Some(PathBuf::from(rest.next().ok_or("--tls-cert needs a file")?)),
             "--tls-key" => key = Some(PathBuf::from(rest.next().ok_or("--tls-key needs a file")?)),
-            "--auth-tokens" => options.auth = Auth::Tokens(rest.next().ok_or("--auth-tokens needs a file")?.into()),
+            "--auth-tokens" => {
+                let file = rest.next().ok_or("--auth-tokens needs a file")?;
+                if std::mem::replace(&mut options.auth, Auth::Tokens(file.into())) != Auth::None {
+                    return Err("give one of --auth-tokens and --auth-url, once".to_string());
+                }
+            }
+            "--auth-url" => {
+                let url = rest.next().ok_or("--auth-url needs an address")?;
+                if std::mem::replace(&mut options.auth, Auth::Url(url)) != Auth::None {
+                    return Err("give one of --auth-tokens and --auth-url, once".to_string());
+                }
+            }
             "--auth-over-plain" => options.auth_over_plain = true,
             "--max-connections" => {
                 let value = rest.next().ok_or("--max-connections needs a number")?;
@@ -264,7 +279,7 @@ fn run() -> Result<(), String> {
     if options.auth == Auth::None && !addr.ip().is_loopback() {
         eprintln!(
             "ract-server: warning: listening on {addr}, which is not loopback, with no authentication: anyone who can reach \
-             it can run the app (see --auth-tokens)"
+             it can run the app (see --auth-tokens and --auth-url)"
         );
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;

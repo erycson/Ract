@@ -16,8 +16,13 @@ ract-net = { path = "../ract-net" }
 ract-remote = { path = "../ract-remote" }
 # The SHA-256 of a credential. It is the library that rustls uses.
 ring = "0.17"
+# Only to give ureq its ring provider.
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 subtle = "2.6"
+# Asks the login service of `Auth::Url`. The same ring-only TLS setup as ract-js.
+ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

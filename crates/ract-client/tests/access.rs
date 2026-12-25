@@ -6,8 +6,10 @@ mod certs;
 #[path = "../../ract-server/tests/common/mod.rs"]
 mod common;
 
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -223,7 +225,114 @@ fn the_file_of_credentials_is_read_again_and_a_bad_one_is_not_taken() {
     wait_for(&mut open, "Count 1");
 }
 
+/// A login service. It says what `answer` makes of a credential: the status and the body, after a time. The requests it got
+/// are kept, each a list of its lines.
+struct Service {
+    url: String,
+    requests: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl Service {
+    fn start(answer: fn(&str) -> (&'static str, &'static str, Duration)) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/login", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let got = Arc::clone(&requests);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let got = Arc::clone(&got);
+                thread::spawn(move || {
+                    let head = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                    let lines: Vec<String> = head.take_while(|line| !line.is_empty()).collect();
+                    let given = lines.iter().find_map(|line| line.split_once(": Bearer ")).map(|(_, given)| given.to_string());
+                    got.lock().unwrap().push(lines);
+                    let (status, body, wait) = answer(&given.unwrap_or_default());
+                    thread::sleep(wait);
+                    let length = body.len();
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+                });
+            }
+        });
+        Self { url, requests }
+    }
+
+    fn requests(&self) -> Vec<Vec<String>> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// The user of `good` is ana. The others are refused, each in its own way.
+fn login(credential: &str) -> (&'static str, &'static str, Duration) {
+    const ANA: &str = r#"{"id": 7, "user": "ana"}"#;
+    let (status, body) = match credential {
+        "good" | "slow" => ("200 OK", ANA),
+        "unknown" => ("401 Unauthorized", ANA),
+        "broken" => ("500 Internal Server Error", ANA),
+        "moved" => ("302 Found\r\nLocation: /other", ANA),
+        "created" => ("201 Created", ANA),
+        "no-json" => ("200 OK", "ana"),
+        "no-user" => ("200 OK", r#"{"name": "ana"}"#),
+        "no-name" => ("200 OK", r#"{"user": ""}"#),
+        _ => ("404 Not Found", ""),
+    };
+    (status, body, Duration::from_secs(if credential == "slow" { 20 } else { 0 }))
+}
+
+fn a_login_service_says_who_may_have_a_session() {
+    let service = Service::start(login);
+    let addr = start(Options { auth: Auth::Url(service.url.clone()), ..common::options() });
+
+    connect(with(addr.into(), "good"));
+    let requests = service.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0][0], "POST /login HTTP/1.1", "the credential is in the header only");
+    assert_eq!(requests[0].iter().filter(|line| line.contains("good")).count(), 1);
+    // The answer is kept for the client's next connection.
+    connect(with(addr.into(), "good"));
+    assert_eq!(service.requests().len(), 1, "the service was asked again");
+
+    for credential in ["unknown", "broken", "moved", "created", "no-json", "no-user", "no-name"] {
+        let error = refused(with(addr.into(), credential));
+        assert!(error.contains("401"), "{credential}: {error}");
+    }
+    assert_eq!(service.requests().len(), 8, "a redirect was followed, or a refusal kept");
+    refused(with(addr.into(), "unknown"));
+    assert_eq!(service.requests().len(), 9, "a refusal was kept");
+    refused(addr.into());
+    assert_eq!(service.requests().len(), 9, "the service was asked about no credential");
+}
+
+fn a_login_service_that_is_slow_or_gone_refuses_the_client_and_holds_up_no_other() {
+    let service = Service::start(login);
+    let addr = start(Options { auth: Auth::Url(service.url.clone()), ..common::options() });
+    let asked = Instant::now();
+    let mut slow = Client::start(with(addr.into(), "slow"), 400, 300, 1.0, ClientOptions::default());
+    while service.requests().is_empty() {
+        slow.poll().expect("the client waits");
+        assert!(asked.elapsed() < Duration::from_secs(5), "the service was not asked");
+        thread::sleep(Duration::from_millis(2));
+    }
+    let other = thread::spawn(move || drop(connect(with(addr.into(), "good"))));
+    let mut served = None;
+    while slow.poll().is_ok() {
+        if other.is_finished() {
+            served.get_or_insert(asked.elapsed());
+        }
+        assert!(asked.elapsed() < Duration::from_secs(15), "the service has had more than its time");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(asked.elapsed() >= Duration::from_secs(4), "the service had no time to answer");
+    other.join().expect("the other client");
+    assert!(served.is_some(), "the other client waited for the slow one");
+
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let addr = start(Options { auth: Auth::Url(format!("http://{gone}/")), ..common::options() });
+    assert!(refused(with(addr.into(), "good")).contains("401"));
+}
+
 in_both_isolations!(
+    a_login_service_says_who_may_have_a_session,
+    a_login_service_that_is_slow_or_gone_refuses_the_client_and_holds_up_no_other,
     a_credential_of_the_file_opens_a_session_and_any_other_client_is_refused_for_good,
     the_file_of_credentials_is_read_again_and_a_bad_one_is_not_taken,
     a_pinned_certificate_serves_a_session_and_another_is_refused_for_good,

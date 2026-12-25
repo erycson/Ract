@@ -45,6 +45,7 @@ use supervisor::Pool;
 mod access;
 mod auth;
 mod job;
+mod login;
 mod pipe;
 mod profile;
 mod supervisor;
@@ -565,7 +566,7 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
     let deadline = Instant::now() + if tls.is_some() { TLS_HELLO_TIMEOUT } else { HELLO_TIMEOUT };
     // A client that is nobody ends here, before anything is set aside for it.
     let accepted = if shared.access.is_restricted() {
-        Link::accept_verified(stream, tls, deadline, |credential| shared.access.user_of(credential)).map(|(link, _)| link)
+        Link::accept_verified(stream, tls, deadline, |credential| shared.access.user_of(credential, deadline)).map(|(link, _)| link)
     } else {
         Link::accept_with(stream, tls, deadline)
     };
