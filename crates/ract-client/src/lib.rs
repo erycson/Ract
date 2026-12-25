@@ -26,6 +26,7 @@ mod tests_tree;
 mod tree;
 
 use std::collections::{HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -34,7 +35,7 @@ use std::time::{Duration, Instant};
 use aura_core::runner::FrameText;
 use aura_core::{ComputedRect, ElementState, MouseButton, WindowEvent};
 use aura_render::DisplayCommand;
-use ract_net::{Heartbeat, Link, NetError};
+use ract_net::{Heartbeat, Link, NetError, Waiter};
 pub use ract_net::{Endpoint, Fingerprint, TlsConnector};
 pub use ract_remote::{PointerMode, Resume};
 use ract_remote::{
@@ -102,7 +103,8 @@ pub struct ClientOptions {
     /// How long one attempt may take, from the start of the connection to the server's welcome, which comes once the app has
     /// started.
     pub start_timeout: Duration,
-    /// The first wait between two attempts. It doubles after each failure, up to `backoff_max`.
+    /// The first wait between two attempts. It doubles after each failure, up to `backoff_max`. It is the most the client
+    /// waits: a part of it, half at the most, is taken off by chance.
     pub backoff: Duration,
     pub backoff_max: Duration,
     /// How long the client may fail to connect before it says `Offline`.
@@ -1021,7 +1023,7 @@ impl Client {
         });
         match spawned {
             Ok(_) => self.attempt = Some(rx),
-            Err(_) => self.attempt_failed(false),
+            Err(_) => self.attempt_failed(Failed::Retry),
         }
     }
 
@@ -1038,22 +1040,24 @@ impl Client {
         self.attempt = None;
         match outcome {
             Ok((link, welcome)) => self.adopt(link, welcome),
-            Err(Failed::Retry) => self.attempt_failed(false),
-            Err(Failed::Unchecked) => self.attempt_failed(true),
             Err(Failed::Refused(message)) => {
                 self.refused = Some(message.clone());
                 return Err(message);
             }
+            Err(failed) => self.attempt_failed(failed),
         }
         Ok(())
     }
 
-    /// An attempt failed: the next one waits longer, and a long outage is `Offline`. With `unchecked` the server was there,
-    /// and could not check the credential.
-    fn attempt_failed(&mut self, unchecked: bool) {
-        self.next_attempt = Instant::now() + self.wait;
+    /// An attempt failed: the next one waits longer, and a long outage is `Offline`.
+    fn attempt_failed(&mut self, failed: Failed) {
+        if matches!(failed, Failed::GivenUp) {
+            // What the server had begun for this client is lost, and it was slow already: it is not asked again at once.
+            self.wait = self.wait.max(self.options.backoff_max / 4);
+        }
+        self.next_attempt = Instant::now() + self.wait.mul_f64(spread());
         self.wait = (self.wait * 2).min(self.options.backoff_max);
-        if unchecked {
+        if matches!(failed, Failed::Unchecked) {
             self.set_state(ConnState::Unchecked);
             return;
         }
@@ -1145,9 +1149,19 @@ impl Client {
 /// tried again after the backoff.
 enum Failed {
     Retry,
+    /// To be tried again too, after a longer wait: the server took the hello, and this client stopped waiting for the session.
+    GivenUp,
     /// To be tried again too: the server cannot check the credential now.
     Unchecked,
     Refused(String),
+}
+
+/// What part of its backoff an attempt waits, from half to all of it, by chance: clients that lost a server at one moment do not
+/// all come back at one moment.
+fn spread() -> f64 {
+    // The keys of a `RandomState` are random, and no two of them are the same.
+    let chance = RandomState::new().hash_one(()) as f64 / u64::MAX as f64;
+    0.5 + chance / 2.0
 }
 
 /// The message the client shows for a server's refusal. The server's version is named, when the refusal names it.
@@ -1181,6 +1195,8 @@ fn failed_to_connect(e: NetError, target: &Target) -> Failed {
 fn attempt(target: &Target, hello: Vec<u8>, silence: Duration, timeout: Duration) -> Result<(Link, ServerMsg), Failed> {
     let mut link = target.connect().map_err(|e| failed_to_connect(e, target))?;
     link.queue(hello);
+    // A busy server may take long: many clients that look at their sockets every millisecond would be load of their own.
+    let waiter = Waiter::new().map_err(|_| Failed::Retry)?;
     let deadline = Instant::now() + timeout;
     loop {
         link.service().map_err(|_| Failed::Retry)?;
@@ -1197,9 +1213,10 @@ fn attempt(target: &Target, hello: Vec<u8>, silence: Duration, timeout: Duration
             Err(_) => return Err(Failed::Retry),
         }
         if link.silent_for() >= silence || Instant::now() >= deadline {
-            return Err(Failed::Retry);
+            return Err(Failed::GivenUp);
         }
-        thread::sleep(Duration::from_millis(1));
+        let limit = silence.saturating_sub(link.silent_for()).min(deadline.saturating_duration_since(Instant::now()));
+        waiter.wait(Some((&link, true)), limit);
     }
 }
 

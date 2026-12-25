@@ -19,6 +19,7 @@ use crate::pipe::{self, FromWorker, Init, Start, ToWorker, MAX_FROM_WORKER};
 use crate::profile::{Profile, Profiles};
 #[cfg(windows)]
 use crate::sandbox::{Contained, Sandbox};
+use crate::starts::Turn;
 use crate::{clip, AppSpec, Client, Handoff, Options, Shared, Stop, Transport, EXIT_LOOK};
 
 /// Set in the environment of every worker, and so of what a worker starts: a server there starts no workers of its own.
@@ -558,8 +559,8 @@ fn end(child: &mut Process) {
 }
 
 /// Runs a new session in a worker for as long as it has a connection or a client that may come back. `handoff` is its first
-/// connection. Returns when the session ends for good.
-pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Result<(), String> {
+/// connection, and `turn` its turn to start, given up once it has. Returns when the session ends for good.
+pub fn own(handoff: Handoff, pool: &Pool, start: Start, turn: Turn, shared: &Shared) -> Result<(), String> {
     let (link, slot, limit, lease) = handoff;
     let token = start.token.clone();
     // Declared before the worker, so that the slot is given back once its process has ended.
@@ -568,11 +569,12 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
     let pid = worker.child.id();
     eprintln!("ract-server: a session starts in process {pid}");
     let mut connection = 1;
+    let mut starting = Some(turn);
     let mut opening = ToWorker::Start { connection, limit: limit as u64, start };
     let mut client = Client::new(link, lease, shared, Arc::clone(&worker.waiter));
     loop {
         worker.send(&opening).map_err(|e| e.to_string())?;
-        let mut relay = Relay { connection, attached: false, relayed: 0, reported: 0, full_since: None };
+        let mut relay = Relay { connection, starting: starting.take(), attached: false, relayed: 0, reported: 0, full_since: None };
         match relay.run(&mut client, &mut worker, shared) {
             Stop::Failed(e) => {
                 // A client that never got a token does not ask for the session.
@@ -696,9 +698,11 @@ fn drain_parked(from: &mpsc::Receiver<FromWorker>, connection: u64) -> Option<Pa
 }
 
 /// One connection between a client and a worker.
-struct Relay {
+struct Relay<'a> {
     /// Its number, which the worker answers with.
     connection: u64,
+    /// The session's turn to start, until it has.
+    starting: Option<Turn<'a>>,
     /// Whether the worker has answered, so that what it sends is for this connection.
     attached: bool,
     /// The messages of the worker the client was given, and how many of them the worker knows to be gone.
@@ -708,7 +712,7 @@ struct Relay {
     full_since: Option<Instant>,
 }
 
-impl Relay {
+impl Relay<'_> {
     fn run(&mut self, client: &mut Client, worker: &mut Worker, shared: &Shared) -> Stop {
         let mut looked = Instant::now();
         let began = looked;
@@ -790,6 +794,9 @@ impl Relay {
                         return Err(Stop::Failed(unexpected(connection)));
                     }
                     self.attached = connection == self.connection;
+                    if self.attached {
+                        self.starting = None;
+                    }
                 }
                 Ok(FromWorker::End { reason, refusal }) => {
                     if let Some(refusal) = refusal {

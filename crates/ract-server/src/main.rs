@@ -17,7 +17,7 @@ ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
                    [--auth-tokens FILE | --auth-url URL [--auth-recheck S]] [--auth-over-plain] [--sessions-per-user N]
-                   [--auth-failures-per-ip N] [--pending-per-ip N] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
+                   [--auth-failures-per-ip N] [--pending-per-ip N] [--max-connections N] [--starts-at-once N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--sandbox on|off] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
                    [--js-memory-mib N] [--js-turn-secs S] [--pass-env NAME]... [--profile-dir DIR] [--state-dir DIR]
@@ -61,6 +61,8 @@ Options:
                         so there raise both limits or set them to 0, and have the proxy limit each client. Many clients
                         behind one NAT share an address too.
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.
+  --starts-at-once N    sessions that start at once (default as many as the server has processors, and at least 2). The others
+                        wait for their turn, in the order they came. Raise it for an app that waits for something as it starts.
   --park-secs S         seconds a dropped client's session is kept for it to come back (default 180).
   --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
   --pointer MODE        how the input reaches the server: events (default), stream or tree. Events: the client resolves the hover
@@ -209,6 +211,12 @@ fn run() -> Result<(), String> {
                     .ok()
                     .filter(|n| *n >= 1)
                     .ok_or(format!("--max-connections {value}: expected a number of at least 1"))?;
+            }
+            "--starts-at-once" => {
+                let value = rest.next().ok_or("--starts-at-once needs a number")?;
+                let count = value.parse().ok().filter(|n| *n >= 1);
+                options.starts_at_once =
+                    Some(count.ok_or(format!("--starts-at-once {value}: expected a number of at least 1"))?);
             }
             "--park-secs" => {
                 let value = rest.next().ok_or("--park-secs needs a number of seconds")?;

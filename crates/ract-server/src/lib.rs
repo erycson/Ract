@@ -57,6 +57,7 @@ use ract_remote::{
     check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
     PointerMode, Resume, ServerMsg, Token, MAX_FRAME_COMMANDS, PROTOCOL_VERSION, TOKEN_BYTES,
 };
+use starts::Starts;
 use state::{Kept, State};
 use supervisor::Pool;
 use visitors::{Notice, Pending, Visitors};
@@ -69,6 +70,7 @@ mod pipe;
 mod profile;
 #[cfg(windows)]
 mod sandbox;
+mod starts;
 mod state;
 mod supervisor;
 mod visitors;
@@ -212,6 +214,9 @@ pub struct Options {
     pub hello_timeout: Option<Duration>,
     /// Live connections served at once. A connection over the limit is closed before its handshake.
     pub max_connections: usize,
+    /// The sessions that start at once, at least 1. A client past them waits for its turn, which is kept for it while it stays.
+    /// `None` is as many as there are processors for the server, and at least 2: more of them would only make all take longer.
+    pub starts_at_once: Option<usize>,
     /// The connections of one address that may be without their hello at once: one over the limit is closed before its
     /// handshake. The addresses of an IPv6 /64 count as one, here and below, and so do all clients behind one proxy or NAT.
     /// 0 sets no limit.
@@ -296,6 +301,7 @@ impl Default for Options {
             auth_recheck: DEFAULT_AUTH_RECHECK,
             hello_timeout: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            starts_at_once: None,
             pending_per_ip: DEFAULT_PENDING_PER_IP,
             auth_failures_per_ip: DEFAULT_AUTH_FAILURES_PER_IP,
             failure_window: DEFAULT_FAILURE_WINDOW,
@@ -624,6 +630,7 @@ struct Shared {
     table: Mutex<Table>,
     options: Options,
     access: Arc<Access>,
+    starts: Starts,
     /// Locked before `table` by whoever needs both.
     state: Option<Mutex<State>>,
 }
@@ -645,7 +652,8 @@ impl Shared {
                 Some(Mutex::new(state))
             }
         };
-        Ok(Self { table: Mutex::new(table), options, access: Arc::new(access), state })
+        let starts = Starts::new(options.starts_at_once);
+        Ok(Self { table: Mutex::new(table), options, access: Arc::new(access), starts, state })
     }
 
     /// Writes down why sessions ended, for the next server. What is written is what is true once the file is this thread's.
@@ -912,16 +920,30 @@ fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: 
         }
     }
 
+    // At once, so that a client whose app has to wait, or starts slowly, hears that the server is there. A client that has left
+    // already takes no session from anyone.
+    let heartbeat = shared.options.heartbeat;
+    let left = |why| format!("the client left before its app started: {why}");
+    link.keep_alive(Heartbeat { every: Duration::ZERO, ..heartbeat }).map_err(|e| left(e.to_string()))?;
+    tend(&mut link, heartbeat).map_err(left)?;
     let token = new_token()?;
     // Before a process is taken for it. The client learns the token with the welcome, so nobody asks for the session until then.
     let Some(_forget) = shared.insert_live(&token, &user) else {
         refuse_and_drain(&mut link, "this user has as many sessions open as one may have");
         return Err(format!("the user has {} sessions, which is the limit", shared.options.sessions_per_user));
     };
+    let mut turn = shared.starts.wait(waiter.waker());
+    loop {
+        tend(&mut link, heartbeat).map_err(left)?;
+        if turn.has_come() {
+            break;
+        }
+        waiter.wait(Some((&link, true)), link.next_beat(heartbeat, true));
+    }
     let app = match runner {
         Runner::Process(pool) => {
             let start = Start { token: token.clone(), resume: kind, width, height, scale, user };
-            return supervisor::own((link, slot, limit, lease), pool, start, shared);
+            return supervisor::own((link, slot, limit, lease), pool, start, turn, shared);
         }
         Runner::Thread(app) => app,
     };
@@ -930,7 +952,6 @@ fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: 
     // The app starts and draws its first frame before the welcome, which may take long.
     let waker = waiter.waker();
     ract_dom::on_work(move || waker.wake());
-    let heartbeat = shared.options.heartbeat;
     let started = while_starting(&mut link, &waiter, heartbeat, thread::Builder::new(), || -> Result<_, String> {
         let limits = shared.options.js_limits()?;
         let mut session = Session::with_limits(&app.css, &app.source, &app.filename, width, height, scale, limits, &user)?;
@@ -952,12 +973,25 @@ fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: 
         })?,
         (_, Some(why)) => return Err(format!("the client left while the app started: {why}")),
     };
+    drop(turn);
     own((link, slot, limit, lease), waiter, session, first, token, kind, shared)
 }
 
-/// Runs `start` on this thread, which a session is pinned to, while another tends the connection: it pings, so that the
-/// client knows the server is alive, and it notices a client that gives up. Returns why it did, if it did. A client says
-/// nothing between its Hello and the welcome.
+/// Keeps a connection whose session has not started: it pings, so that the client knows the server is alive, and it notices a
+/// client that gives up, which is the error. A client says nothing between its Hello and the welcome.
+fn tend(link: &mut Link, heartbeat: Heartbeat) -> Result<(), String> {
+    if link.recv().map_err(|e| e.to_string())?.is_some() {
+        return Err("a message before the welcome".to_string());
+    }
+    link.service().and_then(|()| link.keep_alive(heartbeat)).map_err(|e| e.to_string())?;
+    if link.unanswered_for() >= heartbeat.silence {
+        return Err("no answer".to_string());
+    }
+    Ok(())
+}
+
+/// Runs `start` on this thread, which a session is pinned to, while another tends the connection (see `tend`).
+/// Returns why the client left, if it did.
 fn while_starting<T>(
     link: &mut Link,
     waiter: &Waiter,
@@ -977,21 +1011,17 @@ fn while_starting<T>(
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
         let keeper = keeper.spawn_scoped(scope, || {
-            while !done.load(Ordering::SeqCst) {
-                match link.recv() {
-                    Ok(Some(_)) => return Some("a message before the welcome".to_string()),
-                    Ok(None) => {}
-                    Err(e) => return Some(e.to_string()),
+            loop {
+                // Looked at before the client is, so that one that left as the start ended has left.
+                let done = done.load(Ordering::SeqCst);
+                if let Err(why) = tend(link, heartbeat) {
+                    return Some(why);
                 }
-                if let Err(e) = link.service().and_then(|()| link.keep_alive(heartbeat)) {
-                    return Some(e.to_string());
-                }
-                if link.unanswered_for() >= heartbeat.silence {
-                    return Some("no answer".to_string());
+                if done {
+                    return None;
                 }
                 waiter.wait(Some((&*link, true)), link.next_beat(heartbeat, true));
             }
-            None
         });
         let finish = Done(&done, waiter.waker());
         let value = start();

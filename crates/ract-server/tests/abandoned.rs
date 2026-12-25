@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ract_net::Link;
+use ract_net::{Heartbeat, Link};
 use ract_remote::{decode, encode, ClientMsg, Resume, ServerMsg, Token, PROTOCOL_VERSION};
 use ract_server::{serve, AppSpec, Options};
 
@@ -68,6 +68,38 @@ fn a_client_that_leaves_while_the_app_starts_does_not_take_a_parked_place() {
     assert_eq!(resume, Resume::Resumed);
 }
 
+/// The app takes a second to start, one at a time.
+fn clients_that_leave_while_they_wait_for_their_turn_cost_the_others_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
+    let addr = listener.local_addr().expect("the listener's address");
+    let app = AppSpec { css: String::new(), source: APP.to_string(), filename: "App.tsx".to_string() };
+    // The one ping that a client gets is the one that its hello is answered with.
+    let heartbeat = Heartbeat { every: Duration::from_secs(60), silence: Duration::from_secs(120) };
+    let options = Options { max_connections: 32, pending_per_ip: 0, starts_at_once: Some(1), heartbeat, ..common::options() };
+    thread::spawn(move || {
+        let _ = serve(listener, app, options);
+    });
+
+    let mut first = hello(addr, None);
+    thread::sleep(Duration::from_millis(100));
+    let leaving: Vec<Link> = (0..15).map(|_| hello(addr, None)).collect();
+    thread::sleep(Duration::from_millis(100));
+    let mut last = hello(addr, None);
+    let said = Instant::now();
+    drop(leaving);
+
+    while last.silent_for() >= said.elapsed() {
+        assert!(last.recv().expect("the connection").is_none(), "a session before any sign that the server is there");
+        assert!(said.elapsed() < Duration::from_secs(30), "no sign that the server is there");
+        thread::sleep(Duration::from_millis(1));
+    }
+    welcome(&mut first).expect("the first session");
+    welcome(&mut last).expect("the last session");
+    // Its own second and what was left of the first's, and none of the fifteen others.
+    assert!(said.elapsed() < Duration::from_secs(10), "it waited for {:?}", said.elapsed());
+}
+
 in_both_isolations!(
+    clients_that_leave_while_they_wait_for_their_turn_cost_the_others_nothing,
     a_client_that_leaves_while_the_app_starts_does_not_take_a_parked_place,
 );
