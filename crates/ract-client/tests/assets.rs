@@ -12,9 +12,11 @@ use std::sync::{Arc, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aura_core::runner::{FontFile, FrameText};
+use aura_core::TextFonts;
 use aura_render::DisplayCommand;
 use ract_client::{Assets, Client};
-use ract_remote::{AssetPolicy, Mirror, Source};
+use ract_remote::{AssetPolicy, Mirror, PointerMode, Source};
 use ract_server::{serve, AppSpec, Options};
 
 /// A 2x2 PNG: the picture every image scenario draws.
@@ -81,11 +83,16 @@ fn client_folder(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
 
 /// Starts a server for an app of `css` and `source` that names its files by `assets`, and returns its address.
 fn start(css: &str, source: &str, assets: AssetPolicy) -> SocketAddr {
+    start_in(PointerMode::Events, css, source, assets)
+}
+
+/// `start`, for a server in the pointer mode `pointer`.
+fn start_in(pointer: PointerMode, css: &str, source: &str, assets: AssetPolicy) -> SocketAddr {
     setup();
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().expect("the listener's address");
     let app = AppSpec { css: css.to_string(), source: source.to_string(), filename: "App.tsx".to_string() };
-    let options = Options { assets, ..common::options() };
+    let options = Options { assets, pointer, ..common::options() };
     thread::spawn(move || {
         let _ = serve(listener, app, options);
     });
@@ -262,7 +269,113 @@ fn a_picture_the_server_serves_travels_as_its_file_not_as_pixels() {
     assert_eq!(pixels, Some((2, 2, 16)), "the client decoded it");
 }
 
+/// The text engine of a client's window, which keeps the font files it is given.
+struct Fonts {
+    text: TextFonts,
+    given: Vec<Vec<u8>>,
+}
+
+impl FrameText for Fonts {
+    fn load_font(&mut self, font: FontFile) {
+        self.given.push(font.data.clone());
+        self.text.load_font(font);
+    }
+
+    fn use_sans_family(&mut self, family: &str) {
+        self.text.use_sans_family(family);
+    }
+
+    fn measure(&mut self, text: &str, size: f32, weight: u16, ratio: f32, spacing: f32, max_width: Option<f32>) -> (f32, f32) {
+        FrameText::measure(&mut self.text, text, size, weight, ratio, spacing, max_width)
+    }
+}
+
+/// Polls and draws the tree until `done` holds of the commands and the fonts, and returns the bytes of asset files the polls
+/// took in. Fails after 10 seconds.
+fn draw_until(client: &mut Client, done: impl Fn(&[DisplayCommand], &[Vec<u8>]) -> bool) -> usize {
+    let mut fonts = Fonts { text: TextFonts::new(), given: Vec::new() };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut asset_bytes = 0;
+    loop {
+        asset_bytes += client.poll().expect("the poll").asset_bytes;
+        let commands = client.draw_tree(&mut fonts).expect("a tree the client can draw").unwrap_or_default();
+        if done(&commands, &fonts.given) {
+            assert_eq!(client.pointer_mode(), PointerMode::Tree);
+            return asset_bytes;
+        }
+        assert!(Instant::now() < deadline, "the file was not used within 10 s");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn drawn(commands: &[DisplayCommand], _: &[Vec<u8>]) -> bool {
+    commands.iter().any(|command| matches!(command, DisplayCommand::Image { rgba, .. } if rgba.len() == 16))
+}
+
+fn registered(commands: &[DisplayCommand], fonts: &[Vec<u8>]) -> bool {
+    fonts.iter().any(|font| font == FONT) && !commands.is_empty()
+}
+
+/// The font for `/fonts/a.woff2`, and 404 for anything else.
+fn font_only(path: &str) -> (u16, Option<&'static str>, Vec<u8>) {
+    if path == "/fonts/a.woff2" {
+        (200, None, FONT.to_vec())
+    } else {
+        (404, None, Vec::new())
+    }
+}
+
+fn in_tree_mode_an_image_comes_from_the_server() {
+    let addr = start_in(PointerMode::Tree, "", IMAGE_APP, AssetPolicy::default());
+    let mut client = connect(addr, client_folder("tree-image-server", &[]), &[]);
+    let asset_bytes = draw_until(&mut client, drawn);
+    assert!(asset_bytes >= PNG.len(), "the server sent the picture: {asset_bytes} bytes");
+}
+
+fn in_tree_mode_an_image_is_read_from_the_client_folder() {
+    let folder = client_folder("tree-image-local", &[("img/a.png", &PNG)]);
+    let addr = start_in(PointerMode::Tree, "", IMAGE_APP, AssetPolicy::new(Source::Local));
+    let mut client = connect(addr, folder, &[]);
+    assert_eq!(draw_until(&mut client, drawn), 0, "the server sent no file");
+}
+
+fn in_tree_mode_an_image_is_fetched_from_a_listed_host() {
+    let (host, hits) = responder(picture_only);
+    let addr = start_in(PointerMode::Tree, "", IMAGE_APP, AssetPolicy::new(Source::Url(format!("http://{host}"))));
+    let mut client = connect(addr, client_folder("tree-image-url", &[]), &[host.to_string()]);
+    assert_eq!(draw_until(&mut client, drawn), 0, "the picture came from the URL");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "the client asked the listed host once");
+}
+
+fn in_tree_mode_a_font_comes_from_the_server() {
+    let addr = start_in(PointerMode::Tree, FONT_CSS, FONT_APP, AssetPolicy::default());
+    let mut client = connect(addr, client_folder("tree-font-server", &[]), &[]);
+    // The client has no file and lists no host, so what it registers is what the server sent.
+    draw_until(&mut client, registered);
+}
+
+fn in_tree_mode_a_font_is_read_from_the_client_folder() {
+    let folder = client_folder("tree-font-local", &[("fonts/a.woff2", FONT)]);
+    let addr = start_in(PointerMode::Tree, FONT_CSS, FONT_APP, AssetPolicy::new(Source::Local));
+    let mut client = connect(addr, folder, &[]);
+    assert_eq!(draw_until(&mut client, registered), 0, "the server sent no file");
+}
+
+fn in_tree_mode_a_font_is_fetched_from_a_listed_host() {
+    let (host, hits) = responder(font_only);
+    let addr = start_in(PointerMode::Tree, FONT_CSS, FONT_APP, AssetPolicy::new(Source::Url(format!("http://{host}"))));
+    let mut client = connect(addr, client_folder("tree-font-url", &[]), &[host.to_string()]);
+    assert_eq!(draw_until(&mut client, registered), 0, "the font came from the URL");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "the client asked the listed host once");
+}
+
 in_both_isolations!(
+    in_tree_mode_an_image_comes_from_the_server,
+    in_tree_mode_an_image_is_read_from_the_client_folder,
+    in_tree_mode_an_image_is_fetched_from_a_listed_host,
+    in_tree_mode_a_font_comes_from_the_server,
+    in_tree_mode_a_font_is_read_from_the_client_folder,
+    in_tree_mode_a_font_is_fetched_from_a_listed_host,
     a_file_in_the_client_folder_is_read_there_and_no_bytes_come_from_the_server,
     a_file_missing_from_the_client_folder_is_sent_by_the_server,
     a_file_in_the_client_folder_that_is_not_the_named_file_is_sent_by_the_server,
