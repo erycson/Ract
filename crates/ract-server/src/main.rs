@@ -57,7 +57,8 @@ Options:
                         they have. The sessions it has go on. 0 sets no limit.
   --pending-per-ip N    the connections of one address at once that have not finished connecting (default 2). One more is
                         closed at once. 0 sets no limit.
-                        For both, the addresses of an IPv6 /64 are one. Behind a proxy all clients have the proxy's address,
+                        For both, the addresses of an IPv6 /64 are one, but for
+                        link-local ones. Behind a proxy all clients have the proxy's address,
                         so there raise both limits or set them to 0, and have the proxy limit each client. Many clients
                         behind one NAT share an address too.
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.

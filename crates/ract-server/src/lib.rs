@@ -218,7 +218,8 @@ pub struct Options {
     /// `None` is as many as there are processors for the server, and at least 2: more of them would only make all take longer.
     pub starts_at_once: Option<usize>,
     /// The connections of one address that may be without their hello at once: one over the limit is closed before its
-    /// handshake. The addresses of an IPv6 /64 count as one, here and below, and so do all clients behind one proxy or NAT.
+    /// handshake. The addresses of an IPv6 /64 count as one, here and below, but for link-local ones (`fe80::`), which count one
+    /// by one. All clients behind one proxy or NAT count as one.
     /// 0 sets no limit.
     pub pending_per_ip: usize,
     /// The credentials of one address that may be refused within `failure_window`. When it has had as many, its new
@@ -475,7 +476,7 @@ fn serve_from(
             }
         };
         let now = Instant::now();
-        let pending = match visitors.admit(peer.ip(), now) {
+        let pending = match visitors.admit(peer, now) {
             Ok(pending) => pending,
             Err(say) => {
                 if let Some(line) = say {
@@ -1744,10 +1745,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client = thread::spawn(move || Link::connect(addr).err());
         let (stream, peer) = listener.accept().unwrap();
-        let pending = visitors.admit(peer.ip(), Instant::now()).ok().unwrap();
+        let pending = visitors.admit(peer, Instant::now()).ok().unwrap();
         assert!(matches!(greet(stream, &shared, &pending), Err((Notice::Unauthorized, _))));
         assert!(matches!(client.join().unwrap(), Some(NetError::Unauthorized)));
-        assert!(visitors.admit(peer.ip(), Instant::now()).is_ok(), "the connection that was answered still counts");
+        assert!(visitors.admit(peer, Instant::now()).is_ok(), "the connection that was answered still counts");
     }
 
     /// A client may be busy when it is refused, and send before it reads: input, or a ping. The socket is still open then, so

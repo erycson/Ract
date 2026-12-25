@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -14,23 +14,35 @@ use crate::Options;
 /// The most addresses remembered, besides those with a connection that has not said hello.
 const MAX_ORIGINS: usize = 4096;
 
-/// An address as the limits count it: all of an IPv4 one, and the /64 of an IPv6 one, which is what one site is given.
+/// An address as the limits count it: all of an IPv4 one, and the /64 of an IPv6 one, which is what one site is given. The
+/// link-local ones are all in one /64, whoever has them, so of those it is the whole address, and its zone, which is the
+/// interface that it was reached through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Origin(IpAddr);
+struct Origin {
+    ip: IpAddr,
+    /// 0 for an address that is not link-local.
+    zone: u32,
+}
 
 impl Origin {
-    fn of(ip: IpAddr) -> Self {
-        Self(match ip.to_canonical() {
+    fn of(peer: SocketAddr) -> Self {
+        let ip = match peer.ip().to_canonical() {
+            IpAddr::V6(ip) if ip.is_unicast_link_local() => {
+                let zone = if let SocketAddr::V6(peer) = peer { peer.scope_id() } else { 0 };
+                return Self { ip: ip.into(), zone };
+            }
             IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) >> 64 << 64)),
             ip => ip,
-        })
+        };
+        Self { ip, zone: 0 }
     }
 }
 
 impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
+        match self.ip {
             IpAddr::V4(ip) => write!(f, "{ip}"),
+            IpAddr::V6(ip) if ip.is_unicast_link_local() => write!(f, "{ip}%{}", self.zone),
             IpAddr::V6(ip) => write!(f, "{ip}/64"),
         }
     }
@@ -104,10 +116,10 @@ impl Visitors {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts a connection from `ip`, until what is returned is dropped. If the connection is to be closed at once, returns what
+    /// Counts a connection from `peer`, until what is returned is dropped. If the connection is to be closed at once, returns what
     /// to say of it in the log, if anything.
-    pub(crate) fn admit(self: &Arc<Self>, ip: IpAddr, now: Instant) -> Result<Pending, Option<String>> {
-        let origin = Origin::of(ip);
+    pub(crate) fn admit(self: &Arc<Self>, peer: SocketAddr, now: Instant) -> Result<Pending, Option<String>> {
+        let origin = Origin::of(peer);
         let mut table = self.table();
         if !table.contains_key(&origin) {
             self.make_room(&mut table, now);
@@ -228,13 +240,14 @@ mod tests {
         })
     }
 
-    fn ip(text: &str) -> IpAddr {
-        text.parse().unwrap()
+    /// A connection from the address `text`.
+    fn ip(text: &str) -> SocketAddr {
+        SocketAddr::new(text.parse().unwrap(), 50000)
     }
 
     /// The address `n` of a private network.
-    fn nth(n: usize) -> IpAddr {
-        IpAddr::from((0x0a00_0000 + n as u32).to_be_bytes())
+    fn nth(n: usize) -> SocketAddr {
+        SocketAddr::from(((0x0a00_0000 + n as u32).to_be_bytes(), 50000))
     }
 
     #[test]
@@ -264,6 +277,21 @@ mod tests {
         let line = visitors.admit(ip("2001:db8:0:1:ffff::2"), start).err().unwrap().unwrap();
         assert!(line.starts_with("2001:db8:0:1::/64: "), "{line}");
         assert!(visitors.admit(ip("2001:db8:0:2::1"), start).is_ok());
+        // So do those of a private network.
+        let _held = visitors.admit(ip("fd12:3456:789a:1::1"), start).ok().unwrap();
+        assert!(visitors.admit(ip("fd12:3456:789a:1::2"), start).is_err());
+    }
+
+    #[test]
+    fn each_link_local_address_counts_as_its_own_on_each_interface() {
+        let visitors = visitors(1, 0);
+        let start = Instant::now();
+        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let _held = visitors.admit(at("[fe80::1%3]:50000"), start).ok().unwrap();
+        let line = visitors.admit(at("[fe80::1%3]:50001"), start).err().unwrap().unwrap();
+        assert!(line.starts_with("fe80::1%3: "), "{line}");
+        assert!(visitors.admit(at("[fe80::2%3]:50000"), start).is_ok(), "another machine of the link");
+        assert!(visitors.admit(at("[fe80::1%4]:50000"), start).is_ok(), "the same address on another link");
     }
 
     #[test]
