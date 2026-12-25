@@ -33,8 +33,8 @@ use aura_render::DisplayCommand;
 use ract_net::{Heartbeat, Link, NetError};
 pub use ract_remote::{PointerMode, Resume};
 use ract_remote::{
-    asset_url, decode, encode, refused_version, Assembler, Button, ChunkOf, ClientMsg, Digest, Event, InputEvent, Mirror,
-    ServerMsg, Token, Via, DEFAULT_MAX_ASSET_BYTES, PROTOCOL_VERSION,
+    asset_url, decode, encode, refused_version, Assembler, Button, ChunkOf, ClientMsg, DecodeQueue, Digest, Event, InputEvent,
+    Mirror, ServerMsg, Token, Via, DEFAULT_MAX_ASSET_BYTES, PROTOCOL_VERSION,
 };
 
 pub use assets::Assets;
@@ -237,6 +237,9 @@ impl Client {
     pub fn start(addr: SocketAddr, width: u32, height: u32, scale: f32, options: ClientOptions) -> Self {
         let now = Instant::now();
         let (fetched_tx, fetched_rx) = mpsc::channel();
+        // Pictures are decoded off the thread that polls, which is the window's.
+        let mut mirror = Mirror::default();
+        mirror.set_decoder(DecodeQueue::new());
         Self {
             addr,
             options,
@@ -251,7 +254,7 @@ impl Client {
             refused: None,
             next_attempt: now,
             wait: options.backoff,
-            mirror: Mirror::default(),
+            mirror,
             assembler: Assembler::new(options.max_asset_bytes),
             chunked: 0,
             assets: Assets::default(),
@@ -596,6 +599,8 @@ impl Client {
         let mut got = Received::default();
         self.collect_attempt()?;
         self.collect_fetches();
+        // The window polls on each tick, so a decoded picture is drawn at the next one.
+        self.mirror.take_decoded();
         if self.link.is_some() {
             self.pump(&mut got)?;
             // An answer makes room for the acts and the scrolls that waited for one.
