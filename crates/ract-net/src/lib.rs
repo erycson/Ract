@@ -1,32 +1,74 @@
-//! The transport of remote rendering: a WebSocket (RFC 6455) over TCP, synchronous, with no async runtime. The client's
-//! handshake blocks, and the server's is polled against a deadline. Then the socket is nonblocking and carries the binary
-//! messages of `ract_remote`.
+//! The transport of remote rendering: a WebSocket (RFC 6455) over TCP or TLS, synchronous, with no async runtime. The
+//! handshakes are polled against a deadline. Then the socket is nonblocking and carries the binary messages of `ract_remote`.
 //!
-//! There is no TLS and no authentication here. The server binds loopback unless it is told otherwise (`ract-server`), and
-//! the protocol is only safe for a peer on that same machine until those exist. A handshake that carries an `Origin`
-//! header is refused, so a web page open in a browser cannot drive the server; the native client sends none.
+//! TLS is there when the server has a certificate (`TlsAcceptor`) and the client asks for it (`wss://`, `TlsConnector`). It
+//! hides the connection and proves to the client which server it is. It does not tell the server who the client is, and there
+//! is no authentication here. The server binds loopback unless it is told otherwise (`ract-server`). A handshake that carries
+//! an `Origin` header is refused, so a web page open in a browser cannot drive the server; the native client sends none.
+//!
+//! # Threads
+//!
+//! A `Link` belongs to one thread at a time, which both reads and writes with it, and it may be moved or lent to another.
+//! It is not split into a reading and a writing half. In TLS the halves could not be apart: both use the state of one TLS
+//! connection, and reading may have to write (an alert, the answer to a key update). Nothing here blocks once the handshake
+//! is done, so one thread is enough: a full socket stops the writes and the reads go on, over TLS too (see `stream`).
+
+/// The certificates of the tests in `tests/`, for those here too.
+#[cfg(test)]
+#[path = "../tests/certs/mod.rs"]
+mod certs;
+mod endpoint;
+mod stream;
+mod tls;
+mod wait;
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_remote::{MAX_CLIENT_MESSAGE_BYTES, MAX_MESSAGE_BYTES};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tungstenite::http::header::ORIGIN;
+use tungstenite::error::ProtocolError;
+use tungstenite::handshake::HandshakeRole;
+use tungstenite::http::header::{ORIGIN, UPGRADE};
 use tungstenite::http::StatusCode;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tungstenite::{HandshakeError, Message, WebSocket};
 
-mod wait;
+use stream::{Stream, TlsStream, Unfinished, HANDSHAKE_POLL};
 
+pub use endpoint::Endpoint;
+pub use tls::{CertificateFault, Fingerprint, TlsAcceptor, TlsConnector};
 pub use wait::{Waiter, Waker};
 
 /// How long a handshake may take before it is abandoned.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most that a client's deadline is put off for the time spent verifying the server's certificate, which the system may
+/// use the network for. So a client's handshakes take at most `HANDSHAKE_TIMEOUT` and this, unless the verifier itself takes
+/// longer: it cannot be interrupted, and the handshake fails when it returns.
+const MAX_VERIFICATION_TIME: Duration = Duration::from_secs(30);
+
+/// The least time an attempt to open a connection to one of a host's addresses is given, if that much is left: enough for
+/// the system to send its first packet again.
+const MIN_ATTEMPT: Duration = Duration::from_secs(2);
+
+/// How long a peer that was answered in the wrong protocol is read after the answer, so that it gets it: a socket closed with
+/// bytes still unread is reset, and the reset may overtake the answer.
+const TURN_AWAY_DRAIN: Duration = Duration::from_millis(500);
+
+/// The first byte of a TLS connection: the type of a handshake record. No HTTP request starts with it.
+const TLS_HANDSHAKE: u8 = 0x16;
+
+/// What a server with TLS answers a client without it (RFC 2817, 4.2), which `NetError::PeerSpeaksTls` is made of.
+const TLS_REQUIRED: &str = "HTTP/1.1 426 Upgrade Required\r\nUpgrade: TLS/1.2, HTTP/1.1\r\nConnection: Upgrade, close\r\n\
+    Content-Type: text/plain\r\nContent-Length: 32\r\n\r\nThis port speaks TLS: use wss://";
+/// What a server without TLS answers a client with it. The client sees that it is no TLS, and never reads it.
+const NO_TLS: &str = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
 /// How often each side pings the other, and how long a silent peer is waited for before the connection counts as dropped.
 /// A dropped TCP connection is seen at once; this catches a peer that vanished without closing, such as a cable pulled or a
@@ -63,6 +105,18 @@ pub enum NetError {
     Protocol(String),
     /// The peer refused the connection, and gave its reason (see `Link::refuse`).
     Refused(String),
+    /// What was given as the server's address is none.
+    Address(String),
+    /// The certificates or the key given to this side cannot be used.
+    TlsConfig(String),
+    /// The server's certificate is not one that this client accepts. Trying again does not help.
+    Certificate(CertificateFault),
+    /// The peer speaks TLS and this side does not.
+    PeerSpeaksTls,
+    /// This side speaks TLS and the peer does not.
+    PeerSpeaksPlain,
+    /// TLS failed for another reason.
+    Tls(String),
 }
 
 impl fmt::Display for NetError {
@@ -74,6 +128,16 @@ impl fmt::Display for NetError {
             NetError::Closed => write!(f, "the connection is closed"),
             NetError::Protocol(e) => write!(f, "protocol: {e}"),
             NetError::Refused(reason) => write!(f, "refused: {reason}"),
+            NetError::Address(e) => write!(f, "address: {e}"),
+            NetError::TlsConfig(e) => write!(f, "TLS setup: {e}"),
+            NetError::Certificate(fault) => write!(f, "the server's certificate is refused: {fault}"),
+            NetError::PeerSpeaksTls => {
+                write!(f, "the peer speaks TLS and this side does not: a server with a certificate is reached with wss://")
+            }
+            NetError::PeerSpeaksPlain => {
+                write!(f, "the peer does not speak TLS and this side does: a server with no certificate is reached with ws://")
+            }
+            NetError::Tls(e) => write!(f, "TLS: {e}"),
         }
     }
 }
@@ -92,8 +156,28 @@ impl From<tungstenite::Error> for NetError {
             tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => NetError::Closed,
             // A message over the size limit: the peer's doing, not the network's.
             tungstenite::Error::Capacity(e) => NetError::Protocol(e.to_string()),
-            other => NetError::WebSocket(other),
+            other => match tls_error_in(&other) {
+                Some(e) => e.clone().into(),
+                None => NetError::WebSocket(other),
+            },
         }
+    }
+}
+
+impl From<rustls::Error> for NetError {
+    fn from(e: rustls::Error) -> Self {
+        match e {
+            rustls::Error::InvalidCertificate(why) => NetError::Certificate(why.into()),
+            other => NetError::Tls(other.to_string()),
+        }
+    }
+}
+
+/// The error of the TLS connection under the WebSocket, if that is what `e` is.
+fn tls_error_in(e: &tungstenite::Error) -> Option<&rustls::Error> {
+    match e {
+        tungstenite::Error::Io(e) => e.get_ref()?.downcast_ref(),
+        _ => None,
     }
 }
 
@@ -104,7 +188,7 @@ fn is_would_block(e: &tungstenite::Error) -> bool {
 /// One WebSocket connection, nonblocking after its handshake. Messages are queued with `queue`, written by `service`, and
 /// read by `recv`. Neither blocks.
 pub struct Link {
-    ws: WebSocket<TcpStream>,
+    ws: WebSocket<Stream>,
     outbox: VecDeque<Vec<u8>>,
     /// Whether the library holds bytes of the last message written that the socket has not taken yet.
     in_flight: bool,
@@ -119,28 +203,89 @@ pub struct Link {
 }
 
 impl Link {
-    /// Connects to a server at `addr` and does the handshake.
+    /// Connects to a server at `addr`, without TLS, and does the handshake.
     pub fn connect(addr: SocketAddr) -> Result<Self, NetError> {
-        let stream = TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT)?;
-        prepare(&stream)?;
-        let (ws, _response) = tungstenite::client::client_with_config(format!("ws://{addr}/"), stream, Some(config()))
-            .map_err(|e| NetError::Handshake(e.to_string()))?;
-        Self::finish(ws)
+        Self::connect_to(&addr.into(), None)
     }
 
-    /// Does the server's side of the handshake on an accepted connection, within `HANDSHAKE_TIMEOUT`. See `accept_by`.
+    /// Connects to `endpoint` and does the handshakes. A `wss://` endpoint needs `tls`, and never falls back to a connection
+    /// without it; for `ws://` it is not used. The connection has `HANDSHAKE_TIMEOUT` to open, and the handshakes, TLS and
+    /// WebSocket together, have as long again. Neither counts the system's lookup of the host name, and the second does not
+    /// count the time that the verification of the certificate takes, up to `MAX_VERIFICATION_TIME`.
+    pub fn connect_to(endpoint: &Endpoint, tls: Option<&TlsConnector>) -> Result<Self, NetError> {
+        Self::connect_within(endpoint, tls, HANDSHAKE_TIMEOUT, MAX_VERIFICATION_TIME)
+    }
+
+    /// `connect_to`, with `timeout` for the handshakes, put off by at most `verifying` for the verification.
+    fn connect_within(
+        endpoint: &Endpoint,
+        tls: Option<&TlsConnector>,
+        timeout: Duration,
+        verifying: Duration,
+    ) -> Result<Self, NetError> {
+        let secure = if endpoint.is_secure() {
+            let tls = tls.ok_or_else(|| NetError::TlsConfig(format!("{endpoint} needs to know whom to trust")))?;
+            Some(tls.connection(endpoint.server_name()?)?)
+        } else {
+            None
+        };
+        let stream = open(endpoint)?;
+        stream.set_nodelay(true)?;
+        stream.set_nonblocking(true)?;
+        let mut deadline = Instant::now() + timeout;
+        let stream = match secure {
+            Some(conn) => {
+                let secure = TlsStream::handshake(stream, conn, &mut deadline, verifying).map_err(unfinished)?;
+                Stream::Tls(Box::new(secure))
+            }
+            None => Stream::Plain(stream),
+        };
+        let started = tungstenite::client::client_with_config(endpoint.request_url(), stream, Some(config()));
+        let (ws, _response) = poll_handshake(started, deadline)?;
+        Ok(Self::start(ws))
+    }
+
+    /// Does the server's side of the handshake on an accepted connection, within `HANDSHAKE_TIMEOUT`. See `accept_with`.
     pub fn accept(stream: TcpStream) -> Result<Self, NetError> {
         Self::accept_by(stream, Instant::now() + HANDSHAKE_TIMEOUT)
     }
 
-    /// Does the server's side of the handshake on an accepted connection, which must be done by `deadline`. The deadline is
-    /// total: a peer that sends its bytes one at a time is dropped at it, as one that sends nothing is. A handshake with an
-    /// `Origin` header is refused with 403: a browser always sends one, and a web page must not reach the app through a socket
-    /// on this machine.
+    /// `accept_with` without TLS.
     pub fn accept_by(stream: TcpStream, deadline: Instant) -> Result<Self, NetError> {
+        Self::accept_with(stream, None, deadline)
+    }
+
+    /// Does the server's side of the handshakes on an accepted connection: TLS if `tls` is given, then the WebSocket. Both must be
+    /// done by `deadline`, which is total: a peer that sends its bytes one at a time is dropped at it, as one that sends
+    /// nothing is. A client with TLS may be silent for up to `MAX_VERIFICATION_TIME` while its system verifies the
+    /// certificate, over the network in the worst case, and it does not count that time against its own deadline: a server
+    /// should give the handshakes, and what it expects right after them (as `ract-server` does the client's hello), room
+    /// for that. With TLS a client without it is turned away, and so is one with it when there is none here. A handshake
+    /// with an `Origin` header is refused with 403: a browser always sends one, and a web page must not reach the app through
+    /// a socket on this machine.
+    pub fn accept_with(mut stream: TcpStream, tls: Option<&TlsAcceptor>, deadline: Instant) -> Result<Self, NetError> {
         stream.set_nodelay(true)?;
-        // Nonblocking, so that the handshake returns whenever the peer has nothing more yet, and the deadline is checked then.
+        // Nonblocking, so that the handshakes return whenever the peer has nothing more yet, and the deadline is checked then.
         stream.set_nonblocking(true)?;
+        let first = first_byte(&stream, deadline)?;
+        let stream = match tls {
+            Some(_) if first.is_some_and(|byte| byte != TLS_HANDSHAKE) => {
+                turn_away(&mut stream, TLS_REQUIRED, deadline);
+                return Err(NetError::PeerSpeaksPlain);
+            }
+            Some(tls) => {
+                // Nothing is verified on this side, so the deadline stays as it is.
+                let mut tls_deadline = deadline;
+                let secure = TlsStream::handshake(stream, tls.connection()?, &mut tls_deadline, Duration::ZERO)
+                    .map_err(unfinished)?;
+                Stream::Tls(Box::new(secure))
+            }
+            None if first == Some(TLS_HANDSHAKE) => {
+                turn_away(&mut stream, NO_TLS, deadline);
+                return Err(NetError::PeerSpeaksTls);
+            }
+            None => Stream::Plain(stream),
+        };
         let refuse_origin = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
             if request.headers().contains_key(ORIGIN) {
                 let mut refused = ErrorResponse::new(Some("an Origin header is refused".to_string()));
@@ -151,31 +296,19 @@ impl Link {
         };
         // A client's messages are small, so one is not buffered past that.
         let taken = config().max_message_size(Some(MAX_CLIENT_MESSAGE_BYTES)).max_frame_size(Some(MAX_CLIENT_MESSAGE_BYTES));
-        let mut result = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(taken));
-        loop {
-            match result {
-                Ok(ws) => return Self::finish(ws),
-                Err(HandshakeError::Interrupted(pending)) => {
-                    if Instant::now() >= deadline {
-                        return Err(NetError::Handshake("not done in time".to_string()));
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                    result = pending.handshake();
-                }
-                Err(HandshakeError::Failure(e)) => return Err(NetError::Handshake(e.to_string())),
-            }
-        }
+        let started = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(taken));
+        Ok(Self::start(poll_handshake(started, deadline)?))
     }
 
-    fn finish(mut ws: WebSocket<TcpStream>) -> Result<Self, NetError> {
-        let stream = ws.get_mut();
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
-        stream.set_nonblocking(true)?;
+    fn start(ws: WebSocket<Stream>) -> Self {
         let now = Instant::now();
-        Ok(Self { ws, outbox: VecDeque::new(), in_flight: false, blocked: false, drained: false, heard: now, pinged: now })
+        Self { ws, outbox: VecDeque::new(), in_flight: false, blocked: false, drained: false, heard: now, pinged: now }
     }
 
+    /// Whether the connection is over TLS.
+    pub fn is_secure(&self) -> bool {
+        matches!(self.ws.get_ref(), Stream::Tls(_))
+    }
     /// How long the peer has been silent: since its last message, ping or pong.
     pub fn silent_for(&self) -> Duration {
         self.heard.elapsed()
@@ -296,19 +429,214 @@ impl Link {
     }
 }
 
-fn prepare(stream: &TcpStream) -> Result<(), NetError> {
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    Ok(())
+/// Opens the TCP connection to the first address of the host that takes it.
+fn open(endpoint: &Endpoint) -> Result<TcpStream, NetError> {
+    let addresses = endpoint.addresses()?;
+    let opened = connect_any(&addresses, HANDSHAKE_TIMEOUT, TcpStream::connect_timeout)?;
+    opened.ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{}: no address", endpoint.host())).into())
+}
+
+/// Tries `addresses` in turn, with `connect`, for `timeout` in all. Each has an equal share of the time that is left, and at
+/// least `MIN_ATTEMPT`, so that one that never answers (an IPv6 address with no route to it, say) does not keep the client
+/// from the next. `None` if there is no address.
+fn connect_any<T>(
+    addresses: &[SocketAddr],
+    timeout: Duration,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    for (tried, addr) in addresses.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let to_try = u32::try_from(addresses.len() - tried).unwrap_or(u32::MAX);
+        match connect(addr, (left / to_try).max(MIN_ATTEMPT).min(left)) {
+            Ok(stream) => return Ok(Some(stream)),
+            Err(e) => last = Some(e),
+        }
+    }
+    last.map_or(Ok(None), Err)
+}
+
+/// Goes on with a WebSocket handshake on a nonblocking stream until it is done, or `deadline` passes.
+fn poll_handshake<R: HandshakeRole>(
+    mut result: Result<R::FinalResult, HandshakeError<R>>,
+    deadline: Instant,
+) -> Result<R::FinalResult, NetError> {
+    loop {
+        match result {
+            Ok(done) => return Ok(done),
+            Err(HandshakeError::Interrupted(pending)) => {
+                if Instant::now() >= deadline {
+                    return Err(late());
+                }
+                thread::sleep(HANDSHAKE_POLL);
+                result = pending.handshake();
+            }
+            Err(HandshakeError::Failure(e)) => return Err(handshake_error(&e)),
+        }
+    }
+}
+
+fn late() -> NetError {
+    NetError::Handshake("not done in time".to_string())
+}
+
+fn handshake_error(e: &tungstenite::Error) -> NetError {
+    if let Some(e) = tls_error_in(e) {
+        return e.clone().into();
+    }
+    match e {
+        // `TLS_REQUIRED`, or the same from another server.
+        tungstenite::Error::Http(answer)
+            if answer.status() == StatusCode::UPGRADE_REQUIRED
+                && answer.headers().get(UPGRADE).is_some_and(|to| to.as_bytes().starts_with(b"TLS/")) =>
+        {
+            NetError::PeerSpeaksTls
+        }
+        tungstenite::Error::Protocol(ProtocolError::HttparseError(_)) => {
+            NetError::Handshake(format!("{e}: the peer speaks no HTTP, and perhaps TLS"))
+        }
+        _ => NetError::Handshake(e.to_string()),
+    }
+}
+
+fn unfinished(why: Unfinished) -> NetError {
+    match why {
+        Unfinished::Late => late(),
+        Unfinished::Tls(e) => e.into(),
+        Unfinished::Plain => NetError::PeerSpeaksPlain,
+        Unfinished::Socket { error, heard: true } => NetError::Handshake(format!("TLS: {error}")),
+        // A server with no TLS may do this, and so does one that is full.
+        Unfinished::Socket { error, heard: false } => {
+            NetError::Handshake(format!("TLS: the peer closed the connection before it answered: {error}"))
+        }
+    }
+}
+
+/// The first byte that the peer sends, which is left to be read, or `None` if it closes the connection instead.
+fn first_byte(stream: &TcpStream, deadline: Instant) -> Result<Option<u8>, NetError> {
+    let mut first = [0];
+    loop {
+        match stream.peek(&mut first) {
+            Ok(n) => return Ok((n > 0).then_some(first[0])),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(late());
+                }
+                thread::sleep(HANDSHAKE_POLL);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Answers a peer that speaks the wrong protocol, then reads what it still sends for a moment (see `TURN_AWAY_DRAIN`).
+fn turn_away(stream: &mut TcpStream, answer: &str, deadline: Instant) {
+    // The socket is new, so it takes these few bytes at once.
+    if stream.write_all(answer.as_bytes()).is_err() || stream.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    let deadline = deadline.min(Instant::now() + TURN_AWAY_DRAIN);
+    let mut unread = [0; 1024];
+    while Instant::now() < deadline {
+        match stream.read(&mut unread) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(HANDSHAKE_POLL),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::thread;
 
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
     use super::*;
+    use crate::certs;
+
+    /// A verifier that takes its time, as the system's does when it goes to the network, and then accepts.
+    #[derive(Debug)]
+    struct Slow(Duration);
+
+    impl ServerCertVerifier for Slow {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            thread::sleep(self.0);
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _signature: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _signature: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ECDSA_NISTP384_SHA384]
+        }
+    }
+
+    /// Connects to a server with TLS, through a verifier that takes `verifying`, with `timeout` and `limit` as in
+    /// `connect_within`.
+    fn connect_slowly(verifying: Duration, timeout: Duration, limit: Duration) -> Result<Link, NetError> {
+        let identity = certs::Authority::new("ract test authority").issue("127.0.0.1");
+        let acceptor = TlsAcceptor::from_pem(identity.certificate.as_bytes(), identity.key.as_bytes()).unwrap();
+        let connector = TlsConnector::verified_by(Arc::new(Slow(verifying))).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint: Endpoint = format!("wss://{}", listener.local_addr().unwrap()).parse().unwrap();
+        thread::scope(|scope| {
+            let client = scope.spawn(|| Link::connect_within(&endpoint, Some(&connector), timeout, limit));
+            let (stream, _) = listener.accept().unwrap();
+            // The client may give up, so what the server gets is not looked at.
+            let server = Link::accept_with(stream, Some(&acceptor), Instant::now() + Duration::from_secs(30));
+            let client = client.join().unwrap();
+            drop(server);
+            client
+        })
+    }
+
+    #[test]
+    fn the_time_the_verifier_takes_is_not_part_of_the_deadline() {
+        let long = Duration::from_secs(30);
+        connect_slowly(Duration::from_secs(3), Duration::from_secs(2), long).map(|_| ()).unwrap();
+    }
+
+    #[test]
+    fn a_verification_is_left_out_of_the_deadline_only_up_to_a_limit() {
+        let (verifying, timeout, limit) = (Duration::from_secs(3), Duration::from_secs(1), Duration::from_millis(500));
+        let given_up = connect_slowly(verifying, timeout, limit).map(|_| ()).expect_err("the limit was not kept");
+        assert!(given_up.to_string().contains("not done in time"), "{given_up}");
+    }
 
     /// Polls until `recv` yields a message, or fails after a few seconds.
     fn recv_wait(link: &mut Link) -> Vec<u8> {
@@ -319,6 +647,35 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         panic!("no message arrived");
+    }
+
+    #[test]
+    fn an_address_that_does_not_answer_leaves_time_for_the_next() {
+        let addresses: Vec<SocketAddr> = ["[2001:db8::1]:1", "192.0.2.1:1"].map(|a| a.parse().unwrap()).into();
+        // The first is like an address with no route: the attempt ends only when its time does.
+        let connected = connect_any(&addresses, Duration::from_secs(3), |addr, time| {
+            if addr.is_ipv6() {
+                thread::sleep(time);
+                return Err(ErrorKind::TimedOut.into());
+            }
+            Ok(*addr)
+        });
+        assert_eq!(connected.unwrap(), Some(addresses[1]));
+    }
+
+    #[test]
+    fn every_attempt_has_a_time_worth_making_it_with() {
+        let addresses = vec!["192.0.2.1:1".parse::<SocketAddr>().unwrap(); 100];
+        let mut times = Vec::new();
+        let failed = connect_any::<()>(&addresses, Duration::from_secs(10), |_, time| {
+            times.push(time);
+            Err(ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::ConnectionRefused);
+        // Attempts that are refused at once take no time, so every address is tried.
+        assert_eq!(times.len(), 100);
+        assert!(times.iter().all(|time| *time >= Duration::from_secs(1)), "{times:?}");
+        assert!(connect_any::<()>(&[], Duration::from_secs(1), |_, _| unreachable!()).unwrap().is_none());
     }
 
     #[test]
@@ -412,25 +769,32 @@ mod tests {
 
         thread::sleep(Duration::from_millis(100));
         assert!(server.silent_for() >= Duration::from_millis(100), "a silent peer is not silent");
+        // Whether `link` has heard its peer since `moment`. In this order, so that a pause between the two cannot pass for it.
+        let heard_since = |link: &Link, moment: Instant| {
+            let since = moment.elapsed();
+            link.silent_for() < since
+        };
+        let pinged = Instant::now();
         client.keep_alive(Heartbeat { every: Duration::ZERO, silence: Duration::from_secs(5) }).unwrap();
         for _ in 0..5000 {
             server.recv().unwrap();
-            if server.silent_for() < Duration::from_millis(50) {
+            if heard_since(&server, pinged) {
                 break;
             }
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(server.silent_for() < Duration::from_millis(50), "the ping was not heard");
+        assert!(heard_since(&server, pinged), "the ping was not heard");
         // The library's pong goes out on the next write.
+        let answered = Instant::now();
         server.service().unwrap();
         for _ in 0..5000 {
             client.recv().unwrap();
-            if client.silent_for() < Duration::from_millis(50) {
+            if heard_since(&client, answered) {
                 break;
             }
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(client.silent_for() < Duration::from_millis(50), "the pong was not heard");
+        assert!(heard_since(&client, answered), "the pong was not heard");
     }
 
     #[test]

@@ -6,6 +6,14 @@ edition.workspace = true
 [dependencies]
 ract-remote = { path = "../ract-remote" }
 tungstenite = "0.30"
+# The ring provider only (no aws-lc-rs, which needs a C/cmake build), as in ract-js and ract-client.
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+# The SHA-256 of a pinned certificate. It is the library that rustls uses.
+ring = "0.17"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

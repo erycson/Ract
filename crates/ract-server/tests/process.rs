@@ -153,19 +153,39 @@ fn refusal(peer: &mut Peer) -> String {
     }
 }
 
+/// Runs `work` while `idle` is read, as a live client always is: the server drops one that is silent for a few seconds, and
+/// starting a session or a program may take longer than that on a loaded machine.
+fn meanwhile<T: Send>(idle: &mut Peer, work: impl FnOnce() -> T + Send) -> T {
+    thread::scope(|scope| {
+        let work = scope.spawn(work);
+        while !work.is_finished() {
+            idle.read_for(Duration::from_millis(50));
+        }
+        work.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// A new session, once its app is on screen.
+fn counting(server: &Server) -> Peer {
+    let (mut peer, _) = server.connect();
+    peer.wait_for_text("Count 0");
+    peer
+}
+
 #[test]
 fn a_session_whose_process_dies_ends_alone_and_its_client_is_told() {
     let server = Server::start("dies", &[]);
     let (mut lost, welcome) = server.connect();
     lost.wait_for_text("Count 0");
-    let (mut other, _) = server.connect();
-    other.wait_for_text("Count 0");
+    let mut other = meanwhile(&mut lost, || counting(&server));
     let pids = server.sessions(2);
     assert_ne!(pids[0], pids[1], "two sessions share a process");
     assert!(!pids.contains(&server.process.id()), "a session runs in the server");
 
-    output("taskkill", &["/F", "/PID", &pids[0].to_string()]);
-    let told = refusal(&mut lost);
+    let told = meanwhile(&mut other, || {
+        output("taskkill", &["/F", "/PID", &pids[0].to_string()]);
+        refusal(&mut lost)
+    });
     assert!(told.contains("refused") && told.contains("ended unexpectedly"), "{told}");
 
     other.click(1, "Click");
@@ -248,15 +268,15 @@ fn no_session_process_outlives_the_server() {
 fn an_app_that_takes_too_much_memory_is_ended_and_its_client_is_told() {
     // With no limit on the JavaScript heap, it is the system that ends the process.
     let server = Server::start("memory", &["--session-memory-mib", "512", "--js-memory-mib", "0"]);
-    let (mut other, _) = server.connect();
-    other.wait_for_text("Count 0");
-    let (mut greedy, _) = server.connect();
-    greedy.wait_for_text("Count 0");
-    greedy.click(1, "Grow");
-    let told = refusal(&mut greedy);
-    assert!(told.contains("refused") && told.contains("memory limit"), "{told}");
-    // The process is ended before its client is told.
-    assert!(!is_running(server.sessions(2)[1]), "the process over its limit is still running");
+    let mut other = counting(&server);
+    meanwhile(&mut other, || {
+        let mut greedy = counting(&server);
+        greedy.click(1, "Grow");
+        let told = refusal(&mut greedy);
+        assert!(told.contains("refused") && told.contains("memory limit"), "{told}");
+        // The process is ended before its client is told.
+        assert!(!is_running(server.sessions(2)[1]), "the process over its limit is still running");
+    });
     other.click(1, "Click");
     other.wait_for_text("Count 1");
 }
@@ -285,9 +305,12 @@ fn sessions_do_not_share_local_storage_and_it_is_deleted_with_them() {
     let server = Server::start("storage", &["--park-secs", "0", "--spare-workers", "0"]);
     let (mut first, _) = server.connect();
     first.wait_for_text("Visits 1");
-    let (mut second, _) = server.connect();
-    second.read_for(Duration::from_millis(500));
-    second.wait_for_text("Count 0");
+    let second = meanwhile(&mut first, || {
+        let (mut second, _) = server.connect();
+        second.read_for(Duration::from_millis(500));
+        second.wait_for_text("Count 0");
+        second
+    });
     assert!(peer::has_text(second.mirror.display(), "Visits 1"), "the second session found what the first one kept");
 
     let folders = || -> usize {
@@ -424,10 +447,8 @@ fn limited(test: &str, mode: &str, args: &[&str]) -> Server {
 
 /// Clicks `button` in one session, and expects it to be ended for `reason` while another goes on.
 fn ends_alone(server: &Server, button: &str, reason: &str) -> Duration {
-    let (mut other, _) = server.connect();
-    other.wait_for_text("Count 0");
-    let (mut greedy, _) = server.connect();
-    greedy.wait_for_text("Count 0");
+    let mut other = counting(server);
+    let mut greedy = meanwhile(&mut other, || counting(server));
     let started = Instant::now();
     greedy.click(1, button);
     // The other client is read meanwhile: the server drops one that stays silent for as long as a turn may last here.
@@ -499,7 +520,7 @@ fn an_app_that_passes_a_limit_while_it_starts_says_which() {
                 Ok((mut peer, _)) => refusal(&mut peer),
                 Err(e) => e,
             };
-            assert!(told.contains(reason), "{mode}: {told}");
+            assert!(told.contains(reason), "{mode}, app {index}: {told}");
         }
     }
 }

@@ -39,7 +39,7 @@ impl Waiter {
         if timeout.is_zero() || link.is_some_and(|(link, read)| read && !link.drained) {
             return;
         }
-        let socket = link.map(|(link, read)| (link.ws.get_ref(), read, link.blocked)).filter(|(_, read, write)| *read || *write);
+        let socket = link.map(|(link, read)| (link.ws.get_ref().socket(), read, link.blocked)).filter(|(_, read, write)| *read || *write);
         self.system.wait(socket, timeout);
     }
 }
