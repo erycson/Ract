@@ -499,8 +499,12 @@ impl Renderer {
                         }
                         let clip = clip_within(self.current_clip(&clip_stack), fill);
                         let level = crate::mip_level(*width, *height, rect.width * s, rect.height * s);
+                        // Levels built ahead, on another thread, are drawn as they are.
+                        let ahead = (level > 0).then(|| crate::prepared::prepared(rgba, *width, *height)).flatten();
                         if level == 0 {
                             self.blit_rgba_scaled(rect, rgba, *width, *height, *border_radius, *opacity, clip);
+                        } else if let Some(mip) = ahead.as_ref().and_then(|mips| mips.level(level)) {
+                            self.blit_rgba_scaled(rect, mip, *width >> level, *height >> level, *border_radius, *opacity, clip);
                         } else {
                             // Built once per bitmap and level; the sampling to the destination size is the blit's.
                             let (mw, mh) = (*width >> level, *height >> level);
@@ -824,5 +828,51 @@ impl Drop for GdiText {
                 let _ = DeleteDC(self.dc);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use std::sync::Arc;
+
+    use aura_layout::ComputedRect;
+
+    use super::*;
+
+    /// The back buffer after painting `rgba` at `side`x`side`.
+    fn painted(rgba: &Arc<Vec<u8>>, width: u32, height: u32, rect: ComputedRect) -> Vec<u8> {
+        let mut renderer = Renderer::headless(1.0);
+        renderer.resize(128, 128, 1.0);
+        let image = DisplayCommand::Image { rect, key: 1, rgba: Arc::clone(rgba), width, height, border_radius: 4.0, opacity: 0.8, file: None };
+        renderer.render(&[image], Color::WHITE);
+        unsafe { std::slice::from_raw_parts(renderer.bits, 128 * 128 * 4).to_vec() }
+    }
+
+    #[test]
+    fn levels_built_ahead_paint_the_same_bytes_as_levels_built_when_drawn() {
+        // Odd sides, and alpha, so that the three-texel and premultiplied paths are taken.
+        let (width, height) = (701u32, 503u32);
+        let pixels: Vec<u8> = (0..width * height).flat_map(|i| [i as u8, (i / 7) as u8, (i / 701) as u8, (i % 256) as u8]).collect();
+        for side in [100.0, 40.0, 3.0] {
+            let rect = ComputedRect { x: 1.5, y: 2.0, width: side, height: side * 0.7 };
+            let drawn = Arc::new(pixels.clone());
+            let ahead = Arc::new(pixels.clone());
+            let mips = crate::prepare_image(width, height, &ahead).expect("a picture large enough to prepare");
+            crate::attach_prepared(&ahead, Arc::new(mips));
+            assert!(crate::prepared::prepared(&ahead, width, height).is_some());
+            assert!(painted(&drawn, width, height, rect) == painted(&ahead, width, height, rect), "at {side}");
+        }
+    }
+
+    #[test]
+    fn small_pictures_are_not_prepared_and_levels_go_with_their_pixels() {
+        assert!(crate::prepare_image(256, 256, &vec![0; 256 * 256 * 4]).is_none());
+        assert!(crate::prepare_image(400, 400, &[0; 4]).is_none());
+        let pixels = Arc::new(vec![0; 400 * 400 * 4]);
+        let mips = Arc::new(crate::prepare_image(400, 400, &pixels).unwrap());
+        crate::attach_prepared(&pixels, Arc::clone(&mips));
+        drop(pixels);
+        crate::release_prepared();
+        assert_eq!(Arc::strong_count(&mips), 1);
     }
 }

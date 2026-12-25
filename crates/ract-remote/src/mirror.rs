@@ -7,9 +7,10 @@ use aura_render::hover::{clip_region, hover_variant, hovered_ids, HoverSlot};
 use aura_render::scroll::{self, ScrollMark};
 use aura_render::select::{self, Outcome, PopupState, SelectPopup, SelectSlot};
 use aura_layout::ComputedRect;
-use aura_render::{content_digest, decode_image_bytes, DisplayCommand};
+use aura_render::{attach_prepared, content_digest, decode_image_bytes, release_prepared, DisplayCommand};
 
-use crate::{Button, Digest, Event, ImageMsg, ImageStore, Screen, ServerMsg, StoredImage, Via, WireError};
+use crate::decode::{load, Decoded, Done, LoadError, Picture};
+use crate::{Button, DecodeQueue, Digest, Event, ImageMsg, ImageStore, Screen, ServerMsg, StoredImage, Via, WireError};
 
 /// The most pixels of a picture the client decodes from a file: a file of a few kilobytes can name billions of them, and
 /// each takes 4 bytes once decoded. 8K video is 33 million.
@@ -25,6 +26,8 @@ struct Held {
     limit: usize,
     /// The decoded images of this connection.
     images: usize,
+    /// The images of this connection being decoded, at the size their headers give.
+    decoding: usize,
     /// The font files handed to the renderer or waiting for it, on every connection: a registered font stays.
     fonts: usize,
     /// The asset files kept in the cache.
@@ -33,13 +36,13 @@ struct Held {
 
 impl Default for Held {
     fn default() -> Self {
-        Self { limit: MAX_HELD_BYTES, images: 0, fonts: 0, files: 0 }
+        Self { limit: MAX_HELD_BYTES, images: 0, decoding: 0, fonts: 0, files: 0 }
     }
 }
 
 impl Held {
     fn fits(&self, bytes: usize) -> bool {
-        (self.images + self.fonts + self.files).saturating_add(bytes) <= self.limit
+        (self.images + self.decoding + self.fonts + self.files).saturating_add(bytes) <= self.limit
     }
 
     /// Counts a font of `bytes`, if it fits.
@@ -75,12 +78,19 @@ enum Font {
 }
 
 /// An image that waits for its file: the key and size the server gave it, and where the file comes from.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ImageWait {
     key: u64,
     width: u32,
     height: u32,
     need: Need,
+}
+
+/// A file the decode queue has: its bytes, and the images that take its pixels.
+#[derive(Debug)]
+struct Decoding {
+    bytes: Arc<Vec<u8>>,
+    waits: Vec<ImageWait>,
 }
 
 /// What a popup's outcome sends on: the input itself, nothing, or the choice as `Event::Choose`.
@@ -218,6 +228,14 @@ pub struct Mirror {
     sans: Option<String>,
     /// The images whose file the client has not got yet. A resumed connection sends them again.
     image_waits: Vec<ImageWait>,
+    /// Where pictures are decoded. With none, each is decoded by the call that brings its file.
+    decoder: Option<DecodeQueue>,
+    /// The images of this connection whose file is being decoded, by digest.
+    decoding: HashMap<Digest, Decoding>,
+    /// The files being loaded, by digest, and whether the server sent each one.
+    loading: HashMap<Digest, bool>,
+    /// Counts the connections, so that a load started for an earlier one is not taken for this one.
+    generation: u64,
     /// The bytes of every asset the client has, by digest, so a file it has once is not fetched again. Each one was checked
     /// against its digest before it was kept.
     cache: HashMap<Digest, Arc<Vec<u8>>>,
@@ -238,9 +256,17 @@ impl Mirror {
     /// and its images and frames start again from nothing. The last frame stays on screen until the first new one arrives.
     pub fn begin(&mut self, resumed: bool) {
         self.images.clear();
+        release_prepared();
         self.held_bytes.images = 0;
         // The server sends the references of the images again, so the ones waiting now are sent again with them.
         self.image_waits.clear();
+        self.decoding.clear();
+        self.held_bytes.decoding = 0;
+        self.loading.clear();
+        self.generation += 1;
+        if let Some(queue) = self.decoder.as_mut() {
+            queue.clear();
+        }
         self.unavailable.clear();
         self.screen = Screen::default();
         if !resumed {
@@ -274,6 +300,9 @@ impl Mirror {
             // A mirror draws the display list of the other modes.
             ServerMsg::Tree(_) => Err(WireError::BadTree("a tree on a connection that draws commands")),
             ServerMsg::Image(image) => {
+                if self.awaits(image.key) {
+                    return Err(WireError::ImageAlreadySent { key: image.key });
+                }
                 let bytes = image.rgba.len();
                 if !self.held_bytes.fits(bytes) {
                     eprintln!("ract-client: an image of {bytes} bytes is left out, over {} held", self.held_bytes.limit);
@@ -317,10 +346,15 @@ impl Mirror {
                 Ok(())
             }
             ServerMsg::ImageRef { key, width, height, path, digest, via } => {
+                // A key is sent once per connection, whether its pixels are here already or still to come.
+                if self.images.get(key).is_some() || self.awaits(key) {
+                    return Err(WireError::ImageAlreadySent { key });
+                }
                 let wait = ImageWait { key, width, height, need: Need { path, digest, via } };
-                match self.cache.get(&digest).cloned() {
+                let decoding = || self.decoding.get(&digest).map(|decoding| &decoding.bytes);
+                match self.cache.get(&digest).or_else(decoding).cloned() {
                     Some(bytes) => {
-                        if self.add_image(&wait, bytes.as_slice())? && self.rebuild() {
+                        if self.add_image(&wait, &bytes)? && self.rebuild() {
                             self.frame_changed = true;
                         }
                     }
@@ -339,6 +373,12 @@ impl Mirror {
                 Ok(())
             }
         }
+    }
+
+    /// Whether an image under `key` still waits for its file or its pixels.
+    fn awaits(&self, key: u64) -> bool {
+        let decoding = self.decoding.values().flat_map(|decoding| &decoding.waits);
+        self.image_waits.iter().chain(decoding).any(|wait| wait.key == key)
     }
 
     /// Whether the font the server just sent is one a resumed connection already has, as the replay sends them. A font that
@@ -374,7 +414,7 @@ impl Mirror {
         });
         let images = self.image_waits.iter().map(|wait| &wait.need);
         let mut out: Vec<Need> = Vec::new();
-        for need in fonts.chain(images) {
+        for need in fonts.chain(images).filter(|need| !self.loading.contains_key(&need.digest)) {
             if !out.iter().any(|known| known.digest == need.digest) {
                 out.push(need.clone());
             }
@@ -399,11 +439,46 @@ impl Mirror {
 
     /// Takes the bytes of the asset with `digest`, read from the client's folder, fetched from a URL, or sent by the server.
     /// They must hash to `digest`: otherwise they are refused, and nothing changes. The bytes are kept, and every font and
-    /// image that waits for them gets them.
+    /// image that waits for them gets them. With a decode queue, one of its threads checks the digest, and `take_decoded`
+    /// takes the bytes in or gives the refusal.
     pub fn provide(&mut self, digest: Digest, bytes: Vec<u8>) -> Result<(), WireError> {
-        if content_digest(&bytes) != digest {
-            return Err(WireError::DigestMismatch { digest });
+        let Some(queue) = self.decoder.as_mut() else {
+            if content_digest(&bytes) != digest {
+                return Err(WireError::DigestMismatch { digest });
+            }
+            return self.accept(digest, bytes);
+        };
+        match queue.load(digest, self.generation, Box::new(move || Some(bytes))) {
+            Ok(()) => {
+                self.loading.insert(digest, true);
+                Ok(())
+            }
+            Err(read) => {
+                let bytes = load(digest, read).map_err(|_| WireError::DigestMismatch { digest })?;
+                self.accept(digest, bytes)
+            }
         }
+    }
+
+    /// Gets the asset with `digest` with `read`, which reads it from the client's folder or hands over what was fetched. It
+    /// is checked as `provide` checks it. With a decode queue, `read` runs on one of its threads and this returns true; the
+    /// digest of a file that could not be had comes from `take_decoded`. Without one, returns false when it could not be had.
+    pub fn obtain(&mut self, digest: Digest, read: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) -> bool {
+        let mut read: Box<dyn FnOnce() -> Option<Vec<u8>> + Send> = Box::new(read);
+        if let Some(queue) = self.decoder.as_mut() {
+            match queue.load(digest, self.generation, read) {
+                Ok(()) => {
+                    self.loading.insert(digest, false);
+                    return true;
+                }
+                Err(back) => read = back,
+            }
+        }
+        load(digest, read).is_ok_and(|bytes| self.accept(digest, bytes).is_ok())
+    }
+
+    /// Takes in bytes that hash to `digest`.
+    fn accept(&mut self, digest: Digest, bytes: Vec<u8>) -> Result<(), WireError> {
         let (held, changed) = (&mut self.held_bytes, &mut self.frame_changed);
         self.fonts.retain_mut(|font| {
             if !matches!(font, Font::Wait(need) if need.digest == digest) {
@@ -423,7 +498,7 @@ impl Mirror {
         let bytes = Arc::new(bytes);
         let mut drew = false;
         for wait in &waiting_now {
-            drew |= self.add_image(wait, bytes.as_slice())?;
+            drew |= self.add_image(wait, &bytes)?;
         }
         let kept = bytes.len();
         if !self.cache.contains_key(&digest)
@@ -439,9 +514,66 @@ impl Mirror {
         Ok(())
     }
 
-    /// Stores the image `wait` describes, decoded from `bytes`. Returns false, and leaves the image out, when the file is not
-    /// an image of the size the server gave, or has too many pixels. Both are checked on the header, before any pixel is decoded.
-    fn add_image(&mut self, wait: &ImageWait, bytes: &[u8]) -> Result<bool, WireError> {
+    /// Loads and decodes files with `queue` from now on: the call that brings a file only hands it over, and `take_decoded`
+    /// takes in what is ready.
+    pub fn set_decoder(&mut self, queue: DecodeQueue) {
+        self.decoder = Some(queue);
+    }
+
+    /// Whether a file is still being loaded or decoded.
+    pub fn decoding(&self) -> bool {
+        !self.loading.is_empty() || !self.decoding.is_empty()
+    }
+
+    /// Takes in what the decode queue has finished: the files loaded, and the pictures, with which the frame is drawn. A
+    /// result that nothing of this connection waits for is dropped. Returns the digests of the files that could not be had,
+    /// for the server to send; a file the server sent that does not hash to its digest is an error, as `provide`'s is.
+    pub fn take_decoded(&mut self) -> Result<Vec<Digest>, WireError> {
+        let mut refused = Vec::new();
+        let mut drew = false;
+        let mut result = Ok(());
+        while let Some((digest, done)) = self.decoder.as_mut().and_then(DecodeQueue::try_recv) {
+            match done {
+                Done::Loaded(generation, loaded) => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    let Some(sent) = self.loading.remove(&digest) else { continue };
+                    match loaded {
+                        Ok(bytes) => result = result.and(self.accept(digest, bytes)),
+                        Err(_) if sent => result = result.and(Err(WireError::DigestMismatch { digest })),
+                        Err(e) => {
+                            if e == LoadError::Mismatch {
+                                eprintln!("ract-client: a file does not match its digest; the server sends it");
+                            }
+                            refused.push(digest);
+                        }
+                    }
+                }
+                Done::Decoded(mut picture) => {
+                    let Some(Decoding { waits, .. }) = self.decoding.remove(&digest) else { continue };
+                    for (n, wait) in waits.iter().enumerate() {
+                        // The pixels are copied only for an image that is not the last to take them.
+                        let picture = if n + 1 < waits.len() { picture.clone() } else { picture.take() };
+                        self.held_bytes.decoding -= wait.width as usize * wait.height as usize * 4;
+                        match self.store_image(wait, picture) {
+                            Ok(stored) => drew |= stored,
+                            Err(e) => eprintln!("ract-client: {}: {e}", wait.need.path),
+                        }
+                    }
+                }
+            }
+        }
+        if drew && self.rebuild() {
+            self.frame_changed = true;
+        }
+        result.map(|()| refused)
+    }
+
+    /// Takes the image `wait` describes, from `bytes`: stores it, or gives it to the decode queue. Returns whether it was
+    /// stored. It is left out when the file is not an image of the size the server gave, or has too many pixels. Both are
+    /// checked on the header, before any pixel is decoded.
+    fn add_image(&mut self, wait: &ImageWait, bytes: &Arc<Vec<u8>>) -> Result<bool, WireError> {
         let path = &wait.need.path;
         let Some((width, height)) = header_size(bytes) else {
             eprintln!("ract-client: {path} is not an image; drawing without it");
@@ -455,16 +587,32 @@ impl Mirror {
             eprintln!("ract-client: {path} is {width}x{height}, over {MAX_IMAGE_PIXELS} pixels; drawing without it");
             return Ok(false);
         }
-        if !self.held_bytes.fits(width as usize * height as usize * 4) {
+        let decoded = width as usize * height as usize * 4;
+        if !self.held_bytes.fits(decoded) {
             eprintln!("ract-client: {path} is left out, over {} bytes held", self.held_bytes.limit);
             return Ok(false);
         }
-        let Some((width, height, rgba)) = decode_image_bytes(bytes) else {
+        let digest = wait.need.digest;
+        if self.decoder.as_mut().is_some_and(|queue| queue.submit(digest, Arc::clone(bytes), decoded)) {
+            self.held_bytes.decoding += decoded;
+            let entry = || Decoding { bytes: Arc::clone(bytes), waits: Vec::new() };
+            self.decoding.entry(digest).or_insert_with(entry).waits.push(wait.clone());
+            return Ok(false);
+        }
+        self.store_image(wait, decode_image_bytes(bytes).map(Decoded::plain))
+    }
+
+    /// Stores the decoded pixels of the image `wait` describes. Returns false, and leaves it out, when there are none.
+    fn store_image(&mut self, wait: &ImageWait, picture: Picture) -> Result<bool, WireError> {
+        let Some(Decoded { width, height, rgba, mips }) = picture else {
             eprintln!("ract-client: {} is not an image; drawing without it", wait.need.path);
             return Ok(false);
         };
         let decoded = rgba.len();
         self.images.insert(ImageMsg { key: wait.key, width, height, rgba })?;
+        if let (Some(mips), Some(stored)) = (mips, self.images.get(wait.key)) {
+            attach_prepared(&stored.rgba, mips);
+        }
         self.images_taken += 1;
         self.held_bytes.images += decoded;
         Ok(true)
@@ -887,6 +1035,154 @@ mod tests {
         mirror.apply(reference).unwrap();
         mirror.provide(digest, file).unwrap();
         assert!(mirror.images.get(1).is_none(), "a picture of {side}x{side} was decoded");
+    }
+
+    /// A mirror that decodes in a queue, whose decoder says which thread ran it.
+    fn queued() -> (Mirror, std::sync::mpsc::Receiver<Option<String>>) {
+        let (ran, threads) = std::sync::mpsc::channel();
+        let decode = move |bytes: &[u8]| {
+            let _ = ran.send(std::thread::current().name().map(str::to_string));
+            decode_image_bytes(bytes).map(Decoded::plain)
+        };
+        let mut mirror = Mirror::default();
+        mirror.set_decoder(DecodeQueue::with(Box::new(decode), usize::MAX));
+        (mirror, threads)
+    }
+
+    /// A mirror whose decodes wait until the gate is dropped, and which says when one has started.
+    fn held() -> (Mirror, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
+        let gate_rx = std::sync::Mutex::new(gate_rx);
+        let decode = move |bytes: &[u8]| {
+            let _ = started_tx.send(());
+            let _ = gate_rx.lock().unwrap().recv();
+            decode_image_bytes(bytes)
+        };
+        let mut mirror = Mirror::default();
+        mirror.set_decoder(DecodeQueue::with_decoder(decode));
+        (mirror, started, gate)
+    }
+
+    /// Takes what is loaded until a decode has started.
+    fn start_decode(mirror: &mut Mirror, started: &std::sync::mpsc::Receiver<()>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while started.try_recv().is_err() {
+            assert!(std::time::Instant::now() < deadline, "no decode started");
+            std::thread::yield_now();
+            mirror.take_decoded().unwrap();
+        }
+    }
+
+    fn png_ref(key: u64) -> ServerMsg {
+        let digest = content_digest(&PNG);
+        ServerMsg::ImageRef { key, width: 2, height: 2, path: "img/a.png".to_string(), digest, via: Via::Local }
+    }
+
+    /// Takes the decoded pictures until none is being decoded.
+    fn finish_decodes(mirror: &mut Mirror) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while mirror.decoding() {
+            assert!(std::time::Instant::now() < deadline, "the picture was not decoded");
+            std::thread::yield_now();
+            assert_eq!(mirror.take_decoded(), Ok(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn a_queued_picture_is_decoded_once_on_another_thread_and_drawn_when_taken() {
+        let (mut mirror, threads) = queued();
+        mirror.apply(png_ref(7)).unwrap();
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&[png_image(7), png_image(8)]))).unwrap();
+        mirror.provide(content_digest(&PNG), PNG.to_vec()).unwrap();
+        // A second image of the same file, named while it is decoded, takes the same pixels.
+        mirror.apply(png_ref(8)).unwrap();
+        assert!(mirror.decoding() && mirror.needs().is_empty(), "it is not asked for again");
+        assert!(mirror.display().is_empty(), "nothing is drawn until the pixels are taken");
+        mirror.take_frame_changed();
+
+        finish_decodes(&mut mirror);
+        assert!(mirror.take_frame_changed(), "the window is told to draw the image");
+        assert_eq!(mirror.display().len(), 2);
+        let expected = decode_image_bytes(&PNG).unwrap().2;
+        assert_eq!(*mirror.image(7).unwrap().rgba, expected);
+        assert_eq!(*mirror.image(8).unwrap().rgba, expected);
+        assert_eq!(threads.try_iter().collect::<Vec<_>>(), [Some("ract-decode".to_string())]);
+        assert_eq!((mirror.held_bytes.decoding, mirror.held_bytes.images), (0, 32));
+    }
+
+    #[test]
+    fn a_file_is_loaded_off_the_callers_thread_and_refused_by_who_brought_it() {
+        let (mut mirror, _threads) = queued();
+        mirror.apply(png_ref(7)).unwrap();
+        let digest = content_digest(&PNG);
+        let caller = std::thread::current().id();
+        assert!(mirror.obtain(digest, move || {
+            assert_ne!(std::thread::current().id(), caller);
+            Some(b"another file".to_vec())
+        }));
+        assert!(mirror.needs().is_empty(), "it is not asked for while it loads");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let refused = loop {
+            let refused = mirror.take_decoded().unwrap();
+            if !refused.is_empty() {
+                break refused;
+            }
+            assert!(std::time::Instant::now() < deadline, "no refusal");
+        };
+        assert_eq!(refused, [digest], "the server is asked for it");
+        assert_eq!(mirror.needs().len(), 1, "the image still waits");
+
+        // The same bytes from the server are an error.
+        mirror.provide(digest, b"another file".to_vec()).unwrap();
+        let error = loop {
+            if let Err(error) = mirror.take_decoded() {
+                break error;
+            }
+            assert!(std::time::Instant::now() < deadline, "no error");
+        };
+        assert_eq!(error, WireError::DigestMismatch { digest });
+    }
+
+    #[test]
+    fn a_key_named_again_is_refused_while_its_picture_is_to_come_and_after() {
+        let (mut mirror, started, gate) = held();
+        let pixels = || ServerMsg::Image(ImageMsg { key: 7, width: 2, height: 2, rgba: vec![0; 16] });
+        let refused = Err(WireError::ImageAlreadySent { key: 7 });
+        mirror.apply(png_ref(7)).unwrap();
+        // Waiting for its file.
+        assert_eq!((mirror.apply(png_ref(7)), mirror.apply(pixels())), (refused.clone(), refused.clone()));
+        mirror.provide(content_digest(&PNG), PNG.to_vec()).unwrap();
+        // Loading, then decoding.
+        assert_eq!(mirror.apply(png_ref(7)), refused);
+        start_decode(&mut mirror, &started);
+        assert_eq!((mirror.apply(png_ref(7)), mirror.apply(pixels())), (refused.clone(), refused.clone()));
+        drop(gate);
+        finish_decodes(&mut mirror);
+        assert_eq!(mirror.apply(png_ref(7)), refused);
+        // A new connection starts with no key taken.
+        mirror.begin(true);
+        assert_eq!(mirror.apply(png_ref(7)), Ok(()));
+    }
+
+    #[test]
+    fn a_picture_decoded_for_the_connection_before_is_dropped() {
+        let (mut mirror, started, gate) = held();
+        mirror.apply(png_ref(7)).unwrap();
+        mirror.provide(content_digest(&PNG), PNG.to_vec()).unwrap();
+        start_decode(&mut mirror, &started);
+        // The decode that runs gives its result to a connection that is gone.
+        mirror.begin(true);
+        assert!(!mirror.decoding());
+        drop(gate);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while mirror.decoder.as_mut().unwrap().is_pending() {
+            assert!(std::time::Instant::now() < deadline, "the result did not come");
+            std::thread::yield_now();
+            mirror.take_decoded().unwrap();
+        }
+        assert!(mirror.image(7).is_none());
+        assert_eq!((mirror.held_bytes.decoding, mirror.held_bytes.images, mirror.images_taken()), (0, 0, 0));
     }
 
     #[test]

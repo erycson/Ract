@@ -38,8 +38,8 @@ use ract_net::{Heartbeat, Link, NetError};
 pub use ract_net::{Endpoint, Fingerprint, TlsConnector};
 pub use ract_remote::{PointerMode, Resume};
 use ract_remote::{
-    asset_url, decode, encode, refused_version, Assembler, Button, ChunkOf, ClientMsg, Digest, Event, InputEvent, Mirror,
-    ServerMsg, Token, Via, DEFAULT_MAX_ASSET_BYTES, PROTOCOL_VERSION,
+    asset_url, decode, encode, refused_version, Assembler, Button, ChunkOf, ClientMsg, DecodeQueue, Digest, Event, InputEvent,
+    Mirror, ServerMsg, Token, Via, DEFAULT_MAX_ASSET_BYTES, PROTOCOL_VERSION,
 };
 
 pub use assets::Assets;
@@ -246,6 +246,9 @@ impl Client {
     pub fn start(target: impl Into<Target>, width: u32, height: u32, scale: f32, options: ClientOptions) -> Self {
         let now = Instant::now();
         let (fetched_tx, fetched_rx) = mpsc::channel();
+        // Pictures are decoded off the thread that polls, which is the window's.
+        let mut mirror = Mirror::default();
+        mirror.set_decoder(DecodeQueue::new());
         Self {
             target: target.into(),
             options,
@@ -260,7 +263,7 @@ impl Client {
             refused: None,
             next_attempt: now,
             wait: options.backoff,
-            mirror: Mirror::default(),
+            mirror,
             assembler: Assembler::new(options.max_asset_bytes),
             chunked: 0,
             assets: Assets::default(),
@@ -616,6 +619,10 @@ impl Client {
         let mut got = Received::default();
         self.collect_attempt()?;
         self.collect_fetches();
+        // The window polls on each tick, so what the decode threads finished is taken in at the next one.
+        for digest in self.mirror.take_decoded().map_err(|e| e.to_string())? {
+            self.want(digest);
+        }
         if self.link.is_some() {
             self.pump(&mut got)?;
             // An answer makes room for the acts and the scrolls that waited for one.
@@ -648,8 +655,7 @@ impl Client {
                     continue;
                 }
             };
-            if self.mirror.provide(digest, bytes).is_err() {
-                eprintln!("ract-client: a fetched file does not match its digest; the server sends it");
+            if !self.mirror.obtain(digest, move || Some(bytes)) {
                 self.want(digest);
             }
         }
@@ -666,8 +672,11 @@ impl Client {
                 // Asked for rather than pushed, so that a file the client has is not sent again when it reconnects.
                 Via::Server => self.want(need.digest),
                 Via::Local => {
-                    let bytes = self.assets.dir.as_deref().and_then(|dir| read_local(dir, &need.path));
-                    if !bytes.is_some_and(|bytes| self.mirror.provide(need.digest, bytes).is_ok()) {
+                    let asked = self.assets.dir.clone().is_some_and(|dir| {
+                        let path = need.path.clone();
+                        self.mirror.obtain(need.digest, move || read_local(&dir, &path))
+                    });
+                    if !asked {
                         self.want(need.digest);
                     }
                 }
