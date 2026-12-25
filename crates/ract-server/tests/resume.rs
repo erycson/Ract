@@ -158,13 +158,14 @@ fn the_parked_sessions_are_capped_and_the_oldest_makes_room_for_the_newest() {
     c.wait_for_text("Count 0");
 
     // A parks first, then B: both places are taken. C parks last, and finds the places full: A, which has waited longest, is
-    // forgotten to make room for it. B and C keep their places.
+    // forgotten to make room for it. B and C keep their places. The server says nothing of when it has parked one, and beside
+    // the other tests on few processors it may take most of a second to.
     drop(a);
-    thread::sleep(Duration::from_millis(300));
+    thread::sleep(Duration::from_millis(1500));
     drop(b);
-    thread::sleep(Duration::from_millis(300));
+    thread::sleep(Duration::from_millis(1500));
     drop(c);
-    thread::sleep(Duration::from_millis(300));
+    thread::sleep(Duration::from_millis(1500));
 
     let (_a_again, back_a) = reconnect(addr, &welcome_a.token);
     assert_eq!(back_a.resume, Resume::Expired, "the session that waited longest kept its place");
