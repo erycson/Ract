@@ -16,7 +16,7 @@ use ract_net::{Waiter, Waker};
 use crate::job::Job;
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, MAX_FROM_WORKER};
 use crate::profile::{Profile, Profiles};
-use crate::{clip, AppSpec, Client, Forget, Handoff, Options, Shared, Stop, Transport, EXIT_LOOK};
+use crate::{clip, AppSpec, Client, Handoff, Options, Shared, Stop, Transport, EXIT_LOOK};
 
 /// Set in the environment of every worker, and so of what a worker starts: a server there starts no workers of its own.
 const WORKER_MARK: &str = "RACT_SESSION_WORKER";
@@ -443,11 +443,10 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
     let mut connection = 1;
     let mut opening = ToWorker::Start { connection, limit: limit as u64, start };
     let mut client = Client::new(link, &shared.options, Arc::clone(&worker.waiter));
-    let _forget = Forget(shared, token.clone());
     loop {
         worker.send(&opening).map_err(|e| e.to_string())?;
         let mut relay = Relay { connection, attached: false, relayed: 0, reported: 0, full_since: None };
-        match relay.run(&mut client, &mut worker, &token, shared) {
+        match relay.run(&mut client, &mut worker, shared) {
             Stop::Failed(e) => {
                 return Err(format!("the session of process {pid}: {e}"));
             }
@@ -546,11 +545,11 @@ struct Relay {
 }
 
 impl Relay {
-    fn run(&mut self, client: &mut Client, worker: &mut Worker, token: &[u8], shared: &Shared) -> Stop {
+    fn run(&mut self, client: &mut Client, worker: &mut Worker, shared: &Shared) -> Stop {
         let mut looked = Instant::now();
         let began = looked;
         loop {
-            let busy = match self.up(client, worker).and_then(|up| Ok(self.down(client, worker, token, shared)? || up)) {
+            let busy = match self.up(client, worker).and_then(|up| Ok(self.down(client, worker)? || up)) {
                 Ok(busy) => busy,
                 Err(stop) => return stop,
             };
@@ -608,7 +607,7 @@ impl Relay {
 
     /// Hands the worker's messages to the client, each once its socket has taken the one before. Returns whether there was
     /// any.
-    fn down(&mut self, client: &mut Client, worker: &mut Worker, token: &[u8], shared: &Shared) -> Result<bool, Stop> {
+    fn down(&mut self, client: &mut Client, worker: &mut Worker) -> Result<bool, Stop> {
         let mut busy = false;
         for _ in 0..RELAY_BURST {
             if !client.is_idle() {
@@ -624,9 +623,6 @@ impl Relay {
                         return Err(Stop::Failed(unexpected(connection)));
                     }
                     self.attached = connection == self.connection;
-                    if self.attached && connection == 1 {
-                        shared.insert_live(token);
-                    }
                 }
                 Ok(FromWorker::End { reason, refusal }) => {
                     if let Some(refusal) = refusal {

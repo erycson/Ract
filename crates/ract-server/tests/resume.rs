@@ -1,6 +1,6 @@
 //! The resume protocol, over raw connections with no client library: a dropped session comes back with its state and its input
 //! runs once; a token that is wrong or never issued gets a new session; an expired session is told as such; a live token is
-//! refused; the parked sessions are capped; a silent client is dropped by the heartbeat and its session waits for it.
+//! refused; a session is its user's; the parked sessions are capped; a silent client is dropped by the heartbeat and its session waits for it.
 
 mod common;
 mod peer;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use peer::{has_text, reconnect, Peer};
 use ract_net::Heartbeat;
 use ract_remote::{AssetPolicy, PointerMode, Resume, Token};
-use ract_server::{serve, AppSpec, Options};
+use ract_server::{serve, AppSpec, Auth, Options};
 
 const APP: &str = r#"
     function App() {
@@ -20,6 +20,7 @@ const APP: &str = r#"
         return (
             <div>
                 <span>Count {count}</span>
+                <span>{`User [${ract.user}]`}</span>
                 <button onClick={() => setCount(count + 1)}>Click</button>
             </div>
         );
@@ -182,7 +183,67 @@ fn a_silent_client_is_dropped_by_the_heartbeat_and_its_session_waits_for_it() {
     assert_eq!(resumed.resume, Resume::Resumed, "a silent client's session was not kept for it");
 }
 
+/// The options with two users, whose credentials are `ana-secret` and `bia-secret`.
+fn with_users(test: &str) -> Options {
+    let isolation = common::ISOLATION.get();
+    let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("users-{test}-{isolation:?}"));
+    std::fs::write(&file, "ana:ana-secret\nbia:bia-secret\n").expect("the file of credentials");
+    Options { auth: Auth::Tokens(file), ..options() }
+}
+
+fn a_session_is_resumed_by_its_user_and_is_not_there_for_another() {
+    let addr = start(with_users("resume"));
+    let (mut ana, welcome) = Peer::connect_as(addr, "ana-secret", None).expect("a session");
+    ana.wait_for_text("User [ana]");
+    ana.click(1, "Click");
+    ana.wait_for_text("Count 1");
+
+    // With its client there and without it, another user is told what one with a token of nobody's is.
+    let (mut bia, back) = Peer::connect_as(addr, "bia-secret", Some(welcome.token.clone())).expect("a session of her own");
+    assert_eq!(back.resume, Resume::Expired);
+    assert_ne!(back.token, welcome.token);
+    bia.wait_for_text("User [bia]");
+    bia.wait_for_text("Count 0");
+    drop(ana);
+    thread::sleep(Duration::from_millis(300));
+    let (mut bia, back) = Peer::connect_as(addr, "bia-secret", Some(welcome.token.clone())).expect("a session of her own");
+    assert_eq!(back.resume, Resume::Expired);
+    bia.wait_for_text("Count 0");
+
+    let (mut ana, back) = Peer::connect_as(addr, "ana-secret", Some(welcome.token.clone())).expect("her session");
+    assert_eq!(back.resume, Resume::Resumed);
+    ana.wait_for_text("Count 1");
+    ana.wait_for_text("User [ana]");
+}
+
+fn a_user_has_no_more_sessions_than_the_limit() {
+    let addr = start(Options { sessions_per_user: 1, ..with_users("limit") });
+    let (mut first, welcome) = Peer::connect_as(addr, "ana-secret", None).expect("a session");
+    first.wait_for_text("Count 0");
+    let refused = Peer::connect_as(addr, "ana-secret", None).err().expect("a second session");
+    assert!(refused.contains("as many sessions"), "{refused}");
+    let (_bia, _) = Peer::connect_as(addr, "bia-secret", None).expect("another user's session");
+    first.read_for(Duration::from_millis(50));
+
+    // One that only waits for its client makes room.
+    drop(first);
+    thread::sleep(Duration::from_millis(300));
+    let (second, _) = Peer::connect_as(addr, "ana-secret", None).expect("a session in the place of the first");
+    drop(second);
+    thread::sleep(Duration::from_millis(300));
+    let (_, back) = Peer::connect_as(addr, "ana-secret", Some(welcome.token)).expect("a session");
+    assert_eq!(back.resume, Resume::Expired, "the first session is still there");
+}
+
+fn an_app_without_authentication_has_no_user() {
+    let (mut peer, _) = Peer::connect(start(options()), None).expect("a session");
+    peer.wait_for_text("User []");
+}
+
 in_both_isolations!(
+    a_session_is_resumed_by_its_user_and_is_not_there_for_another,
+    a_user_has_no_more_sessions_than_the_limit,
+    an_app_without_authentication_has_no_user,
     a_dropped_client_resumes_its_session_and_its_input_runs_once,
     a_token_that_is_wrong_or_never_issued_gets_a_new_session,
     an_expired_session_is_told_to_its_client_which_gets_a_new_one,

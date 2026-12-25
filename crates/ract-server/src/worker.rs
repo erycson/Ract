@@ -93,10 +93,10 @@ fn own(client: &mut PipeEnd) -> Result<std::convert::Infallible, String> {
         return Err("no session to run".to_string());
     };
     let mut limit = to_usize(limit);
-    let Start { token, resume: mut kind, width, height, scale } = start;
+    let Start { token, resume: mut kind, width, height, scale, user } = start;
     let Init { css, source, filename, pointer, assets, js_memory_bytes, js_turn } = app;
     let limits = JsLimits { memory_bytes: js_memory_bytes, turn: js_turn };
-    let started = Session::with_limits(&css, &source, &filename, width, height, scale, limits).and_then(|mut session| {
+    let started = Session::with_limits(&css, &source, &filename, width, height, scale, limits, &user).and_then(|mut session| {
         session.set_pointer_mode(pointer);
         session.set_assets(assets);
         // The first frame is drawn before the welcome, as it is in the server's own process.

@@ -1115,8 +1115,9 @@ impl Client {
     }
 }
 
-/// Why an attempt failed. A refusal is final, the server's (it runs another protocol version) or the client's (it does not
-/// accept the certificate) or both's (the credential is not one the server takes): the next attempt would end in the same way. Any other failure is tried again after the backoff.
+/// Why an attempt failed. A refusal is final, the server's (it runs another protocol version, or does not take the credential)
+/// or the client's (it does not accept the certificate): the next attempt would end in the same way. Any other failure is
+/// tried again after the backoff.
 enum Failed {
     Retry,
     Refused(String),

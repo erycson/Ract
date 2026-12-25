@@ -451,6 +451,7 @@ fn a_server_that_would_not_keep_credentials_safe_does_not_start() {
     let log = failure(&["--auth-url", "http://example.com/hush"]);
     assert!(log.contains("https://") && !log.contains("hush"), "{log}");
     assert!(failure(&["--auth-tokens", &file, "--auth-url", "https://example.com"]).contains("one of"));
+    assert!(failure(&["--sessions-per-user", "1"]).contains("--auth-tokens"));
     assert!(failure(&["--tls-cert", "cert.pem"]).contains("--tls-key"));
 }
 

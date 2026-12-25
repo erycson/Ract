@@ -2958,4 +2958,7 @@
   if (!global.React) {
     global.React = global.Ract;
   }
+  // The session the app runs in. `user` is who a server's client said it is, and "" with no server or no authentication
+  // (JsEngine::set_user).
+  Object.defineProperty(global, "ract", { value: Object.freeze({ user: "" }), writable: true, configurable: true });
 })(globalThis);

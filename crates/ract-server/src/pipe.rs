@@ -54,6 +54,8 @@ pub struct Start {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
+    /// Who the client is, or "" without authentication. The credential itself never gets here.
+    pub user: String,
 }
 
 /// `limit` is the largest file or message the connection's client takes.

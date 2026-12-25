@@ -16,7 +16,7 @@ const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
-                   [--auth-tokens FILE | --auth-url URL] [--auth-over-plain]
+                   [--auth-tokens FILE | --auth-url URL] [--auth-over-plain] [--sessions-per-user N]
                    [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
@@ -39,8 +39,12 @@ Options:
                         client it gets a POST with the header Authorization: Bearer <credential>, and has 5 s to answer 200
                         with {\"user\": \"name\"}. Any other answer, or none, refuses the client. A credential that it took is
                         not asked about again for 60 s.
+                        In both the app finds the user's name in ract.user, and only that user can resume the session.
   --auth-over-plain     take credentials without TLS on an address other than loopback, for a server behind a proxy that
                         has the TLS. Without it such a server does not start.
+  --sessions-per-user N the sessions of one user at once, with those kept for a dropped client (default 0, no limit). A new one
+                        past it ends the user's dropped one that has waited longest, or is refused if there is none. Needs
+                        --auth-tokens or --auth-url.
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.
   --park-secs S         seconds a dropped client's session is kept for it to come back (default 180).
   --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
@@ -151,6 +155,11 @@ fn run() -> Result<(), String> {
                 }
             }
             "--auth-over-plain" => options.auth_over_plain = true,
+            "--sessions-per-user" => {
+                let value = rest.next().ok_or("--sessions-per-user needs a number")?;
+                options.sessions_per_user =
+                    value.parse().map_err(|_| format!("--sessions-per-user {value}: expected a number"))?;
+            }
             "--max-connections" => {
                 let value = rest.next().ok_or("--max-connections needs a number")?;
                 options.max_connections = value

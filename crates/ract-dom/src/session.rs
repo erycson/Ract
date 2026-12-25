@@ -133,11 +133,12 @@ impl FrameText for Recording<'_> {
 impl Session {
     /// An app of `css` and `source` (named `filename`), laid out in a `width` x `height` window at `scale`.
     pub fn new(css: &str, source: &str, filename: &str, width: u32, height: u32, scale: f32) -> Result<Self, String> {
-        Self::with_limits(css, source, filename, width, height, scale, JsLimits::default())
+        Self::with_limits(css, source, filename, width, height, scale, JsLimits::default(), "")
     }
 
     /// As `new`, with the app's JavaScript held to `limits`. A session whose app passes one has a `fault` and is to be
-    /// ended; one that passes it while starting fails with `Fault::message`.
+    /// ended; one that passes it while starting fails with `Fault::message`. The app finds `user` in `ract.user`: who the
+    /// client is, or "" if that is not known.
     #[allow(clippy::too_many_arguments)]
     pub fn with_limits(
         css: &str,
@@ -147,13 +148,15 @@ impl Session {
         height: u32,
         scale: f32,
         limits: JsLimits,
+        user: &str,
     ) -> Result<Self, String> {
+        let user = user.to_string();
         let app = AppSource {
             css: css.to_string(),
             source: source.to_string(),
             filename: filename.to_string(),
             limits,
-            setup: Box::new(|_: &mut JsEngine| -> Result<(), String> { Ok(()) }),
+            setup: Box::new(move |engine: &mut JsEngine| engine.set_user(&user)),
         };
         let host = AppHost::start_at(app, (f64::from(width), f64::from(height), f64::from(scale)))?;
         // The fonts and the measure are set up as the window sets them, before the first frame.

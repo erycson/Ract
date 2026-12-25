@@ -160,6 +160,10 @@ pub struct Options {
     /// Lets a server with `auth` and without `tls` listen on an address other than loopback, for one whose TLS ends at a proxy
     /// in front of it. Without that proxy the credentials cross the network for anyone to read.
     pub auth_over_plain: bool,
+    /// The sessions of one user at once, those that wait for their client among them. When a user has them all, a new one ends
+    /// the one of those waiting that has waited longest, and is refused with that reason if none waits. 0 sets no limit. It
+    /// needs `auth`.
+    pub sessions_per_user: usize,
     /// How often the files of the server's certificate and of its credentials are looked at for a change, at most. They are
     /// looked at when a client connects.
     pub reload_every: Duration,
@@ -222,6 +226,7 @@ impl Default for Options {
             tls: None,
             auth: Auth::None,
             auth_over_plain: false,
+            sessions_per_user: 0,
             reload_every: access::DEFAULT_RELOAD_EVERY,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             park_for: DEFAULT_PARK_FOR,
@@ -248,6 +253,9 @@ impl Default for Options {
 impl Options {
     /// Why a server with these options is not to listen on `addr`, if it is not. `serve` fails with the same.
     pub fn check_address(&self, addr: SocketAddr) -> Result<(), String> {
+        if self.auth == Auth::None && self.sessions_per_user != 0 {
+            return Err("--sessions-per-user needs to know the users: --auth-tokens or --auth-url".to_string());
+        }
         if self.auth != Auth::None && self.tls.is_none() && !self.auth_over_plain && !addr.ip().to_canonical().is_loopback() {
             return Err(format!(
                 "on {addr} the credentials of the clients would cross the network unprotected: give the server a certificate \
@@ -427,9 +435,15 @@ enum Found {
     Live,
 }
 
+/// A session, and the user who opened it: "" without authentication.
+struct Held {
+    user: String,
+    entry: Entry,
+}
+
 #[derive(Default)]
 struct Table {
-    sessions: HashMap<Vec<u8>, Entry>,
+    sessions: HashMap<Vec<u8>, Held>,
     /// How many entries are `Parked`.
     parked: usize,
     /// How many sessions have parked so far, which numbers each parking.
@@ -437,20 +451,24 @@ struct Table {
 }
 
 impl Table {
-    /// Forgets the parked session that has waited longest. Its owner sees its channel close, and ends.
-    fn forget_oldest_parked(&mut self) {
+    /// Forgets the parked session that has waited longest, of all or of one user. Its owner sees its channel close, and ends.
+    /// Returns whether there was one.
+    fn forget_oldest_parked(&mut self, of: Option<&str>) -> bool {
         let oldest = self
             .sessions
             .iter()
-            .filter_map(|(token, entry)| match entry {
+            .filter(|(_, held)| of.is_none_or(|user| held.user == user))
+            .filter_map(|(token, held)| match &held.entry {
                 Entry::Parked(_, order) => Some((*order, token.clone())),
                 Entry::Live => None,
             })
             .min();
-        if let Some((_, token)) = oldest {
-            self.sessions.remove(&token);
-            self.parked -= 1;
-        }
+        let Some((_, token)) = oldest else {
+            return false;
+        };
+        self.sessions.remove(&token);
+        self.parked -= 1;
+        true
     }
 }
 
@@ -470,16 +488,29 @@ impl Shared {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records a new session, which has a connection.
-    fn insert_live(&self, token: &[u8]) {
-        self.table().sessions.insert(token.to_vec(), Entry::Live);
+    /// Records a new session of `user`, which has a connection, until what is returned is dropped. None if the user has as many
+    /// sessions as they may, all with a client. The user's sessions are counted and the new one recorded under one lock, so
+    /// that two that start at once are both counted.
+    fn insert_live(&self, token: &[u8], user: &str) -> Option<Forget<'_>> {
+        let mut table = self.table();
+        let limit = self.options.sessions_per_user;
+        if limit != 0 {
+            while table.sessions.values().filter(|held| held.user == user).count() >= limit {
+                if !table.forget_oldest_parked(Some(user)) {
+                    return None;
+                }
+            }
+        }
+        table.sessions.insert(token.to_vec(), Held { user: user.to_string(), entry: Entry::Live });
+        Some(Forget(self, token.to_vec()))
     }
 
-    /// Gives a connection to the parked session with `token`. Otherwise the handoff comes back with why.
-    fn resume(&self, token: &[u8], handoff: Handoff) -> Result<(), (Handoff, Found)> {
+    /// Gives a connection of `user` to the parked session with `token`. Otherwise the handoff comes back with why. The session
+    /// of another user is not found, so that nobody learns that it exists.
+    fn resume(&self, token: &[u8], user: &str, handoff: Handoff) -> Result<(), (Handoff, Found)> {
         let mut table = self.table();
         let Table { sessions, parked, .. } = &mut *table;
-        let Some(entry) = sessions.get_mut(token) else {
+        let Some(Held { entry, .. }) = sessions.get_mut(token).filter(|held| held.user == user) else {
             return Err((handoff, Found::Unknown));
         };
         let tx = match entry {
@@ -506,12 +537,15 @@ impl Shared {
             return None;
         }
         if table.parked >= self.options.max_parked {
-            table.forget_oldest_parked();
+            table.forget_oldest_parked(None);
         }
-        let (tx, rx) = mpsc::channel();
         table.parks += 1;
         let order = table.parks;
-        table.sessions.insert(token.to_vec(), Entry::Parked(tx, order));
+        let Some(held) = table.sessions.get_mut(token) else {
+            return None;
+        };
+        let (tx, rx) = mpsc::channel();
+        held.entry = Entry::Parked(tx, order);
         table.parked += 1;
         Some(rx)
     }
@@ -520,7 +554,7 @@ impl Shared {
     /// channel. Otherwise the session is forgotten and its owner ends.
     fn expired(&self, token: &[u8]) -> bool {
         let mut table = self.table();
-        let state = match table.sessions.get(token) {
+        let state = match table.sessions.get(token).map(|held| &held.entry) {
             Some(Entry::Live) => Some(true),
             Some(Entry::Parked(..)) => Some(false),
             None => None,
@@ -542,7 +576,8 @@ impl Shared {
     }
 }
 
-/// Forgets a session when dropped. Its owner holds one, so that no way out of the owner leaves the token in the table.
+/// Forgets a session when dropped. The thread of its first connection, which owns it, holds one, so that no way out of there
+/// leaves the token in the table.
 struct Forget<'a>(&'a Shared, Vec<u8>);
 
 impl Drop for Forget<'_> {
@@ -566,11 +601,11 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
     let deadline = Instant::now() + if tls.is_some() { TLS_HELLO_TIMEOUT } else { HELLO_TIMEOUT };
     // A client that is nobody ends here, before anything is set aside for it.
     let accepted = if shared.access.is_restricted() {
-        Link::accept_verified(stream, tls, deadline, |credential| shared.access.user_of(credential, deadline)).map(|(link, _)| link)
+        Link::accept_verified(stream, tls, deadline, |credential| shared.access.user_of(credential, deadline))
     } else {
-        Link::accept_with(stream, tls, deadline)
+        Link::accept_with(stream, tls, deadline).map(|link| (link, String::new()))
     };
-    let mut link = accepted.map_err(|e| e.to_string())?;
+    let (mut link, user) = accepted.map_err(|e| e.to_string())?;
     let waiter = Arc::new(Waiter::new().map_err(|e| format!("nothing to wait on: {e}"))?);
     let (width, height, scale, resume, limit) = match first_message(&mut link, &waiter, deadline)? {
         ClientMsg::Hello { version, width, height, scale, resume, max_asset_bytes } => {
@@ -595,7 +630,7 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
         // A token that does not resume is an expired session, which the client is told of and gets a new one for.
         kind = Resume::Expired;
         if token.len() == TOKEN_BYTES {
-            match shared.resume(&token, (link, slot, limit)) {
+            match shared.resume(&token, &user, (link, slot, limit)) {
                 Ok(()) => return Ok(()),
                 // The connection is dropped here, which closes it: the client tries again after a while.
                 Err((_, Found::Live)) => return Err("the session is in use by another connection".to_string()),
@@ -608,9 +643,14 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
     }
 
     let token = new_token()?;
+    // Before a process is taken for it. The client learns the token with the welcome, so nobody asks for the session until then.
+    let Some(_forget) = shared.insert_live(&token, &user) else {
+        refuse_and_drain(&mut link, "this user has as many sessions open as one may have");
+        return Err(format!("the user has {} sessions, which is the limit", shared.options.sessions_per_user));
+    };
     let app = match runner {
         Runner::Process(pool) => {
-            let start = Start { token: token.clone(), resume: kind, width, height, scale };
+            let start = Start { token: token.clone(), resume: kind, width, height, scale, user };
             return supervisor::own((link, slot, limit), pool, start, shared);
         }
         Runner::Thread(app) => app,
@@ -623,7 +663,7 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
     let heartbeat = shared.options.heartbeat;
     let started = while_starting(&mut link, &waiter, heartbeat, thread::Builder::new(), || -> Result<_, String> {
         let limits = shared.options.js_limits()?;
-        let mut session = Session::with_limits(&app.css, &app.source, &app.filename, width, height, scale, limits)?;
+        let mut session = Session::with_limits(&app.css, &app.source, &app.filename, width, height, scale, limits, &user)?;
         session.set_pointer_mode(shared.options.pointer);
         session.set_assets(shared.options.assets.clone());
         let first = first_screen(&mut session);
@@ -642,7 +682,6 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
         })?,
         (_, Some(why)) => return Err(format!("the client left while the app started: {why}")),
     };
-    shared.insert_live(&token);
     own((link, slot, limit), waiter, session, first, token, kind, shared)
 }
 
@@ -713,7 +752,6 @@ fn own(
     // The files the session has named to its client, which are the only ones it may ask for. It outlives a connection, as the
     // session does.
     let mut named = HashSet::new();
-    let _forget = Forget(shared, token.clone());
     loop {
         welcome(&mut client, &mut session, &token, kind, shared.options.pointer)?;
         if let Stop::Failed(e) = serve_session(&mut client, &mut session, &mut named, std::mem::take(&mut first), limit) {

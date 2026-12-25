@@ -1625,6 +1625,15 @@ mod tests {
     }
 
     #[test]
+    fn an_app_reads_who_its_user_is_and_cannot_change_it() {
+        let mut engine = JsEngine::new("").unwrap();
+        engine.eval_script(r#"if (ract.user !== "") { throw Error(ract.user); }"#).unwrap();
+        engine.set_user(r#"Ana "the \ first" é"#).unwrap();
+        let read = r#"try { ract.user = "bia"; } catch {} if (ract.user !== 'Ana "the \\ first" é') { throw Error(ract.user); }"#;
+        engine.eval_script(read).unwrap();
+    }
+
+    #[test]
     fn node_compat_fs_path_os_crypto_buffer_and_events() {
         let mut engine = JsEngine::new("").unwrap();
         engine.enable_node_compat().unwrap();

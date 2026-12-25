@@ -33,6 +33,7 @@ struct Start {
     width: u32,
     height: u32,
     scale: f32,
+    user: String,
 }
 
 #[derive(Deserialize)]

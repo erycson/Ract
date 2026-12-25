@@ -212,6 +212,16 @@ impl JsEngine {
         });
     }
 
+    /// Makes `ract.user` say `user`, who the client of the app's session is. It is "" until then. To be called before the app's
+    /// script runs.
+    pub fn set_user(&mut self, user: &str) -> Result<(), String> {
+        self.ctx.with(|qctx| {
+            let set = "(function (user) { globalThis.ract = Object.freeze({ user }); })";
+            let set: Function = qctx.eval(set).map_err(|e| format_error(&qctx, e))?;
+            set.call::<_, ()>((user,)).map_err(|e| format_error(&qctx, e))
+        })
+    }
+
     pub fn enable_node_compat(&mut self) -> Result<(), String> {
         self.ctx.with(|qctx| crate::node_compat::enable_globals(&qctx))
     }
