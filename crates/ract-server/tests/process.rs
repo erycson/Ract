@@ -424,7 +424,7 @@ fn a_client_that_is_refused_starts_no_session_and_no_secret_is_in_the_log() {
         const seen = typeof process === "undefined" ? "none" : process.env.RACT_AUTH || "none";
         ReactDOM.createRoot(document.getElementById("root")).render(React.createElement("span", null, "Seen " + seen));
     "#;
-    let args = ["--auth-tokens", &file, "--spare-workers", "0"];
+    let args = ["--auth-tokens", &file, "--spare-workers", "0", "--auth-failures-per-ip", "11"];
     let server = Server::start_app("refused", app, &args, &[("RACT_AUTH", SECRETS[2]), ("RACT_NODE_COMPAT", "1")]);
     for _ in 0..5 {
         assert!(Peer::connect(server.addr, None).err().expect("no credential").contains("401"));
@@ -437,7 +437,20 @@ fn a_client_that_is_refused_starts_no_session_and_no_secret_is_in_the_log() {
     peer.wait_for_text("Seen none");
     server.sessions(1);
     let log = server.log.lock().unwrap().join("\n");
-    assert!(log.contains("401"), "{log}");
+    assert_eq!(log.matches("401").count(), 1, "the log is told once a minute of an address: {log}");
+    assert!(!log.contains("--auth-failures-per-ip"), "{log}");
+
+    // The refusal that reaches the limit shuts the address out, whatever its next connections have, and the log says so once.
+    assert!(Peer::connect(server.addr, None).err().expect("no credential").contains("401"));
+    for _ in 0..20 {
+        let error = Peer::connect_as(server.addr, SECRETS[0], None).err().expect("the address is shut out");
+        assert!(!error.contains("401"), "{error}");
+    }
+    server.wait_log(1, "ract-server: 127.0.0.1: 11 credentials were refused");
+    peer.read_for(Duration::from_millis(200));
+    let log = server.log.lock().unwrap().join("\n");
+    assert_eq!(log.matches("401").count(), 1, "{log}");
+    assert_eq!(log.matches("127.0.0.1").count(), 3, "the address it serves on, a refusal and the shutting out: {log}");
     assert!(SECRETS.iter().all(|secret| !log.contains(secret)), "a secret is in the log");
 }
 

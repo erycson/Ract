@@ -17,7 +17,7 @@ ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
                    [--auth-tokens FILE | --auth-url URL] [--auth-over-plain] [--sessions-per-user N]
-                   [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
+                   [--auth-failures-per-ip N] [--pending-per-ip N] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
                    [--js-memory-mib N] [--js-turn-secs S] [--pass-env NAME]... [--profile-dir DIR]
@@ -45,6 +45,14 @@ Options:
   --sessions-per-user N the sessions of one user at once, with those kept for a dropped client (default 0, no limit). A new one
                         past it ends the user's dropped one that has waited longest, or is refused if there is none. Needs
                         --auth-tokens or --auth-url.
+  --auth-failures-per-ip N  the refused credentials (HTTP 401) of one address in 60 s (default 10). When it has had as many, its
+                        new connections are closed at once until 60 s have passed since the last one, whatever credential
+                        they have. The sessions it has go on. 0 sets no limit.
+  --pending-per-ip N    the connections of one address at once that have not finished connecting (default 2). One more is
+                        closed at once. 0 sets no limit.
+                        For both, the addresses of an IPv6 /64 are one. Behind a proxy all clients have the proxy's address,
+                        so there raise both limits or set them to 0, and have the proxy limit each client. Many clients
+                        behind one NAT share an address too.
   --max-connections N   clients served at once (default 4). A client over the limit is closed at once.
   --park-secs S         seconds a dropped client's session is kept for it to come back (default 180).
   --max-parked N        dropped sessions kept at once (default 4). 0 turns resuming off.
@@ -159,6 +167,15 @@ fn run() -> Result<(), String> {
                 let value = rest.next().ok_or("--sessions-per-user needs a number")?;
                 options.sessions_per_user =
                     value.parse().map_err(|_| format!("--sessions-per-user {value}: expected a number"))?;
+            }
+            "--auth-failures-per-ip" => {
+                let value = rest.next().ok_or("--auth-failures-per-ip needs a number")?;
+                options.auth_failures_per_ip =
+                    value.parse().map_err(|_| format!("--auth-failures-per-ip {value}: expected a number"))?;
+            }
+            "--pending-per-ip" => {
+                let value = rest.next().ok_or("--pending-per-ip needs a number")?;
+                options.pending_per_ip = value.parse().map_err(|_| format!("--pending-per-ip {value}: expected a number"))?;
             }
             "--max-connections" => {
                 let value = rest.next().ok_or("--max-connections needs a number")?;

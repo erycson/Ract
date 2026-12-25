@@ -20,9 +20,10 @@
 //! With `Options::tls` the server has a certificate and speaks TLS only. With `Options::auth` a client has to say who it is
 //! before it gets anything, and a session is resumed by the user who opened it and by no other; the app reads the name in
 //! `ract.user`. Without it, whoever can connect can run the app. The credentials stay in the server's own process: with
-//! `Process` a session's process gets the name alone. There is no limit yet to how often one address may try, so a server
-//! that is open to a network needs one in front of it, and credentials too long to guess. `serve` uses the listener it is
-//! given; the binary binds 127.0.0.1 unless told otherwise.
+//! `Process` a session's process gets the name alone. An address may have only so many connections that have not said hello,
+//! and be refused only so many credentials in a while (`visitors`). That is no reason for a credential that can be guessed:
+//! many addresses have as many tries each. `serve` uses the listener it is given; the binary binds 127.0.0.1 unless told
+//! otherwise.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -44,6 +45,7 @@ use ract_remote::{
     PointerMode, Resume, ServerMsg, Token, MAX_FRAME_COMMANDS, PROTOCOL_VERSION, TOKEN_BYTES,
 };
 use supervisor::Pool;
+use visitors::{Notice, Pending, Visitors};
 
 mod access;
 mod auth;
@@ -52,6 +54,7 @@ mod login;
 mod pipe;
 mod profile;
 mod supervisor;
+mod visitors;
 mod worker;
 
 pub use ract_remote::DEFAULT_MAX_ASSET_BYTES;
@@ -96,6 +99,12 @@ const RELAY_STACK: usize = 1 << 20;
 
 /// The clients served at once when no limit is given.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4;
+/// The connections of one address that may be without their hello at once, when no limit is given.
+pub const DEFAULT_PENDING_PER_IP: usize = 2;
+/// The credentials of one address that may be refused in `DEFAULT_FAILURE_WINDOW`, when no limit is given.
+pub const DEFAULT_AUTH_FAILURES_PER_IP: usize = 10;
+/// How long a refused credential counts against its address, when no time is given.
+pub const DEFAULT_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 /// How long a dropped session is kept for its client when no time is given.
 pub const DEFAULT_PARK_FOR: Duration = Duration::from_secs(180);
 /// The dropped sessions kept at once when no limit is given. Each one holds its app's memory, so the limit is kept low.
@@ -172,6 +181,17 @@ pub struct Options {
     pub reload_every: Duration,
     /// Live connections served at once. A connection over the limit is closed before its handshake.
     pub max_connections: usize,
+    /// The connections of one address that may be without their hello at once: one over the limit is closed before its
+    /// handshake. The addresses of an IPv6 /64 count as one, here and below, and so do all clients behind one proxy or NAT.
+    /// 0 sets no limit.
+    pub pending_per_ip: usize,
+    /// The credentials of one address that may be refused within `failure_window`. When it has had as many, its new
+    /// connections are closed before their handshake until none has been refused for that long. The sessions it has go on,
+    /// and a credential that is taken in between does not start the count again. 0 sets no limit.
+    pub auth_failures_per_ip: usize,
+    /// How long a refused credential counts. The log also says a thing of one address, that it is refused or that its
+    /// handshake failed, once in this time.
+    pub failure_window: Duration,
     /// How long a dropped session waits for its client to come back.
     pub park_for: Duration,
     /// Dropped sessions waiting at once. 0 turns resuming off: a dropped session ends at once. When the places are full, the
@@ -232,6 +252,9 @@ impl Default for Options {
             sessions_per_user: 0,
             reload_every: access::DEFAULT_RELOAD_EVERY,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            pending_per_ip: DEFAULT_PENDING_PER_IP,
+            auth_failures_per_ip: DEFAULT_AUTH_FAILURES_PER_IP,
+            failure_window: DEFAULT_FAILURE_WINDOW,
             park_for: DEFAULT_PARK_FOR,
             max_parked: DEFAULT_MAX_PARKED,
             heartbeat: Heartbeat::default(),
@@ -346,7 +369,7 @@ enum Runner {
 }
 
 /// Accepts connections for as long as the server runs. Each runs on its own thread. A connection beyond `max_connections` is
-/// closed at once, before its handshake. An error from `accept` is logged, and the loop goes on after a short pause, so a
+/// closed at once, before its handshake, and so is one of an address that is over its own limits. An error from `accept` is logged, and the loop goes on after a short pause, so a
 /// listener that fails for a moment does not end the server.
 pub fn serve(listener: TcpListener, app: AppSpec, options: Options) -> io::Result<()> {
     options.check_address(listener.local_addr()?).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -377,6 +400,7 @@ fn serve_from(
         Isolation::Process => Runner::Process(Pool::start(&app, &options)?),
         Isolation::Thread => Runner::Thread(app),
     });
+    let visitors = Visitors::new(&options);
     let shared = Arc::new(Shared::new(options, access));
     let active = Arc::new(AtomicUsize::new(0));
     loop {
@@ -388,9 +412,21 @@ fn serve_from(
                 continue;
             }
         };
+        let now = Instant::now();
+        let pending = match visitors.admit(peer.ip(), now) {
+            Ok(pending) => pending,
+            Err(say) => {
+                if let Some(line) = say {
+                    eprintln!("ract-server: {line}");
+                }
+                continue;
+            }
+        };
         shared.access.refresh();
         if active.load(Ordering::SeqCst) >= limit {
-            eprintln!("ract-server: {peer} refused, {limit} connections are open");
+            if pending.first(Notice::Full, now) {
+                eprintln!("ract-server: {peer} refused, {limit} connections are open");
+            }
             continue;
         }
         active.fetch_add(1, Ordering::SeqCst);
@@ -398,7 +434,17 @@ fn serve_from(
         let runner = Arc::clone(&runner);
         let shared = Arc::clone(&shared);
         let spawned = thread::Builder::new().stack_size(stack).spawn(move || {
-            if let Err(e) = run_connection(stream, &runner, &shared, slot) {
+            let greeted = match greet(stream, &shared, &pending) {
+                Ok(greeted) => greeted,
+                Err((notice, e)) => {
+                    if pending.first(notice, Instant::now()) {
+                        eprintln!("ract-server: {peer}: {e}");
+                    }
+                    return;
+                }
+            };
+            drop(pending);
+            if let Err(e) = run_connection(greeted, &runner, &shared, slot) {
                 eprintln!("ract-server: {peer}: {e}");
             }
         });
@@ -597,18 +643,47 @@ enum Stop {
     Failed(String),
 }
 
-/// Runs one connection: the handshake, the client's `Hello`, then either a new session or the parked one the token names.
-fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slot) -> Result<(), String> {
+/// A connection whose client has said hello.
+struct Greeted {
+    link: Link,
+    waiter: Arc<Waiter>,
+    /// Who the client is: "" without authentication.
+    user: String,
+    size: (u32, u32, f32),
+    resume: Option<Token>,
+    /// The largest file or message sent to this client.
+    limit: usize,
+}
+
+/// Does the handshakes and takes the client's `Hello`. An error is what the log says of it, and under which notice.
+fn greet(stream: TcpStream, shared: &Shared, pending: &Pending) -> Result<Greeted, (Notice, String)> {
     // The handshakes and the Hello share one deadline. Past it the connection is dropped, and so is its slot.
     let tls = shared.access.tls();
     let deadline = Instant::now() + if tls.is_some() { TLS_HELLO_TIMEOUT } else { HELLO_TIMEOUT };
     // A client that is nobody ends here, before anything is set aside for it.
     let accepted = if shared.access.is_restricted() {
-        Link::accept_verified(stream, tls, deadline, |credential| shared.access.user_of(credential, deadline))
+        Link::accept_verified(stream, tls, deadline, |credential| {
+            let user = credential.and_then(|credential| shared.access.user_of(credential, deadline));
+            // Counted before the client is told, so that what it does next finds it counted.
+            if user.is_none() {
+                if let Some(line) = pending.unauthorized(Instant::now()) {
+                    eprintln!("ract-server: {line}");
+                }
+            }
+            user
+        })
     } else {
         Link::accept_with(stream, tls, deadline).map(|link| (link, String::new()))
     };
-    let (mut link, user) = accepted.map_err(|e| e.to_string())?;
+    let (link, user) = accepted.map_err(|e| match e {
+        NetError::Unauthorized => (Notice::Unauthorized, e.to_string()),
+        _ => (Notice::Unfinished, e.to_string()),
+    })?;
+    hello(link, user, deadline, shared.options.max_asset_bytes).map_err(|e| (Notice::Unfinished, e))
+}
+
+/// Takes the client's `Hello`, which has to come by `deadline`.
+fn hello(mut link: Link, user: String, deadline: Instant, max_asset: usize) -> Result<Greeted, String> {
     let waiter = Arc::new(Waiter::new().map_err(|e| format!("nothing to wait on: {e}"))?);
     let (width, height, scale, resume, limit) = match first_message(&mut link, &waiter, deadline)? {
         ClientMsg::Hello { version, width, height, scale, resume, max_asset_bytes } => {
@@ -618,7 +693,7 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
                 return Err(format!("protocol version {version}, this server speaks {PROTOCOL_VERSION}"));
             }
             // What goes to this client is within both limits.
-            let limit = usize::try_from(max_asset_bytes).unwrap_or(usize::MAX).min(shared.options.max_asset_bytes);
+            let limit = usize::try_from(max_asset_bytes).unwrap_or(usize::MAX).min(max_asset);
             (width, height, scale, resume, limit)
         }
         ClientMsg::Input(_) => return Err("input before the Hello".to_string()),
@@ -626,8 +701,12 @@ fn run_connection(stream: TcpStream, runner: &Runner, shared: &Shared, slot: Slo
         ClientMsg::Act(_) => return Err("an act before the Hello".to_string()),
     };
     check_resize(width, height, scale).map_err(|e| e.to_string())?;
+    Ok(Greeted { link, waiter, user, size: (width, height, scale), resume, limit })
+}
 
-    let mut slot = slot;
+/// Runs a connection from its client's `Hello` on, with either a new session or the parked one the token names.
+fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: Slot) -> Result<(), String> {
+    let Greeted { mut link, waiter, user, size: (width, height, scale), resume, limit } = greeted;
     let mut kind = Resume::New;
     if let Some(Token(token)) = resume {
         // A token that does not resume is an expired session, which the client is told of and gets a new one for.

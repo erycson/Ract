@@ -20,7 +20,7 @@ fn server(tls: Option<TlsAcceptor>) -> (SocketAddr, JoinHandle<Accepted>) {
     let accepted = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        Link::accept_verified(stream, tls.as_ref(), deadline, |given| (given == SECRET).then(|| "ana".to_string()))
+        Link::accept_verified(stream, tls.as_ref(), deadline, |given| (given == Some(SECRET)).then(|| "ana".to_string()))
     });
     (addr, accepted)
 }

@@ -291,19 +291,19 @@ impl Link {
     }
 
     /// `accept_with` for a client that has to say who it is, in the header `Authorization: Bearer <credential>` of its
-    /// handshake. `verify` gets the credential, on this thread, and returns whose it is. The user is returned with the
-    /// connection. With no such header, or a credential that is nobody's, the client is answered 401, there is no WebSocket,
-    /// and this is `NetError::Unauthorized`. `verify` should keep to `deadline`: it is not interrupted. The whole request is at
+    /// handshake. `verify` gets the credential, or None without such a header, on this thread, and returns whose it is. The
+    /// user is returned with the connection. If it is nobody's, the client is answered 401 once `verify` has returned, there is
+    /// no WebSocket, and this is `NetError::Unauthorized`. `verify` should keep to `deadline`: it is not interrupted. The whole request is at
     /// most 64 KiB, and one that is larger is dropped before `verify` runs.
     pub fn accept_verified(
         stream: TcpStream,
         tls: Option<&TlsAcceptor>,
         deadline: Instant,
-        verify: impl FnOnce(&str) -> Option<String>,
+        verify: impl FnOnce(Option<&str>) -> Option<String>,
     ) -> Result<(Self, String), NetError> {
         let mut user = None;
         let link = Self::accept_checked(stream, tls, deadline, |headers| {
-            user = bearer(headers).and_then(verify);
+            user = verify(bearer(headers));
             if user.is_some() { Ok(()) } else { Err(unauthorized()) }
         })?;
         Ok((link, user.ok_or(NetError::Unauthorized)?))
