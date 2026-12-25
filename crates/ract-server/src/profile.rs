@@ -57,14 +57,14 @@ impl Profiles {
 
 /// Makes the root and the folders above it that are missing.
 #[cfg(not(unix))]
-fn create_root(root: &Path) -> io::Result<()> {
+pub(crate) fn create_root(root: &Path) -> io::Result<()> {
     fs::create_dir_all(root)
 }
 
 /// The same, each for its owner only. One that is there already keeps its mode, and has to be this user's: another user who
 /// made it first would have a say in what is kept in it.
 #[cfg(unix)]
-fn create_root(root: &Path) -> io::Result<()> {
+pub(crate) fn create_root(root: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
     unsafe extern "C" {

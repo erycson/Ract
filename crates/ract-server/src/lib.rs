@@ -19,7 +19,8 @@
 //!
 //! A session that ends for a reason of its own, such as an app over a limit, tells its client that reason as it closes the
 //! connection. If the client was away, the reason is kept under the session's token for `park_for`, and the client is refused
-//! with it when it comes back.
+//! with it when it comes back. With `Options::state_dir` that reason is also kept in a file, so that a server started again
+//! still has it. The sessions themselves do not outlive their server: a token of one is unknown to the next.
 //!
 //! With `Options::tls` the server has a certificate and speaks TLS only. With `Options::auth` a client has to say who it is
 //! before it gets anything, and a session is resumed by the user who opened it and by no other; the app reads the name in
@@ -38,9 +39,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use access::{Access, Denied, Lease, WITHDRAWN};
+use auth::{hash, Hash};
 use pipe::Start;
 use ract_dom::session::Session;
 use ract_dom::{Fault, JsLimits, STACK_BYTES};
@@ -49,6 +51,7 @@ use ract_remote::{
     check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
     PointerMode, Resume, ServerMsg, Token, MAX_FRAME_COMMANDS, PROTOCOL_VERSION, TOKEN_BYTES,
 };
+use state::{Kept, State};
 use supervisor::Pool;
 use visitors::{Notice, Pending, Visitors};
 
@@ -58,6 +61,7 @@ mod job;
 mod login;
 mod pipe;
 mod profile;
+mod state;
 mod supervisor;
 mod visitors;
 mod worker;
@@ -259,6 +263,9 @@ pub struct Options {
     pub pass_env: Vec<String>,
     /// The folder that holds the profile of each session (its `localStorage` and IndexedDB), which is deleted with it.
     pub profile_root: PathBuf,
+    /// A folder where the server keeps why sessions ended whose clients have not been told, so that one that is started again
+    /// can still tell them. For one server at a time. For both isolations. `None` keeps them in memory only.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -292,6 +299,7 @@ impl Default for Options {
             js_turn: None,
             pass_env: Vec::new(),
             profile_root: profile::default_root(),
+            state_dir: None,
         }
     }
 }
@@ -309,6 +317,11 @@ impl Options {
             ));
         }
         Ok(())
+    }
+
+    /// The most reasons of ended sessions that are kept.
+    fn max_ended(&self) -> usize {
+        self.max_parked.max(MIN_ENDED)
     }
 
     /// How long a client has from its connection to its hello.
@@ -421,12 +434,12 @@ fn serve_from(
         Isolation::Process => RELAY_STACK,
         Isolation::Thread => STACK_BYTES,
     };
-    let runner = Arc::new(match options.isolation {
-        Isolation::Process => Runner::Process(Pool::start(&app, &options)?),
+    let visitors = Visitors::new(&options);
+    let shared = Arc::new(Shared::new(options, access)?);
+    let runner = Arc::new(match shared.options.isolation {
+        Isolation::Process => Runner::Process(Pool::start(&app, &shared.options)?),
         Isolation::Thread => Runner::Thread(app),
     });
-    let visitors = Visitors::new(&options);
-    let shared = Arc::new(Shared::new(options, access));
     let active = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, peer) = match accept() {
@@ -522,9 +535,22 @@ struct Held {
 struct Ended {
     user: String,
     reason: String,
-    at: Instant,
+    /// Until when it is kept: by this process's clock, and by the system's for `State`. None is a time past what a clock counts
+    /// to, which does not come.
+    until: Option<Instant>,
+    expires: Option<SystemTime>,
+    /// The order in which they came: the smallest is the oldest.
+    order: u64,
 }
 
+impl Ended {
+    fn is_over(&self) -> bool {
+        self.until.is_some_and(|until| Instant::now() >= until)
+    }
+}
+
+/// A time since 1970 that is past any use, and that every system can hold.
+const FAR: Duration = Duration::from_secs(1 << 33);
 /// The least number of `Ended` that are kept, whatever `Options::max_parked`: they are small.
 const MIN_ENDED: usize = 64;
 
@@ -535,11 +561,25 @@ struct Table {
     parked: usize,
     /// How many sessions have parked so far, which numbers each parking.
     parks: u64,
-    /// By the tokens of their sessions, which are no longer in `sessions`.
-    ended: HashMap<Vec<u8>, Ended>,
+    /// By the SHA-256 of the tokens of their sessions, which are no longer in `sessions`.
+    ended: HashMap<Hash, Ended>,
+    /// How many of them there have been.
+    ends: u64,
 }
 
 impl Table {
+    /// Adds to `ended`, which holds no more than `most`: those that are over are dropped here, and then the oldest.
+    fn keep_ended(&mut self, session: Hash, mut new: Ended, most: usize) {
+        self.ended.retain(|_, ended| !ended.is_over());
+        if self.ended.len() >= most {
+            let oldest = self.ended.iter().min_by_key(|(_, ended)| ended.order).map(|(session, _)| *session);
+            oldest.map(|session| self.ended.remove(&session));
+        }
+        self.ends += 1;
+        new.order = self.ends;
+        self.ended.insert(session, new);
+    }
+
     /// Forgets the parked session that has waited longest, of all or of one user. Its owner sees its channel close, and ends.
     /// Returns whether there was one.
     fn forget_oldest_parked(&mut self, of: Option<&str>) -> bool {
@@ -566,11 +606,49 @@ struct Shared {
     table: Mutex<Table>,
     options: Options,
     access: Arc<Access>,
+    /// Locked before `table` by whoever needs both.
+    state: Option<Mutex<State>>,
 }
 
 impl Shared {
-    fn new(options: Options, access: Access) -> Self {
-        Self { table: Mutex::new(Table::default()), options, access: Arc::new(access) }
+    fn new(options: Options, access: Access) -> io::Result<Self> {
+        let mut table = Table::default();
+        let state = match &options.state_dir {
+            None => None,
+            Some(dir) => {
+                let (state, kept) = State::open(dir)?;
+                let now = SystemTime::now();
+                for Kept { session, user, reason, expires } in kept {
+                    // No longer than one that ends now, whatever became of the clock or of `park_for` meanwhile.
+                    let left = expires.duration_since(now).unwrap_or_default().min(options.park_for);
+                    let ended = Ended { user, reason, until: Instant::now().checked_add(left), expires: now.checked_add(left), order: 0 };
+                    table.keep_ended(session, ended, options.max_ended());
+                }
+                Some(Mutex::new(state))
+            }
+        };
+        Ok(Self { table: Mutex::new(table), options, access: Arc::new(access), state })
+    }
+
+    /// Writes down why sessions ended, for the next server. What is written is what is true once the file is this thread's.
+    fn save_ended(&self) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept: Vec<_> = {
+            let table = self.table();
+            let lasting = table.ended.iter().filter(|(_, ended)| !ended.is_over());
+            let kept = |(session, ended): (&Hash, &Ended)| {
+                // One with no end is kept for as long as a file can say.
+                let expires = ended.expires.unwrap_or(SystemTime::UNIX_EPOCH + FAR);
+                let Ended { user, reason, .. } = ended;
+                (ended.order, Kept { session: *session, user: user.clone(), reason: reason.clone(), expires })
+            };
+            lasting.map(kept).collect()
+        };
+        kept.sort_by_key(|(order, _)| *order);
+        state.write(&kept.into_iter().map(|(_, kept)| kept).collect::<Vec<_>>());
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
@@ -598,30 +676,30 @@ impl Shared {
     /// forgotten, so that a client that comes back finds the one or the other. Those kept too long are dropped here, and the
     /// oldest when they are too many.
     fn bury(&self, token: &[u8], reason: &str) {
-        let mut table = self.table();
-        let Table { sessions, ended, .. } = &mut *table;
-        let Some(user) = sessions.get(token).map(|held| held.user.clone()) else {
-            return;
-        };
-        ended.retain(|_, ended| ended.at.elapsed() < self.options.park_for);
-        if ended.len() >= self.options.max_parked.max(MIN_ENDED) {
-            let oldest = ended.iter().min_by_key(|(_, ended)| ended.at).map(|(token, _)| token.clone());
-            oldest.map(|token| ended.remove(&token));
+        {
+            let mut table = self.table();
+            let Some(user) = table.sessions.get(token).map(|held| held.user.clone()) else {
+                return;
+            };
+            let reason = clip(reason, MAX_REFUSAL_BYTES).to_string();
+            let kept_for = self.options.park_for;
+            let (until, expires) = (Instant::now().checked_add(kept_for), SystemTime::now().checked_add(kept_for));
+            table.keep_ended(hash(token), Ended { user, reason, until, expires, order: 0 }, self.options.max_ended());
         }
-        let reason = clip(reason, MAX_REFUSAL_BYTES).to_string();
-        ended.insert(token.to_vec(), Ended { user, reason, at: Instant::now() });
+        self.save_ended();
     }
 
     /// Why the session with `token` ended, if it was one of `user` and its client was not told.
     fn why_ended(&self, token: &[u8], user: &str) -> Option<String> {
         let table = self.table();
-        let ended = table.ended.get(token)?;
-        (ended.user == user && ended.at.elapsed() < self.options.park_for).then(|| ended.reason.clone())
+        let ended = table.ended.get(&hash(token))?;
+        (ended.user == user && !ended.is_over()).then(|| ended.reason.clone())
     }
 
     /// Forgets why a session ended, once its client was told.
     fn told(&self, token: &[u8]) {
-        self.table().ended.remove(token);
+        self.table().ended.remove(&hash(token));
+        self.save_ended();
     }
 
     /// Gives a connection of `user` to the parked session with `token`. Otherwise the handoff comes back with why. The session
@@ -1517,7 +1595,7 @@ mod tests {
     /// The sessions of a server whose options are `options`, with those of `tokens` recorded.
     fn sessions_of(options: Options, tokens: impl IntoIterator<Item = u8>) -> Shared {
         let access = Access::new(&options).unwrap();
-        let shared = Shared::new(options, access);
+        let shared = Shared::new(options, access).unwrap();
         for token in tokens {
             std::mem::forget(shared.insert_live(&[token], "ana").unwrap());
         }
@@ -1553,13 +1631,36 @@ mod tests {
         thread::sleep(park_for);
         assert_eq!(shared.why_ended(&[0], "ana"), None);
         shared.bury(&[1], "over a limit");
-        assert!(!shared.table().ended.contains_key(&[0][..]), "one that is over is still kept");
+        assert!(!shared.table().ended.contains_key(&hash([0])), "one that is over is still kept");
         shared.told(&[1]);
         assert!(shared.table().ended.is_empty());
 
         let shared = sessions_of(Options { park_for: Duration::MAX, ..Options::default() }, 0..1);
         shared.bury(&[0], &"\u{e9}".repeat(100));
         assert_eq!(shared.why_ended(&[0], "ana"), Some("\u{e9}".repeat(61)), "no more than is told");
+    }
+
+    #[test]
+    fn the_reasons_kept_over_a_restart_are_bounded_and_last_no_longer_than_new_ones() {
+        let dir = std::env::temp_dir().join(format!("ract-reasons-{}", std::process::id()));
+        let hour = Duration::from_secs(3600);
+        let options = Options { max_parked: 70, park_for: hour, state_dir: Some(dir.clone()), ..Options::default() };
+        let shared = sessions_of(options.clone(), 0..70);
+        for token in 0..70 {
+            shared.bury(&[token], &format!("reason {token}"));
+        }
+        shared.told(&[69]);
+        drop(shared);
+        let shared = sessions_of(Options { max_parked: 0, park_for: Duration::from_secs(1), ..options }, []);
+        assert_eq!(shared.table().ended.len(), MIN_ENDED);
+        assert_eq!(shared.why_ended(&[69], "ana"), None, "one that was told");
+        assert_eq!(shared.why_ended(&[68], "bia"), None);
+        assert_eq!(shared.why_ended(&[4], "ana"), None, "not the oldest was dropped");
+        assert_eq!(shared.why_ended(&[5], "ana").as_deref(), Some("reason 5"));
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(shared.why_ended(&[5], "ana"), None);
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The thread of a connection may be held up after its client was answered, and the client may be back before it ends. Here
@@ -1572,7 +1673,7 @@ mod tests {
         let visitors = Visitors::new(&options);
         let access = Access::new(&options).unwrap();
         let _ = std::fs::remove_file(file);
-        let shared = Shared::new(options, access);
+        let shared = Shared::new(options, access).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let client = thread::spawn(move || Link::connect(addr).err());

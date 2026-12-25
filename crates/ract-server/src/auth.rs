@@ -28,9 +28,10 @@ pub enum Auth {
 
 pub(crate) type Hash = [u8; SHA256_OUTPUT_LEN];
 
-pub(crate) fn hash(credential: &str) -> Hash {
+/// The SHA-256 of a credential, or of a session's token.
+pub(crate) fn hash(secret: impl AsRef<[u8]>) -> Hash {
     let mut hash = Hash::default();
-    hash.copy_from_slice(digest(&SHA256, credential.as_bytes()).as_ref());
+    hash.copy_from_slice(digest(&SHA256, secret.as_ref()).as_ref());
     hash
 }
 

@@ -20,7 +20,7 @@ Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
                    [--auth-failures-per-ip N] [--pending-per-ip N] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
-                   [--js-memory-mib N] [--js-turn-secs S] [--pass-env NAME]... [--profile-dir DIR]
+                   [--js-memory-mib N] [--js-turn-secs S] [--pass-env NAME]... [--profile-dir DIR] [--state-dir DIR]
 
 The folder holds bundle.css and bundle.js, as ract-runner loads them. index.html styles and the file named by RACT_PRELOAD
 are read as the runner reads them.
@@ -101,6 +101,10 @@ Options:
                         Repeatable. With --isolation thread the app sees the whole environment of the server.
   --profile-dir DIR     holds the profile of each session, deleted with it (default RACT_PROFILE_DIR, or a folder in the
                         temporary one).
+  --state-dir DIR       a folder where the server keeps, over a restart, why a session ended whose client was away: the client is
+                        told when it comes back, within --park-secs of that end. It holds the names of the users and the reasons,
+                        and the SHA-256 of the sessions' tokens. The sessions themselves end with the server. For one server at
+                        a time. Without it the reasons are lost with the server.
   -h, --help            show this help
 
 Security: with no --auth option anyone who can reach the address can run the app and send it input: keep the default loopback
@@ -281,6 +285,9 @@ fn run() -> Result<(), String> {
             }
             "--profile-dir" => {
                 options.profile_root = PathBuf::from(rest.next().ok_or("--profile-dir needs a folder")?);
+            }
+            "--state-dir" => {
+                options.state_dir = Some(PathBuf::from(rest.next().ok_or("--state-dir needs a folder")?));
             }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             path => {

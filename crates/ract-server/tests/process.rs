@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use peer::{reconnect, Peer};
-use ract_remote::Resume;
+use ract_remote::{Resume, Token};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -595,6 +595,68 @@ fn an_app_that_passes_its_javascript_memory_is_ended_with_that_reason() {
     for mode in MODES {
         let server = limited("heap", mode, &["--js-memory-mib", "128"]);
         ends_alone(&server, "Hoard", "the app ran out of memory");
+    }
+}
+
+/// Ends a session of `server` over its memory while its client is away. Returns the session's token.
+fn end_unheard(server: &Server) -> Token {
+    let (mut peer, welcome) = server.connect();
+    peer.wait_for_text("Count 0");
+    peer.click(1, "Hoard");
+    while !peer.link.is_idle() {
+        peer.link.service().expect("the connection");
+    }
+    // The click arrives, and nothing is read any more.
+    thread::sleep(Duration::from_millis(100));
+    drop(peer);
+    welcome.token
+}
+
+#[test]
+fn a_server_started_again_still_tells_why_a_session_ended() {
+    for mode in MODES {
+        let test = format!("state-{mode}");
+        let state = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(&test);
+        let _ = std::fs::remove_dir_all(&state);
+        let file = state.join("ended.json");
+        let args = ["--isolation", mode, "--js-memory-mib", "128", "--state-dir", state.to_str().expect("a path in UTF-8")];
+        let start = || Server::start_app(&test, LIMITS_APP, &args, &[]);
+
+        let server = start();
+        let (lost, living) = (end_unheard(&server), server.connect());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let text = loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if text.contains("ran out of memory") {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "the reason is not in the file: {text}");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let hex: String = lost.0.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(!text.to_lowercase().contains(&hex), "the token is in the file");
+        drop(server);
+
+        let server = start();
+        // A session that was still there when the server ended has no reason, and none is made up.
+        let (_, back) = Peer::connect(server.addr, Some(living.1.token)).expect("a session");
+        assert_eq!(back.resume, Resume::Expired);
+        let told = Peer::connect(server.addr, Some(lost.clone())).err().expect("no reason");
+        assert!(told.ends_with("refused: the app ran out of memory"), "{told}");
+        // It is told once, and the next server knows that too.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while std::fs::read_to_string(&file).unwrap_or_default().contains("ran out of memory") {
+            assert!(Instant::now() < deadline, "the reason was told and is still in the file");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(server);
+
+        std::fs::write(&file, "{ \"version\": 1, \"ended\": [").expect("a damaged file");
+        let server = start();
+        server.wait_log(1, "ract-server: warning: ");
+        let (mut peer, back) = Peer::connect(server.addr, Some(lost)).expect("a session");
+        assert_eq!(back.resume, Resume::Expired);
+        peer.wait_for_text("Count 0");
     }
 }
 
