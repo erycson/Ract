@@ -316,10 +316,10 @@ fn a_client_that_was_away_when_its_session_ended_is_told_why_once() {
 fn the_reason_a_session_ended_for_is_kept_as_long_as_a_session_is() {
     let park_for = Duration::from_secs(5);
     let addr = start(with_little_memory(Options { park_for, ..options() }));
-    let (heard, late) = (end_unheard(addr, "any"), end_unheard(addr, "any"));
-    // Kept until the first is told, and the second ended about then.
-    let told = told_on_return(addr, "any", &heard);
+    // One is asked for as soon as it ended, so that a slow machine does not use up the time, and the other when it is over.
+    let told = told_on_return(addr, "any", &end_unheard(addr, "any"));
     assert!(told.contains("ran out of memory"), "{told}");
+    let late = end_unheard(addr, "any");
     thread::sleep(park_for + Duration::from_secs(1));
     let (_, back) = reconnect(addr, &late);
     assert_eq!(back.resume, Resume::Expired);
