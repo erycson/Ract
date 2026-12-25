@@ -38,6 +38,15 @@ impl Endpoint {
         self.secure
     }
 
+    /// Whether this is this machine itself, so that nothing sent to it is on a network: a loopback address, or `localhost`.
+    /// Another name is not, whatever it resolves to.
+    pub fn is_loopback(&self) -> bool {
+        match self.addr {
+            Some(addr) => addr.ip().to_canonical().is_loopback(),
+            None => self.host.eq_ignore_ascii_case("localhost"),
+        }
+    }
+
     /// Where to connect to: the address that was given, or those of the host name.
     pub(crate) fn addresses(&self) -> io::Result<Vec<SocketAddr>> {
         match self.addr {
@@ -249,6 +258,16 @@ mod tests {
             "host%3:1",
         ] {
             assert!(text.parse::<Endpoint>().is_err(), "{text:?} was taken");
+        }
+    }
+
+    #[test]
+    fn loopback_is_an_address_of_this_machine_and_the_name_for_it() {
+        for text in ["127.0.0.1:1", "ws://127.8.9.1:1", "wss://[::1]:1", "[::ffff:127.0.0.1]:1", "LocalHost:1"] {
+            assert!(text.parse::<Endpoint>().unwrap().is_loopback(), "{text}");
+        }
+        for text in ["0.0.0.0:1", "192.168.0.1:1", "[fe80::1%3]:1", "127.0.0.1.example.com:1", "localhost.example.com:1"] {
+            assert!(!text.parse::<Endpoint>().unwrap().is_loopback(), "{text}");
         }
     }
 }

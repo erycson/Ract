@@ -2,9 +2,11 @@
 //! handshakes are polled against a deadline. Then the socket is nonblocking and carries the binary messages of `ract_remote`.
 //!
 //! TLS is there when the server has a certificate (`TlsAcceptor`) and the client asks for it (`wss://`, `TlsConnector`). It
-//! hides the connection and proves to the client which server it is. It does not tell the server who the client is, and there
-//! is no authentication here. The server binds loopback unless it is told otherwise (`ract-server`). A handshake that carries
-//! an `Origin` header is refused, so a web page open in a browser cannot drive the server; the native client sends none.
+//! hides the connection and proves to the client which server it is. It does not tell the server who the client is: for that a
+//! client may send a credential in the `Authorization` header of its handshake (`Link::connect_with`), and the server asks a
+//! function of its own whose it is (`Link::accept_verified`). Who is refused gets HTTP 401 and never a WebSocket. A handshake
+//! that carries an `Origin` header is refused, so a web page open in a browser cannot drive the server; the native client
+//! sends none.
 //!
 //! # Threads
 //!
@@ -30,11 +32,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_remote::{MAX_CLIENT_MESSAGE_BYTES, MAX_MESSAGE_BYTES};
+use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::error::ProtocolError;
 use tungstenite::handshake::HandshakeRole;
-use tungstenite::http::header::{ORIGIN, UPGRADE};
-use tungstenite::http::StatusCode;
+use tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
+use tungstenite::http::{HeaderMap, StatusCode};
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tungstenite::{HandshakeError, Message, WebSocket};
@@ -111,6 +114,9 @@ pub enum NetError {
     TlsConfig(String),
     /// The server's certificate is not one that this client accepts. Trying again does not help.
     Certificate(CertificateFault),
+    /// The server wants a credential, and the client's is missing or is not one it takes. Both sides get this. Trying again
+    /// with the same credential does not help.
+    Unauthorized,
     /// The peer speaks TLS and this side does not.
     PeerSpeaksTls,
     /// This side speaks TLS and the peer does not.
@@ -126,6 +132,7 @@ impl fmt::Display for NetError {
             NetError::WebSocket(e) => write!(f, "websocket: {e}"),
             NetError::Handshake(e) => write!(f, "handshake: {e}"),
             NetError::Closed => write!(f, "the connection is closed"),
+            NetError::Unauthorized => write!(f, "the credential is missing or not accepted (HTTP 401)"),
             NetError::Protocol(e) => write!(f, "protocol: {e}"),
             NetError::Refused(reason) => write!(f, "refused: {reason}"),
             NetError::Address(e) => write!(f, "address: {e}"),
@@ -213,13 +220,21 @@ impl Link {
     /// WebSocket together, have as long again. Neither counts the system's lookup of the host name, and the second does not
     /// count the time that the verification of the certificate takes, up to `MAX_VERIFICATION_TIME`.
     pub fn connect_to(endpoint: &Endpoint, tls: Option<&TlsConnector>) -> Result<Self, NetError> {
-        Self::connect_within(endpoint, tls, HANDSHAKE_TIMEOUT, MAX_VERIFICATION_TIME)
+        Self::connect_with(endpoint, tls, &[])
     }
 
-    /// `connect_to`, with `timeout` for the handshakes, put off by at most `verifying` for the verification.
+    /// `connect_to`, with `headers`, names and values, in the request that opens the WebSocket. A value may be a secret: none is
+    /// in an error or a log. The caller sees to it that a secret goes only where nobody else reads it, which is over TLS or
+    /// to this machine (`Endpoint::is_loopback`).
+    pub fn connect_with(endpoint: &Endpoint, tls: Option<&TlsConnector>, headers: &[(&str, &str)]) -> Result<Self, NetError> {
+        Self::connect_within(endpoint, tls, headers, HANDSHAKE_TIMEOUT, MAX_VERIFICATION_TIME)
+    }
+
+    /// `connect_with`, with `timeout` for the handshakes, put off by at most `verifying` for the verification.
     fn connect_within(
         endpoint: &Endpoint,
         tls: Option<&TlsConnector>,
+        headers: &[(&str, &str)],
         timeout: Duration,
         verifying: Duration,
     ) -> Result<Self, NetError> {
@@ -229,6 +244,14 @@ impl Link {
         } else {
             None
         };
+        let mut request = endpoint.request_url().into_client_request().map_err(|e| handshake_error(&e))?;
+        for (name, value) in headers {
+            let unusable = || NetError::Handshake(format!("the value given for the header {name} cannot be sent"));
+            let key: HeaderName = name.parse().map_err(|_| unusable())?;
+            let mut value = HeaderValue::from_str(value).map_err(|_| unusable())?;
+            value.set_sensitive(true);
+            request.headers_mut().insert(key, value);
+        }
         let stream = open(endpoint)?;
         stream.set_nodelay(true)?;
         stream.set_nonblocking(true)?;
@@ -240,7 +263,7 @@ impl Link {
             }
             None => Stream::Plain(stream),
         };
-        let started = tungstenite::client::client_with_config(endpoint.request_url(), stream, Some(config()));
+        let started = tungstenite::client::client_with_config(request, stream, Some(config()));
         let (ws, _response) = poll_handshake(started, deadline)?;
         Ok(Self::start(ws))
     }
@@ -263,7 +286,36 @@ impl Link {
     /// for that. With TLS a client without it is turned away, and so is one with it when there is none here. A handshake
     /// with an `Origin` header is refused with 403: a browser always sends one, and a web page must not reach the app through
     /// a socket on this machine.
-    pub fn accept_with(mut stream: TcpStream, tls: Option<&TlsAcceptor>, deadline: Instant) -> Result<Self, NetError> {
+    pub fn accept_with(stream: TcpStream, tls: Option<&TlsAcceptor>, deadline: Instant) -> Result<Self, NetError> {
+        Self::accept_checked(stream, tls, deadline, |_| Ok(()))
+    }
+
+    /// `accept_with` for a client that has to say who it is, in the header `Authorization: Bearer <credential>` of its
+    /// handshake. `verify` gets the credential, on this thread, and returns whose it is. The user is returned with the
+    /// connection. With no such header, or a credential that is nobody's, the client is answered 401, there is no WebSocket,
+    /// and this is `NetError::Unauthorized`. `verify` should keep to `deadline`: it is not interrupted. The whole request is at
+    /// most 64 KiB, and one that is larger is dropped before `verify` runs.
+    pub fn accept_verified(
+        stream: TcpStream,
+        tls: Option<&TlsAcceptor>,
+        deadline: Instant,
+        verify: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<(Self, String), NetError> {
+        let mut user = None;
+        let link = Self::accept_checked(stream, tls, deadline, |headers| {
+            user = bearer(headers).and_then(verify);
+            if user.is_some() { Ok(()) } else { Err(unauthorized()) }
+        })?;
+        Ok((link, user.ok_or(NetError::Unauthorized)?))
+    }
+
+    /// `accept_with`, unless `check` refuses the headers of the client's request.
+    fn accept_checked(
+        mut stream: TcpStream,
+        tls: Option<&TlsAcceptor>,
+        deadline: Instant,
+        check: impl FnOnce(&HeaderMap) -> Result<(), ErrorResponse>,
+    ) -> Result<Self, NetError> {
         stream.set_nodelay(true)?;
         // Nonblocking, so that the handshakes return whenever the peer has nothing more yet, and the deadline is checked then.
         stream.set_nonblocking(true)?;
@@ -286,17 +338,18 @@ impl Link {
             }
             None => Stream::Plain(stream),
         };
-        let refuse_origin = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+        let answer = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
             if request.headers().contains_key(ORIGIN) {
                 let mut refused = ErrorResponse::new(Some("an Origin header is refused".to_string()));
                 *refused.status_mut() = StatusCode::FORBIDDEN;
                 return Err(refused);
             }
+            check(request.headers())?;
             Ok(response)
         };
         // A client's messages are small, so one is not buffered past that.
         let taken = config().max_message_size(Some(MAX_CLIENT_MESSAGE_BYTES)).max_frame_size(Some(MAX_CLIENT_MESSAGE_BYTES));
-        let started = tungstenite::accept_hdr_with_config(stream, refuse_origin, Some(taken));
+        let started = tungstenite::accept_hdr_with_config(stream, answer, Some(taken));
         Ok(Self::start(poll_handshake(started, deadline)?))
     }
 
@@ -484,6 +537,24 @@ fn late() -> NetError {
     NetError::Handshake("not done in time".to_string())
 }
 
+/// The credential in the request's `Authorization` header. None if there is not exactly one, of the scheme `Bearer`.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut found = headers.get_all(AUTHORIZATION).iter();
+    let (Some(value), None) = (found.next(), found.next()) else {
+        return None;
+    };
+    let (scheme, credential) = value.to_str().ok()?.split_once(' ')?;
+    let credential = credential.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !credential.is_empty()).then_some(credential)
+}
+
+fn unauthorized() -> ErrorResponse {
+    let mut refused = ErrorResponse::new(Some("a credential is needed".to_string()));
+    *refused.status_mut() = StatusCode::UNAUTHORIZED;
+    refused.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    refused
+}
+
 fn handshake_error(e: &tungstenite::Error) -> NetError {
     if let Some(e) = tls_error_in(e) {
         return e.clone().into();
@@ -496,6 +567,7 @@ fn handshake_error(e: &tungstenite::Error) -> NetError {
         {
             NetError::PeerSpeaksTls
         }
+        tungstenite::Error::Http(answer) if answer.status() == StatusCode::UNAUTHORIZED => NetError::Unauthorized,
         tungstenite::Error::Protocol(ProtocolError::HttparseError(_)) => {
             NetError::Handshake(format!("{e}: the peer speaks no HTTP, and perhaps TLS"))
         }
@@ -615,7 +687,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint: Endpoint = format!("wss://{}", listener.local_addr().unwrap()).parse().unwrap();
         thread::scope(|scope| {
-            let client = scope.spawn(|| Link::connect_within(&endpoint, Some(&connector), timeout, limit));
+            let client = scope.spawn(|| Link::connect_within(&endpoint, Some(&connector), &[], timeout, limit));
             let (stream, _) = listener.accept().unwrap();
             // The client may give up, so what the server gets is not looked at.
             let server = Link::accept_with(stream, Some(&acceptor), Instant::now() + Duration::from_secs(30));
