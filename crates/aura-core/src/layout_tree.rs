@@ -1344,6 +1344,7 @@ mod table_tests {
             hit_counter: 0,
             hidden: false,
             layers: Layers::default(),
+            boxes: Vec::new(),
         };
         paint_root(&mut cctx, &root);
         match hits.iter().rev().find(|h| h.rect.contains(x, y)) {

@@ -2,6 +2,8 @@
 //! into JS). A runtime that passes a limit is faulted for good. Its running script is interrupted with an error that
 //! `try` cannot catch, and the host runs nothing more in it: an app that was stopped halfway is not continued.
 //!
+//! One limit has no switch: a screen nested past `aura_core::depth::MAX_DEPTH` faults its runtime.
+//!
 //! The memory limit covers the QuickJS heap and the bytes of the ArrayBuffers a `postMessage` delivers. It does not
 //! cover what else Rust allocates for the app (decoded images, audio, canvas pixels, fetch bodies, fonts, layout and the
 //! frame), WebAssembly memory, or SharedArrayBuffer memory. Not covered by the turn limit while it lasts: a native call
@@ -30,6 +32,9 @@ pub struct JsLimits {
 pub enum Fault {
     Memory,
     Turn,
+    /// A screen nested past `aura_core::depth::MAX_DEPTH`, or past what the stack of its thread has room for. This limit is
+    /// always on.
+    Depth,
 }
 
 impl Fault {
@@ -38,11 +43,12 @@ impl Fault {
         match self {
             Self::Memory => "the app ran out of memory",
             Self::Turn => "the app ran too long without yielding",
+            Self::Depth => "the app's screen is nested too deep",
         }
     }
 
     pub fn from_message(message: &str) -> Option<Self> {
-        [Self::Memory, Self::Turn].into_iter().find(|fault| fault.message() == message)
+        [Self::Memory, Self::Turn, Self::Depth].into_iter().find(|fault| fault.message() == message)
     }
 }
 
@@ -133,6 +139,7 @@ impl Watch {
         match self.fault.load(Ordering::Relaxed) {
             1 => Some(Fault::Memory),
             2 => Some(Fault::Turn),
+            3 => Some(Fault::Depth),
             _ => None,
         }
     }
@@ -142,6 +149,7 @@ impl Watch {
         let code = match fault {
             Fault::Memory => 1,
             Fault::Turn => 2,
+            Fault::Depth => 3,
         };
         let _ = self.fault.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
     }

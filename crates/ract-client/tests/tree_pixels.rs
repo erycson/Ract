@@ -50,7 +50,7 @@ fn out_dir() -> PathBuf {
 
 /// The bundles nest their calls deeper than a test's stack allows, as they do in the client's window.
 fn on_a_deep_stack(run: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
+    std::thread::Builder::new().stack_size(aura_core::depth::STACK_BYTES).spawn(run).unwrap().join().unwrap();
 }
 
 /// What a connection in tree mode has on the client's side.

@@ -9,7 +9,7 @@ use aura_render::select::{Look, SelectSlot};
 use aura_render::DisplayCommand;
 
 use crate::calc_tree::CalcTree;
-use crate::element::{ClickHandler, LayoutBox};
+use crate::element::{ClickHandler, LayoutBox, LayoutHandler};
 use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
 use crate::inline::{layout_paragraph, WrapMode};
 use crate::layout_tree::{built_style, BuiltKind, BuiltNode, TextMeasure};
@@ -27,6 +27,18 @@ pub(crate) struct CollectCtx<'a> {
     pub hidden: bool,
     /// The stacking context being painted: the child contexts it has collected so far.
     pub layers: Layers,
+    /// The boxes for the layout handlers, which `paint_root` runs at the end.
+    pub boxes: Boxes,
+}
+
+/// The layout handlers of the nodes a walk reached, each with its node's box. They run once the walk is over: a handler
+/// is the app's, and one that ran inside the walk would have only what is left of the stack under it.
+pub(crate) type Boxes = Vec<(LayoutHandler, LayoutBox)>;
+
+fn run_handlers(boxes: Boxes) {
+    for (on_layout, layout) in boxes {
+        on_layout(layout);
+    }
 }
 
 /// A child stacking context's commands and hits, with its z-index.
@@ -100,6 +112,7 @@ pub(crate) fn paint_root(ctx: &mut CollectCtx<'_>, root: &BuiltNode) {
     ctx.interaction.begin_pointer_pass();
     collect_commands(ctx, root, 0.0, 0.0, false);
     paint_over(ctx);
+    run_handlers(std::mem::take(&mut ctx.boxes));
 }
 
 /// How far the content of `node` reaches below its top edge, in its own coordinates. A child that clips (a scroll view, or
@@ -122,20 +135,28 @@ fn scroll_limit(max_bottom: f32, height: f32) -> f32 {
     (scroll::content_height(max_bottom) - height).max(0.0)
 }
 
-/// Gives each measured node under `node` its box, and nothing else: no command, no target and no interaction state. The
-/// nodes it reaches and the boxes are the ones `collect_commands` has with no pointer on the page. Each scroll view it
-/// reaches goes to `views`, with the furthest its content can move.
-pub(crate) fn deliver_boxes(
+/// Gives each measured node of the page its box, and nothing else: no command, no target and no interaction state. The
+/// nodes it reaches and the boxes are the ones `paint_root` has with no pointer on the page. Returns each scroll view it
+/// reaches, with the furthest its content can move.
+pub(crate) fn deliver_boxes(tree: &CalcTree<TextMeasure>, root: &BuiltNode, offsets: &ScrollOffsets) -> Vec<(String, f32)> {
+    let (mut boxes, mut views) = (Vec::new(), Vec::new());
+    collect_boxes(tree, root, 0.0, 0.0, offsets, &mut boxes, &mut views);
+    run_handlers(boxes);
+    views
+}
+
+fn collect_boxes(
     tree: &CalcTree<TextMeasure>,
     node: &BuiltNode,
     parent_x: f32,
     parent_y: f32,
     offsets: &ScrollOffsets,
+    boxes: &mut Boxes,
     views: &mut Vec<(String, f32)>,
 ) {
     let layout = tree.layout(node.taffy_id).unwrap();
     let rect = box_rect(layout, parent_x, parent_y);
-    deliver_box(tree, node, layout, rect, offsets);
+    note_box(tree, node, layout, rect, offsets, boxes);
     if draws_nothing(node) {
         return;
     }
@@ -153,7 +174,7 @@ pub(crate) fn deliver_boxes(
     for child in &node.children {
         let fixed = built_style(&child.kind).position_fixed;
         let (x, y) = if fixed { (0.0, 0.0) } else { (rect.x, rect.y - scroll_y) };
-        deliver_boxes(tree, child, x, y, offsets, views);
+        collect_boxes(tree, child, x, y, offsets, boxes, views);
     }
 }
 
@@ -166,15 +187,23 @@ fn box_rect(layout: &taffy::Layout, parent_x: f32, parent_y: f32) -> ComputedRec
     }
 }
 
-/// Runs the layout handler of `node`, if the app measures it.
-fn deliver_box(tree: &CalcTree<TextMeasure>, node: &BuiltNode, layout: &taffy::Layout, rect: ComputedRect, offsets: &ScrollOffsets) {
+/// Notes the box of `node`, if the app measures it.
+fn note_box(
+    tree: &CalcTree<TextMeasure>,
+    node: &BuiltNode,
+    layout: &taffy::Layout,
+    rect: ComputedRect,
+    offsets: &ScrollOffsets,
+    boxes: &mut Boxes,
+) {
     if let Some(on_layout) = &node.on_layout {
-        on_layout(LayoutBox {
+        let measured = LayoutBox {
             rect,
             padding: [layout.padding.top, layout.padding.right, layout.padding.bottom, layout.padding.left],
             border: [layout.border.top, layout.border.right, layout.border.bottom, layout.border.left],
             scroll: crate::scrolling::metrics(tree, node, offsets),
-        });
+        };
+        boxes.push((on_layout.clone(), measured));
     }
 }
 
@@ -236,7 +265,7 @@ pub(crate) fn collect_commands(
 ) {
     let layout = ctx.tree.layout(node.taffy_id).unwrap();
     let rect = box_rect(layout, parent_x, parent_y);
-    deliver_box(ctx.tree, node, layout, rect, &ctx.interaction.scroll_offsets);
+    note_box(ctx.tree, node, layout, rect, &ctx.interaction.scroll_offsets, &mut ctx.boxes);
     if draws_nothing(node) {
         return;
     }
@@ -891,6 +920,7 @@ mod tests {
             hit_counter: 0,
             hidden: false,
             layers: Layers::default(),
+            boxes: Vec::new(),
         };
         paint_root(&mut ctx, root);
         (commands, hits)
@@ -1198,6 +1228,7 @@ mod tests {
             hit_counter: 0,
             hidden: false,
             layers: Layers::default(),
+            boxes: Vec::new(),
         };
         paint_root(&mut ctx, &root);
         assert!(
@@ -1368,6 +1399,7 @@ mod tests {
             hit_counter: 0,
             hidden: false,
             layers: Layers::default(),
+            boxes: Vec::new(),
         };
         paint_root(&mut ctx, &root);
         assert_eq!(scrolls.len(), 1);
@@ -1401,6 +1433,7 @@ mod tests {
                 hit_counter: 0,
                 hidden: false,
                 layers: Layers::default(),
+                boxes: Vec::new(),
             };
             paint_root(&mut ctx, &root);
             scrolls[0].content_height

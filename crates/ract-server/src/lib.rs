@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use pipe::Start;
 use ract_dom::session::Session;
-use ract_dom::{Fault, JsLimits};
+use ract_dom::{Fault, JsLimits, STACK_BYTES};
 use ract_net::{Heartbeat, Link, NetError, Waiter, Waker};
 use ract_remote::{
     check_resize, decode, encode, encode_within, version_refusal, AssetPolicy, ClientMsg, Digest, Event, Outgoing,
@@ -80,9 +80,6 @@ pub const DEFAULT_MAX_MESSAGE_RATE: u32 = 2000;
 pub const DEFAULT_FLOOD_PATIENCE: Duration = Duration::from_secs(10);
 /// A client that has stayed within its rate for this long has stopped flooding.
 const FLOOD_OVER_AFTER: Duration = Duration::from_secs(1);
-/// The stack of a connection's thread, as large as the runner's main thread (its `build.rs` links 16 MiB): the JS engine
-/// recurses deeply when it runs a real app.
-const CONNECTION_STACK: usize = 16 << 20;
 /// The stack of a connection's thread when the session is in another process, and no JS runs here.
 const RELAY_STACK: usize = 1 << 20;
 
@@ -316,7 +313,7 @@ fn serve_from(
     let limit = options.max_connections;
     let stack = match options.isolation {
         Isolation::Process => RELAY_STACK,
-        Isolation::Thread => CONNECTION_STACK,
+        Isolation::Thread => STACK_BYTES,
     };
     let runner = Arc::new(match options.isolation {
         Isolation::Process => Runner::Process(Pool::start(&app, &options)?),

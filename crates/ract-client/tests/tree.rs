@@ -542,9 +542,14 @@ const GREEDY: &str = r#"
 
 /// Presses `button`, then "Click" before any answer, and expects the session to be ended for `reason`, alone.
 fn is_ended_alone(button: &str, reason: &str) {
+    ended_alone(GREEDY, button, reason);
+}
+
+/// `is_ended_alone` for the app `source`.
+fn ended_alone(source: &str, button: &str, reason: &str) {
     // To start is a turn too, and a debug build on a loaded machine must get through it.
     let options = Options { js_turn: Some(Duration::from_secs(8)), js_memory_bytes: Some(128 << 20), ..common::options() };
-    let addr = start(GREEDY, options);
+    let addr = start(source, options);
     let mut other = Window::open(addr);
     other.until_shown("Count 0");
     let mut greedy = Window::open(addr);
@@ -581,7 +586,47 @@ fn an_app_that_passes_its_memory_in_an_act_is_ended_with_that_reason() {
     is_ended_alone("Memory", "the app ran out of memory");
 }
 
+/// Boxes of every kind, one in another, as many as its buttons say.
+const DEEP: &str = r#"
+    const TAGS = ["table", "tbody", "tr", "td", "div", "div", "button", "div"];
+    const STYLES = { 4: { display: "grid" }, 5: { overflowY: "auto", height: "90%" }, 6: { display: "flex" } };
+    function App() {
+        const [count, setCount] = React.useState(0);
+        const [levels, setLevels] = React.useState(1);
+        let node = <span>Inside</span>;
+        for (let i = levels - 1; i >= 0; i--) node = React.createElement(TAGS[i % 8], { style: STYLES[i % 8] }, node);
+        return <div>
+            <span>{`Count ${count}`}</span>
+            <span>{`Levels ${levels}`}</span>
+            <button onClick={() => setCount(count + 1)}>Click</button>
+            <button onClick={() => setLevels(440)}>Deep</button>
+            <button onClick={() => setLevels(700)}>Deeper</button>
+            {node}
+        </div>;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+fn a_screen_near_the_depth_limit_is_drawn_by_both_ends() {
+    let options = common::options();
+    let run = move || {
+        let mut window = Window::open(start(DEEP, options));
+        window.until_shown("Levels 1");
+        window.click("Deep");
+        window.until_shown("Levels 440");
+        window.click("Click");
+        window.until_shown("Count 1");
+    };
+    thread::Builder::new().stack_size(aura_core::depth::STACK_BYTES).spawn(run).unwrap().join().unwrap();
+}
+
+fn an_app_with_a_screen_past_the_depth_limit_is_ended_with_that_reason() {
+    ended_alone(DEEP, "Deeper", "nested too deep");
+}
+
 in_both_isolations!(
+    a_screen_near_the_depth_limit_is_drawn_by_both_ends,
+    an_app_with_a_screen_past_the_depth_limit_is_ended_with_that_reason,
     an_app_that_does_not_yield_in_the_closure_of_an_act_is_ended_with_that_reason,
     an_app_that_does_not_yield_in_a_render_between_two_acts_is_ended_with_that_reason,
     an_app_that_does_not_yield_when_it_is_measured_is_ended_with_that_reason,

@@ -404,7 +404,7 @@ fn worker_main(
             });
         });
         let rt = crate::limits::runtime(&watch, true).map_err(|e| e.to_string())?;
-        rt.set_max_stack_size(8 * 1024 * 1024);
+        rt.set_max_stack_size(aura_core::depth::SCRIPT_STACK);
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         ctx.with(|qctx| -> Result<(), String> {
             // Workers may block in Atomics.wait; the main thread may not (as in browsers).
@@ -463,7 +463,8 @@ fn worker_main(
         let error = match watch.fault() {
             Some(Fault::Memory) => "the worker ran out of memory".to_string(),
             Some(Fault::Turn) => "the worker ran too long without yielding".to_string(),
-            None => error,
+            // Only a screen has a depth.
+            Some(Fault::Depth) | None => error,
         };
         if watch.fault().is_some() {
             eprintln!("Ract Worker ended: {error}");

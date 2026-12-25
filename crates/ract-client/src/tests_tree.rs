@@ -872,7 +872,7 @@ fn the_deepest_tree_a_server_may_send_draws_on_the_windows_stack() {
         let commands = screen.draw(&mut Mirror::default(), &mut TextFonts::new(), SIZE, 1.0).unwrap();
         assert_eq!(texts(&commands), ["Deep"]);
     };
-    std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(run).unwrap().join().unwrap();
+    std::thread::Builder::new().stack_size(aura_core::depth::STACK_BYTES).spawn(run).unwrap().join().unwrap();
 }
 
 /// The same with every kind of box that takes other code to lay out and paint, each with a style of nested `before_style`s.
@@ -925,7 +925,7 @@ fn the_deepest_tree_of_mixed_boxes_draws_on_the_windows_stack() {
         let commands = screen.draw(&mut Mirror::default(), &mut TextFonts::new(), SIZE, 1.0).unwrap();
         assert_eq!(texts(&commands), ["Deep"]);
     };
-    std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(run).unwrap().join().unwrap();
+    std::thread::Builder::new().stack_size(aura_core::depth::STACK_BYTES).spawn(run).unwrap().join().unwrap();
 }
 
 /// A client with no connection, which keeps its input, as it is while one drops.

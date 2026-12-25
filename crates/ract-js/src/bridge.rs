@@ -7,6 +7,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
+use aura_core::depth::{fits, has_stack_for, MAX_DEPTH};
 use aura_core::{Color, Element, Style, TextMeasurer};
 use aura_core::scrolling::{ScrollAction, ScrollAlign, ScrollRequest};
 use rquickjs::context::EvalOptions;
@@ -121,7 +122,7 @@ impl JsEngine {
     ) -> Result<(Self, bool), String> {
         let _turn = watch.enter();
         let rt = crate::limits::runtime(watch, false).map_err(|e| format!("Failed to create QuickJS runtime: {e}"))?;
-        rt.set_max_stack_size(8 * 1024 * 1024);
+        rt.set_max_stack_size(aura_core::depth::SCRIPT_STACK);
         rt.set_gc_threshold(8 * 1024 * 1024);
         let devtools = crate::devtools::DevToolsState::new();
         let ctx = Context::full(&rt).map_err(|e| format!("Failed to create QuickJS context: {e}"))?;
@@ -537,6 +538,17 @@ impl JsEngine {
     }
 }
 
+/// What QuickJS says of a script that calls too deep.
+const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
+
+/// Faults the engine for a screen that is not to be laid out.
+fn too_deep(ctx: &Ctx<'_>) -> String {
+    if let Some(watch) = crate::limits::of(ctx) {
+        watch.trip(Fault::Depth);
+    }
+    Fault::Depth.message().to_string()
+}
+
 impl RenderState {
     fn new(stylesheet: CssStylesheet, base_css_len: usize) -> Self {
         Self {
@@ -620,7 +632,15 @@ impl RenderState {
         let react_start = std::time::Instant::now();
         let vdom: Value<'js> = qctx
             .eval("__ract_render_frame()")
-            .map_err(|e| format!("JS render error: {}", format_error(qctx, e)))?;
+            .map_err(|e| {
+                let error = format_error(qctx, e);
+                // The render walks the page a level at a time, so a page far over the limit ends the walk before it is
+                // counted. A script that runs off the stack in its own calls is not that.
+                if error.contains(STACK_OVERFLOW) && error.contains("at expandNode") {
+                    return too_deep(qctx);
+                }
+                format!("JS render error: {error}")
+            })?;
         aura_core::perf::note_ms("react_ms", react_start);
 
         // Sheets keep insertion order, with the rendered <style> text last. Any change rebuilds from the base CSS,
@@ -685,7 +705,10 @@ impl RenderState {
             self.arena.set_attr(body, "class", body_cls.clone());
         }
         let mut prev = NONE;
-        build_value(&mut self.arena, &vdom, body, "0", &mut prev, &self.stylesheet.used_attr_keys);
+        build_value(&mut self.arena, &vdom, 1, body, "0", &mut prev, &self.stylesheet.used_attr_keys);
+        if self.arena.levels > MAX_DEPTH || !has_stack_for(self.arena.levels) {
+            return Err(too_deep(qctx));
+        }
         let html_style = self.stylesheet.resolve_element(&self.arena.element(html), Style::default());
         let mut body_style = self.stylesheet.resolve_element(&self.arena.element(body), html_style);
         let base_color = if body_style.color != Style::default().color {
@@ -717,7 +740,11 @@ impl RenderState {
             };
             // The body is an auto-width block, so its user-agent margin comes off the width it fills.
             let body = Element::div(body_style, None, vec![root_el]);
-            return Ok(Element::div(viewport, None, vec![body]));
+            root_el = Element::div(viewport, None, vec![body]);
+        }
+        // One node of the page may be several elements, one in another: a background, a scroll view, a measured box.
+        if !fits(&root_el) {
+            return Err(too_deep(qctx));
         }
         Ok(root_el)
     }

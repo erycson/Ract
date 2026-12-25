@@ -9,12 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ract_dom::session::Session;
-use ract_dom::{Fault, JsLimits};
+use ract_dom::{Fault, JsLimits, STACK_BYTES};
 use ract_net::Waiter;
 use ract_remote::Resume;
 
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, ALIVE_EVERY};
-use crate::{first_screen, serve_session, welcome, Stop, Transport, CONNECTION_STACK};
+use crate::{first_screen, serve_session, welcome, Stop, Transport};
 
 /// The messages of the supervisor read ahead of the session. Past them they wait in the pipe, and then in the supervisor.
 const READ_AHEAD: usize = 64;
@@ -50,7 +50,7 @@ pub fn run_worker() -> Result<(), String> {
         }
     });
     spawned.map_err(|e| format!("no thread for the pipe: {e}"))?;
-    let session = thread::Builder::new().name("ract-session".to_string()).stack_size(CONNECTION_STACK);
+    let session = thread::Builder::new().name("ract-session".to_string()).stack_size(STACK_BYTES);
     let ran = session.spawn(move || {
         // Each turn of the app's JavaScript is within its limit, which is below the supervisor's patience; several in
         // one round of the session loop need not be. So the supervisor also hears of the thread between turns.

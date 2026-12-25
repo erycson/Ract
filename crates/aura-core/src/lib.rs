@@ -1,5 +1,6 @@
 //! Modular React-like declarative UI core for Aura / Ract.
 
+pub mod depth;
 pub mod element;
 pub mod events;
 pub mod hooks;

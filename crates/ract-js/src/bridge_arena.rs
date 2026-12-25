@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use aura_core::depth::MAX_DEPTH;
 use ract_css::{CompiledSelector, ElementState, SelectorElement};
 use rquickjs::{Object, Value};
 
@@ -27,12 +28,15 @@ struct Node {
 pub(crate) struct Arena {
     nodes: Vec<Node>,
     by_path: HashMap<String, u32>,
+    /// The levels of the values it was built from. What is past `MAX_DEPTH` was left out, and counts as one level more.
+    pub(crate) levels: usize,
 }
 
 impl Arena {
     pub(crate) fn clear(&mut self) {
         self.nodes.clear();
         self.by_path.clear();
+        self.levels = 0;
     }
 
     /// Adds an element under `parent`, after its sibling `prev` (or as its first child when `prev` is none).
@@ -86,10 +90,12 @@ impl Arena {
 }
 
 /// Adds the React value at `path` under `parent`, after the sibling `prev`. Text marks its parent, and a fragment
-/// passes its children on to `parent`, so they follow the elements before it. Mirrors the render walk.
+/// passes its children on to `parent`, so they follow the elements before it. Mirrors the render walk. `level` is the
+/// value's own, 1 for the root's.
 pub(crate) fn build_value<'js>(
     arena: &mut Arena,
     val: &Value<'js>,
+    level: usize,
     parent: u32,
     path: &str,
     prev: &mut u32,
@@ -98,6 +104,10 @@ pub(crate) fn build_value<'js>(
     let Some(obj) = val.as_object() else {
         return;
     };
+    arena.levels = arena.levels.max(level);
+    if level > MAX_DEPTH {
+        return;
+    }
     let tag = get_str(obj, "type").unwrap_or_default();
     if tag == "__text__" {
         let text = obj
@@ -112,7 +122,7 @@ pub(crate) fn build_value<'js>(
         return;
     }
     if tag == "__fragment__" {
-        build_children(arena, obj, parent, path, prev, keys);
+        build_children(arena, obj, level, parent, path, prev, keys);
         return;
     }
     let idx = arena.add(path, &tag, parent, *prev);
@@ -121,12 +131,13 @@ pub(crate) fn build_value<'js>(
         set_attrs(arena, idx, &props, keys);
     }
     let mut own_prev = NONE;
-    build_children(arena, obj, idx, path, &mut own_prev, keys);
+    build_children(arena, obj, level, idx, path, &mut own_prev, keys);
 }
 
 fn build_children<'js>(
     arena: &mut Arena,
     obj: &Object<'js>,
+    level: usize,
     parent: u32,
     parent_path: &str,
     prev: &mut u32,
@@ -137,7 +148,7 @@ fn build_children<'js>(
     };
     for i in 0..arr_len(&arr) {
         if let Ok(item) = arr_get(&arr, i) {
-            build_value(arena, &item, parent, &format!("{parent_path}.{i}"), prev, keys);
+            build_value(arena, &item, level + 1, parent, &format!("{parent_path}.{i}"), prev, keys);
         }
     }
 }

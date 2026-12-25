@@ -518,6 +518,7 @@ impl FrameState {
                 hit_counter: 0,
                 hidden: false,
                 layers: Layers::default(),
+                boxes: Vec::new(),
             };
             paint_root(&mut cctx, root_node);
             self.interaction.finish_selects(&mut commands, &self.hits, &self.scrolls, &self.inputs);
@@ -546,13 +547,12 @@ impl FrameState {
         let mut measure_fn = |t: &str, fs: f32, fw: u16, lh: f32, ls: f32, mw: Option<f32>| text.measure(t, fs, fw, lh, ls, mw);
         self.frame_layout.update(root_el, self.cx.root_unchanged(), vp, scale, &mut measure_fn);
         self.applied_scrolls = self.cx.take_scroll_requests();
-        let mut views = Vec::new();
         if let Some((taffy, root_node)) = self.frame_layout.built.as_ref() {
             let offsets = &self.interaction.scroll_offsets;
             scrolling::apply(taffy, root_node, &self.applied_scrolls, offsets);
-            deliver_boxes(taffy, root_node, 0.0, 0.0, offsets, &mut views);
+            return deliver_boxes(taffy, root_node, offsets);
         }
-        views
+        Vec::new()
     }
 }
 
@@ -601,6 +601,7 @@ pub fn layout_text_boxes_requested(
         hit_counter: 0,
         hidden: false,
         layers: Layers::default(),
+        boxes: Vec::new(),
     };
     paint_root(&mut cctx, &root_node);
     commands

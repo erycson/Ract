@@ -12,6 +12,9 @@ use ract_remote::tree::{ActKind, Image, Node, NodeHash, Run, Select, Target, Tre
 use ract_remote::tree::{PointerKind as WireKind, Scroll, ScrollAction as WireAction, ScrollAlign as WireAlign, StyleId};
 use ract_remote::{AssetPolicy, ImageSender, ServerMsg};
 
+// The deepest screen drawn is the deepest tree a client takes.
+const _: () = assert!(aura_core::depth::MAX_DEPTH == ract_remote::tree::MAX_TREE_DEPTH as usize);
+
 /// A closure of the screen, with what its call needs from the server's side.
 enum Action {
     Click(ClickHandler),

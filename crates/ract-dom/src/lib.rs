@@ -8,6 +8,7 @@ use aura_core::{
     runner::{run_app_with_viewport, FontFile, FontInbox},
     Element, HookContext, Style, TextMeasurer, WindowConfig,
 };
+pub use aura_core::depth::STACK_BYTES;
 pub use ract_js::{on_turn, on_work, Fault, JsEngine, JsLimits, NativeValue};
 
 mod screen_tree;
@@ -753,6 +754,9 @@ fn debug_struct_fields(debug: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_depth;
 
 #[cfg(test)]
 mod tests_location;
