@@ -7,8 +7,9 @@ use aura_render::hover::{clip_region, hover_variant, hovered_ids, HoverSlot};
 use aura_render::scroll::{self, ScrollMark};
 use aura_render::select::{self, Outcome, PopupState, SelectPopup, SelectSlot};
 use aura_layout::ComputedRect;
-use aura_render::{content_digest, decode_image_bytes, DisplayCommand};
+use aura_render::{attach_prepared, content_digest, decode_image_bytes, release_prepared, DisplayCommand};
 
+use crate::decode::{Decoded, Picture};
 use crate::{Button, DecodeQueue, Digest, Event, ImageMsg, ImageStore, Screen, ServerMsg, StoredImage, Via, WireError};
 
 /// The most pixels of a picture the client decodes from a file: a file of a few kilobytes can name billions of them, and
@@ -251,6 +252,7 @@ impl Mirror {
     /// and its images and frames start again from nothing. The last frame stays on screen until the first new one arrives.
     pub fn begin(&mut self, resumed: bool) {
         self.images.clear();
+        release_prepared();
         self.held_bytes.images = 0;
         // The server sends the references of the images again, so the ones waiting now are sent again with them.
         self.image_waits.clear();
@@ -475,13 +477,16 @@ impl Mirror {
         let mut drew = false;
         while let Some((digest, picture)) = self.decoder.as_mut().and_then(DecodeQueue::try_recv) {
             let Some(Decoding { waits, .. }) = self.decoding.remove(&digest) else { continue };
-            for wait in &waits {
+            let mut picture = picture;
+            for (n, wait) in waits.iter().enumerate() {
+                // The pixels are copied only for an image that is not the last to take them.
+                let picture = if n + 1 < waits.len() { picture.clone() } else { picture.take() };
                 self.held_bytes.decoding -= wait.width as usize * wait.height as usize * 4;
                 // A server that sent the pixels of this key meanwhile, or named it twice, keeps the first.
                 if self.images.get(wait.key).is_some() {
                     continue;
                 }
-                match self.store_image(wait, picture.clone()) {
+                match self.store_image(wait, picture) {
                     Ok(stored) => drew |= stored,
                     Err(e) => eprintln!("ract-client: {}: {e}", wait.need.path),
                 }
@@ -521,17 +526,20 @@ impl Mirror {
             self.decoding.entry(digest).or_insert_with(entry).waits.push(wait.clone());
             return Ok(false);
         }
-        self.store_image(wait, decode_image_bytes(bytes))
+        self.store_image(wait, decode_image_bytes(bytes).map(Decoded::plain))
     }
 
     /// Stores the decoded pixels of the image `wait` describes. Returns false, and leaves it out, when there are none.
-    fn store_image(&mut self, wait: &ImageWait, picture: Option<(u32, u32, Vec<u8>)>) -> Result<bool, WireError> {
-        let Some((width, height, rgba)) = picture else {
+    fn store_image(&mut self, wait: &ImageWait, picture: Picture) -> Result<bool, WireError> {
+        let Some(Decoded { width, height, rgba, mips }) = picture else {
             eprintln!("ract-client: {} is not an image; drawing without it", wait.need.path);
             return Ok(false);
         };
         let decoded = rgba.len();
         self.images.insert(ImageMsg { key: wait.key, width, height, rgba })?;
+        if let (Some(mips), Some(stored)) = (mips, self.images.get(wait.key)) {
+            attach_prepared(&stored.rgba, mips);
+        }
         self.images_taken += 1;
         self.held_bytes.images += decoded;
         Ok(true)
@@ -961,7 +969,7 @@ mod tests {
         let (ran, threads) = std::sync::mpsc::channel();
         let decode = move |bytes: &[u8]| {
             let _ = ran.send(std::thread::current().name().map(str::to_string));
-            decode_image_bytes(bytes)
+            decode_image_bytes(bytes).map(Decoded::plain)
         };
         let mut mirror = Mirror::default();
         mirror.set_decoder(DecodeQueue::with(Box::new(decode), usize::MAX));

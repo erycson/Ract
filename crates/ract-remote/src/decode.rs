@@ -8,6 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
+use aura_render::Mips;
+
 use crate::Digest;
 
 const MAX_WORKERS: usize = 2;
@@ -15,8 +17,32 @@ const MAX_WORKERS: usize = 2;
 /// results to be taken; one larger than this runs alone.
 const MAX_PENDING_BYTES: usize = 128 * 1024 * 1024;
 
-/// A decoded picture as (width, height, RGBA), or None when the bytes are not one.
-pub(crate) type Picture = Option<(u32, u32, Vec<u8>)>;
+/// A decoded picture, with the smaller levels it is drawn from when the renderer uses them.
+#[derive(Debug, Clone)]
+pub(crate) struct Decoded {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub mips: Option<Arc<Mips>>,
+}
+
+impl Decoded {
+    pub(crate) fn plain((width, height, rgba): (u32, u32, Vec<u8>)) -> Self {
+        Self { width, height, rgba, mips: None }
+    }
+}
+
+/// None when the bytes are not a picture.
+pub(crate) type Picture = Option<Decoded>;
+
+/// The decode of a queue's thread: the pixels, and the levels, so that the thread that paints builds none.
+fn decode_and_prepare(bytes: &[u8]) -> Picture {
+    let mut picture = Decoded::plain(aura_render::decode_image_bytes(bytes)?);
+    if aura_render::DRAWS_FROM_MIPS {
+        picture.mips = aura_render::prepare_image(picture.width, picture.height, &picture.rgba).map(Arc::new);
+    }
+    Some(picture)
+}
 type Decode = Box<dyn Fn(&[u8]) -> Picture + Send + Sync>;
 
 struct Job {
@@ -71,9 +97,9 @@ impl Default for DecodeQueue {
 }
 
 impl DecodeQueue {
-    /// A queue that decodes with `aura_render::decode_image_bytes`. No thread starts until a job comes.
+    /// A queue that decodes with `aura_render`. No thread starts until a job comes.
     pub fn new() -> Self {
-        Self::with(Box::new(aura_render::decode_image_bytes), MAX_PENDING_BYTES)
+        Self::with(Box::new(decode_and_prepare), MAX_PENDING_BYTES)
     }
 
     pub(crate) fn with(decode: Decode, limit: usize) -> Self {
@@ -203,7 +229,7 @@ mod tests {
         let decode = move |bytes: &[u8]| {
             let _ = started_tx.send(bytes[0]);
             let _ = gate_rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
-            Some((1, 1, vec![bytes[0]; 4]))
+            Some(Decoded::plain((1, 1, vec![bytes[0]; 4])))
         };
         (DecodeQueue::with(Box::new(decode), limit), started, gate)
     }
@@ -218,7 +244,8 @@ mod tests {
         submit(&mut queue, 1, 4);
         submit(&mut queue, 1, 4);
         gate.send(()).unwrap();
-        assert_eq!(queue.recv(), ([1; 32], Some((1, 1, vec![1; 4]))));
+        let (digest, picture) = queue.recv();
+        assert_eq!((digest, picture.map(|p| p.rgba)), ([1; 32], Some(vec![1; 4])));
         assert_eq!(started.try_iter().collect::<Vec<_>>(), [1]);
         // Once its result is taken, it may be asked for again.
         submit(&mut queue, 1, 4);
@@ -270,6 +297,7 @@ mod tests {
     fn a_decoder_that_panics_fails_its_picture() {
         let mut queue = DecodeQueue::with(Box::new(|_| panic!("a decoder that fails")), usize::MAX);
         assert!(queue.submit([1; 32], Arc::new(Vec::new()), 4));
-        assert_eq!(queue.recv(), ([1; 32], None));
+        let (digest, picture) = queue.recv();
+        assert!(digest == [1; 32] && picture.is_none());
     }
 }

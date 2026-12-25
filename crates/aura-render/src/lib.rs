@@ -26,6 +26,8 @@ pub mod damage;
 pub mod hover;
 mod kerning;
 pub mod perf;
+mod prepared;
+pub use prepared::{attach_prepared, prepare_image, release_prepared, Mips, DRAWS_FROM_MIPS};
 pub mod scroll;
 pub mod select;
 mod text_layout;
@@ -233,7 +235,6 @@ pub(crate) fn mip_level(w: u32, h: u32, dest_w: f32, dest_h: f32) -> u32 {
 
 /// The source pixels one output pixel of `halve_rgba` averages along an axis of `len` pixels, with their weights in
 /// quarters: a pair, or three weighted 1-2-1 when the length is odd, so that no pixel is dropped.
-#[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
 fn half_taps(len: usize, i: usize) -> [(usize, u32); 3] {
     match len {
         1 => [(0, 4), (0, 0), (0, 0)],
@@ -251,7 +252,6 @@ pub fn holds_pixels(width: u32, height: u32, rgba: &[u8]) -> bool {
 
 /// The next mip level of an RGBA bitmap, half its size rounded down. It averages premultiplied colour, so a transparent
 /// neighbour cannot darken an edge. `src` holds `w * h * 4` bytes and `w`, `h` are not zero.
-#[cfg_attr(not(feature = "backend-win32-gdi"), allow(dead_code))]
 pub(crate) fn halve_rgba(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     let (w, h) = (w as usize, h as usize);
     let (dw, dh) = ((w / 2).max(1), (h / 2).max(1));
