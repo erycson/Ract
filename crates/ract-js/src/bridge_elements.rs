@@ -548,12 +548,18 @@ impl RenderState {
         // against it. Layout reads the normal style's margins only, so the gap is in paint; upgrade by passing `inline_font` to resolve_hover.
         style = self.stylesheet.resolve_element_sized(&self.arena.element(idx), base, inline_font);
         if let Some(style_val) = inline.as_ref() {
-            self.apply_js_style(ctx, &mut style, style_val);
-            if let Some(hovered) = hover.hovered.as_mut() {
-                self.apply_js_style(ctx, hovered, style_val);
-            }
-            if let Some(within) = hover.within.as_mut() {
-                self.apply_js_style(ctx, within, style_val);
+            // An inline flex display with no direction is a row, as in the sheet, unless a rule names a direction.
+            let row = self.implies_row(style_val);
+            let named = row && self.stylesheet.sets_flex_direction(&self.arena.element(idx));
+            let sheet_dir = style.flex_direction;
+            let targets = [Some(&mut style), hover.hovered.as_mut(), hover.within.as_mut()];
+            for target in targets.into_iter().flatten() {
+                let prior = target.flex_direction;
+                self.apply_js_style(ctx, target, style_val);
+                // A state whose own direction differs from the normal one got it from a `:hover` rule.
+                if row {
+                    target.flex_direction = if named || prior != sheet_dir { prior } else { aura_layout::FlexDir::Row };
+                }
             }
         }
         if props.is_some_and(|p| get_bool(p, "hidden") == Some(true)) {

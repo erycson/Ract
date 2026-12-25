@@ -3993,6 +3993,40 @@ fn a_ref_inside_a_paragraph_is_measured() {
     page.run("if (!(measured.getBoundingClientRect().width >= 30)) throw Error('width ' + measured.getBoundingClientRect().width);");
 }
 
+#[test]
+fn an_inline_flex_display_is_a_row_unless_a_direction_is_named() {
+    let css = ".column { flex-direction: column } .flex { display: flex }";
+    let in_a_row = |attrs: &str| {
+        let js = format!(
+            r#"function App() {{ return <div {attrs}><div>a</div><div>b</div></div>; }}
+            ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+        );
+        let engine = create_react_engine_with_filename(css, &js, "App.tsx").unwrap();
+        let el = engine.borrow_mut().render_element(&engine).unwrap();
+        let boxes = painted_text_boxes(&el);
+        boxes[0].1.y == boxes[1].1.y
+    };
+    for row in [
+        "style={{ display: 'flex' }}",
+        "style={{ display: 'inline-flex' }}",
+        "style={{ display: 'flex', flexDirection: undefined }}",
+        r#"style="display: flex""#,
+        r#"className="flex""#,
+    ] {
+        assert!(in_a_row(row), "{row}");
+    }
+    for column in [
+        "",
+        "style={{ display: 'block' }}",
+        "style={{ display: 'flex', flexDirection: 'column' }}",
+        r#"style="display: flex; flex-direction: column""#,
+        r#"className="column" style={{ display: 'flex' }}"#,
+        r#"className="column" style="display: flex""#,
+    ] {
+        assert!(!in_a_row(column), "{column}");
+    }
+}
+
 /// An app of `jsx` in a box, whose elements add to `log` with `say(name)`, a handler.
 fn text_page(jsx: &str) -> Page {
     Page::new("", &format!(
