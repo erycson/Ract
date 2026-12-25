@@ -3954,6 +3954,45 @@ fn an_element_of_another_style_in_a_text_hears_the_pointer() {
     }
 }
 
+#[test]
+fn a_pointer_handler_does_not_break_the_line_of_a_text_beside_a_block() {
+    // As Edge lays them out: the text on one line, and the block on the next.
+    for (open, close) in [("<div>", "</div>"), ("<ul style={{ padding: 0, margin: 0 }}><li>", "</li></ul>")] {
+        let lines = |span: &str| painted_lines(&format!("{open}a {span}<div>block</div>{close}"));
+        let drawn = lines("<span onMouseEnter={() => {}}>b</span>");
+        assert_eq!(drawn, lines("<span>b</span>"), "{open}");
+        assert_eq!(drawn.len(), 2, "{drawn:?}");
+        let mut page = text_page(&format!(
+            r#"{open}a <span onMouseEnter={{say("in")}} onMouseLeave={{say("out")}}>b</span><div>block</div>{close}"#
+        ));
+        moves(&mut page, &[(5.0, 10.0), (35.0, 10.0), (25.0, 30.0)], "");
+        moves(&mut page, &[(25.0, 10.0)], "in");
+        moves(&mut page, &[(35.0, 10.0)], "out");
+    }
+}
+
+#[test]
+#[ignore = "a CSS :hover style of an inline element inside a text is not applied; a run has no hover style"]
+fn a_css_hover_on_an_inline_element_in_a_text_applies() {
+    let js = r#"function App() { return <div>a <span className="h">b</span><div>block</div></div>; }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#;
+    let mut page = Page::new(".h:hover { color: #ff0000; }", js);
+    page.event(aura_core::WindowEvent::CursorMoved { x: 25.0, y: 10.0 });
+    let (commands, _) = page.frame.draw(&mut page.root, &mut FixedText, (400, 300), 1.0);
+    let red = |cmd: &_| matches!(cmd, aura_render::DisplayCommand::Text { color, .. } if color.r > 0.9 && color.g < 0.1);
+    assert!(commands.iter().any(red), "{commands:?}");
+}
+
+#[test]
+#[ignore = "a run has no box, so a ref inside a paragraph measures nothing"]
+fn a_ref_inside_a_paragraph_is_measured() {
+    let mut page = Page::new("", r#"function App() {
+            return <p>a <b ref={(el) => { globalThis.measured = el; }}>bcd</b></p>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#);
+    page.run("if (!(measured.getBoundingClientRect().width >= 30)) throw Error('width ' + measured.getBoundingClientRect().width);");
+}
+
 /// An app of `jsx` in a box, whose elements add to `log` with `say(name)`, a handler.
 fn text_page(jsx: &str) -> Page {
     Page::new("", &format!(

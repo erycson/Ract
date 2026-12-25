@@ -822,9 +822,9 @@ fn has_block_child(children: &[Element]) -> bool {
 }
 
 /// Groups a block's inline children into anonymous paragraphs, so a block child ends the text before it, as a browser
-/// lays out text beside a block. Fragments have no box, so they are looked through. With `keep_heard`, a group with a
-/// callback that `has_callback` finds is left as it is.
-fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Option<ClickHandler>, keep_heard: bool) -> Vec<Element> {
+/// lays out text beside a block. Fragments have no box, so they are looked through. With `keep_boxes`, a group with an
+/// element that `needs_box` finds is left as it is.
+fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Option<ClickHandler>, keep_boxes: bool) -> Vec<Element> {
     let ctx = InlineCtx { style: style.clone(), on_click: None, pointer: Vec::new() };
     let mut out = Vec::new();
     let mut group = Vec::new();
@@ -832,23 +832,23 @@ fn group_inline_children(style: &Style, children: Vec<Element>, on_click: &Optio
         if collect_runs(&child, &ctx, &mut Vec::new()) {
             group.push(child);
         } else {
-            push_inline_group(style, on_click, keep_heard, std::mem::take(&mut group), &mut out);
+            push_inline_group(style, on_click, keep_boxes, std::mem::take(&mut group), &mut out);
             out.push(child);
         }
     }
-    push_inline_group(style, on_click, keep_heard, group, &mut out);
+    push_inline_group(style, on_click, keep_boxes, group, &mut out);
     out
 }
 
 /// One group of inline children as a paragraph that takes the block's click handler, or as its children when they
 /// need no paragraph to make a line.
-fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, keep_heard: bool, group: Vec<Element>, out: &mut Vec<Element>) {
+fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, keep_boxes: bool, group: Vec<Element>, out: &mut Vec<Element>) {
     // Several texts are one line even when they merge into one run, as `a {x}` does, so as not to stack beside the block.
     let several = group.iter().filter(|child| inline_runs(style, std::slice::from_ref(*child)).is_some()).count() > 1;
-    // shortcut: a measured element has a box only outside a paragraph, and a pointer element reaches the client of a tree only there, so a group with one still stacks when its runs merge, and always in a list item, upgrade when runs are measured and the tree carries their handlers.
-    let heard = group.iter().any(has_callback);
-    let runs = match (heard, several) {
-        (true, _) if keep_heard => None,
+    // shortcut: a measured element has a box only outside a paragraph, so a group with one still stacks when its runs merge, and always in a list item, upgrade when runs are measured.
+    let boxed = group.iter().any(needs_box);
+    let runs = match (boxed, several) {
+        (true, _) if keep_boxes => None,
         (false, true) => inline_runs(style, &group),
         _ => paragraph_runs(style, &group),
     };
@@ -858,11 +858,12 @@ fn push_inline_group(style: &Style, on_click: &Option<ClickHandler>, keep_heard:
     }
 }
 
-/// Whether an inline element, or one inside it, is measured, hears the pointer or is scrolled to, which a run cannot be.
-fn has_callback(element: &Element) -> bool {
+/// Whether an inline element, or one inside it, is measured or scrolled to, which a run cannot be.
+fn needs_box(element: &Element) -> bool {
     match element {
-        Element::Measured(..) | Element::Pointer(..) | Element::Anchor(..) => true,
-        Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => children.iter().any(has_callback),
+        Element::Measured(..) | Element::Anchor(..) => true,
+        Element::Pointer(inner, _) => needs_box(inner),
+        Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => children.iter().any(needs_box),
         _ => false,
     }
 }
