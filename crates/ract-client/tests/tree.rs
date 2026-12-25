@@ -228,6 +228,74 @@ fn a_scroll_moves_the_client_at_once_and_the_app_measures_it_there() {
     assert_eq!(window.centre("Row 1"), place, "the answer leaves the list where the user put it");
 }
 
+/// A tip placed by the box of a word of a paragraph, and the width of a card, both measured as they are first shown.
+const TIP: &str = r#"
+    function App() {
+        const card = React.useRef(null);
+        const word = React.useRef(null);
+        const [width, setWidth] = React.useState("unknown");
+        const [tall, setTall] = React.useState(20);
+        const [heard, setHeard] = React.useState("");
+        const [at, setAt] = React.useState({ left: 300, top: 300 });
+        React.useLayoutEffect(() => {
+            const box = card.current.getBoundingClientRect();
+            setWidth(`${box.width}x${box.height}`);
+            const { left, bottom } = word.current.getBoundingClientRect();
+            if (left !== at.left || bottom !== at.top) setAt({ left, top: bottom });
+        });
+        React.useEffect(() => {
+            new ResizeObserver(([entry]) => setHeard(`${entry.contentRect.width}x${entry.contentRect.height}`)).observe(card.current);
+        }, []);
+        return (
+            <div>
+                <div ref={card} style={{ width: "50%" }}><div style={{ height: tall }} /></div>
+                <button onClick={() => setTall(tall + 30)}>Grow</button>
+                <p>a tip for <b ref={word}>word</b> here</p>
+                <div>{`Width ${width}`}</div><div>{`Heard ${heard}`}</div>
+                <div style={{ position: "absolute", ...at }}>tip</div>
+            </div>
+        );
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+"#;
+
+/// Whether the tip is right under its word, as the client draws them.
+fn tip_is_placed(window: &mut Window) -> bool {
+    let commands = window.draw();
+    let left = |label: &str| {
+        commands.iter().find_map(|cmd| match cmd {
+            DisplayCommand::Text { text, rect, .. } if text.trim() == label => Some((rect.x, rect.y, rect.height)),
+            _ => None,
+        })
+    };
+    let (Some(word), Some(tip)) = (left("word"), left("tip")) else { return false };
+    (word.0 - tip.0).abs() < 1.0 && tip.1 > word.1 && tip.1 < word.1 + 2.0 * word.2
+}
+
+fn a_layout_effect_measures_the_first_screen_before_it_is_shown() {
+    let proxy = Proxy::start(start(TIP, Options { park_for: Duration::from_secs(30), ..common::options() }));
+    let mut window = Window::open(proxy.addr);
+    window.until("the first screen", |w| {
+        let shown = !w.draw().is_empty();
+        assert!(!shown || w.shows("Width 200x20") && tip_is_placed(w), "{:?}", texts(&w.draw()));
+        shown
+    });
+    window.until_shown("Heard 200x20");
+    // New content and a new window size.
+    window.click("Grow");
+    window.until("the growth", |w| w.shows("Width 200x50") && w.shows("Heard 200x50") && tip_is_placed(w));
+    window.client.send(Event::Resize { width: 500, height: 600, scale: 1.0 }).expect("a resize");
+    window.until("the resize", |w| w.shows("Width 250x50") && w.shows("Heard 250x50") && tip_is_placed(w));
+    // A resize while away is measured once the session is back.
+    drop_connection(&proxy, &mut window);
+    window.client.send(Event::Resize { width: 600, height: 600, scale: 1.0 }).expect("a resize");
+    proxy.set(Mode::Forward);
+    window.until("the resume", |w| w.client.state() == ConnState::Online && w.shows("Width 300x50") && tip_is_placed(w));
+    // The boxes are the server's own, so a screen that measures and does not change is sent once.
+    window.poll_for(Duration::from_millis(700));
+    assert_eq!(window.client.poll().expect("the client").frames, 0);
+}
+
 fn a_scroll_of_the_app_moves_the_client_which_tells_the_app_where_it_stands() {
     let mut window = Window::open(start(APP, common::options()));
     window.until_shown("Top ?");
@@ -1002,6 +1070,7 @@ in_both_isolations!(
     typing_shows_at_once_while_the_answers_are_held_and_the_app_gets_all_of_it,
     a_choice_in_a_select_opened_by_the_client_reaches_the_app,
     a_scroll_moves_the_client_at_once_and_the_app_measures_it_there,
+    a_layout_effect_measures_the_first_screen_before_it_is_shown,
     a_scroll_of_the_app_moves_the_client_which_tells_the_app_where_it_stands,
     a_chat_stays_at_its_end_and_leaves_the_user_where_they_scroll,
     an_image_the_client_has_no_file_of_is_asked_for_and_drawn,

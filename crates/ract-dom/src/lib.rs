@@ -764,6 +764,9 @@ mod tests_depth;
 mod tests_location;
 
 #[cfg(test)]
+mod tests_measure;
+
+#[cfg(test)]
 mod tests_tree;
 
 #[cfg(test)]

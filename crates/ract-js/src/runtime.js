@@ -38,6 +38,15 @@
   // commit. The frame commits again before it returns, so the write shows in that frame; React does not render again.
   // Only React state (markStateDirty) and writes outside a render ask for another frame.
   let frameWrites = false;
+  // While the refs and effects of a frame run, its tree is committed and may be laid out for what they read (see
+  // layOutCommit). A state update made by a ref or a layout effect renders again before the frame is shown, as in React.
+  let settling = false;
+  let layoutPhase = false;
+  let layoutUpdate = false;
+  // Renders of one frame at most. An update left over asks for the next frame.
+  const MAX_FRAME_RENDERS = 4;
+  let frameTree = null;
+  let committedRoot = null;
   const askFrame = value => {
     if (value && rendering) {
       if (!committing) {
@@ -61,6 +70,7 @@
   const markStateDirty = owner => {
     dirtyFlag = true;
     if (!committing) mutationGen++;
+    if (layoutPhase) layoutUpdate = true;
     if (owner) {
       owner.dirty = true;
       ownedRequest = true;
@@ -73,8 +83,9 @@
   // Counts reads of the viewport (dom_shim.js) and of geometry (boundsOf). A resize may skip the render only while it
   // has not moved since the render began (see run_engine_loop in ract-dom).
   global.__ract_viewport_reads = 0;
-  // A viewport change renders the whole tree: a component may read the size in its render with no state of its own.
-  global.__ract_full_frame = function () { fullRequest = true; };
+  // A viewport change renders the whole tree: a component may read the size in its render with no state of its own. The
+  // boxes measured before are those of the old size.
+  global.__ract_full_frame = function () { fullRequest = true; mutationGen++; };
 
   function registerCallback(fn) {
     const id = callbacks.length;
@@ -327,7 +338,7 @@
     return true;
   }
 
-  // Class components run on the hook slots of their entry, so lifecycles ride on useEffect:
+  // Class components run on the hook slots of their entry, so lifecycles ride on useLayoutEffect:
   // mount/unmount on a [] effect, didUpdate and setState callbacks on an every-commit effect.
   function renderClass(entry, Ctor, props, ref) {
     let inst = entry.instance;
@@ -362,17 +373,17 @@
     // Ract re-expands the whole tree on any dirty frame, so "re-rendered" alone says little:
     // didUpdate fires when this component's inputs actually changed.
     const changed = forced || !shallowEqual(prevState, state) || !shallowEqual(prevProps, props);
-    useEffect(function () {
+    useLayoutEffect(function () {
       if (typeof inst.componentDidMount === "function") inst.componentDidMount();
       return function () {
         if (typeof inst.componentWillUnmount === "function") inst.componentWillUnmount();
       };
     }, []);
-    useEffect(function () {
+    useLayoutEffect(function () {
       setHostRef(ref, inst);
       return function () { setHostRef(ref, null); };
     }, [ref]);
-    useEffect(function () {
+    useLayoutEffect(function () {
       if (!mounting && !skip && changed && typeof inst.componentDidUpdate === "function") {
         inst.componentDidUpdate(prevProps, prevState);
       }
@@ -406,7 +417,9 @@
     return true;
   }
 
-  function useEffect(effect, deps) {
+  const useEffect = (effect, deps) => queueEffect(effect, deps, false);
+  const useLayoutEffect = (effect, deps) => queueEffect(effect, deps, true);
+  function queueEffect(effect, deps, layout) {
     const hooks = activeHooks;
     const idx = hookCursor++;
     if (idx >= hooks.length) {
@@ -414,7 +427,7 @@
     }
     const slot = hooks[idx];
     if (depsChanged(slot.deps, deps)) {
-      pendingEffects.push({ slot, effect, deps, owner: currentEntry });
+      pendingEffects.push({ slot, effect, deps, layout, owner: currentEntry });
     }
   }
 
@@ -2161,24 +2174,30 @@
   function requestBounds(record) {
     if (record.wantsBounds) return;
     record.wantsBounds = true;
-    markFrameDirty();
+    if (!settling) markFrameDirty();
+    // A box the commit left unmeasured is measured once the frame commits again.
+    else if (record.layoutSeq !== commitSeq) frameWrites = true;
   }
 
   // Bounds are current while no tree mutation has happened since the commit that measured them. A stale read
-  // lays out now. A read made during a render gets the bounds it last had, because a render is not re-entered.
+  // lays out now: a ref or an effect reads the tree its frame committed, any other read renders first. A read made in a
+  // render body gets the bounds it last had, because a render is not re-entered.
   function boundsOf(record) {
     global.__ract_viewport_reads++;
     requestBounds(record);
-    noteBoundsRead(record);
+    // A ref or an effect reads what its own layout gives, so that layout does not ask for its render again.
+    if (!settling) noteBoundsRead(record);
     const scroll = global.__ract_scroll_stamp();
     const stale = record.measuredGen !== mutationGen || record.measuredScroll !== scroll
       || record.measuredWrites !== scrollWrites;
-    if (!rendering && stale) {
-      syncLayout();
+    if (stale && (settling || !rendering)) {
+      if (settling) layOutCommit();
+      else syncLayout();
       record.measuredGen = lastCommitGen;
       record.measuredScroll = scroll;
       record.measuredWrites = scrollWrites;
     }
+    if (settling) noteBoundsRead(record);
     return record.bounds ?? null;
   }
 
@@ -2230,9 +2249,8 @@
     const record = recordOf(host);
     if (!record) return;
     let y = offsetArg(top);
-    // shortcut: no layout can run during a render or an effect, so scrollHeight there is the last frame's. Writing that
-    // value back means "to the end", which is the end of the new content. Arithmetic on it stays stale; upgrade when
-    // effects run outside the native render.
+    // scrollHeight read in a render body is the last frame's. Writing that value back means "to the end", which is the end
+    // of the new content.
     if (rendering && y === record.heightRead) y = Infinity;
     requestScroll(record, 0, y, offsetArg(left));
     const state = record.scrollState;
@@ -2324,12 +2342,22 @@
   // restored afterwards, so the ids that the frame on screen holds still reach their own closures.
   function syncLayout() {
     const frameCallbacks = callbacks;
-    for (const box of global.__ract_layout_now() ?? []) {
+    deliverBoxes(global.__ract_layout_now());
+    callbacks = frameCallbacks;
+    markFrameDirty();
+  }
+
+  // Lays out the tree the running frame committed, with what its refs and effects have written since. Nothing renders.
+  function layOutCommit() {
+    if (frameWrites) commitTree();
+    deliverBoxes(global.__ract_layout_now(committedRoot));
+  }
+
+  function deliverBoxes(boxes) {
+    for (const box of boxes ?? []) {
       const fn = callbacks[box[0]];
       if (typeof fn === "function") fn(box.slice(1));
     }
-    callbacks = frameCallbacks;
-    markFrameDirty();
   }
 
   const recordOf = host => hostGeometry.get(host);
@@ -2748,10 +2776,11 @@
       }
     }
     function measure(node, record) {
+      record.layoutSeq = seq;
       if (node.layoutId !== undefined) return;
-      const gen = mutationGen;
       node.layoutId = registerCallback(numbers => {
-        record.measuredGen = gen;
+        // A frame may commit again, and its layout is of the last commit.
+        record.measuredGen = lastCommitGen;
         record.measuredScroll = global.__ract_scroll_stamp();
         record.measuredWrites = scrollWrites;
         // The box, then the scroll metrics, which move no box: a new offset or content height renders nothing.
@@ -2785,7 +2814,29 @@
     hostNodes = next;
     invalidateChildIndex();
     for (let i = 0; i < imageOps.length; i += 2) global.__ract_image_src(imageOps[i], imageOps[i + 1]);
-    for (const apply of attach) apply();
+    return attach;
+  }
+
+  // Commits the tree of the frame, then gives the refs their hosts. A second commit in a frame brings what was written since.
+  function commitTree() {
+    committedRoot = withBodyItems(frameTree);
+    frameWrites = false;
+    committing = true;
+    let attach;
+    try {
+      attach = commitHostNodes(committedRoot);
+    } finally {
+      committing = false;
+    }
+    lastCommitGen = mutationGen;
+    global.__ract_commit_seq = commitSeq;
+    const inLayout = layoutPhase;
+    layoutPhase = true;
+    try {
+      for (const apply of attach) apply();
+    } finally {
+      layoutPhase = inLayout;
+    }
   }
   let commitSeq = 0;
 
@@ -2812,9 +2863,13 @@
     const wasRendering = rendering;
     rendering = true;
     try {
-      return renderFrame();
+      let root = renderFrame();
+      for (let renders = 1; layoutUpdate && renders < MAX_FRAME_RENDERS; renders++) root = renderFrame();
+      return root;
     } finally {
       rendering = wasRendering;
+      settling = layoutPhase = false;
+      frameTree = committedRoot = null;
     }
   };
 
@@ -2830,6 +2885,7 @@
     renderedStyles = [];
     pendingEffects = [];
     global.__ract_dirty = false;
+    settling = layoutPhase = layoutUpdate = false;
     let tree = null;
     try {
       if (rootComponent) {
@@ -2852,21 +2908,16 @@
     for (const key of inputValues.keys()) {
       if (!renderedInputs.has(key)) inputValues.delete(key);
     }
-    const root = withBodyItems(tree);
-    if (!root) return null;
-    frameWrites = false;
-    committing = true;
-    try {
-      commitHostNodes(root);
-    } finally {
-      committing = false;
-    }
-    lastCommitGen = mutationGen;
+    if (!withBodyItems(tree)) return null;
     global.__ract_rendered_styles = renderedStyles.join("\n");
+    frameTree = tree;
+    settling = true;
+    commitTree();
     for (let i = 0; i < pendingEffects.length; i++) {
       const item = pendingEffects[i];
       // The geometry an effect reads belongs to the component that queued it (see noteBoundsRead).
       currentEntry = item.owner;
+      layoutPhase = item.layout;
       try {
         item.slot.deps = item.deps;
         if (typeof item.slot.cleanup === "function") {
@@ -2886,16 +2937,10 @@
       }
       currentEntry = null;
     }
-    if (frameWrites) {
-      frameWrites = false;
-      committing = true;
-      try {
-        commitHostNodes(root);
-      } finally {
-        committing = false;
-      }
-    }
-    return root;
+    layoutPhase = false;
+    if (frameWrites) commitTree();
+    settling = false;
+    return committedRoot;
   };
 
   const cmdCallbacks = new Map();
@@ -2936,8 +2981,8 @@
     useState,
     useReducer,
     useEffect,
-    useLayoutEffect: useEffect,
-    useInsertionEffect: useEffect,
+    useLayoutEffect,
+    useInsertionEffect: useLayoutEffect,
     useMemo,
     useMemoCache,
     useCallback,

@@ -11,6 +11,7 @@ use aura_core::depth::{fits, has_stack_for, MAX_DEPTH};
 use aura_core::{Color, Element, Style, TextMeasurer};
 use aura_core::scrolling::{ScrollAction, ScrollAlign, ScrollRequest};
 use rquickjs::context::EvalOptions;
+use rquickjs::function::Opt;
 use rquickjs::{Array, Context, Ctx, Function, JsLifetime, Runtime, Value};
 use ract_css::{apply_property, CssStylesheet};
 
@@ -60,6 +61,15 @@ pub(crate) struct RenderState {
     sync_layouts: usize,
     /// The disabled fieldset around the node being built.
     pub(crate) fieldset: Fieldset,
+    /// The elements that a layout inside the running frame was made of, with the number of the commit they show.
+    laid: Option<(f64, Element)>,
+}
+
+/// What the document root carries: the classes of `html` and `body`, and the theme.
+struct Page {
+    html_cls: String,
+    body_cls: String,
+    theme: Option<String>,
 }
 
 /// What a disabled `<fieldset>` means for the node being built: it disables every control in it, except those in its first
@@ -436,10 +446,9 @@ impl JsEngine {
     pub fn render_element(&mut self, engine_rc: &Rc<RefCell<JsEngine>>) -> Result<Element, String> {
         let ctx = self.ctx.clone();
         let state = Rc::clone(&self.state);
-        let mut st = state.borrow_mut();
-        st.engine = Rc::downgrade(engine_rc);
+        state.borrow_mut().engine = Rc::downgrade(engine_rc);
         let _turn = self.turn()?;
-        ctx.with(|qctx| st.render_root(&qctx))
+        ctx.with(|qctx| RenderState::render_root(&state, &qctx))
     }
 
     /// Installs the window's text measure, which synchronous layouts use. Without one they use a fixed fallback.
@@ -578,20 +587,14 @@ impl RenderState {
             scroll_ids: Default::default(),
             sync_layouts: 0,
             fieldset: Fieldset::default(),
+            laid: None,
         }
     }
 
-    /// Lays the tree out now, for a geometry read: a render as a frame does it, then every measured host's
-    /// box. The boxes are returned for the caller to deliver, so no engine borrow happens here.
-    fn sync_layout<'js>(&mut self, qctx: &Ctx<'js>) -> Vec<(usize, [f64; 16])> {
+    /// Lays `root` out now, for a geometry read, and gives every measured host's box. The boxes are returned for the caller
+    /// to deliver, so no engine borrow happens here.
+    fn sync_layout<'js>(&mut self, qctx: &Ctx<'js>, root: &Element) -> Vec<(usize, [f64; 16])> {
         self.sync_layouts += 1;
-        let root = match self.render_root(qctx) {
-            Ok(root) => root,
-            Err(err) => {
-                eprintln!("Ract layout error: {err}");
-                return Vec::new();
-            }
-        };
         let (width, height) = self.viewport;
         // Scrolls no frame has applied yet show in the geometry read now, and stay queued for that frame.
         let pending: Vec<ScrollRequest> = scroll_requests(qctx, "__ract_peek_scroll_requests")
@@ -599,46 +602,20 @@ impl RenderState {
             .map(|(key, action)| ScrollRequest { seq: 0, key, action })
             .collect();
         *self.bounds_sink.borrow_mut() = Some(Vec::new());
-        aura_core::runner::layout_text_boxes_requested(&root, width as f32, height as f32, &mut *self.measurer, &self.scroll_offsets, &pending);
+        aura_core::runner::layout_text_boxes_requested(root, width as f32, height as f32, &mut *self.measurer, &self.scroll_offsets, &pending);
         self.bounds_sink.borrow_mut().take().unwrap_or_default()
     }
 
-    /// One render: the runtime state, the React frame, the CSS it produced, then conversion to elements.
-    pub(crate) fn render_root<'js>(&mut self, qctx: &Ctx<'js>) -> Result<Element, String> {
-        let vars_map = qctx
-            .eval::<Value<'js>, _>("JSON.stringify(document.documentElement.style._vars || {})")
-            .ok()
-            .and_then(|v| val_to_str(&v))
-            .and_then(|raw| if raw.len() > 2 { parse_flat_json_str_map(&raw) } else { None })
-            .unwrap_or_default();
-        let theme_opt = qctx
-            .eval::<Value<'js>, _>("(document.documentElement.dataset && document.documentElement.dataset.theme) || ''")
-            .ok()
-            .and_then(|v| val_to_str(&v))
-            .filter(|s| !s.is_empty());
-        let html_cls = qctx
-            .eval::<Value<'js>, _>("document.documentElement.className || ''")
-            .ok()
-            .and_then(|v| val_to_str(&v))
-            .unwrap_or_default();
-        let body_cls = qctx
-            .eval::<Value<'js>, _>("document.body.className || ''")
-            .ok()
-            .and_then(|v| val_to_str(&v))
-            .unwrap_or_default();
-        let root_classes: Vec<String> = html_cls
-            .split_whitespace()
-            .chain(body_cls.split_whitespace())
-            .map(|s| s.to_string())
-            .collect();
-        self.stylesheet.update_runtime_state(vars_map, theme_opt.clone(), root_classes);
-        COMPUTED_PROPS.with(|p| {
-            let mut props = p.borrow_mut();
-            if *props != self.stylesheet.vars {
-                *props = self.stylesheet.vars.clone();
-            }
-        });
-        crate::bridge_media::begin_frame(qctx, self.public_dir.as_deref());
+    /// One render: the runtime state, the React frame, then the conversion of its tree. The state is not borrowed while the
+    /// frame runs, so its refs and effects can lay out what it committed (see `layout_now`).
+    fn render_root<'js>(state: &RefCell<Self>, qctx: &Ctx<'js>) -> Result<Element, String> {
+        let page = {
+            let mut st = state.borrow_mut();
+            st.laid = None;
+            let page = st.read_page(qctx);
+            crate::bridge_media::begin_frame(qctx, st.public_dir.as_deref());
+            page
+        };
         let react_start = std::time::Instant::now();
         let vdom: Value<'js> = qctx
             .eval("__ract_render_frame()")
@@ -652,6 +629,60 @@ impl RenderState {
                 format!("JS render error: {error}")
             })?;
         aura_core::perf::note_ms("react_ms", react_start);
+        let mut st = state.borrow_mut();
+        match st.laid.take() {
+            None => st.convert(qctx, &vdom, page, None),
+            Some((commit, root)) => {
+                // An effect may have changed the document root before it read.
+                let page = st.read_page(qctx);
+                let laid = (commit == commit_seq(qctx)).then_some(root);
+                st.convert(qctx, &vdom, page, laid)
+            }
+        }
+    }
+
+    /// Reads the classes, theme and variables of the document root, and gives them to the sheet.
+    fn read_page(&mut self, qctx: &Ctx<'_>) -> Page {
+        let vars_map = qctx
+            .eval::<Value<'_>, _>("JSON.stringify(document.documentElement.style._vars || {})")
+            .ok()
+            .and_then(|v| val_to_str(&v))
+            .and_then(|raw| if raw.len() > 2 { parse_flat_json_str_map(&raw) } else { None })
+            .unwrap_or_default();
+        let theme = qctx
+            .eval::<Value<'_>, _>("(document.documentElement.dataset && document.documentElement.dataset.theme) || ''")
+            .ok()
+            .and_then(|v| val_to_str(&v))
+            .filter(|s| !s.is_empty());
+        let html_cls = qctx
+            .eval::<Value<'_>, _>("document.documentElement.className || ''")
+            .ok()
+            .and_then(|v| val_to_str(&v))
+            .unwrap_or_default();
+        let body_cls = qctx
+            .eval::<Value<'_>, _>("document.body.className || ''")
+            .ok()
+            .and_then(|v| val_to_str(&v))
+            .unwrap_or_default();
+        let root_classes: Vec<String> = html_cls
+            .split_whitespace()
+            .chain(body_cls.split_whitespace())
+            .map(|s| s.to_string())
+            .collect();
+        self.stylesheet.update_runtime_state(vars_map, theme.clone(), root_classes);
+        COMPUTED_PROPS.with(|p| {
+            let mut props = p.borrow_mut();
+            if *props != self.stylesheet.vars {
+                *props = self.stylesheet.vars.clone();
+            }
+        });
+        Page { html_cls, body_cls, theme }
+    }
+
+    /// The elements of the tree a frame committed, with the CSS it produced. `laid` is that same tree converted before, by a
+    /// layout inside the frame, and is used unless the CSS changed since.
+    fn convert<'js>(&mut self, qctx: &Ctx<'js>, vdom: &Value<'js>, page: Page, laid: Option<Element>) -> Result<Element, String> {
+        let Page { html_cls, body_cls, theme: theme_opt } = page;
 
         // Sheets keep insertion order, with the rendered <style> text last. Any change rebuilds from the base CSS,
         // because the merged rule maps cannot drop one sheet's rules in place.
@@ -664,7 +695,8 @@ impl RenderState {
             .ok()
             .and_then(|v| val_to_str(&v))
             .unwrap_or_default();
-        if !css_ops.is_empty() || rendered_css != self.rendered_css {
+        let css_changed = !css_ops.is_empty() || rendered_css != self.rendered_css;
+        if css_changed {
             // A frame that only adds sheets, with the rendered tail unchanged, merges each sheet in place. Any
             // removal, tail change, or sheet that cannot merge (see append_layer) rebuilds from the base CSS.
             let mut in_place = rendered_css == self.rendered_css && css_ops.iter().all(|op| matches!(op, CssOp::Add(..)));
@@ -696,6 +728,9 @@ impl RenderState {
         }
 
         aura_core::perf::note_ms("css_ms", css_start);
+        if let Some(root) = laid.filter(|_| !css_changed) {
+            return Ok(root);
+        }
         if vdom.is_null() || vdom.is_undefined() {
             return Ok(Element::Fragment(Vec::new()));
         }
@@ -715,7 +750,7 @@ impl RenderState {
             self.arena.set_attr(body, "class", body_cls.clone());
         }
         let mut prev = NONE;
-        build_value(&mut self.arena, &vdom, 1, body, "0", &mut prev, &self.stylesheet.used_attr_keys);
+        build_value(&mut self.arena, vdom, 1, body, "0", &mut prev, &self.stylesheet.used_attr_keys);
         if self.arena.levels > MAX_DEPTH || !has_stack_for(self.arena.levels) {
             return Err(too_deep(qctx));
         }
@@ -736,7 +771,7 @@ impl RenderState {
             .is_some_and(|value| val_to_bool(&value));
         body_style.color = base_color;
         self.scroll_ids.clear();
-        let mut root_el = self.js_to_element(qctx, &vdom, &body_style, "0", None);
+        let mut root_el = self.js_to_element(qctx, vdom, &body_style, "0", None);
         ensure_root_fills_width(&mut root_el);
         // The DOM-to-Element conversion, which runs the cascade for each element.
         aura_core::perf::note_ms("convert_ms", convert_start);
@@ -867,9 +902,6 @@ fn scroll_requests<'js>(qctx: &Ctx<'js>, name: &str) -> Vec<(u64, ScrollAction)>
         .collect()
 }
 
-/// `__ract_layout_now()`: the synchronous layout behind a geometry read. Returns `[id, box...]` per measured
-/// host. It returns nothing while the render state is in use, as during a render, and the read then gets the
-/// bounds it last had.
 /// Identifies the window's scroll offsets, so a geometry read knows its cached bounds are for the current ones. The
 /// sum of per-entry hashes ignores map order, and any scroll change moves it. 0 while the render state is borrowed.
 fn scroll_stamp<'js>(ctx: Ctx<'js>) -> f64 {
@@ -890,15 +922,40 @@ fn scroll_stamp<'js>(ctx: Ctx<'js>) -> f64 {
     (sum & ((1u64 << 52) - 1)) as f64
 }
 
-fn layout_now<'js>(ctx: Ctx<'js>) -> rquickjs::Result<Array<'js>> {
+/// The number of the last commit of the page's tree (see `commitTree` in runtime.js).
+fn commit_seq(ctx: &Ctx<'_>) -> f64 {
+    ctx.globals().get("__ract_commit_seq").unwrap_or(-1.0)
+}
+
+/// `__ract_layout_now(tree)`: the synchronous layout behind a geometry read. Returns `[id, box...]` per measured
+/// host. `tree` is what the running frame committed, for a read its refs or effects make. Without it the page renders
+/// first, as for a frame. It returns nothing while the render state is in use, and the read then gets the bounds it last had.
+fn layout_now<'js>(ctx: Ctx<'js>, tree: Opt<Value<'js>>) -> rquickjs::Result<Array<'js>> {
     let out = Array::new(ctx.clone())?;
     let Some(handle) = ctx.userdata::<RenderHandle>().map(|h| Rc::clone(&h.0)) else {
         return Ok(out);
     };
-    let Ok(mut state) = handle.try_borrow_mut() else {
+    if handle.try_borrow_mut().is_err() {
         return Ok(out);
+    }
+    let root = match &tree.0 {
+        None => RenderState::render_root(&handle, &ctx),
+        Some(tree) => {
+            let mut state = handle.borrow_mut();
+            let page = state.read_page(&ctx);
+            state.convert(&ctx, tree, page, None)
+        }
     };
-    let boxes = state.sync_layout(&ctx);
+    let root = match root {
+        Ok(root) => root,
+        Err(err) => {
+            eprintln!("Ract layout error: {err}");
+            return Ok(out);
+        }
+    };
+    let mut state = handle.borrow_mut();
+    let boxes = state.sync_layout(&ctx, &root);
+    state.laid = tree.0.is_some().then(|| (commit_seq(&ctx), root));
     drop(state);
     for (index, (id, nums)) in boxes.iter().enumerate() {
         let entry = Array::new(ctx.clone())?;
