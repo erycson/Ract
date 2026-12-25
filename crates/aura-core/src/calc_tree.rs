@@ -2,7 +2,13 @@
 //!
 //! `TaffyTree` resolves every calc() to 0. This tree keeps each calc() as a (percent, px) pair and resolves it
 //! when taffy asks, against the basis taffy gives that property. The traits and the dispatch mirror the view
-//! `TaffyTree` uses internally, with calc resolution added. A tree is laid out once.
+//! `TaffyTree` uses internally, with calc resolution added.
+//!
+//! A tree is laid out once, or kept (`retained`) and laid out again after part of it changed. Every cached layout is a
+//! function of the box, of what is under it and of the size asked for, so a box whose subtree did not change answers from
+//! its cache. `start_first` drops the ones that this does not hold for.
+
+use std::collections::HashMap;
 
 use taffy::prelude::*;
 use taffy::{
@@ -30,23 +36,81 @@ struct Node<C> {
     children: Vec<NodeId>,
     hoisted: Vec<NodeId>,
     context: Option<C>,
+    /// The caches and boxes of the pass that has room for scroll bars, when a retained tree needed one.
+    second: Option<Box<Pass>>,
+    /// Whether the last layout gave out-of-flow boxes to an ancestor, by their ids in this tree.
+    hands_up: bool,
 }
+
+/// What one layout pass leaves on a box.
+#[derive(Clone)]
+struct Pass {
+    cache: Cache,
+    unrounded: Layout,
+}
+
+/// The most calc() values that go on to the tree built after this one.
+const MAX_KEPT_CALCS: usize = 4096;
 
 /// A taffy tree whose calc() values are resolved during layout. `C` is the context a measure function receives.
 pub(crate) struct CalcTree<C> {
     nodes: Vec<Node<C>>,
     calcs: CalcTable,
+    /// The place in `calcs` of each value of a retained tree, so that one value has one handle.
+    known_calcs: HashMap<(u32, u32), usize>,
+    /// Whether the tree is laid out again after a change. The two passes of a layout then have a cache each.
+    pub(crate) retained: bool,
+    /// Whether the pass that runs is the second one of a retained tree.
+    in_second: bool,
+    /// The boxes the last layout reserved a scroll bar in, with the style each had before.
+    reserved: Vec<(NodeId, Style)>,
+    /// The boxes whose caches depend on more than their key, with every box around one.
+    impure: Vec<bool>,
+    /// The id of each element of a retained tree, by its address, while the tree is built.
+    pub(crate) tags: Tags,
 }
+
+/// The id of each element of a tree, by the address of the element.
+pub type Tags = HashMap<usize, u32>;
 
 impl<C> CalcTree<C> {
     pub(crate) fn new() -> Self {
-        Self { nodes: Vec::new(), calcs: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            calcs: Vec::new(),
+            known_calcs: HashMap::new(),
+            retained: false,
+            in_second: false,
+            reserved: Vec::new(),
+            impure: Vec::new(),
+            tags: Tags::new(),
+        }
+    }
+
+    /// A tree that is laid out again as it changes. `before` is the one it takes the place of.
+    pub(crate) fn retained(tags: Tags, before: Option<&Self>) -> Self {
+        let mut tree = Self { retained: true, tags, ..Self::new() };
+        if let Some(before) = before.filter(|before| before.calcs.len() <= MAX_KEPT_CALCS) {
+            // One value has the same handle in both, so that the styles with it are equal.
+            tree.calcs.clone_from(&before.calcs);
+            tree.known_calcs.clone_from(&before.known_calcs);
+        }
+        tree
+    }
+
+    /// The id that `tags` has for the element `el`.
+    pub(crate) fn tag<T>(&self, el: &T) -> Option<u32> {
+        self.tags.get(&(std::ptr::from_ref(el) as usize)).copied()
     }
 
     /// A handle for `pct`% + `px` to put in a style. Taffy needs it non-zero with its low 3 bits clear.
     pub(crate) fn calc(&mut self, pct: f32, px: f32) -> CalcHandle {
-        self.calcs.push((pct / 100.0, px));
-        CalcHandle::from_bits((self.calcs.len() as u64) << 3)
+        let next = self.calcs.len();
+        let at = if self.retained { *self.known_calcs.entry((pct.to_bits(), px.to_bits())).or_insert(next) } else { next };
+        if at == next {
+            self.calcs.push((pct / 100.0, px));
+        }
+        CalcHandle::from_bits((at as u64 + 1) << 3)
     }
 
     fn push(&mut self, style: Style, context: Option<C>) -> NodeId {
@@ -59,6 +123,8 @@ impl<C> CalcTree<C> {
             children: Vec::new(),
             hoisted: Vec::new(),
             context,
+            second: None,
+            hands_up: false,
         });
         NodeId::from(self.nodes.len() - 1)
     }
@@ -94,9 +160,174 @@ impl<C> CalcTree<C> {
     pub(crate) fn clear_caches_above(&mut self, id: NodeId) {
         let mut at = Some(id);
         while let Some(node) = at {
-            self.nodes[usize::from(node)].cache.clear();
-            at = self.nodes[usize::from(node)].parent;
+            let node = &mut self.nodes[usize::from(node)];
+            node.cache.clear();
+            node.second = None;
+            at = node.parent;
         }
+    }
+
+    pub(crate) fn context_mut(&mut self, id: NodeId) -> Option<&mut C> {
+        self.nodes[usize::from(id)].context.as_mut()
+    }
+
+    /// Gives the boxes with a scroll bar the style they had before it.
+    pub(crate) fn unreserve(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.reserved)
+            .into_iter()
+            .map(|(id, style)| {
+                self.nodes[usize::from(id)].style = style;
+                id
+            })
+            .collect()
+    }
+
+    /// Notes that the box `id` gets room for a scroll bar in the next pass, with `style`.
+    pub(crate) fn reserve(&mut self, id: NodeId, style: Style) {
+        let before = std::mem::replace(&mut self.nodes[usize::from(id)].style, style);
+        self.reserved.push((id, before));
+    }
+
+    /// Before a retained tree is laid out: drops the caches that depend on more than their key, as it would start without them
+    /// if it were new. A box with a height in percent is measured against its parent's height, which the key of a measure
+    /// leaves out. A block in a block is laid out around the floats beside it.
+    fn drop_impure(&mut self) {
+        let mut impure = std::mem::take(&mut self.impure);
+        impure.clear();
+        impure.resize(self.nodes.len(), false);
+        for at in 0..self.nodes.len() {
+            let node = &self.nodes[at];
+            let heights = [node.style.size.height.into_raw(), node.style.min_size.height.into_raw(), node.style.max_size.height.into_raw()];
+            let is_block = |node: &Node<C>| node.style.display == Display::Block;
+            if heights.iter().any(|height| height.uses_percentage())
+                || (is_block(node) && node.parent.is_some_and(|parent| is_block(&self.nodes[usize::from(parent)])))
+            {
+                let mut next = Some(NodeId::from(at));
+                while let Some(id) = next.filter(|id| !std::mem::replace(&mut impure[usize::from(*id)], true)) {
+                    let node = &mut self.nodes[usize::from(id)];
+                    node.cache.clear();
+                    node.second = None;
+                    next = node.parent;
+                }
+            }
+        }
+        self.impure = impure;
+    }
+
+    /// Starts a layout of the whole tree, before its scroll bars are known.
+    pub(crate) fn start_first(&mut self) {
+        if self.retained {
+            self.drop_impure();
+        }
+    }
+
+    /// Starts the second pass of a layout, in which the boxes of `reserved` have their bar. `last` are those that had it in the
+    /// last layout. The boxes from them up are laid out again and the rest keeps its cache. A retained tree keeps the caches
+    /// of the two passes apart, so that the next layout finds both.
+    pub(crate) fn start_second(&mut self, root: NodeId, last: &[NodeId]) {
+        let now: Vec<NodeId> = self.reserved.iter().map(|(id, _)| *id).collect();
+        if !self.retained {
+            now.into_iter().for_each(|id| self.clear_caches_above(id));
+            return;
+        }
+        // A box that got its bar or lost it, and what is around it, has nothing to keep from the last second pass.
+        for &id in now.iter().filter(|id| !last.contains(id)).chain(last.iter().filter(|id| !now.contains(id))) {
+            let mut at = Some(id);
+            while let Some(node) = at {
+                self.nodes[usize::from(node)].second = None;
+                at = self.nodes[usize::from(node)].parent;
+            }
+        }
+        let mut barred = vec![false; self.nodes.len()];
+        for id in now {
+            let mut at = Some(id);
+            while let Some(node) = at.filter(|id| !std::mem::replace(&mut barred[usize::from(*id)], true)) {
+                at = self.nodes[usize::from(node)].parent;
+            }
+        }
+        let first_time = last.is_empty();
+        let mut left = vec![(root, first_time)];
+        while let Some((id, copy)) = left.pop() {
+            let at = usize::from(id);
+            let node = &mut self.nodes[at];
+            // An impure box answers in the second pass with what the first one left, so all of its subtree is as that left it.
+            let copy = !barred[at] && (copy || self.impure[at]);
+            if copy {
+                node.second = Some(Box::new(Pass { cache: node.cache.clone(), unrounded: node.unrounded }));
+            } else if node.second.is_none() {
+                node.second = Some(Box::new(Pass { cache: Cache::new(), unrounded: node.unrounded }));
+            }
+            left.extend(node.children.iter().map(|child| (*child, copy || first_time)));
+        }
+        self.in_second = true;
+    }
+
+    /// Drops what a second pass left, for a layout that needed none.
+    pub(crate) fn forget_second(&mut self) {
+        self.nodes.iter_mut().for_each(|node| node.second = None);
+    }
+    /// Takes the caches of `before`, the tree this one replaces, for each box whose subtree is the same in both, by `same` for
+    /// the contexts, which moves what the last layout left in one. Neither tree has room for scroll bars. Returns the boxes of `reserved`, ids of `before`, in this tree.
+    pub(crate) fn adopt(
+        &mut self,
+        root: NodeId,
+        mut before: Self,
+        before_root: NodeId,
+        reserved: &[NodeId],
+        same: fn(&mut C, &mut C) -> bool,
+    ) -> Vec<NodeId> {
+        let mut taken = vec![None; before.nodes.len()];
+        self.adopt_box(root, &mut before, before_root, &mut taken, same);
+        reserved.iter().filter_map(|id| taken[usize::from(*id)]).collect()
+    }
+
+    /// `adopt` for one box. Returns whether its subtree was the same, and so has the caches it had. `taken` says of each box
+    /// of `before` which one it was compared with, if any.
+    fn adopt_box(
+        &mut self,
+        id: NodeId,
+        before: &mut Self,
+        old: NodeId,
+        taken: &mut [Option<NodeId>],
+        same: fn(&mut C, &mut C) -> bool,
+    ) -> bool {
+        let (at, was) = (usize::from(id), usize::from(old));
+        if taken[was].is_some() {
+            return false;
+        }
+        taken[was] = Some(id);
+        let (children, others) = (std::mem::take(&mut self.nodes[at].children), std::mem::take(&mut before.nodes[was].children));
+        let shared = children.len().min(others.len());
+        // A list that lost or got an item is the same up to it and from it on.
+        let mut front = 0;
+        while front < shared && self.adopt_box(children[front], before, others[front], taken, same) {
+            front += 1;
+        }
+        let mut back = 0;
+        while back < shared - front
+            && self.adopt_box(children[children.len() - 1 - back], before, others[others.len() - 1 - back], taken, same)
+        {
+            back += 1;
+        }
+        for middle in front..shared - back {
+            self.adopt_box(children[middle], before, others[middle], taken, same);
+        }
+        let whole = front == children.len() && front == others.len();
+        self.nodes[at].children = children;
+        let (node, old) = (&mut self.nodes[at], &mut before.nodes[was]);
+        let same = whole
+            && !old.hands_up
+            && node.style == old.style
+            && match (&mut node.context, &mut old.context) {
+                (Some(context), Some(other)) => same(context, other),
+                (None, None) => true,
+                _ => false,
+            };
+        if same {
+            node.cache = std::mem::take(&mut old.cache);
+            (node.unrounded, node.second, node.hands_up) = (old.unrounded, old.second.take(), false);
+        }
+        same
     }
 
     pub(crate) fn layout(&self, id: NodeId) -> TaffyResult<&Layout> {
@@ -131,8 +362,9 @@ impl<C> CalcTree<C> {
         compute_root_layout(&mut view, root, available);
         // Boxes keep their fractional layout, as a browser does. Taffy rounds each box to whole px, which moves a text
         // line by up to half a px and puts its glyphs a device px off the browser's.
+        let in_second = std::mem::take(&mut view.tree.in_second);
         for node in view.tree.nodes.iter_mut() {
-            node.final_layout = node.unrounded;
+            node.final_layout = node.second.as_ref().filter(|_| in_second).map_or(node.unrounded, |second| second.unrounded);
         }
         Ok(())
     }
@@ -237,7 +469,11 @@ where
     }
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        self.tree.nodes[usize::from(node_id)].unrounded = *layout;
+        let node = &mut self.tree.nodes[usize::from(node_id)];
+        match &mut node.second {
+            Some(second) if self.tree.in_second => second.unrounded = *layout,
+            _ => node.unrounded = *layout,
+        }
     }
 
     fn compute_child_layout(&mut self, node_id: NodeId, inputs: LayoutInput) -> LayoutOutput {
@@ -272,15 +508,30 @@ where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, &[(f32, f32)]) -> LayoutOutput,
 {
     fn cache_get(&self, node_id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-        self.tree.nodes[usize::from(node_id)].cache.get(input)
+        let node = &self.tree.nodes[usize::from(node_id)];
+        match &node.second {
+            Some(second) if self.tree.in_second => second.cache.get(input),
+            _ => node.cache.get(input),
+        }
     }
 
     fn cache_store(&mut self, node_id: NodeId, input: &LayoutInput, layout_output: LayoutOutput) {
-        self.tree.nodes[usize::from(node_id)].cache.store(input, layout_output)
+        let node = &mut self.tree.nodes[usize::from(node_id)];
+        if input.run_mode == RunMode::PerformLayout {
+            node.hands_up = !layout_output.oof_candidates.is_empty();
+        }
+        match &mut node.second {
+            Some(second) if self.tree.in_second => second.cache.store(input, layout_output),
+            _ => node.cache.store(input, layout_output),
+        }
     }
 
     fn cache_clear(&mut self, node_id: NodeId) {
-        self.tree.nodes[usize::from(node_id)].cache.clear();
+        let node = &mut self.tree.nodes[usize::from(node_id)];
+        match &mut node.second {
+            Some(second) if self.tree.in_second => second.cache.clear(),
+            _ => node.cache.clear(),
+        };
     }
 }
 

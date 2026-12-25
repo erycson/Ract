@@ -13,10 +13,10 @@ use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::scrolling::{ScrollAction, ScrollAlign};
 use aura_core::{
     ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, LayoutHandler, PointerHandler, PointerKind, PointerSpan,
-    PointerSpec, ScrollViewProps, SelectInfo, Style, TextChangeHandler, TextInputProps, WindowEvent,
+    PointerSpec, ScrollViewProps, SelectInfo, Style, Tags, TextChangeHandler, TextInputProps, WindowEvent,
 };
 use aura_render::DisplayCommand;
-use ract_remote::tree::{self, Act, ActKind, Node, NodeId, Scroll, StyleId, Target, TreeStore, TreeUpdate};
+use ract_remote::tree::{self, Act, ActKind, Changes, Node, NodeId, Op, Scroll, StyleId, Target, TreeStore, TreeUpdate};
 use ract_remote::{ClientMsg, Event, InputEvent, Mirror, TextEdit, WireError};
 
 /// The acts sent and not yet answered, at most. The others wait for their turn.
@@ -72,16 +72,17 @@ fn crossing(target: Target, kind: &ActKind) -> Option<(Crossing, bool)> {
 /// One screen, from the first update of a connection on. See the module docs.
 pub struct TreeScreen {
     store: TreeStore,
-    /// The elements of the last screen built. They stay on screen while a new connection has sent none yet.
-    root: Element,
-    /// The update `root` was built from, and the one the last draw showed.
-    built: u64,
+    /// The screen of the last connection. It stays drawn while a new one has sent none yet.
+    last: Option<TreeStore>,
+    /// The update the last draw showed.
     shown: u64,
-    /// Whether `root` is behind the store, the edits or the images.
+    /// The nodes whose content the updates changed since the last draw, and whether they changed more than that.
+    changes: HashSet<NodeId>,
+    moved: bool,
+    /// Whether the last draw is behind the store or the edits, and whether it is behind the edits.
     stale: bool,
-    /// Whether `root` was built since the last layout.
-    fresh: bool,
-    /// The mirror's count of images when `root` was built.
+    edited: bool,
+    /// The mirror's count of images at the last draw.
     images: u64,
     /// Whether the next screen is another session's, so nothing of the interaction with the last one holds for it.
     renew: bool,
@@ -97,8 +98,7 @@ pub struct TreeScreen {
     unanswered: VecDeque<u64>,
     /// The edits the server has not answered, by the id of their input and in order. Those that wait are not here.
     edits: HashMap<String, Vec<(u64, TextEdit)>>,
-    /// The text each input of the last screen built shows: the server's, with the edits it has not answered made on it.
-    texts: HashMap<String, String>,
+    fields: Fields,
     /// The scroll views of the store's screen, once something asks after an update.
     views: Option<HashSet<String>>,
     /// Where the server was last told each scroll view stands, with how far the view could move here then (None before its
@@ -120,11 +120,12 @@ impl TreeScreen {
     pub fn new() -> Self {
         Self {
             store: TreeStore::default(),
-            root: Element::Fragment(Vec::new()),
-            built: 0,
+            last: None,
             shown: 0,
+            changes: HashSet::new(),
+            moved: false,
             stale: false,
-            fresh: true,
+            edited: false,
             images: 0,
             renew: false,
             frame: FrameState::new(),
@@ -135,7 +136,7 @@ impl TreeScreen {
             unheard: HashSet::new(),
             unanswered: VecDeque::new(),
             edits: HashMap::new(),
-            texts: HashMap::new(),
+            fields: Fields::default(),
             views: None,
             told: HashMap::new(),
             scroll_unanswered: None,
@@ -149,7 +150,10 @@ impl TreeScreen {
     /// input up to `input_seq`, and the acts numbered in `resent` go to it again; an edit whose act is in neither is lost, and
     /// is no longer shown. Any other session starts from nothing.
     pub fn begin(&mut self, resumed: bool, input_seq: u64, resent: &HashSet<u64>) {
-        self.store = TreeStore::default();
+        let last = std::mem::take(&mut self.store);
+        if last.root().is_some() {
+            self.last = Some(last);
+        }
         self.views = None;
         self.told.clear();
         self.scroll_unanswered = None;
@@ -173,7 +177,22 @@ impl TreeScreen {
     pub fn apply(&mut self, update: TreeUpdate) -> Result<(), WireError> {
         let acked = update.acked;
         let scrolls = update.scrolls.clone();
+        // An update of texts and the like leaves the scroll views as they are.
+        let is_view = |node: Option<&Node>| matches!(node, Some(Node::ScrollView { .. }));
+        let same_views = !update.reset
+            && update.ops.iter().all(|op| match op {
+                Op::Content { id, node } => !is_view(Some(node)) && !is_view(self.store.node(*id)),
+                Op::Splice { .. } => false,
+            });
         self.store.apply(update)?;
+        self.last = None;
+        let Changes { all, content, children } = self.store.take_changes();
+        self.moved |= all || !children.is_empty();
+        if self.moved {
+            self.changes.clear();
+        } else {
+            self.changes.extend(content);
+        }
         // Only the last ones are kept for a window that does not draw.
         self.scrolls.extend(scrolls.into_iter().filter(|scroll| scroll.seq > self.scroll_seq));
         self.scroll_seq = self.scrolls.last().map_or(self.scroll_seq, |scroll| scroll.seq);
@@ -181,8 +200,10 @@ impl TreeScreen {
         self.scrolls.drain(..over);
         // The server forgets where a view stood once a screen lacks it. The client keeps the place, so it tells it again if
         // the view comes back.
-        self.views = None;
-        if !self.told.is_empty() {
+        if !same_views {
+            self.views = None;
+        }
+        if !same_views && !self.told.is_empty() {
             let views = views_of(&mut self.views, &self.store);
             self.told.retain(|id, _| views.contains(id));
             let mut places = self.frame.interaction.scroll_offsets.borrow_mut();
@@ -217,6 +238,7 @@ impl TreeScreen {
             !edits.is_empty()
         });
         self.stale |= dropped;
+        self.edited |= dropped;
     }
 
     /// Whether the next draw shows something the last one did not, other than what `input` answers.
@@ -248,7 +270,7 @@ impl TreeScreen {
     /// The text the input `id` shows, if an edit of it has no answer yet.
     pub fn edited(&self, id: &str) -> Option<&str> {
         let waits = self.waiting.iter().any(|act| act.input.as_deref() == Some(id));
-        self.texts.get(id).filter(|_| waits || self.edits.contains_key(id)).map(String::as_str)
+        self.fields.texts.get(id).filter(|_| waits || self.edits.contains_key(id)).map(String::as_str)
     }
 
     /// Runs one event of the window against the last frame drawn, as the runner runs it. Returns whether to draw again, and
@@ -273,12 +295,13 @@ impl TreeScreen {
             }
         }
         self.stale |= edited;
+        self.edited |= edited;
         (redraw || edited, if edited { None } else { hint })
     }
 
     /// Makes the edit that gives the input `id` the text `new`, and shows it. Returns whether the input shows another text.
     fn edit(&mut self, target: Target, id: String, new: &str) -> bool {
-        let mut shown = self.texts.get(&id).cloned().unwrap_or_default();
+        let mut shown = self.fields.texts.get(&id).cloned().unwrap_or_default();
         let Some(edit) = TextEdit::between(&shown, new) else {
             return false;
         };
@@ -295,7 +318,7 @@ impl TreeScreen {
         if edited {
             // The next character edits this text, even with no draw between them.
             self.frame.set_input_value(&id, &shown);
-            self.texts.insert(id, shown);
+            self.fields.texts.insert(id, shown);
         }
         edited
     }
@@ -436,13 +459,14 @@ impl TreeScreen {
     /// Drops the acts that wait, as a client that keeps no input does while it is not connected. The inputs they edited go
     /// back to the text they had.
     pub fn discard(&mut self) {
-        self.stale |= self.waiting.iter().any(|act| act.input.is_some());
+        self.edited |= self.waiting.iter().any(|act| act.input.is_some());
+        self.stale |= self.edited;
         self.waiting.clear();
     }
 
     /// Draws the screen for a window of `size` device pixels at `scale`: the fonts that came in go to `text` first, then
-    /// layout and paint run as in a local window. With no change since the last draw only the paint runs. An error is a tree
-    /// that lacks a node or a style.
+    /// layout and paint run as in a local window. What changed since the last draw is put in the boxes that draw left, and
+    /// with no change only the paint runs. An error is a tree that lacks a node or a style.
     pub fn draw<T: FrameText>(
         &mut self,
         mirror: &mut Mirror,
@@ -450,8 +474,10 @@ impl TreeScreen {
         size: (u32, u32),
         scale: f32,
     ) -> Result<Vec<DisplayCommand>, WireError> {
-        if self.changed(mirror) {
-            self.build(mirror)?;
+        if self.store.root().is_some() && std::mem::take(&mut self.renew) {
+            let cursor = self.frame.interaction.cursor_pos;
+            self.frame = FrameState::new();
+            self.frame.interaction.cursor_pos = cursor;
         }
         {
             let mut inbox = self.frame.fonts.borrow_mut();
@@ -460,12 +486,30 @@ impl TreeScreen {
                 inbox.sans_family = Some(family);
             }
         }
-        let (mut commands, refocus) = self.lay_out(text, size, scale);
+        let scrolls = std::mem::take(&mut self.scrolls);
+        // The render has no root to make: it asks for the app's scrolls, as the app's root does in a local window, and
+        // registers the fonts.
+        let mut root = |cx: &mut aura_core::HookContext, _: f64, _: f64, _: f64| {
+            scrolls.iter().for_each(|scroll| cx.request_scroll(scroll.key, action_of(scroll)));
+            cx.mark_root_unchanged();
+            Element::Fragment(Vec::new())
+        };
+        self.frame.render(&mut root, text, size, scale);
+        if self.changed(mirror) || !self.frame.is_kept(size, scale) {
+            self.update(mirror, text, size, scale)?;
+        }
+        let (mut commands, refocus) = self.frame.lay_out_kept(text, size, scale);
         if refocus {
             // Focus moved while painting. The window draws again on its next redraw, so the screen does the same at once.
-            commands = self.lay_out(text, size, scale).0;
+            commands = self.frame.lay_out_kept(text, size, scale).0;
         }
-        self.shown = self.built;
+        if !scrolls.is_empty() {
+            // The server may have made the scrolls on a layout of its own, so it hears where each view stands here, moved or not.
+            let views = views_of(&mut self.views, &self.store);
+            for id in self.frame.interaction.scroll_offsets.borrow().keys().filter(|id| views.contains(*id)) {
+                self.told.insert(id.clone(), (f32::NAN, None));
+            }
+        }
         // An image whose pixels have not come, or that has none, keeps its box and draws nothing.
         commands.retain(|cmd| match cmd {
             DisplayCommand::Image { rgba, width, height, .. } => {
@@ -476,13 +520,10 @@ impl TreeScreen {
         Ok(commands)
     }
 
-    /// Builds the elements of the store's screen. Another session's first screen also gets a new interaction.
-    pub fn build(&mut self, mirror: &Mirror) -> Result<(), WireError> {
-        let Some(root) = self.store.root() else {
-            return Ok(());
-        };
-        // shortcut: every element is built again. An `Element` owns its children, so a cached one would be cloned as deep as it
-        // is built; upgrade when `Element` can share a subtree, and then the layout can keep it too.
+    /// Brings the boxes of the frame up to the store, the edits and the images: only those that changed, when what changed is
+    /// in nodes that stay where they are.
+    fn update<T: FrameText>(&mut self, mirror: &Mirror, text: &mut T, size: (u32, u32), scale: f32) -> Result<(), WireError> {
+        let store = self.last.as_ref().unwrap_or(&self.store);
         let mut edits: HashMap<&str, Vec<&TextEdit>> = HashMap::new();
         for (id, sent) in &self.edits {
             edits.insert(id, sent.iter().map(|(_, edit)| edit).collect());
@@ -492,47 +533,60 @@ impl TreeScreen {
                 edits.entry(id).or_default().push(edit);
             }
         }
-        let texts = RefCell::default();
-        let builder = Builder { store: &self.store, mirror, edits, texts: &texts, calls: &self.calls };
-        self.root = builder.element(root)?;
-        self.texts = texts.into_inner();
-        self.built = self.store.seq();
+        let shown = std::mem::take(&mut self.fields);
+        let builder = Builder { store, mirror, edits, fields: RefCell::new(shown), calls: &self.calls };
+        let mut ids = std::mem::take(&mut self.changes);
+        let mut patched = false;
+        if self.frame.is_kept(size, scale) && !std::mem::take(&mut self.moved) {
+            let fields = builder.fields.borrow();
+            if self.edited {
+                ids.extend(&fields.inputs);
+            }
+            if self.images != mirror.images_taken() {
+                ids.extend(&fields.images);
+            }
+            drop(fields);
+            let elements: Result<HashMap<u32, Element>, WireError> =
+                ids.into_iter().map(|id| Ok((id.0, builder.assemble(builder.node(id)?, Vec::new())?))).collect();
+            patched = self.frame.patch(elements?, text, size, scale);
+        }
+        if !patched {
+            // The fields are found again on the way.
+            builder.fields.take();
+            let root = store.root().map_or(Ok(Element::Fragment(Vec::new())), |root| builder.element(root))?;
+            let mut tags = Tags::with_capacity(store.len());
+            store.root().into_iter().for_each(|id| tag(store, id, &root, &mut tags));
+            self.frame.rebuild(&root, tags, text, size, scale);
+        }
+        self.shown = store.seq();
+        self.fields = builder.fields.into_inner();
         self.images = mirror.images_taken();
         self.stale = false;
-        self.fresh = true;
-        if std::mem::take(&mut self.renew) {
-            let cursor = self.frame.interaction.cursor_pos;
-            self.frame = FrameState::new();
-            self.frame.interaction.cursor_pos = cursor;
-        }
+        self.edited = false;
         Ok(())
-    }
-
-    fn lay_out<T: FrameText>(&mut self, text: &mut T, size: (u32, u32), scale: f32) -> (Vec<DisplayCommand>, bool) {
-        let fresh = std::mem::take(&mut self.fresh);
-        let scrolls = std::mem::take(&mut self.scrolls);
-        // The root is built above, so the render only says whether it is the last one, asks for the app's scrolls, as the app's
-        // root does in a local window, and registers the fonts.
-        let mut root = |cx: &mut aura_core::HookContext, _: f64, _: f64, _: f64| {
-            scrolls.iter().for_each(|scroll| cx.request_scroll(scroll.key, action_of(scroll)));
-            if !fresh {
-                cx.mark_root_unchanged();
-            }
-            Element::Fragment(Vec::new())
-        };
-        self.frame.render(&mut root, text, size, scale);
-        let drawn = self.frame.lay_out(&self.root, text, size, scale);
-        if !scrolls.is_empty() {
-            // The server may have made the scrolls on a layout of its own, so it hears where each view stands here, moved or not.
-            let views = views_of(&mut self.views, &self.store);
-            for id in self.frame.interaction.scroll_offsets.borrow().keys().filter(|id| views.contains(*id)) {
-                self.told.insert(id.clone(), (f32::NAN, None));
-            }
-        }
-        drawn
     }
 }
 
+/// Notes the id of each element that is a box of its own, from `element`, which is the node `id`, in.
+fn tag(store: &TreeStore, id: NodeId, element: &Element, tags: &mut Tags) {
+    let children = match element {
+        Element::Div { children, .. } | Element::Button { children, .. } => children,
+        Element::ScrollView(props) => &props.children,
+        Element::Fragment(items) => items,
+        Element::Background(inner, _) | Element::Measured(inner, _) | Element::Pointer(inner, _) | Element::Anchor(inner, _) => {
+            std::slice::from_ref(&**inner)
+        }
+        Element::Span { .. } | Element::Paragraph { .. } | Element::TextInput(_) | Element::Image(_) => &[],
+    };
+    // What a wrapper adds goes in the box of its child, which has the child's id.
+    if !matches!(
+        element,
+        Element::Fragment(_) | Element::Background(..) | Element::Measured(..) | Element::Pointer(..) | Element::Anchor(..)
+    ) {
+        tags.insert(std::ptr::from_ref(element) as usize, id.0);
+    }
+    store.children(id).iter().zip(children).for_each(|(id, child)| tag(store, *id, child, tags));
+}
 fn action_of(scroll: &Scroll) -> ScrollAction {
     let align = |align| match align {
         tree::ScrollAlign::Start => ScrollAlign::Start,
@@ -579,26 +633,44 @@ const _: () = assert!(size_of::<Element>() as u64 <= tree::ELEMENT_BYTES && size
 // The blocks a span and a host take are counted with room for the allocator's part and the host's closure.
 const _: () = assert!(size_of::<PointerSpan>() as u64 + 32 <= tree::SPAN_BYTES && size_of::<PointerSpec>() as u64 + 128 <= tree::HOST_BYTES);
 
+/// The nodes of the last screen drawn that change with more than the store.
+#[derive(Default)]
+struct Fields {
+    /// The text each input shows, by the input's id: the server's, with the edits it has not answered made on it.
+    texts: HashMap<String, String>,
+    inputs: Vec<NodeId>,
+    /// The images, whose pixels may come after them.
+    images: Vec<NodeId>,
+}
+
 /// Turns the nodes of a store back into the elements they were made of.
 struct Builder<'a> {
     store: &'a TreeStore,
     mirror: &'a Mirror,
     /// The edits to make on the server's text of an input, by its id and in order.
     edits: HashMap<&'a str, Vec<&'a TextEdit>>,
-    /// The text of each input built.
-    texts: &'a RefCell<HashMap<String, String>>,
+    fields: RefCell<Fields>,
     calls: &'a Calls,
 }
 
 impl Builder<'_> {
     fn element(&self, id: NodeId) -> Result<Element, WireError> {
-        let node = self.store.node(id).ok_or(WireError::BadTree("a node the tree does not have"))?;
+        let node = self.node(id)?;
+        match node {
+            Node::TextInput { .. } => self.fields.borrow_mut().inputs.push(id),
+            Node::Image(_) | Node::Background { .. } => self.fields.borrow_mut().images.push(id),
+            _ => (),
+        }
         let below = self.store.children(id);
         let mut children = Vec::with_capacity(below.len());
         for child in below {
             children.push(self.element(*child)?);
         }
         self.assemble(node, children)
+    }
+
+    fn node(&self, id: NodeId) -> Result<&Node, WireError> {
+        self.store.node(id).ok_or(WireError::BadTree("a node the tree does not have"))
     }
 
     /// The element of `node`, whose children are built. It is apart from the walk so that a deep tree takes little stack.
@@ -677,7 +749,7 @@ impl Builder<'_> {
     fn text(&self, id: &str, value: &str) -> String {
         let edits = self.edits.get(id).into_iter().flatten();
         let text = edits.fold(value.to_string(), |text, edit| edit.apply(&text));
-        self.texts.borrow_mut().insert(id.to_string(), text.clone());
+        self.fields.borrow_mut().texts.insert(id.to_string(), text.clone());
         text
     }
 

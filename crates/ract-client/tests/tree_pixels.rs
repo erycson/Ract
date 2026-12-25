@@ -310,7 +310,7 @@ fn time_the_client(name: &str, first: &[Vec<u8>], click: &[Vec<u8>]) {
     }
     let whole = whole_screen(&tree);
     print_weights(name, first.iter().chain(click));
-    let mut times: [Vec<Duration>; 8] = Default::default();
+    let mut times: [Vec<Duration>; 6] = Default::default();
     for _ in 0..RUNS {
         let mut remote = Remote::new(size, scale);
         for bytes in first.iter().filter(|bytes| !is_tree(bytes)) {
@@ -321,14 +321,11 @@ fn time_the_client(name: &str, first: &[Vec<u8>], click: &[Vec<u8>]) {
             receive(&mut remote.screen, &mut remote.mirror, bytes);
             times[at].push(start.elapsed());
             let start = Instant::now();
-            remote.screen.build(&remote.mirror).unwrap();
+            let commands = remote.draw(size, scale);
             times[at + 1].push(start.elapsed());
             let start = Instant::now();
-            let commands = remote.draw(size, scale);
-            times[at + 2].push(start.elapsed());
-            let start = Instant::now();
             remote.renderer.render(&commands, Color::WHITE);
-            times[at + 3].push(start.elapsed());
+            times[at + 2].push(start.elapsed());
         };
         step(&mut remote, &whole, 0);
         // The updates of the click may name nodes of the screens before the last, so they follow the ones the server sent.
@@ -340,22 +337,22 @@ fn time_the_client(name: &str, first: &[Vec<u8>], click: &[Vec<u8>]) {
         remote.renderer.render(&commands, Color::WHITE);
         for bytes in click {
             if is_tree(bytes) {
-                step(&mut remote, bytes, 4);
+                step(&mut remote, bytes, 3);
             } else {
                 receive(&mut remote.screen, &mut remote.mirror, bytes);
             }
         }
     }
     let updates: Vec<usize> = click.iter().filter(|bytes| is_tree(bytes)).map(Vec::len).collect();
-    let [a, b, c, d, e, f, g, h] = times;
+    let [a, b, c, d, e, f] = times;
     println!(
-        "TIME {name} tree first: {} bytes, apply {:.2} build {:.2} layout+commands {:.2} raster {:.2} ms",
-        whole.len(), median(a), median(b), median(c), median(d)
+        "TIME {name} tree first: {} bytes, apply {:.2} layout+commands {:.2} raster {:.2} ms",
+        whole.len(), median(a), median(b), median(c)
     );
     if !updates.is_empty() {
         println!(
-            "TIME {name} tree click: {updates:?} bytes, apply {:.2} build {:.2} layout+commands {:.2} raster {:.2} ms",
-            median(e), median(f), median(g), median(h)
+            "TIME {name} tree click: {updates:?} bytes, apply {:.2} layout+commands {:.2} raster {:.2} ms",
+            median(d), median(e), median(f)
         );
     }
 }
