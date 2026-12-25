@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs};
 use std::str::FromStr;
 
@@ -12,8 +11,9 @@ use crate::NetError;
 
 /// A server's host and port, and whether it is spoken to over TLS. It is read from `wss://host:port`, `ws://host:port`, or
 /// `host:port`, which is the same as `ws://`. An IPv6 address goes in brackets, with its zone after a `%` if it has one, as
-/// a link-local address does: `[fe80::1%3]:7878`, or the name of the interface where the system knows it. With a scheme the
-/// port may be left out, and is then the scheme's own (443 or 80).
+/// a link-local address does: the number of the interface, `[fe80::1%3]:7878`, or its name, `[fe80::1%eth0]:7878`. On Windows
+/// that is the name it is shown with, `[fe80::1%Ethernet 3]:7878`, or the one that the system made for it, `ethernet_32769`.
+/// With a scheme the port may be left out, and is then the scheme's own (443 or 80).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     /// With no brackets around an IPv6 address, and with its zone.
@@ -47,12 +47,22 @@ impl Endpoint {
         }
     }
 
-    /// Where to connect to: the address that was given, or those of the host name.
-    pub(crate) fn addresses(&self) -> io::Result<Vec<SocketAddr>> {
-        match self.addr {
-            Some(addr) => Ok(vec![addr]),
-            None => Ok((self.host.as_str(), self.port).to_socket_addrs()?.collect()),
+    /// Where to connect to: the address that was given, or those of the host name. The name of a zone is looked up each time, as
+    /// the number behind it may change.
+    pub(crate) fn addresses(&self) -> Result<Vec<SocketAddr>, NetError> {
+        if let Some(addr) = self.addr {
+            return Ok(vec![addr]);
         }
+        // The system's resolver does not take the names of zones on every system.
+        if let Some((ip, zone)) = self.host.split_once('%') {
+            if let Ok(ip) = ip.parse() {
+                let index = interface(zone).ok_or_else(|| {
+                    NetError::Address(format!("{}: this machine has no network interface {zone:?}", self.host))
+                })?;
+                return Ok(vec![SocketAddrV6::new(ip, self.port, 0, index).into()]);
+            }
+        }
+        Ok((self.host.as_str(), self.port).to_socket_addrs()?.collect())
     }
 
     /// What the WebSocket handshake asks for.
@@ -90,9 +100,44 @@ fn without_userinfo(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Whether `zone` may be what follows the `%` of an IPv6 address: the number of an interface, or its name.
+/// Whether `zone` may be what follows the `%` of an IPv6 address: the number of an interface, or its name, which on Windows is
+/// what a person has called it, such as `vEthernet (Default Switch)`.
 fn is_zone(zone: &str) -> bool {
-    !zone.is_empty() && zone.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    !zone.is_empty() && zone.trim() == zone && !zone.chars().any(|c| c.is_control() || matches!(c, '%' | '[' | ']'))
+}
+
+/// The number of this machine's network interface that is called `name`.
+#[cfg(windows)]
+fn interface(name: &str) -> Option<u32> {
+    use windows::core::{HSTRING, PCSTR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        if_nametoindex, ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
+    };
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let (mut luid, mut index) = (NET_LUID_LH::default(), 0);
+    // SAFETY: the name outlives the call, and what the calls write to is this function's own.
+    let shown = unsafe {
+        ConvertInterfaceAliasToLuid(&HSTRING::from(name), &mut luid).is_ok()
+            && ConvertInterfaceLuidToIndex(&luid, &mut index).is_ok()
+    };
+    if !shown {
+        let name = std::ffi::CString::new(name).ok()?;
+        // SAFETY: the name ends in a zero, and outlives the call.
+        index = unsafe { if_nametoindex(PCSTR(name.as_ptr().cast())) };
+    }
+    (index != 0).then_some(index)
+}
+
+#[cfg(unix)]
+fn interface(name: &str) -> Option<u32> {
+    extern "C" {
+        fn if_nametoindex(name: *const std::ffi::c_char) -> std::ffi::c_uint;
+    }
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: the name ends in a zero, and outlives the call.
+    let index = unsafe { if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
 }
 
 /// Whether `host` is an IPv6 address, with or without a zone.
@@ -209,6 +254,10 @@ mod tests {
         // A zone may be the name of an interface, which the system knows.
         let named: Endpoint = "wss://[fe80::1%eth0]:1".parse().unwrap();
         assert_eq!(named.host(), "fe80::1%eth0");
+        let shown: Endpoint = "[fe80::1%vEthernet (Default Switch)]:1".parse().unwrap();
+        assert_eq!(shown.host(), "fe80::1%vEthernet (Default Switch)");
+        let error = "[fe80::1%no such 7]:1".parse::<Endpoint>().unwrap().addresses().unwrap_err().to_string();
+        assert!(error.contains("no network interface \"no such 7\""), "{error}");
         // The certificate is for the address: the zone means something only on this machine. So does the request.
         assert_eq!(named.server_name().unwrap(), ServerName::try_from("fe80::1").unwrap());
         assert_eq!(named.request_url(), "wss://[fe80::1]:1/");

@@ -15,7 +15,7 @@ mod common;
 mod peer;
 
 use std::io::{self, ErrorKind, Read};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::{FromRawSocket, RawSocket};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -361,24 +361,41 @@ fn interface_name(index: u32) -> Option<String> {
     found.then(|| String::from_utf8_lossy(&name[..end]).into_owned())
 }
 
-/// An endpoint takes the name for a zone. Whether it connects is up to the system's resolver, which on Windows takes the
-/// number of an interface and not the name that `if_indextoname` gives it.
+/// The name that the interface `index` is shown with, such as `Ethernet 3`.
+fn interface_alias(index: u32) -> Option<String> {
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn ConvertInterfaceIndexToLuid(index: u32, luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToAlias(luid: *const u64, alias: *mut u16, length: usize) -> u32;
+    }
+    let (mut luid, mut alias) = (0, [0u16; 257]);
+    // SAFETY: a NET_LUID is 64 bits, and the length is that of the buffer.
+    let found = unsafe {
+        ConvertInterfaceIndexToLuid(index, &mut luid) == 0
+            && ConvertInterfaceLuidToAlias(&luid, alias.as_mut_ptr(), alias.len()) == 0
+    };
+    let end = alias.iter().position(|unit| *unit == 0)?;
+    found.then(|| String::from_utf16_lossy(&alias[..end]))
+}
+
 #[test]
-fn a_zone_given_by_the_name_of_the_interface_connects_where_the_system_knows_it() {
+fn a_zone_given_by_either_name_of_the_interface_connects_and_an_unknown_one_is_refused() {
     let Some(bind @ SocketAddr::V6(v6)) = machine().link_local.first().copied() else {
         return skip("link-local IPv6 address");
     };
     let Some(name) = interface_name(v6.scope_id()) else { return skip("name for the interface") };
     common::ISOLATION.set(Some(ract_server::Isolation::Thread));
     let addr = start(bind, common::options());
-    let written = format!("ws://[{}%{name}]:{}", v6.ip(), addr.port());
-    let endpoint: Endpoint = written.parse().expect("a zone that is a name");
-    if (endpoint.host(), endpoint.port()).to_socket_addrs().is_ok() {
-        a_session(Target::new(endpoint, None).unwrap());
-    } else {
-        let error = ract_net::Link::connect_to(&endpoint, None).err().expect("a name that is not known").to_string();
-        eprintln!("the system does not know the zone by its name: {error}");
+    let alias = interface_alias(v6.scope_id()).expect("the name that the interface is shown with");
+    let zoned = |zone: &str| {
+        let endpoint: Endpoint = format!("ws://[{}%{zone}]:{}", v6.ip(), addr.port()).parse().expect("a zone that is a name");
+        Target::new(endpoint, None).unwrap()
+    };
+    for zone in [&name, &alias] {
+        a_session(zoned(zone));
     }
+    let error = refused(zoned("no_such_interface"));
+    assert!(error.contains("no network interface \"no_such_interface\""), "{error}");
 }
 
 /// Whether the server closes `stream`, to which it sends nothing, within `time`.

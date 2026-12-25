@@ -1048,6 +1048,11 @@ impl Client {
                 self.refused = Some(message.clone());
                 return Err(message);
             }
+            // Once there was a session the interface has only gone for now, as one that is unplugged has.
+            Err(Failed::NoAddress(message)) if !self.had_session => {
+                self.refused = Some(message.clone());
+                return Err(message);
+            }
             Err(failed) => self.attempt_failed(failed),
         }
         Ok(())
@@ -1164,6 +1169,8 @@ enum Failed {
     Unchecked,
     /// To be tried again too: the server closed the connection before it said anything.
     Busy,
+    /// To be tried again only if the server was reached before: its address is none on this machine.
+    NoAddress(String),
     Refused(String),
 }
 
@@ -1197,8 +1204,8 @@ fn failed_to_connect(e: NetError, target: &Target) -> Failed {
         NetError::Certificate(_)
         | NetError::PeerSpeaksTls
         | NetError::PeerSpeaksPlain
-        | NetError::TlsConfig(_)
-        | NetError::Address(_) => Failed::Refused(e.to_string()),
+        | NetError::TlsConfig(_) => Failed::Refused(e.to_string()),
+        NetError::Address(_) => Failed::NoAddress(e.to_string()),
         _ => Failed::Retry,
     }
 }

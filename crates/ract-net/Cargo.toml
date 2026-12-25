@@ -18,6 +18,8 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Threading",
