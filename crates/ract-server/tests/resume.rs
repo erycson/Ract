@@ -193,10 +193,36 @@ fn a_silent_client_is_dropped_by_the_heartbeat_and_its_session_waits_for_it() {
 
 /// The options with two users, whose credentials are `ana-secret` and `bia-secret`.
 fn with_users(test: &str) -> Options {
+    with_users_in(test).0
+}
+
+/// The same, and the file they are in.
+fn with_users_in(test: &str) -> (Options, std::path::PathBuf) {
     let isolation = common::ISOLATION.get();
     let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("users-{test}-{isolation:?}"));
     std::fs::write(&file, "ana:ana-secret\nbia:bia-secret\n").expect("the file of credentials");
-    Options { auth: Auth::Tokens(file), ..options() }
+    (Options { auth: Auth::Tokens(file.clone()), ..options() }, file)
+}
+
+/// Nobody connects between the change of the file and the end of the session.
+fn a_session_that_waits_for_its_client_ends_when_the_credential_is_withdrawn() {
+    let (options, file) = with_users_in("withdrawn");
+    let addr = start(Options { reload_every: Duration::from_millis(200), ..options });
+    let (mut ana, hers) = Peer::connect_as(addr, "ana-secret", None).expect("a session");
+    ana.wait_for_text("Count 0");
+    let (mut bia, other) = Peer::connect_as(addr, "bia-secret", None).expect("a session");
+    bia.wait_for_text("Count 0");
+    drop((ana, bia));
+    thread::sleep(Duration::from_millis(500));
+
+    std::fs::write(&file, "ana:a-new-secret-of-ana\nbia:bia-secret\n").expect("the file of credentials");
+    thread::sleep(Duration::from_secs(2));
+    let refused = Peer::connect_as(addr, "ana-secret", Some(hers.token.clone())).err().expect("a session for the old secret");
+    assert!(refused.contains("401"), "{refused}");
+    let told = told_on_return(addr, "a-new-secret-of-ana", &hers.token);
+    assert!(told.ends_with("refused: your access was withdrawn"), "{told}");
+    let (_, back) = Peer::connect_as(addr, "bia-secret", Some(other.token)).expect("her session");
+    assert_eq!(back.resume, Resume::Resumed, "a session of another user ended");
 }
 
 fn a_session_is_resumed_by_its_user_and_is_not_there_for_another() {
@@ -315,6 +341,7 @@ fn an_app_without_authentication_has_no_user() {
 }
 
 in_both_isolations!(
+    a_session_that_waits_for_its_client_ends_when_the_credential_is_withdrawn,
     a_session_is_resumed_by_its_user_and_is_not_there_for_another,
     a_user_has_no_more_sessions_than_the_limit,
     a_client_that_was_away_when_its_session_ended_is_told_why_once,

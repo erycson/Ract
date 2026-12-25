@@ -23,7 +23,8 @@
 //!
 //! With `Options::tls` the server has a certificate and speaks TLS only. With `Options::auth` a client has to say who it is
 //! before it gets anything, and a session is resumed by the user who opened it and by no other; the app reads the name in
-//! `ract.user`. Without it, whoever can connect can run the app. The credentials stay in the server's own process: with
+//! `ract.user`. A session ends when its credential is withdrawn: the file of credentials no longer has it, or the login service,
+//! which is asked again every `auth_recheck`, refuses it. Without `auth`, whoever can connect can run the app. The credentials stay in the server's own process: with
 //! `Process` a session's process gets the name alone. An address may have only so many connections that have not said hello,
 //! and be refused only so many credentials in a while (`visitors`). That is no reason for a credential that can be guessed:
 //! many addresses have as many tries each. `serve` uses the listener it is given; the binary binds 127.0.0.1 unless told
@@ -39,7 +40,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use access::{Access, Denied};
+use access::{Access, Denied, Lease, WITHDRAWN};
 use pipe::Start;
 use ract_dom::session::Session;
 use ract_dom::{Fault, JsLimits, STACK_BYTES};
@@ -101,6 +102,8 @@ const FLOOD_OVER_AFTER: Duration = Duration::from_secs(1);
 /// The stack of a connection's thread when the session is in another process, and no JS runs here.
 const RELAY_STACK: usize = 1 << 20;
 
+/// How often the login service is asked again about the credential of a connected client, when no time is given.
+pub const DEFAULT_AUTH_RECHECK: Duration = Duration::from_secs(300);
 /// The clients served at once when no limit is given.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4;
 /// The connections of one address that may be without their hello at once, when no limit is given.
@@ -181,8 +184,14 @@ pub struct Options {
     /// needs `auth`.
     pub sessions_per_user: usize,
     /// How often the files of the server's certificate and of its credentials are looked at for a change, at most. They are
-    /// looked at when a client connects.
+    /// looked at when a client connects, and the file of credentials while there is a session that it opened, with a client or
+    /// waiting for one: a session whose credential is no longer in it ends.
     pub reload_every: Duration,
+    /// How often `Auth::Url` is asked again about the credential of a client that is connected. The session ends when the
+    /// service refuses it, and goes on when the service does not work. The credential is kept in memory for that until the
+    /// client is gone. A session that waits for its client is not asked about: the client shows its credential when it comes
+    /// back. 0 asks only when a client connects.
+    pub auth_recheck: Duration,
     /// How long a client has for the handshakes and its hello, all together. `None` is 10 s, or 45 s with `tls`: the client may
     /// say nothing for up to 30 s while its system verifies the certificate.
     pub hello_timeout: Option<Duration>,
@@ -260,6 +269,7 @@ impl Default for Options {
             auth_over_plain: false,
             sessions_per_user: 0,
             reload_every: access::DEFAULT_RELOAD_EVERY,
+            auth_recheck: DEFAULT_AUTH_RECHECK,
             hello_timeout: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             pending_per_ip: DEFAULT_PENDING_PER_IP,
@@ -479,8 +489,8 @@ impl Drop for Slot {
 }
 
 /// A connection handed to the parked session it resumes: the link, the slot it holds, and the largest file or message its
-/// client takes.
-type Handoff = (Link, Slot, usize);
+/// client takes, and what is held of its credential.
+type Handoff = (Link, Slot, usize, Lease);
 
 /// What a session's token is in the table.
 enum Entry {
@@ -555,12 +565,12 @@ impl Table {
 struct Shared {
     table: Mutex<Table>,
     options: Options,
-    access: Access,
+    access: Arc<Access>,
 }
 
 impl Shared {
     fn new(options: Options, access: Access) -> Self {
-        Self { table: Mutex::new(Table::default()), options, access }
+        Self { table: Mutex::new(Table::default()), options, access: Arc::new(access) }
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
@@ -710,6 +720,7 @@ struct Greeted {
     waiter: Arc<Waiter>,
     /// Who the client is: "" without authentication.
     user: String,
+    lease: Lease,
     size: (u32, u32, f32),
     resume: Option<Token>,
     /// The largest file or message sent to this client.
@@ -723,11 +734,15 @@ fn greet(stream: TcpStream, shared: &Shared, pending: &Pending) -> Result<Greete
     let deadline = Instant::now() + shared.options.hello_time();
     // A client that is nobody ends here, before anything is set aside for it.
     let mut why = None;
+    let mut lease = Lease::default();
     let accepted = if shared.access.is_restricted() {
         Link::accept_verified(stream, tls, deadline, |credential| {
             let nobody = || Denied::Nobody("the client sent no credential (HTTP 401)".to_string());
             match credential.ok_or_else(nobody).and_then(|credential| shared.access.user_of(credential, deadline)) {
-                Ok(user) => Verdict::User(user),
+                Ok(user) => {
+                    lease = shared.access.lease(credential.unwrap_or_default(), &user);
+                    Verdict::User(user)
+                }
                 Err(Denied::Nobody(e)) => {
                     // Counted before the client is told, so that what it does next finds it counted.
                     if let Some(line) = pending.unauthorized(Instant::now()) {
@@ -748,11 +763,11 @@ fn greet(stream: TcpStream, shared: &Shared, pending: &Pending) -> Result<Greete
         Link::accept_with(stream, tls, deadline).map(|link| (link, String::new()))
     };
     let (link, user) = accepted.map_err(|e| why.unwrap_or_else(|| (Notice::Unfinished, e.to_string())))?;
-    hello(link, user, deadline, shared.options.max_asset_bytes).map_err(|e| (Notice::Unfinished, e))
+    hello(link, user, lease, deadline, shared.options.max_asset_bytes).map_err(|e| (Notice::Unfinished, e))
 }
 
 /// Takes the client's `Hello`, which has to come by `deadline`.
-fn hello(mut link: Link, user: String, deadline: Instant, max_asset: usize) -> Result<Greeted, String> {
+fn hello(mut link: Link, user: String, lease: Lease, deadline: Instant, max_asset: usize) -> Result<Greeted, String> {
     let waiter = Arc::new(Waiter::new().map_err(|e| format!("nothing to wait on: {e}"))?);
     let (width, height, scale, resume, limit) = match first_message(&mut link, &waiter, deadline)? {
         ClientMsg::Hello { version, width, height, scale, resume, max_asset_bytes } => {
@@ -770,31 +785,32 @@ fn hello(mut link: Link, user: String, deadline: Instant, max_asset: usize) -> R
         ClientMsg::Act(_) => return Err("an act before the Hello".to_string()),
     };
     check_resize(width, height, scale).map_err(|e| e.to_string())?;
-    Ok(Greeted { link, waiter, user, size: (width, height, scale), resume, limit })
+    Ok(Greeted { link, waiter, user, lease, size: (width, height, scale), resume, limit })
 }
 
 /// Runs a connection from its client's `Hello` on, with either a new session or the parked one the token names.
 fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: Slot) -> Result<(), String> {
-    let Greeted { mut link, waiter, user, size: (width, height, scale), resume, limit } = greeted;
+    let Greeted { mut link, waiter, user, mut lease, size: (width, height, scale), resume, limit } = greeted;
     let mut kind = Resume::New;
     if let Some(Token(token)) = resume {
         // A token that does not resume is an expired session, which the client is told of and gets a new one for.
         kind = Resume::Expired;
         if token.len() == TOKEN_BYTES {
-            match shared.resume(&token, &user, (link, slot, limit)) {
+            match shared.resume(&token, &user, (link, slot, limit, lease)) {
                 Ok(()) => return Ok(()),
                 // The connection is dropped here, which closes it: the client tries again after a while.
                 Err((_, Found::Live)) => return Err("the session is in use by another connection".to_string()),
                 // The reason is kept until the client has it for certain: it asks again if this connection drops too.
-                Err(((mut link, _slot, _), Found::Ended(reason))) => {
+                Err(((mut link, _slot, ..), Found::Ended(reason))) => {
                     if refuse_and_drain(&mut link, &reason) {
                         shared.told(&token);
                     }
                     return Err("the session has ended, and the client is told why".to_string());
                 }
-                Err(((back_link, back_slot, _), Found::Unknown)) => {
+                Err(((back_link, back_slot, _, back_lease), Found::Unknown)) => {
                     link = back_link;
                     slot = back_slot;
+                    lease = back_lease;
                 }
             }
         }
@@ -809,7 +825,7 @@ fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: 
     let app = match runner {
         Runner::Process(pool) => {
             let start = Start { token: token.clone(), resume: kind, width, height, scale, user };
-            return supervisor::own((link, slot, limit), pool, start, shared);
+            return supervisor::own((link, slot, limit, lease), pool, start, shared);
         }
         Runner::Thread(app) => app,
     };
@@ -840,7 +856,7 @@ fn run_connection(greeted: Greeted, runner: &Runner, shared: &Shared, mut slot: 
         })?,
         (_, Some(why)) => return Err(format!("the client left while the app started: {why}")),
     };
-    own((link, slot, limit), waiter, session, first, token, kind, shared)
+    own((link, slot, limit, lease), waiter, session, first, token, kind, shared)
 }
 
 /// Runs `start` on this thread, which a session is pinned to, while another tends the connection: it pings, so that the
@@ -904,8 +920,8 @@ fn own(
     mut kind: Resume,
     shared: &Shared,
 ) -> Result<(), String> {
-    let (link, slot, mut limit) = connection;
-    let mut client = Client::new(link, &shared.options, Arc::clone(&waiter));
+    let (link, slot, mut limit, lease) = connection;
+    let mut client = Client::new(link, lease, shared, Arc::clone(&waiter));
     let mut slot = Some(slot);
     // The files the session has named to its client, which are the only ones it may ask for. It outlives a connection, as the
     // session does.
@@ -920,22 +936,36 @@ fn own(
         }
         // The connection is gone: its socket closes now, and it no longer counts against the connection limit while the
         // session waits.
-        drop(client);
+        let mut lease = client.leave();
         drop(slot.take());
         let Some(waiting) = shared.park(&token) else {
             return Ok(());
         };
-        let handoff = match waiting.recv_timeout(shared.options.park_for) {
-            Ok(handoff) => handoff,
-            Err(mpsc::RecvTimeoutError::Timeout) if shared.expired(&token) => match waiting.recv() {
-                Ok(handoff) => handoff,
-                Err(_) => return Ok(()),
-            },
-            Err(_) => return Ok(()),
+        // None for a time past what the clock counts to, which does not come.
+        let deadline = Instant::now().checked_add(shared.options.park_for);
+        let (link, new_slot, new_limit, lease) = loop {
+            let left = deadline.map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
+            match waiting.recv_timeout(left.min(lease.next_look())) {
+                Ok(handoff) => break handoff,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if shared.access.withdrawn(&mut lease) {
+                shared.bury(&token, WITHDRAWN);
+                // A client that came back at this very moment has its connection closed, asks again, and is told.
+                shared.expired(&token);
+                return Err(format!("a session without a client ended: {WITHDRAWN}"));
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                match shared.expired(&token).then(|| waiting.recv()) {
+                    Some(Ok(handoff)) => break handoff,
+                    _ => return Ok(()),
+                }
+            }
         };
-        client = Client::new(handoff.0, &shared.options, Arc::clone(&waiter));
-        slot = Some(handoff.1);
-        limit = handoff.2;
+        client = Client::new(link, lease, shared, Arc::clone(&waiter));
+        slot = Some(new_slot);
+        limit = new_limit;
         kind = Resume::Resumed;
     }
 }
@@ -990,7 +1020,7 @@ trait Transport {
     /// Whether the client's socket has taken everything queued.
     fn is_idle(&self) -> bool;
     fn service(&mut self) -> Result<(), Stop>;
-    /// Called on each turn of the session loop, for whoever watches that the app returns.
+    /// Called on each turn of the session loop, for whoever watches that the app returns, or that the client may stay.
     fn alive(&mut self) -> Result<(), Stop> {
         Ok(())
     }
@@ -1002,27 +1032,43 @@ trait Transport {
     fn refuse(&mut self, reason: &str);
 }
 
-/// A client's socket, with what keeps a client in its bounds: the heartbeat that finds it gone, and the message rate.
+/// A client's socket, with what keeps a client in its bounds: the heartbeat that finds it gone, the message rate, and the
+/// credential that may be withdrawn.
 struct Client {
     link: Link,
     heartbeat: Heartbeat,
     allowance: MessageAllowance,
     patience: Duration,
     waiter: Arc<Waiter>,
+    access: Arc<Access>,
+    lease: Lease,
     /// The reason the client was refused with, when it is not known to have read it.
     untold: Option<String>,
 }
 
 impl Client {
-    fn new(link: Link, options: &Options, waiter: Arc<Waiter>) -> Self {
+    fn new(link: Link, lease: Lease, shared: &Shared, waiter: Arc<Waiter>) -> Self {
+        let options = &shared.options;
         Self {
             link,
             heartbeat: options.heartbeat,
             allowance: MessageAllowance::new(options.max_message_rate),
             patience: options.flood_patience,
             waiter,
+            access: Arc::clone(&shared.access),
+            lease,
             untold: None,
         }
+    }
+
+    /// Whether the client's credential opens nothing any more. Asked on every turn of the loop that serves the client.
+    fn withdrawn(&mut self) -> bool {
+        self.access.withdrawn(&mut self.lease)
+    }
+
+    /// Closes the connection, and gives what is left of the client's credential while its session waits.
+    fn leave(self) -> Lease {
+        self.lease.parked()
     }
 
     /// Waits for the client, for the next thing the connection itself needs, for a wake, or for `limit`. With `read`
@@ -1030,7 +1076,8 @@ impl Client {
     fn wait_for(&mut self, read: bool, limit: Duration) {
         let refill = self.allowance.refill();
         let read = read && refill.is_none();
-        let limit = limit.min(self.link.next_beat(self.heartbeat, read)).min(refill.unwrap_or(limit));
+        let beat = self.link.next_beat(self.heartbeat, read);
+        let limit = limit.min(beat).min(refill.unwrap_or(limit)).min(self.lease.next_look());
         self.waiter.wait(Some((&self.link, read)), limit);
     }
 
@@ -1076,6 +1123,14 @@ impl Transport for Client {
 
     fn service(&mut self) -> Result<(), Stop> {
         self.link.service().map_err(|_| Stop::Dropped)
+    }
+
+    fn alive(&mut self) -> Result<(), Stop> {
+        if !self.withdrawn() {
+            return Ok(());
+        }
+        self.refuse(WITHDRAWN);
+        Err(Stop::Failed(WITHDRAWN.to_string()))
     }
 
     fn wait(&mut self, until: Option<Instant>) {

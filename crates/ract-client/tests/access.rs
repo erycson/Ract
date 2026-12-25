@@ -218,12 +218,54 @@ fn the_file_of_credentials_is_read_again_and_a_bad_one_is_not_taken() {
     std::fs::write(&tokens, "not a credential").unwrap();
     drop(connect_while(&mut open, with(addr.into(), "first-secret")));
     std::fs::write(&tokens, "ana:a-newer-secret").unwrap();
-    drop(connect_while(&mut open, with(addr.into(), "a-newer-secret")));
+    drop(connect(with(addr.into(), "a-newer-secret")));
     assert!(refused(with(addr.into(), "first-secret")).contains("401"));
 
-    // The session that the old one opened goes on.
-    click(&mut open);
-    wait_for(&mut open, "Count 1");
+    // The bad file ended nothing, and the new secret ends the session that the old one opened.
+    assert!(ended(&mut open).contains("your access was withdrawn"));
+}
+
+/// Why a session that is open ends for good.
+fn ended(client: &mut Client) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let error = loop {
+        match client.poll() {
+            Err(e) => break e,
+            Ok(_) => assert!(Instant::now() < deadline, "the session goes on"),
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(client.poll().expect_err("a final error"), error);
+    error
+}
+
+/// Polls `client` for `span`, in which its session must not end.
+fn stays(client: &mut Client, span: Duration) {
+    let end = Instant::now() + span;
+    while Instant::now() < end {
+        client.poll().expect("the session goes on");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Nobody connects after the file has changed: the sessions themselves have it read.
+fn a_user_taken_out_of_the_file_loses_the_open_session_and_the_others_keep_theirs() {
+    let folder = Folder::new("tokens-withdrawn");
+    let tokens = folder.0.join("tokens");
+    std::fs::write(&tokens, "ana:first-secret\nbia:second-secret\n").unwrap();
+    let options = Options { auth: Auth::Tokens(tokens.clone()), reload_every: Duration::from_secs(1), ..common::options() };
+    let addr = start(options);
+    let mut ana = connect(with(addr.into(), "first-secret"));
+    let mut bia = connect_while(&mut ana, with(addr.into(), "second-secret"));
+
+    std::fs::write(&tokens, "bia:second-secret\n").unwrap();
+    let began = Instant::now();
+    assert!(ended(&mut ana).contains("your access was withdrawn"));
+    assert!(began.elapsed() < Duration::from_secs(10), "after {:?}", began.elapsed());
+    stays(&mut bia, Duration::from_secs(2));
+    click(&mut bia);
+    wait_for(&mut bia, "Count 1");
+    assert!(refused(with(addr.into(), "first-secret")).contains("401"));
 }
 
 /// A login service. It says what `answer` makes of a credential: the status and the body, after a time. The requests it got
@@ -371,6 +413,44 @@ fn a_client_gets_its_session_once_the_login_service_is_back_and_an_outage_is_no_
     wait_for(&mut client, "Count 0");
 }
 
+fn a_login_service_is_asked_again_and_ends_the_session_of_a_credential_it_no_longer_takes() {
+    let now = Arc::new(Mutex::new("good"));
+    let answer = Arc::clone(&now);
+    let service = Service::start(move |_| login(*answer.lock().unwrap()));
+    let auth_recheck = Duration::from_secs(1);
+    let addr = start(Options { auth: Auth::Url(service.url.clone()), auth_recheck, ..common::options() });
+    let mut client = connect(with(addr.into(), "the-credential"));
+    let asked_past = |client: &mut Client, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while service.requests().len() <= count {
+            assert!(Instant::now() < deadline, "the service was not asked again");
+            stays(client, Duration::from_millis(20));
+        }
+    };
+    // It still takes it, and then does not work for a while, which ends nothing.
+    asked_past(&mut client, 1);
+    *now.lock().unwrap() = "broken";
+    asked_past(&mut client, service.requests().len() + 2);
+    click(&mut client);
+    wait_for(&mut client, "Count 1");
+
+    // The yes of less than 60 s ago is not used, here or for a new connection.
+    *now.lock().unwrap() = "forbidden";
+    assert!(ended(&mut client).contains("your access was withdrawn"));
+    assert!(refused(with(addr.into(), "the-credential")).contains("401"));
+    let asked = service.requests().len();
+    thread::sleep(auth_recheck * 3);
+    assert_eq!(service.requests().len(), asked, "a credential with no session is still asked about");
+}
+
+fn a_login_service_is_not_asked_again_when_that_is_off() {
+    let service = Service::start(login);
+    let options = Options { auth: Auth::Url(service.url.clone()), auth_recheck: Duration::ZERO, ..common::options() };
+    let mut client = connect(with(start(options).into(), "good"));
+    stays(&mut client, Duration::from_secs(2));
+    assert_eq!(service.requests().len(), 1);
+}
+
 /// Waits until the server closes `stream`, to which it sends nothing.
 fn wait_closed(mut stream: TcpStream) {
     stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -455,6 +535,9 @@ in_both_isolations!(
     a_client_gets_its_session_once_the_login_service_is_back_and_an_outage_is_no_wrong_credential,
     a_credential_of_the_file_opens_a_session_and_any_other_client_is_refused_for_good,
     the_file_of_credentials_is_read_again_and_a_bad_one_is_not_taken,
+    a_user_taken_out_of_the_file_loses_the_open_session_and_the_others_keep_theirs,
+    a_login_service_is_asked_again_and_ends_the_session_of_a_credential_it_no_longer_takes,
+    a_login_service_is_not_asked_again_when_that_is_off,
     a_pinned_certificate_serves_a_session_and_another_is_refused_for_good,
     an_authority_given_to_the_client_is_trusted_and_an_unknown_one_is_not,
     a_client_and_a_server_that_do_not_both_have_tls_say_so,

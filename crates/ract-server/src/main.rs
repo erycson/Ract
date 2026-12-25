@@ -16,7 +16,7 @@ const HELP: &str = "\
 ract-server: serves a Ract app to ract-client over WebSocket, with no window.
 
 Usage: ract-server <app-folder> [--addr ADDR] [--tls-cert PEM --tls-key PEM]
-                   [--auth-tokens FILE | --auth-url URL] [--auth-over-plain] [--sessions-per-user N]
+                   [--auth-tokens FILE | --auth-url URL [--auth-recheck S]] [--auth-over-plain] [--sessions-per-user N]
                    [--auth-failures-per-ip N] [--pending-per-ip N] [--max-connections N] [--park-secs S] [--max-parked N] [--pointer events|stream|tree]
                    [--assets SOURCE] [--asset PREFIX=SOURCE]... [--max-asset-mib N] [--max-message-rate N]
                    [--isolation process|thread] [--spare-workers N] [--session-memory-mib N] [--app-stall-secs S]
@@ -33,14 +33,20 @@ Options:
                         a client connects, at most every 30 s. The log has the SHA-256 that ract-client --tls-pin takes.
   --auth-tokens FILE    who may connect: a line name:secret for each client. Empty lines and those that start with # are left
                         out. A client sends its secret (ract-client --auth-file), and one with none of them is refused
-                        with HTTP 401. The file is read again when it changes, as the certificate is. A session that is
-                        open stays open.
+                        with HTTP 401. The file is read again when it changes, within 30 s while a session is open. The
+                        sessions of a name that is gone from it, or that has another secret, end then, and their clients
+                        are told that their access was withdrawn. A file that cannot be read, or has no credential in it, is
+                        not taken, and the log says so: give the last name another secret to shut it out.
   --auth-url URL        ask a login service who may connect, instead of a file: https://, or http:// on this machine. For each
                         client it gets a POST with the header Authorization: Bearer <credential>, and has 5 s to answer 200
                         with {\"user\": \"name\"}. With status 401 or 403 the client is refused with HTTP 401. Any other answer, or
                         none, is a service that does not work: the client gets HTTP 503, and tries again after a while. A
-                        credential that it took is not asked about again for 60 s.
+                        credential that it took is not asked about again for 60 s when a client connects.
                         In both the app finds the user's name in ract.user, and only that user can resume the session.
+  --auth-recheck S      seconds between two questions to the login service about the credential of a client that stays connected
+                        (default 300). When it answers 401 or 403 the session ends, and the client is told that its access
+                        was withdrawn. When it does not work the session goes on, and it is asked again after as long. 0 asks
+                        only when a client connects. Needs --auth-url.
   --auth-over-plain     take credentials without TLS on an address other than loopback, for a server behind a proxy that
                         has the TLS. Without it such a server does not start.
   --sessions-per-user N the sessions of one user at once, with those kept for a dropped client (default 0, no limit). A new one
@@ -142,6 +148,7 @@ fn run() -> Result<(), String> {
     let mut assets_default = Source::Server;
     let mut asset_rules: Vec<(String, Source)> = Vec::new();
     let (mut certificate, mut key) = (None, None);
+    let mut recheck = None;
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -162,6 +169,10 @@ fn run() -> Result<(), String> {
                 if std::mem::replace(&mut options.auth, Auth::Url(url)) != Auth::None {
                     return Err("give one of --auth-tokens and --auth-url, once".to_string());
                 }
+            }
+            "--auth-recheck" => {
+                let value = rest.next().ok_or("--auth-recheck needs a number of seconds")?;
+                recheck = Some(seconds("--auth-recheck", &value)?);
             }
             "--auth-over-plain" => options.auth_over_plain = true,
             "--sessions-per-user" => {
@@ -280,6 +291,12 @@ fn run() -> Result<(), String> {
         }
     }
     let folder = folder.ok_or("no app folder given")?;
+    if let Some(recheck) = recheck {
+        if !matches!(options.auth, Auth::Url(_)) {
+            return Err("--auth-recheck needs --auth-url".to_string());
+        }
+        options.auth_recheck = recheck;
+    }
     options.tls = match (certificate, key) {
         (Some(certificate), Some(key)) => Some(TlsFiles { certificate, key }),
         (None, None) => None,

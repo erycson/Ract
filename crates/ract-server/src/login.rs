@@ -65,6 +65,16 @@ impl Login {
         Ok(user)
     }
 
+    /// The same, always asked of the service. A credential that it no longer takes opens nothing from then on, however short a
+    /// while ago it did.
+    pub(crate) fn ask_again(&self, credential: &str, deadline: Instant) -> Result<String, Denied> {
+        let answer = self.ask(credential, deadline);
+        if let Err(Denied::Nobody(_)) = answer {
+            self.kept().0.remove(&hash(credential));
+        }
+        answer
+    }
+
     fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use ract_net::{Waiter, Waker};
 
 use crate::job::Job;
+use crate::access::{Lease, WITHDRAWN};
 use crate::pipe::{self, FromWorker, Init, Start, ToWorker, MAX_FROM_WORKER};
 use crate::profile::{Profile, Profiles};
 use crate::{clip, AppSpec, Client, Handoff, Options, Shared, Stop, Transport, EXIT_LOOK};
@@ -437,7 +438,7 @@ fn end(child: &mut Child) {
 /// Runs a new session in a worker for as long as it has a connection or a client that may come back. `handoff` is its first
 /// connection. Returns when the session ends for good.
 pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Result<(), String> {
-    let (link, slot, limit) = handoff;
+    let (link, slot, limit, lease) = handoff;
     let token = start.token.clone();
     // Declared before the worker, so that the slot is given back once its process has ended.
     let mut slot = Some(slot);
@@ -446,7 +447,7 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
     eprintln!("ract-server: a session starts in process {pid}");
     let mut connection = 1;
     let mut opening = ToWorker::Start { connection, limit: limit as u64, start };
-    let mut client = Client::new(link, &shared.options, Arc::clone(&worker.waiter));
+    let mut client = Client::new(link, lease, shared, Arc::clone(&worker.waiter));
     loop {
         worker.send(&opening).map_err(|e| e.to_string())?;
         let mut relay = Relay { connection, attached: false, relayed: 0, reported: 0, full_since: None };
@@ -466,12 +467,12 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
         }
         worker.send(&ToWorker::Detach).map_err(|e| e.to_string())?;
         // The socket closes now, and it no longer counts against the connection limit while the session waits.
-        drop(client);
+        let lease = client.leave();
         drop(slot.take());
-        let Some((link, new_slot, limit)) = wait_parked(&mut worker, connection, &token, shared)? else {
+        let Some((link, new_slot, limit, lease)) = wait_parked(&mut worker, connection, &token, lease, shared)? else {
             return Ok(());
         };
-        client = Client::new(link, &shared.options, Arc::clone(&worker.waiter));
+        client = Client::new(link, lease, shared, Arc::clone(&worker.waiter));
         slot = Some(new_slot);
         connection += 1;
         opening = ToWorker::Resume { connection, limit: limit as u64 };
@@ -479,7 +480,13 @@ pub fn own(handoff: Handoff, pool: &Pool, start: Start, shared: &Shared) -> Resu
 }
 
 /// Keeps a worker for its client, and returns the connection it comes back on, or None when it does not.
-fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shared) -> Result<Option<Handoff>, String> {
+fn wait_parked(
+    worker: &mut Worker,
+    connection: u64,
+    token: &[u8],
+    mut lease: Lease,
+    shared: &Shared,
+) -> Result<Option<Handoff>, String> {
     let Some(waiting) = shared.park(token) else {
         return Ok(None);
     };
@@ -497,6 +504,7 @@ fn wait_parked(worker: &mut Worker, connection: u64, token: &[u8], shared: &Shar
         }
         let ended = drain_parked(&worker.from, connection)
             .or_else(|| worker.over_memory().then(|| ParkedEnd::Told(OVER_MEMORY.to_string())))
+            .or_else(|| shared.access.withdrawn(&mut lease).then(|| ParkedEnd::Told(WITHDRAWN.to_string())))
             .or_else(|| worker.stalled(parked, stall).then(|| ParkedEnd::Told(STALLED.to_string())));
         if ended.is_none() && deadline.map_or(true, |deadline| Instant::now() < deadline) {
             continue;
@@ -583,6 +591,10 @@ impl Relay {
         let mut looked = Instant::now();
         let began = looked;
         loop {
+            if client.withdrawn() {
+                turn_away(client, worker, WITHDRAWN);
+                return Stop::Failed(WITHDRAWN.to_string());
+            }
             let busy = match self.up(client, worker).and_then(|up| Ok(self.down(client, worker)? || up)) {
                 Ok(busy) => busy,
                 Err(stop) => return stop,

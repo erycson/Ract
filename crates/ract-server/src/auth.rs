@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ring::digest::{digest, SHA256, SHA256_OUTPUT_LEN};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use zeroize::Zeroizing;
 
 /// How the server decides whose a client is. The client's credential is in the `Authorization: Bearer` header of its
 /// handshake, and one that is nobody's gets HTTP 401.
@@ -15,11 +16,13 @@ pub enum Auth {
     #[default]
     None,
     /// A file with a line `name:secret` for each credential. Empty lines and those that start with `#` are left out. It is read
-    /// again when it changes.
+    /// again when it changes, and a session whose name is gone from it, or has another secret, ends. One with no credential in
+    /// it is taken for a mistake and not read.
     Tokens(PathBuf),
     /// The address of a login service, `https://`, or `http://` on this machine. It gets a `POST` with the client's credential in
     /// the same header, and has 5 s to answer 200 with `{"user": "name"}`. Status 401 or 403 refuses the client with 401. After
-    /// any other answer, or none, the client gets 503 and tries again later. A credential that it took is not asked about again for 60 s.
+    /// any other answer, or none, the client gets 503 and tries again later. A credential that it took is not asked about again for 60 s
+    /// when its client connects anew. While the client is connected it is, every `Options::auth_recheck`.
     Url(String),
 }
 
@@ -37,6 +40,25 @@ const MAX_USER_BYTES: usize = 256;
 /// Whether `name` may be a user's: it is shown to people and put in the log.
 pub(crate) fn is_user(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_USER_BYTES && !name.chars().any(char::is_control)
+}
+
+/// A credential kept to be shown again. It is wiped when it is dropped, and is in no `Debug`.
+pub(crate) struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub(crate) fn new(credential: &str) -> Self {
+        Self(Zeroizing::new(credential.to_string()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret")
+    }
 }
 
 /// The credentials of a file.
@@ -94,6 +116,11 @@ impl Tokens {
         self.0.len()
     }
 
+    /// Whether the credential with this hash is still the one of `user`.
+    pub(crate) fn has(&self, hash: &Hash, user: &str) -> bool {
+        self.0.iter().any(|(known, name)| known == hash && name == user)
+    }
+
     /// Whose `credential` is. The time it takes tells nothing about the secrets, nor about which one it is: every hash is
     /// compared whole.
     pub(crate) fn user_of(&self, credential: &str) -> Option<String> {
@@ -140,5 +167,6 @@ mod tests {
             assert!(!error.contains("hush"), "{error}");
         }
         assert!(!format!("{:?}", Tokens::parse("ana:hush").unwrap()).contains("hush"));
+        assert!(!format!("{:?}", Secret::new("hush")).contains("hush"));
     }
 }
