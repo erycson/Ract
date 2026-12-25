@@ -414,27 +414,38 @@ impl RenderState {
         };
         // The hover style is the cascade with the element's own hover state forced on, from the pre-cascade base so
         // inherit and currentColor resolve as they do normally. Only Div and Button carry it. The inline flag is read
-        // here, after the adjustments above: an inline box takes none, because a paragraph's runs need hover_style None,
-        // and a blockified flex child keeps its hover style. The runs of an inline element carry its hover styles instead,
-        // by way of the pointer wrapper below.
-        // shortcut: an inline box that joins no paragraph (beside an image or an input) gets no hover paint, upgrade when paragraph runs can hold atoms.
+        // here, after the adjustments above: an inline box that joins a paragraph takes none, because its runs carry the
+        // hover styles instead, by way of the pointer wrapper below. A blockified flex child, and an inline element that
+        // is a box of its own (padding, an image inside), keep their hover style.
         // shortcut: the hover styles are cut from the cascade alone, so layout-only adjustments (grid fill, spans) are absent from them; paint reads only paint fields from them, upgrade when paint reads layout fields.
-        let joins_runs = match &element {
+        let inline = match &element {
             Element::Span { style, .. } | Element::Div { style, .. } | Element::Button { style, .. } => {
                 style.inline && style.display != aura_layout::DisplayMode::None
             }
             _ => false,
         };
+        let joins_runs = inline && in_paragraph(&element);
         let mut run_hover = hover_base.filter(|_| joins_runs).map(|base| {
             Rc::new(InlineHover { base, hovered: hover.hovered.clone(), within: hover.within.clone() })
         });
-        if let Element::Div { style: final_style, hover_style: slot, ancestor_hover_style: within_slot, hover_anchor: anchor_slot, .. }
-        | Element::Button { style: final_style, hover_style: slot, ancestor_hover_style: within_slot, hover_anchor: anchor_slot, .. } = &mut element
+        // A lone text with box styles is a bare Span, which has no hover state, so it gets a box that has.
+        if !joins_runs && inline && (hover.hovered.is_some() || hover.within.is_some()) {
+            if let Element::Span { style, text } = element {
+                let text = Element::span(Style { text_underline: style.text_underline, text_line_through: style.text_line_through, text_uppercase: style.text_uppercase, ..text_box(&style) }, text);
+                element = Element::div(style, None, vec![text]);
+            }
+        }
+        match &mut element {
+            Element::Div { style, children, .. } | Element::Button { style, children, .. } => paragraph_hovered(style, children),
+            Element::ScrollView(view) => paragraph_hovered(&view.style, &mut view.children),
+            _ => {}
+        }
+        if let Element::Div { hover_style: slot, ancestor_hover_style: within_slot, hover_anchor: anchor_slot, .. }
+        | Element::Button { hover_style: slot, ancestor_hover_style: within_slot, hover_anchor: anchor_slot, .. } = &mut element
         {
-            let inline = final_style.inline;
-            *slot = if inline { None } else { hover.hovered };
-            *within_slot = if inline { None } else { hover.within };
-            *anchor_slot = !inline && hover.anchor;
+            *slot = if joins_runs { None } else { hover.hovered };
+            *within_slot = if joins_runs { None } else { hover.within };
+            *anchor_slot = !joins_runs && hover.anchor;
         }
         if let Some(background) = background {
             element = Element::Background(Box::new(element), background);
@@ -793,6 +804,44 @@ fn table_col_width(props: &Object<'_>) -> Option<Val> {
     }
 }
 
+/// Whether an element can be part of the text of a paragraph.
+fn in_paragraph(element: &Element) -> bool {
+    let ctx = InlineCtx { style: Style::default(), on_click: None, pointer: Vec::new(), hover: Vec::new(), boxes: Vec::new() };
+    collect_runs(element, &ctx, &mut Vec::new())
+}
+
+/// Whether an element, or one inside it, hands `:hover` styles to the runs of a paragraph.
+fn has_run_hover(element: &Element) -> bool {
+    match element {
+        Element::Pointer(inner, spec) => spec.hover.is_some() || has_run_hover(inner),
+        Element::Measured(inner, _) | Element::Anchor(inner, _) => has_run_hover(inner),
+        Element::Div { children, .. } | Element::Button { children, .. } | Element::Fragment(children) => children.iter().any(has_run_hover),
+        _ => false,
+    }
+}
+
+/// Only a paragraph paints the `:hover` styles of an inline element. In a box that is not one, because an image or an
+/// input is beside the text or the box cannot be a paragraph, each such element becomes a paragraph of its own.
+fn paragraph_hovered(style: &Style, children: &mut [Element]) {
+    // An inline box that is all text joins the paragraph above it, so it stays as it is. An ellipsis needs a Span.
+    if style.text_overflow_ellipsis || (style.inline && children.iter().all(in_paragraph)) {
+        return;
+    }
+    for child in children {
+        if !has_run_hover(child) {
+            continue;
+        }
+        match inline_runs(style, std::slice::from_ref(child)) {
+            Some(runs) => *child = Element::Paragraph { style: text_box(style), runs, on_click: None },
+            None => {
+                if let Element::Fragment(items) = child {
+                    paragraph_hovered(style, items);
+                }
+            }
+        }
+    }
+}
+
 /// Block containers that lay their text-only content out as one paragraph.
 fn paragraph_allowed(tag: &str, style: &Style, is_ce: bool) -> bool {
     // shortcut: containers with transforms, clipping, opacity or an ::after box keep the atomic row, upgrade when Paragraph paints them.
@@ -1095,8 +1144,13 @@ fn push_run(runs: &mut Vec<InlineRun>, style: Style, text: &str, ctx: &InlineCtx
     if text.is_empty() {
         return;
     }
-    let text = if style.text_uppercase { text.to_uppercase() } else { text.to_string() };
     let hover = run_hover(&style, &ctx.hover);
+    // A run whose case a hover changes keeps the text as written, and the paragraph layout puts it in the case of the
+    // style it has then.
+    let changes_case = hover.as_deref().is_some_and(|hover| {
+        hover.styles.iter().chain(&hover.within).any(|hovered| hovered.text_uppercase != style.text_uppercase)
+    });
+    let text = if style.text_uppercase && !changes_case { text.to_uppercase() } else { text.to_string() };
     if let Some(last) = runs.last_mut() {
         if last.style == style && same_handler(&last.on_click, &ctx.on_click) && last.hover == hover && same_boxes(&last.boxes, &ctx.boxes) {
             let start = last.text.len();
@@ -1137,7 +1191,7 @@ fn run_hover(style: &Style, chain: &[(u64, Rc<InlineHover>)]) -> Option<Box<RunH
 
 /// Gives a run the text properties that `variant` changes from `base`, the style of one element around it, where the run
 /// still has the element's own. The innermost element's background is over any the run has.
-// shortcut: hover changes of text-transform, padding and border are not applied to a run, upgrade when runs carry them.
+// shortcut: a run has no padding or border, with the pointer on it or not, upgrade when the paragraph engine draws them.
 fn take_text(run: &mut Style, base: &Style, variant: &Style, innermost: bool) {
     macro_rules! take {
         ($($field:ident),*) => {$(
@@ -1147,7 +1201,7 @@ fn take_text(run: &mut Style, base: &Style, variant: &Style, innermost: bool) {
         )*};
     }
     take!(color, font_size, font_weight, line_height, letter_spacing, font_italic, text_underline, text_line_through);
-    take!(visibility_hidden, visibility_visible, opacity);
+    take!(visibility_hidden, visibility_visible, opacity, text_uppercase);
     let unset = run.background_color == base.background_color || run.background_color.a <= 0.01;
     if variant.background_color != base.background_color && (innermost || unset) {
         run.background_color = variant.background_color;

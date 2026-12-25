@@ -814,12 +814,12 @@ pub(crate) fn collect_commands(
                     let empty_slot = interaction.hover_slots && hover.is_some_and(may_paint);
                     if text_style.background_color.a > 0.01 || empty_slot {
                         if let Some(hover) = hover.filter(|_| interaction.hover_slots) {
-                            push_run_slots(ctx.commands, interaction, &run.style, hover, &ids, seg_rect, background);
+                            push_run_slots(ctx.commands, interaction, &runs_base[segment.run].style, hover, &ids, seg_rect, background);
                         }
                         ctx.commands.push(DisplayCommand::Quad { rect: seg_rect, style: background(text_style) });
                     }
                     if let Some(hover) = hover.filter(|_| interaction.hover_slots) {
-                        push_run_slots(ctx.commands, interaction, &run.style, hover, &ids, seg_rect, Style::clone);
+                        push_run_slots(ctx.commands, interaction, &runs_base[segment.run].style, hover, &ids, seg_rect, Style::clone);
                     }
                     ctx.commands.push(DisplayCommand::Text {
                         // One spare pixel: push_text wraps at the rect width, and measure and paint can round apart.
@@ -929,8 +929,8 @@ pub(crate) fn collect_commands(
 }
 
 /// The fields of a style that change how much room its text takes.
-fn font(style: &Style) -> (f32, u16, f32, f32) {
-    (style.font_size, style.font_weight, style.line_height, style.letter_spacing)
+fn font(style: &Style) -> (f32, u16, f32, f32, bool) {
+    (style.font_size, style.font_weight, style.line_height, style.letter_spacing, style.text_uppercase)
 }
 
 /// The hover id that the paragraph gave the element of `key`.

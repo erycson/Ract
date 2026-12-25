@@ -4283,6 +4283,19 @@ fn a_client_of_frames_hovers_a_run_without_the_server_unless_its_measure_changes
     assert!(inks(&mirror).iter().all(|run| !run.2), "{:?}", inks(&mirror));
 
     assert!(client(r#"a <b className="big">b</b> c"#).needs_pointer(), "only the server can measure the text again");
+    assert!(!client(r#"<div><span className="h">solo</span><input /></div>"#).needs_pointer());
+}
+
+#[test]
+fn a_hover_that_changes_the_case_of_a_run_is_left_to_the_server_of_frames() {
+    use ract_remote::{FrameSender, Mirror, ServerMsg};
+    let mut page = Page::new(".up:hover { text-transform: uppercase; }", r#"ReactDOM.createRoot(document.getElementById("root"))
+        .render(<p>a <b className="up">b</b> c</p>);"#);
+    page.frame.interaction.hover_slots = true;
+    let (commands, _) = page.frame.draw(&mut page.root, &mut SizedText, (400, 300), 1.0);
+    let mut mirror = Mirror::default();
+    mirror.apply(ServerMsg::Frame(FrameSender::default().update(&commands))).unwrap();
+    assert!(mirror.needs_pointer());
 }
 
 /// A page of `jsx` beside a block, whose elements with `ref={keep("name")}` are `globalThis.name`.
@@ -4339,4 +4352,112 @@ fn a_view_scrolls_to_an_inline_element_of_a_paragraph() {
     page.draw();
     assert_eq!(page.offset("s"), 40.0);
     rect_is(&mut page, "b", "50 0 40 20");
+}
+
+/// The texts of a frame with the pointer off the page, and then on the run that is `on` there.
+fn texts_over(jsx: &str, on: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut page = Page::new(
+        ".up:hover { text-transform: uppercase; } .down { text-transform: uppercase; } .down:hover { text-transform: none; }",
+        &format!(
+            r#"function App() {{ return <div>{jsx}<div>block</div></div>; }}
+            ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+        ),
+    );
+    let texts = |runs: Vec<(String, aura_core::ComputedRect, &str)>| runs.into_iter().map(|run| run.0).collect::<Vec<_>>();
+    let (x, y) = middle(&mut page, on);
+    let rest = texts(hovering(&mut page, 399.0, 299.0));
+    let over = texts(hovering(&mut page, x, y));
+    let again = texts(hovering(&mut page, 399.0, 299.0));
+    (rest, over, again)
+}
+
+#[test]
+fn a_hover_that_changes_the_case_of_a_run_changes_its_text() {
+    let (rest, over, again) = texts_over(r#"<p>a <b className="up">bb cc</b> d</p>"#, "bb cc");
+    assert_eq!(rest, ["a", "bb cc", "d", "block"]);
+    assert_eq!(over, ["a", "BB CC", "d", "block"]);
+    assert_eq!(again, rest);
+    let (rest, over, again) = texts_over(r#"<p>a <b className="down">bb cc</b> d</p>"#, "BB CC");
+    assert_eq!(rest, ["a", "BB CC", "d", "block"]);
+    assert_eq!(over, ["a", "bb cc", "d", "block"]);
+    assert_eq!(again, rest);
+}
+
+#[test]
+fn a_hover_that_changes_the_case_of_a_run_measures_its_paragraph_again() {
+    // Ten capital sharp ses take twice the room of the small ones, as they are written SS.
+    let mut page = Page::new(".up:hover { text-transform: uppercase; }", r#"function App() {
+            return <div><div style={{ width: 100 }}>aa <b className="up">ßßßßßßßßßß</b></div><div>block</div></div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#);
+    let at = |runs: &[(String, aura_core::ComputedRect, &'static str)], text: &str| {
+        runs.iter().find(|run| run.0 == text).unwrap_or_else(|| panic!("no {text:?} in {runs:?}")).1
+    };
+    let (x, y) = middle(&mut page, "ßßßßßßßßßß");
+    hovering(&mut page, x, y);
+    let rest = hovering(&mut page, 399.0, 299.0);
+    let run = at(&rest, "ßßßßßßßßßß");
+    let over = hovering(&mut page, run.x + 4.0, run.y + 4.0);
+    assert!(at(&over, "SSSSSSSSSSSSSSSSSSSS").width > run.width * 1.5, "{rest:?} {over:?}");
+}
+
+/// The frame with the pointer off the page, then on the run of `on`: every command, as text.
+fn box_hover(jsx: &str, on: &str) -> (Page, Vec<aura_render::DisplayCommand>) {
+    let mut page = Page::new(
+        ".h:hover { color: #ff0000; } .pill { padding: 4px; } .pill:hover { background-color: #00ff00; }\
+            .row:hover .t { color: #ff0000; } img { width: 20px; height: 20px; }",
+        &format!(
+            r#"function App() {{ return <div>{jsx}<div>block</div></div>; }}
+            ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#
+        ),
+    );
+    let (x, y) = middle(&mut page, on);
+    page.frame.input(&aura_core::WindowEvent::CursorMoved { x, y });
+    let (commands, _) = page.frame.draw(&mut page.root, &mut SizedText, (400, 300), 1.0);
+    (page, commands)
+}
+
+#[test]
+fn a_css_hover_applies_to_an_inline_element_beside_an_image_or_an_input() {
+    for jsx in [
+        r#"<div><span className="h">solo</span><input /></div>"#,
+        r#"<div><img src="x.png" /><span className="h">solo</span></div>"#,
+        r#"<div><img src="x.png" /><a className="h">solo</a></div>"#,
+        r#"<div><><span className="h">solo</span></><input /></div>"#,
+        r#"<div><span><b className="h">solo</b></span><input /></div>"#,
+        r#"<div style={{ overflow: "hidden" }}><span className="h">solo</span></div>"#,
+    ] {
+        let (mut page, _) = box_hover(jsx, "solo");
+        assert_eq!(inked(&mut page, "solo"), "solo:red", "{jsx}");
+        assert_eq!(inked(&mut page, "block"), "", "{jsx}");
+    }
+}
+
+#[test]
+fn a_boxed_inline_element_hovers_as_any_box() {
+    for jsx in [
+        r#"<div><span className="pill">solo</span><input /></div>"#,
+        r#"<p>a <span className="pill">solo</span> b</p>"#,
+        r#"<div><a className="pill">solo</a><input /></div>"#,
+    ] {
+        let green = |command: &aura_render::DisplayCommand| matches!(command, aura_render::DisplayCommand::Quad { style, .. } if style.background_color.g > 0.9 && style.background_color.r < 0.1);
+        let (mut page, over) = box_hover(jsx, "solo");
+        assert!(over.iter().any(green), "{jsx}");
+        page.frame.input(&aura_core::WindowEvent::CursorMoved { x: 399.0, y: 299.0 });
+        let (rest, _) = page.frame.draw(&mut page.root, &mut SizedText, (400, 300), 1.0);
+        assert!(!rest.iter().any(green), "{jsx}");
+    }
+}
+
+#[test]
+#[ignore = "a paragraph run has no padding or border, with the pointer on it or not: a span with them is a box of its own"]
+fn a_hover_that_adds_padding_to_a_run_of_a_paragraph_moves_the_text_after_it() {
+    let mut page = Page::new(".h:hover { padding: 0 8px; border: 1px solid #00ff00; }", r#"function App() {
+            return <p>a <span className="h">bb</span> cc</p>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#);
+    let (x, y) = middle(&mut page, "bb");
+    let after = |runs: Vec<(String, aura_core::ComputedRect, &str)>| runs.iter().find(|run| run.0 == "cc").expect("cc").1.x;
+    let rest = after(hovering(&mut page, 399.0, 299.0));
+    assert_eq!(after(hovering(&mut page, x, y)), rest + 18.0);
 }

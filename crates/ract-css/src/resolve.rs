@@ -11,7 +11,7 @@ use crate::{
     BIT_COLOR,
     BIT_FLEX_DIR, BIT_FONT_SIZE, BIT_FONT_STYLE, BIT_FONT_WEIGHT, BIT_MARGIN, BIT_MARGIN_BOTTOM, BIT_MARGIN_LEFT,
     BIT_MARGIN_RIGHT, BIT_MARGIN_TOP, BIT_MAX_WIDTH, BIT_PADDING, BIT_PADDING_BOTTOM,
-    BIT_PADDING_LEFT, BIT_PADDING_RIGHT, BIT_PADDING_TOP, BIT_TEXT_DECORATION,
+    BIT_PADDING_LEFT, BIT_PADDING_RIGHT, BIT_PADDING_TOP, BIT_TEXT_DECORATION, BIT_TEXT_TRANSFORM,
     BIT_CLEAR_BACKGROUND_IMAGE, BIT_CLEAR_SHADOW, BIT_COLOR_INHERIT, BIT_LINE_HEIGHT, BIT_LIST_POSITION, BIT_POSITION,
 };
 
@@ -113,6 +113,7 @@ pub fn apply_declarations_with_vars(
             "font-weight" => mask |= BIT_FONT_WEIGHT,
             "font-style" => mask |= BIT_FONT_STYLE,
             "text-decoration" => mask |= BIT_TEXT_DECORATION,
+            "text-transform" => mask |= BIT_TEXT_TRANSFORM,
             "position" => mask |= BIT_POSITION,
             "list-style" | "list-style-position" => mask |= BIT_LIST_POSITION,
             "line-height" => mask |= BIT_LINE_HEIGHT,
@@ -307,8 +308,8 @@ pub(crate) fn merge_rule(target: &mut Style, rule: &CssRule) {
     if (m & BIT_LIST_POSITION) != 0 { target.list_inside = src.list_inside; }
     if src.white_space_nowrap { target.white_space_nowrap = true; }
     if src.text_overflow_ellipsis { target.text_overflow_ellipsis = true; }
-    if src.text_uppercase { target.text_uppercase = true; }
     // A declaration that names the property decides it, even to clear it. Otherwise only a set flag is carried.
+    if (m & BIT_TEXT_TRANSFORM) != 0 { target.text_uppercase = src.text_uppercase; } else if src.text_uppercase { target.text_uppercase = true; }
     if (m & BIT_FONT_STYLE) != 0 { target.font_italic = src.font_italic; } else if src.font_italic { target.font_italic = true; }
     if (m & BIT_TEXT_DECORATION) != 0 {
         target.text_underline = src.text_underline;

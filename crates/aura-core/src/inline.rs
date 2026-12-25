@@ -208,6 +208,27 @@ fn pointer_areas(
     areas
 }
 
+/// The runs with `text-transform: uppercase` applied, and their pointer spans moved with the text. None when the text
+/// is already so: only a run whose case a hover changes keeps the text as written.
+fn uppercased(runs: &[InlineRun]) -> Option<Vec<InlineRun>> {
+    let pending = |run: &InlineRun| run.style.text_uppercase && run.text.chars().any(char::is_lowercase);
+    if !runs.iter().any(pending) {
+        return None;
+    }
+    let cased = |run: &InlineRun| {
+        let mut out = run.clone();
+        if pending(run) {
+            let moved = |end: usize| run.text[..end].to_uppercase().len();
+            out.text = run.text.to_uppercase();
+            for span in out.pointer.iter_mut() {
+                span.range = moved(span.range.start)..moved(span.range.end);
+            }
+        }
+        out
+    };
+    Some(runs.iter().map(cased).collect())
+}
+
 /// Lays out the runs in `max_width` (None never breaks). Measure and paint both call this.
 pub fn layout_paragraph(
     runs: &[InlineRun],
@@ -220,6 +241,8 @@ pub fn layout_paragraph(
         WrapMode::NoWrap | WrapMode::Pre => None,
     };
     let collapse = matches!(mode, WrapMode::Normal | WrapMode::NoWrap);
+    let cased = uppercased(runs);
+    let runs = cased.as_deref().unwrap_or(runs);
     let mut lines: Vec<Vec<Placed>> = Vec::new();
     let mut cur: Vec<Placed> = Vec::new();
     let mut cur_w = 0.0f32;

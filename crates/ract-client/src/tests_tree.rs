@@ -21,6 +21,9 @@ const CSS: &str = r#"
     input { width: 200px; height: 24px; }
     .hot:hover { color: #ff0000; }
     .big:hover { font-size: 32px; }
+    .up:hover { text-transform: uppercase; }
+    .pill { padding: 4px; }
+    .pill:hover { background-color: #00ff00; }
 "#;
 
 const SIZE: (u32, u32) = (400, 300);
@@ -320,6 +323,43 @@ fn a_run_of_a_paragraph_hovers_here_also_after_a_resume() {
     rig.event(WindowEvent::CursorMoved { x: 390.0, y: 290.0 });
     assert_eq!(ink(&mut rig, "below").1.y, below.y);
     assert!(rig.up.is_empty());
+}
+
+#[test]
+fn inline_elements_in_a_paragraph_and_beside_an_input_hover_here() {
+    let mut rig = Rig::new(
+        r#"function App() {
+            return <div><p>aa <b className="up">case</b> cc</p><div><span className="hot">solo</span><input /></div>
+                <div><span className="pill">pill</span><input /></div></div>;
+        }"#,
+    );
+    let text = |rig: &mut Rig, label: &str| {
+        let commands = rig.draw();
+        let found = commands.iter().find_map(|cmd| match cmd {
+            DisplayCommand::Text { text, color, rect, .. } if text.trim() == label => Some((color.r > 0.9, *rect)),
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("no {label:?} in {:?}", texts(&commands)))
+    };
+    let over = |rig: &mut Rig, rect: aura_core::ComputedRect| {
+        rig.event(WindowEvent::CursorMoved { x: rect.x + 2.0, y: rect.y + 2.0 });
+    };
+    let (_, case) = text(&mut rig, "case");
+    over(&mut rig, case);
+    assert!(text(&mut rig, "CASE").1.width >= case.width);
+    let (red, solo) = text(&mut rig, "solo");
+    assert!(!red);
+    over(&mut rig, solo);
+    assert!(text(&mut rig, "solo").0);
+    text(&mut rig, "case");
+    let green = |commands: &[DisplayCommand]| {
+        commands.iter().any(|cmd| matches!(cmd, DisplayCommand::Quad { style, .. } if style.background_color.g > 0.9 && style.background_color.r < 0.1))
+    };
+    let (_, pill) = text(&mut rig, "pill");
+    assert!(!green(&rig.draw()));
+    over(&mut rig, pill);
+    assert!(green(&rig.draw()));
+    assert!(rig.up.is_empty(), "a hover is no message");
 }
 
 #[test]
