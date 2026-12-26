@@ -23,7 +23,7 @@ pub use aura_render::{
 };
 pub use calc_tree::Tags;
 pub use element::{
-    ClickHandler, Element, Handler, ImageProps, InlineHover, InlineRun, LayoutBox, LayoutHandler, PointerHandler, PointerKind, PointerSpan, PointerSpec, RunBox, RunHover, ScrollViewProps, SelectInfo,
+    ClickHandler, Element, Handler, ImageProps, InlineBox, InlineHover, InlineRun, LayoutBox, LayoutHandler, PointerHandler, PointerKind, PointerSpan, PointerSpec, RunBox, RunHover, ScrollViewProps, SelectInfo,
     TextChangeHandler, TextInputProps,
 };
 pub use hooks::{use_effect, use_memo, use_ref, use_state, HookContext, StateSetter};

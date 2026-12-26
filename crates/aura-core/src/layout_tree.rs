@@ -979,7 +979,7 @@ fn part_box(el: &Element) -> Option<PartBox<'_>> {
 }
 
 /// Whether a box paints anything of its own: a background, a border or a shadow.
-fn paints_box(style: &Style) -> bool {
+pub(crate) fn paints_box(style: &Style) -> bool {
     style.background_color.a > 0.01
         || style.border_width > 0.0
         || style.border_widths.iter().any(|w| *w > 0.0)

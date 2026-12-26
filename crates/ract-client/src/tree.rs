@@ -12,7 +12,7 @@ use aura_core::events::current_click_rect;
 use aura_core::runner::{FontFile, FrameState, FrameText};
 use aura_core::scrolling::{ScrollAction, ScrollAlign};
 use aura_core::{
-    ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, LayoutHandler, PointerHandler, PointerKind, PointerSpan,
+    ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineBox, InlineRun, LayoutHandler, PointerHandler, PointerKind, PointerSpan,
     PointerSpec, RunBox, RunHover, ScrollViewProps, SelectInfo, Style, Tags, TextChangeHandler, TextInputProps, WindowEvent,
 };
 use aura_render::DisplayCommand;
@@ -785,13 +785,27 @@ impl Builder<'_> {
             range: span.start as usize..span.end as usize,
             specs: span.hosts.iter().map(host).collect(),
         };
+        let run_box = |run_box: &tree::RunBox| -> Result<RunBox, WireError> {
+            let inline = match run_box {
+                tree::RunBox::Anchor(key) => return Ok(RunBox::Anchor(*key)),
+                tree::RunBox::Box(inline) => inline,
+            };
+            Ok(RunBox::Box(Rc::new(InlineBox {
+                key: inline.key,
+                style: self.style(inline.style)?,
+                hover: inline.hover.as_ref().map(|hover| self.run_hover(hover)).transpose()?,
+                on_click: self.click(inline.click),
+                pointer: inline.pointer.iter().map(host).collect(),
+                own: inline.own as usize,
+            })))
+        };
         Ok(InlineRun {
             text: run.text.clone(),
             style: self.style(run.style)?,
             on_click: self.click(run.click),
             pointer: run.pointer.iter().map(span).collect(),
             hover: run.hover.as_ref().map(|hover| self.run_hover(hover)).transpose()?,
-            boxes: run.anchors.iter().map(|key| RunBox::Anchor(*key)).collect(),
+            boxes: run.boxes.iter().map(run_box).collect::<Result<_, _>>()?,
         })
     }
 

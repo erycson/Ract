@@ -9,7 +9,7 @@ use aura_core::{
     ClickHandler, ComputedRect, Element, Handler, ImageProps, InlineRun, RunBox, PointerHandler, PointerKind, PointerSpec, SelectInfo, Style,
     TextChangeHandler,
 };
-use ract_remote::tree::{ActKind, RunHover, Image, Node, PointerHost, PointerSpan, Run, Select, Target, Tree, TreeBuilder};
+use ract_remote::tree::{self, ActKind, RunHover, Image, Node, PointerHost, PointerSpan, Run, Select, Target, Tree, TreeBuilder};
 use ract_remote::tree::{PointerKind as WireKind, Scroll, ScrollAction as WireAction, ScrollAlign as WireAlign, StyleId};
 use ract_remote::{AssetPolicy, ImageSender, ServerMsg};
 
@@ -304,25 +304,44 @@ impl Walk<'_> {
     fn run(&mut self, run: &InlineRun) -> Run {
         let mut pointer = Vec::with_capacity(run.pointer.len());
         for span in run.pointer.iter() {
-            let hosts = span.specs.iter().map(|spec| PointerHost { key: spec.key, kinds: spec.kinds, target: self.pointer(spec) });
+            let hosts = self.hosts(&span.specs);
             // A run's text is far shorter than 4 GiB: a message that carries it is at most 8 MiB.
-            pointer.push(PointerSpan { start: span.range.start as u32, end: span.range.end as u32, hosts: hosts.collect() });
+            pointer.push(PointerSpan { start: span.range.start as u32, end: span.range.end as u32, hosts });
         }
-        let hover = run.hover.as_deref().map(|hover| RunHover {
+        let hover = self.run_hover(run.hover.as_deref());
+        // The server lays the runs out and calls the measured ones itself, as for a measured node: the client hears only of
+        // the keys it may have to scroll to, and of the boxes it paints.
+        let mut boxes = Vec::new();
+        for (at, run_box) in run.boxes.iter().enumerate() {
+            match run_box {
+                RunBox::Measure(_) => self.measured = true,
+                RunBox::Anchor(key) => boxes.push(tree::RunBox::Anchor(*key)),
+                RunBox::Box(inline) => {
+                    let own = &run.boxes[at.saturating_sub(inline.own)..at];
+                    boxes.push(tree::RunBox::Box(tree::InlineBox {
+                        key: inline.key,
+                        style: self.builder.style(&inline.style),
+                        hover: self.run_hover(inline.hover.as_deref()),
+                        click: self.click(&inline.on_click),
+                        pointer: self.hosts(&inline.pointer),
+                        own: own.iter().filter(|run_box| matches!(run_box, RunBox::Anchor(_))).count() as u32,
+                    }));
+                }
+            }
+        }
+        Run { text: run.text.clone(), style: self.builder.style(&run.style), click: self.click(&run.on_click), pointer, hover, boxes }
+    }
+
+    fn run_hover(&mut self, hover: Option<&aura_core::RunHover>) -> Option<RunHover> {
+        hover.map(|hover| RunHover {
             keys: hover.keys.clone(),
             styles: hover.styles.iter().map(|style| self.builder.style(style)).collect(),
             within: self.optional(&hover.within),
-        });
-        // The server lays the runs out and calls the measured ones itself, as for a measured node: the client hears only of
-        // the keys it may have to scroll to.
-        let mut anchors = Vec::new();
-        for run_box in run.boxes.iter() {
-            match run_box {
-                RunBox::Measure(_) => self.measured = true,
-                RunBox::Anchor(key) => anchors.push(*key),
-            }
-        }
-        Run { text: run.text.clone(), style: self.builder.style(&run.style), click: self.click(&run.on_click), pointer, hover, anchors }
+        })
+    }
+
+    fn hosts(&mut self, specs: &[PointerSpec]) -> Vec<PointerHost> {
+        specs.iter().map(|spec| PointerHost { key: spec.key, kinds: spec.kinds, target: self.pointer(spec) }).collect()
     }
 
     fn pointer(&mut self, spec: &PointerSpec) -> Target {

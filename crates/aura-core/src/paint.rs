@@ -11,11 +11,11 @@ use aura_render::select::{Look, SelectSlot};
 use aura_render::DisplayCommand;
 
 use crate::calc_tree::CalcTree;
-use crate::element::{ClickHandler, InlineRun, LayoutBox, LayoutHandler, RunBox, RunHover};
+use crate::element::{ClickHandler, InlineBox, InlineRun, LayoutBox, LayoutHandler, RunBox, RunHover};
 use crate::events::{HitTarget, InteractionState, ScrollOffsets, ScrollTarget, TextInputTarget};
-use crate::inline::{layout_paragraph, Measure, ParagraphLayout, WrapMode};
+use crate::inline::{inline_edges, layout_paragraph, same_box_room, same_room, BoxFragment, Line, Measure, ParagraphLayout, WrapMode};
 use crate::scrolling::ScrollMetrics;
-use crate::layout_tree::{built_style, BuiltKind, BuiltNode, TextMeasure};
+use crate::layout_tree::{built_style, paints_box, BuiltKind, BuiltNode, TextMeasure};
 
 pub(crate) struct CollectCtx<'a> {
     pub tree: &'a CalcTree<TextMeasure>,
@@ -219,11 +219,13 @@ fn note_box(
 }
 
 /// Notes the box of each inline element of a paragraph that the app measures.
-fn note_run_boxes(run_boxes: &[(RunBox, ComputedRect)], boxes: &mut Boxes) {
-    for (run_box, rect) in run_boxes {
-        if let RunBox::Measure(on_layout) = run_box {
-            let scroll = ScrollMetrics { client_width: rect.width, client_height: rect.height, scroll_height: rect.height, scroll_top: 0.0 };
-            boxes.push((on_layout.clone(), LayoutBox { rect: *rect, padding: [0.0; 4], border: [0.0; 4], scroll }));
+fn note_run_boxes(run_boxes: &[RunRect], boxes: &mut Boxes) {
+    for RunRect { of, rect, edges: (padding, border) } in run_boxes {
+        if let RunBox::Measure(on_layout) = of {
+            let client_width = (rect.width - border[1] - border[3]).max(0.0);
+            let client_height = (rect.height - border[0] - border[2]).max(0.0);
+            let scroll = ScrollMetrics { client_width, client_height, scroll_height: client_height, scroll_top: 0.0 };
+            boxes.push((on_layout.clone(), LayoutBox { rect: *rect, padding: *padding, border: *border, scroll }));
         }
     }
 }
@@ -273,10 +275,32 @@ fn align_share(style: &Style) -> f32 {
     }
 }
 
+/// Where a measured or scrolled-to inline element is, with the padding and the border its rect has inside it.
+pub(crate) struct RunRect {
+    pub of: RunBox,
+    pub rect: ComputedRect,
+    edges: ([f32; 4], [f32; 4]),
+}
+
+/// Whether the element of `boxes[at]`, a measured or scrolled-to one, has an inline box of its own.
+fn has_own_box(boxes: &[RunBox], at: usize) -> bool {
+    boxes.iter().enumerate().skip(at).any(|(slot, run_box)| matches!(run_box, RunBox::Box(inline) if slot <= at + inline.own))
+}
+
 /// The box of each measured or scrolled-to inline element of a paragraph: the union of its pieces on every line, as
-/// `getBoundingClientRect` of an inline element is in a browser.
-fn union_of_runs(runs: &[InlineRun], paragraph: &ParagraphLayout, content: ComputedRect, share: f32) -> Vec<(RunBox, ComputedRect)> {
-    let mut out: Vec<(RunBox, ComputedRect)> = Vec::new();
+/// `getBoundingClientRect` of an inline element is in a browser. A piece of an element with an inline box is that box. That
+/// of another one is its text, as wide as the boxes inside it.
+fn union_of_runs(runs: &[InlineRun], paragraph: &ParagraphLayout, content: ComputedRect, share: f32) -> Vec<RunRect> {
+    let mut out: Vec<RunRect> = Vec::new();
+    let mut add = |of: &RunBox, piece: ComputedRect, edges| match out.iter_mut().find(|known| known.of.same(of)) {
+        Some(RunRect { rect: all, .. }) => {
+            let right = (all.x + all.width).max(piece.x + piece.width);
+            let bottom = (all.y + all.height).max(piece.y + piece.height);
+            (all.x, all.y) = (all.x.min(piece.x), all.y.min(piece.y));
+            (all.width, all.height) = (right - all.x, bottom - all.y);
+        }
+        None => out.push(RunRect { of: of.clone(), rect: piece, edges }),
+    };
     for line in &paragraph.lines {
         let offset = (content.width - line.width).max(0.0) * share;
         for segment in &line.segments {
@@ -286,20 +310,40 @@ fn union_of_runs(runs: &[InlineRun], paragraph: &ParagraphLayout, content: Compu
                 width: segment.width,
                 height: segment.height,
             };
-            for run_box in &runs[segment.run].boxes {
-                match out.iter_mut().find(|(known, _)| known.same(run_box)) {
-                    Some((_, all)) => {
-                        let right = (all.x + all.width).max(piece.x + piece.width);
-                        let bottom = (all.y + all.height).max(piece.y + piece.height);
-                        (all.x, all.y) = (all.x.min(piece.x), all.y.min(piece.y));
-                        (all.width, all.height) = (right - all.x, bottom - all.y);
-                    }
-                    None => out.push((run_box.clone(), piece)),
+            let boxes = &runs[segment.run].boxes;
+            for (at, run_box) in boxes.iter().enumerate() {
+                if !matches!(run_box, RunBox::Box(_)) && !has_own_box(boxes, at) {
+                    add(run_box, piece, Default::default());
+                }
+            }
+        }
+        for fragment in &line.boxes {
+            let boxes = &runs[fragment.run].boxes;
+            let (Some(RunBox::Box(inline)), Some(text)) =
+                (boxes.get(fragment.slot), line.segments.iter().find(|segment| segment.run == fragment.run))
+            else {
+                continue;
+            };
+            let rect = fragment_rect(fragment, line, content, offset);
+            for (at, run_box) in boxes.iter().enumerate().take(fragment.slot) {
+                if at + inline.own >= fragment.slot {
+                    add(run_box, rect, inline_edges(&inline.style));
+                } else if !matches!(run_box, RunBox::Box(_)) && !has_own_box(boxes, at) {
+                    add(run_box, ComputedRect { y: content.y + line.y + text.y, height: text.height, ..rect }, Default::default());
                 }
             }
         }
     }
     out
+}
+
+fn fragment_rect(fragment: &BoxFragment, line: &Line, content: ComputedRect, offset: f32) -> ComputedRect {
+    ComputedRect {
+        x: content.x + offset + fragment.x,
+        y: content.y + line.y + fragment.y,
+        width: fragment.width,
+        height: fragment.height,
+    }
 }
 
 /// `union_of_runs` for the paragraph `node`, whose box is `rect`. Empty for any other node.
@@ -308,7 +352,7 @@ pub(crate) fn paragraph_run_boxes(
     node: &BuiltNode,
     rect: ComputedRect,
     measure_text: &mut Measure<'_>,
-) -> Vec<(RunBox, ComputedRect)> {
+) -> Vec<RunRect> {
     let BuiltKind::Paragraph { style, runs, lines, .. } = &node.kind else { return Vec::new() };
     let Ok(layout) = tree.layout(node.taffy_id) else { return Vec::new() };
     if runs.iter().all(|run| run.boxes.is_empty()) {
@@ -777,9 +821,13 @@ pub(crate) fn collect_commands(
             let runs = measured.as_slice();
             // Each inline element with a `:hover` state takes a hover id, as a box does.
             let mut ids: Vec<(u64, usize)> = Vec::new();
-            for key in runs.iter().filter_map(|run| run.hover.as_deref()).flat_map(|hover| &hover.keys) {
-                if !ids.iter().any(|(known, _)| known == key) {
-                    ids.push((*key, ctx.hit_counter));
+            let hovers = |run: &'_ InlineRun| {
+                let boxes = run.inline_boxes().filter_map(|(_, inline)| inline.hover.as_deref().map(|hover| hover.keys.clone()));
+                boxes.chain(run.hover.as_deref().map(|hover| hover.keys.clone())).flatten().collect::<Vec<u64>>()
+            };
+            for key in runs.iter().flat_map(hovers) {
+                if !ids.iter().any(|(known, _)| *known == key) {
+                    ids.push((key, ctx.hit_counter));
                     ctx.hit_counter += 1;
                 }
             }
@@ -789,9 +837,25 @@ pub(crate) fn collect_commands(
             let rotation = (style.rotate_deg, rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
             for line in &paragraph.lines {
                 let offset = (content.width - line.width).max(0.0) * align;
+                for fragment in &line.boxes {
+                    let at = |runs: &'_ [InlineRun]| match runs[fragment.run].boxes.get(fragment.slot) {
+                        Some(RunBox::Box(inline)) => Some(Rc::clone(inline)),
+                        _ => None,
+                    };
+                    let (Some(inline), Some(base)) = (at(runs), at(runs_base)) else { continue };
+                    let now = run_style(&inline.style, inline.hover.as_deref(), &ids, interaction, under_hover);
+                    if hides(now, hidden) {
+                        continue;
+                    }
+                    let box_rect = fragment_rect(fragment, line, content, offset);
+                    paint_fragment(ctx.commands, interaction, fragment, box_rect, &inline, now, &base.style, &ids);
+                    if let Some(cb) = &inline.on_click {
+                        ctx.hits.push(HitTarget { index: ctx.hit_counter, rect: box_rect, on_click: cb.clone() });
+                    }
+                }
                 for segment in &line.segments {
                     let run = &runs[segment.run];
-                    let text_style = run_style(run, &ids, interaction, under_hover);
+                    let text_style = run_style(&run.style, run.hover.as_deref(), &ids, interaction, under_hover);
                     // A hidden run keeps the room its line gave it.
                     if text_style.font_size <= 0.0 || hides(text_style, hidden) {
                         continue;
@@ -836,7 +900,10 @@ pub(crate) fn collect_commands(
                         align: Align::Start,
                         color: Color { a: text_style.color.a * text_style.opacity, ..text_style.color },
                     });
-                    if let Some(cb) = &run.on_click {
+                    // The box around the text takes its click, unless an element inside the box has one of its own.
+                    let around = run.inline_boxes().next_back().and_then(|(_, inline)| inline.on_click.as_ref());
+                    let same = |a: &ClickHandler, b: &ClickHandler| a.ptr_eq(b) || (a.key() != 0 && a.key() == b.key());
+                    if let Some(cb) = run.on_click.as_ref().filter(|cb| !around.is_some_and(|around| same(around, cb))) {
                         ctx.hits.push(HitTarget { index: ctx.hit_counter, rect: seg_rect, on_click: cb.clone() });
                     }
                     // Each inline element with a pointer handler is a box on each line its text is on.
@@ -853,20 +920,32 @@ pub(crate) fn collect_commands(
             }
             // A `:hover` rule that changes how much room a text takes has the box measured again, with the runs as
             // the pointer leaves them. `FrameState` does that and paints once more.
-            if runs.iter().any(|run| run.hover.is_some()) {
-                let base = |index: usize| &runs_base[index].style;
+            if !ids.is_empty() {
+                let style_now = |style: &Style, hover: Option<&RunHover>| run_style(style, hover, &ids, interaction, under_hover).clone();
+                let box_now = |run_box: &RunBox| match run_box {
+                    RunBox::Box(inline) if inline.hover.is_some() => {
+                        RunBox::Box(Rc::new(InlineBox { style: style_now(&inline.style, inline.hover.as_deref()), ..(**inline).clone() }))
+                    }
+                    other => other.clone(),
+                };
                 let now: Vec<InlineRun> = runs_base
                     .iter()
-                    .map(|run| InlineRun { style: run_style(run, &ids, interaction, under_hover).clone(), ..run.clone() })
+                    .map(|run| InlineRun {
+                        style: style_now(&run.style, run.hover.as_deref()),
+                        boxes: run.boxes.iter().map(box_now).collect(),
+                        ..run.clone()
+                    })
                     .collect();
-                for (index, run) in runs_base.iter().enumerate() {
-                    if let Some(hover) = run.hover.as_deref() {
-                        if hover.styles.iter().chain(&hover.within).any(|style| font(style) != font(base(index))) {
+                for run in runs_base {
+                    let boxes = run.inline_boxes().map(|(_, inline)| (&inline.style, inline.hover.as_deref()));
+                    for (base, hover) in boxes.chain([(&run.style, run.hover.as_deref())]) {
+                        let Some(hover) = hover else { continue };
+                        if hover.styles.iter().chain(&hover.within).any(|style| !same_box_room(style, base)) {
                             interaction.note_reflow_ids(hover.keys.iter().map(|key| hover_id(&ids, *key)));
                         }
                     }
                 }
-                if now.iter().zip(runs).any(|(now, was)| font(&now.style) != font(&was.style)) {
+                if now.iter().zip(runs).any(|(now, was)| !same_room(now, was)) {
                     lines.replace(None);
                     interaction.note_reflow(node.taffy_id, now);
                 }
@@ -928,9 +1007,58 @@ pub(crate) fn collect_commands(
     }
 }
 
-/// The fields of a style that change how much room its text takes.
-fn font(style: &Style) -> (f32, u16, f32, f32, bool) {
-    (style.font_size, style.font_weight, style.line_height, style.letter_spacing, style.text_uppercase)
+/// How far past its cut sides a fragment of an inline box is painted, and past the others clipped.
+const CLIP_ROOM: f32 = 100.0;
+
+/// Paints the part of an inline box on one line, and hears the pointer there. A side where the box goes on in another line is
+/// cut: the box is painted past it, and clipped there, so neither its border nor its round corners are on that side.
+#[allow(clippy::too_many_arguments)]
+fn paint_fragment(
+    commands: &mut Vec<DisplayCommand>,
+    interaction: &InteractionState,
+    fragment: &BoxFragment,
+    rect: ComputedRect,
+    inline: &InlineBox,
+    style: &Style,
+    base: &Style,
+    ids: &[(u64, usize)],
+) {
+    let hover = inline.hover.as_deref();
+    for key in hover.iter().flat_map(|hover| &hover.keys) {
+        interaction.add_hover_region(hover_id(ids, *key), rect);
+    }
+    // An inset ring is drawn as a border.
+    let drawn = |style: &Style| Style { border_width: style.border_width.max(style.inset_ring), ..style.clone() };
+    let slot = hover.filter(|_| interaction.hover_slots);
+    let quad = drawn(style);
+    if slot.is_some() || paints_box(&quad) {
+        let past = quad.border_radius.min(rect.height * 0.5) + inline_edges(&quad).1.into_iter().fold(0.0, f32::max);
+        let widened = |left: f32, right: f32, up: f32| ComputedRect {
+            x: rect.x - left,
+            y: rect.y - up,
+            width: rect.width + left + right,
+            height: rect.height + 2.0 * up,
+        };
+        let cut = !fragment.first || !fragment.last;
+        if cut {
+            let room = |whole: bool| if whole { CLIP_ROOM } else { 0.0 };
+            commands.push(DisplayCommand::PushClip(widened(room(fragment.first), room(fragment.last), CLIP_ROOM)));
+        }
+        if let Some(hover) = slot {
+            push_run_slots(commands, interaction, base, hover, ids, rect, drawn);
+        }
+        let room = |whole: bool| if whole { 0.0 } else { past };
+        commands.push(DisplayCommand::Quad { rect: widened(room(fragment.first), room(fragment.last), 0.0), style: quad });
+        if cut {
+            commands.push(DisplayCommand::PopClip);
+        }
+    }
+    if !inline.pointer.is_empty() {
+        if interaction.pointer_slots {
+            commands.push(DisplayCommand::Pointer(rect));
+        }
+        let _scopes: Vec<_> = inline.pointer.iter().map(|spec| interaction.enter_pointer(Some(spec), rect)).collect();
+    }
 }
 
 /// The hover id that the paragraph gave the element of `key`.
@@ -938,17 +1066,23 @@ fn hover_id(ids: &[(u64, usize)], key: u64) -> usize {
     ids.iter().find(|(known, _)| *known == key).map_or(usize::MAX, |(_, id)| *id)
 }
 
-/// The style a run paints with: that of the innermost of its elements under the pointer, else that of a hovered box above.
-fn run_style<'a>(run: &'a InlineRun, ids: &[(u64, usize)], interaction: &InteractionState, under: bool) -> &'a Style {
-    let Some(hover) = run.hover.as_deref() else { return &run.style };
+/// The style a run or an inline box paints with, `base` with no `:hover`: that of the innermost of its elements under the pointer, else that of a hovered box above.
+fn run_style<'a>(
+    base: &'a Style,
+    hover: Option<&'a RunHover>,
+    ids: &[(u64, usize)],
+    interaction: &InteractionState,
+    under: bool,
+) -> &'a Style {
+    let Some(hover) = hover else { return base };
     let deepest = hover.keys.iter().rposition(|key| interaction.is_hovered(hover_id(ids, *key)));
     match deepest.and_then(|at| hover.styles.get(at)) {
         Some(style) => style,
-        None => hover.within.as_ref().filter(|_| under).unwrap_or(&run.style),
+        None => hover.within.as_ref().filter(|_| under).unwrap_or(base),
     }
 }
 
-/// The hover slots of one command of a run, right before it, with `drawn` giving the command's style from the run's. One
+/// The hover slots of one command of a run or of an inline box, right before it, with `drawn` giving the command's style from the run's. One
 /// element, or one inside another, is what a slot can say; more, or a change of measure or visibility, only the server paints.
 fn push_run_slots(
     commands: &mut Vec<DisplayCommand>,
@@ -962,7 +1096,7 @@ fn push_run_slots(
     let count = hover.keys.len();
     let local = (count < 2 || (count == 2 && hover.within.is_none()))
         && hover.styles.iter().chain(&hover.within).all(|style| {
-            font(style) == font(base)
+            same_box_room(style, base)
                 && style.opacity > 0.001
                 && (style.visibility_hidden, style.visibility_visible) == (base.visibility_hidden, base.visibility_visible)
         });

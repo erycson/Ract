@@ -10,7 +10,7 @@ use aura_layout::{DisplayMode, Style};
 use crate::calc_tree::{CalcTree, Tags};
 use crate::element::{Element, InlineRun};
 use crate::events::Reflows;
-use crate::inline::Measure;
+use crate::inline::{same_room, Measure};
 use crate::layout_tree::{built_style, contents_text_style, BuiltKind, BuiltNode, Seen, TextMeasure};
 use crate::runner::{build_frame, compute_frame, measure_text_leaf};
 
@@ -188,8 +188,7 @@ fn retext(tree: &mut CalcTree<TextMeasure>, id: taffy::NodeId, measure: &mut Mea
 
 /// Whether two texts measure the same. The new one, first, then gets the sizes the old one gave.
 fn adopt_text(new: &mut TextMeasure, old: &mut TextMeasure) -> bool {
-    let font = |style: &Style| (style.font_size, style.font_weight, style.line_height, style.letter_spacing);
-    let same_run = |(a, b): (&InlineRun, &InlineRun)| a.text == b.text && font(&a.style) == font(&b.style);
+    let same_run = |(a, b): (&InlineRun, &InlineRun)| a.text == b.text && same_room(a, b);
     let same = (new.font_size, new.font_weight, new.line_height, new.letter_spacing, new.white_space_nowrap)
         == (old.font_size, old.font_weight, old.line_height, old.letter_spacing, old.white_space_nowrap)
         && new.text == old.text

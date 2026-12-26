@@ -197,8 +197,8 @@ pub(crate) fn apply(
                 let part = tree.layout(node.taffy_id).ok().filter(|_| inline).and_then(|layout| {
                     let own = ComputedRect { x: 0.0, y: 0.0, width: layout.size.width, height: layout.size.height };
                     let boxes = paragraph_run_boxes(tree, node, own, measure_text);
-                    let found = boxes.iter().find(|(b, _)| b.same(&RunBox::Anchor(request.key)));
-                    found.map(|(_, rect)| (rect.y, rect.height))
+                    let found = boxes.iter().find(|found| found.of.same(&RunBox::Anchor(request.key)));
+                    found.map(|found| (found.rect.y, found.rect.height))
                 });
                 into_view(tree, &path, part, block, offsets);
             }

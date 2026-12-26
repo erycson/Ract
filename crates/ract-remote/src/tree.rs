@@ -71,6 +71,8 @@ pub const RUN_BYTES: u64 = STYLE_BYTES + 96;
 pub const SPAN_BYTES: u64 = 96;
 pub const HOST_BYTES: u64 = 192;
 const MAX_SPAN_HOSTS: usize = MAX_TREE_DEPTH as usize;
+/// The most entries of `Run::boxes`: an element may be scrolled to and have a box.
+const MAX_RUN_BOXES: usize = 2 * MAX_SPAN_HOSTS;
 const OPTION_BYTES: u64 = 64;
 /// What the allocator adds to a block, at most.
 const BLOCK_BYTES: u64 = 32;
@@ -154,9 +156,30 @@ pub struct Run {
     #[serde(deserialize_with = "bounded::<_, _, MAX_CHILDREN>")]
     pub pointer: Vec<PointerSpan>,
     pub hover: Option<RunHover>,
-    /// The keys of the scrolled-to inline elements around the run (see `Node::Anchor`), at most `MAX_SPAN_HOSTS`.
+    /// The inline elements around the run that are scrolled to or have a box, outermost first, at most `MAX_RUN_BOXES`.
+    #[serde(deserialize_with = "bounded::<_, _, MAX_RUN_BOXES>")]
+    pub boxes: Vec<RunBox>,
+}
+
+/// One of them, as `aura_core::RunBox`.
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
+pub enum RunBox {
+    /// The key of a scrolled-to one (see `Node::Anchor`).
+    Anchor(u64),
+    Box(InlineBox),
+}
+
+/// The padding, border and background of an inline element, as `aura_core::InlineBox`.
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
+pub struct InlineBox {
+    pub key: u64,
+    pub style: StyleId,
+    pub hover: Option<RunHover>,
+    pub click: Option<Target>,
     #[serde(deserialize_with = "bounded::<_, _, MAX_SPAN_HOSTS>")]
-    pub anchors: Vec<u64>,
+    pub pointer: Vec<PointerHost>,
+    /// How many of the anchors right before it are of the same element.
+    pub own: u32,
 }
 
 /// The `:hover` styles of a run, as `aura_core::RunHover`: one style for each key, at most `MAX_SPAN_HOSTS` of them.
@@ -274,6 +297,20 @@ pub enum Node {
     },
 }
 
+/// `visit_styles` for the hover styles of a run or of a box.
+macro_rules! visit_hover_styles {
+    ($hover:expr, $f:expr) => {
+        if let Some(RunHover { styles, within, .. }) = $hover {
+            for id in styles {
+                $f(id);
+            }
+            if let Some(id) = within {
+                $f(id);
+            }
+        }
+    };
+}
+
 /// Calls `$f` on each style id of a node, in a fixed order. A macro, so that it serves `&Node` and `&mut Node`.
 macro_rules! visit_styles {
     ($node:expr, $f:ident) => {
@@ -292,14 +329,13 @@ macro_rules! visit_styles {
             Node::Paragraph { style, runs, .. } => {
                 $f(style);
                 for run in runs {
-                    let Run { style, hover, .. } = run;
+                    let Run { style, hover, boxes, .. } = run;
                     $f(style);
-                    if let Some(RunHover { styles, within, .. }) = hover {
-                        for id in styles {
-                            $f(id);
-                        }
-                        if let Some(id) = within {
-                            $f(id);
+                    visit_hover_styles!(hover, $f);
+                    for run_box in boxes {
+                        if let RunBox::Box(InlineBox { style, hover, .. }) = run_box {
+                            $f(style);
+                            visit_hover_styles!(hover, $f);
                         }
                     }
                 }
@@ -358,7 +394,12 @@ impl Node {
         let Node::Paragraph { runs, .. } = self else { return Ok(()) };
         for run in runs {
             let hover_fits = |hover: &RunHover| hover.keys.len() == hover.styles.len() && hover.keys.len() <= MAX_SPAN_HOSTS;
-            if !run.hover.as_ref().is_none_or(hover_fits) || run.anchors.len() > MAX_SPAN_HOSTS {
+            let box_fits = |run_box: &RunBox| match run_box {
+                RunBox::Anchor(_) => true,
+                RunBox::Box(inline) => inline.pointer.len() <= MAX_SPAN_HOSTS && inline.hover.as_ref().is_none_or(hover_fits),
+            };
+            let boxes_fit = run.boxes.len() <= MAX_RUN_BOXES && run.boxes.iter().all(box_fits);
+            if !run.hover.as_ref().is_none_or(hover_fits) || !boxes_fit {
                 return Err("a run whose hover styles do not match its keys");
             }
             if run.pointer.len() > MAX_CHILDREN {
@@ -835,8 +876,13 @@ impl Node {
         1 + match self {
             Node::Paragraph { runs, .. } => {
                 let hosts = |run: &Run| run.pointer.iter().map(|span| span.hosts.len() as u64).sum::<u64>();
-                let styles = |run: &Run| run.hover.as_ref().map_or(0, |hover| hover.styles.len() as u64 + 1);
-                runs.iter().map(|run| 1 + hosts(run) + styles(run)).sum()
+                let styles = |hover: &Option<RunHover>| hover.as_ref().map_or(0, |hover| hover.styles.len() as u64 + 1);
+                let of_box = |run_box: &RunBox| match run_box {
+                    RunBox::Anchor(_) => 0,
+                    RunBox::Box(inline) => 1 + inline.pointer.len() as u64 + styles(&inline.hover),
+                };
+                let boxes = |run: &Run| run.boxes.iter().map(of_box).sum::<u64>();
+                runs.iter().map(|run| 1 + hosts(run) + styles(&run.hover) + boxes(run)).sum()
             }
             Node::Button { select: Some(select), .. } => select.options.len() as u64,
             _ => 0,
@@ -855,8 +901,14 @@ impl Node {
                     let run = |run: &Run| {
                         let spans = run.pointer.iter().map(span).sum::<u64>();
                         // What a client keeps of each scrolled-to element around a run.
-                        let anchors = run.anchors.len() as u64 * 32;
-                        RUN_BYTES + text(&run.text) + spans + anchors + run.hover.as_ref().map_or(0, hover)
+                        let of_box = |run_box: &RunBox| match run_box {
+                            RunBox::Anchor(_) => 32,
+                            RunBox::Box(inline) => {
+                                RUN_BYTES + inline.pointer.len() as u64 * 48 + inline.hover.as_ref().map_or(0, hover)
+                            }
+                        };
+                        let boxes: u64 = run.boxes.iter().map(of_box).sum();
+                        RUN_BYTES + text(&run.text) + spans + boxes + run.hover.as_ref().map_or(0, hover)
                     };
                     runs.iter().map(run).sum()
                 }
@@ -1702,7 +1754,7 @@ mod tests {
     #[test]
     fn a_pointer_span_that_its_text_does_not_have_is_refused() {
         let update = |pointer: Vec<PointerSpan>| {
-            let run = |style| Run { text: "olá mundo".into(), style, click: None, pointer: pointer.clone(), hover: None, anchors: Vec::new() };
+            let run = |style| Run { text: "olá mundo".into(), style, click: None, pointer: pointer.clone(), hover: None, boxes: Vec::new() };
             let mut tree = tree_of(&red(), |style| Node::Paragraph { style, runs: vec![run(style)], click: None });
             TreeSender::default().update(&mut tree, 0)
         };
@@ -1734,10 +1786,15 @@ mod tests {
         }
     }
 
+    fn inline_box(hover: Option<RunHover>) -> RunBox {
+        let pointer = vec![PointerHost { key: 7, kinds: 3, target: T }];
+        RunBox::Box(InlineBox { key: 5, style: StyleId(0), hover, click: Some(T), pointer, own: 1 })
+    }
+
     #[test]
     fn hover_styles_that_do_not_match_their_keys_or_the_table_are_refused() {
         let update = |hover: RunHover| {
-            let run = |style| Run { text: "r".into(), style, click: None, pointer: Vec::new(), hover: Some(hover.clone()), anchors: vec![7] };
+            let run = |style| Run { text: "r".into(), style, click: None, pointer: Vec::new(), hover: Some(hover.clone()), boxes: vec![RunBox::Anchor(7), inline_box(Some(hover.clone()))] };
             let mut tree = tree_of(&red(), |style| Node::Paragraph { style, runs: vec![run(style)], click: None });
             TreeSender::default().update(&mut tree, 0)
         };
@@ -1757,11 +1814,15 @@ mod tests {
             let Node::Paragraph { runs, .. } = &mut update.nodes[0].0 else { panic!("the paragraph") };
             runs[0].hover = Some(bad.clone());
             assert!(TreeStore::default().apply(update).is_err(), "the store took {bad:?}");
+            let mut update = good.clone();
+            let Node::Paragraph { runs, .. } = &mut update.nodes[0].0 else { panic!("the paragraph") };
+            runs[0].boxes = vec![inline_box(Some(bad.clone()))];
+            assert!(TreeStore::default().apply(update).is_err(), "the store took {bad:?} in a box");
         }
         let mut update = good.clone();
         let Node::Paragraph { runs, .. } = &mut update.nodes[0].0 else { panic!("the paragraph") };
-        runs[0].anchors = vec![1; too_many];
-        assert!(TreeStore::default().apply(update).is_err(), "the store took more anchors than boxes can nest");
+        runs[0].boxes = vec![RunBox::Anchor(1); MAX_RUN_BOXES + 1];
+        assert!(TreeStore::default().apply(update).is_err(), "the store took more boxes than elements can nest");
     }
 
     #[test]
@@ -1769,7 +1830,8 @@ mod tests {
         let (a, b) = (StyleId(0), StyleId(1));
         let image = Image { key: 3, width: 4, height: 5, style: a, click: Some(T) };
         let hover = Some(RunHover { keys: vec![9], styles: vec![a], within: Some(b) });
-        let run = Run { text: "r".into(), style: b, click: Some(T), pointer: spans(&[(0, 1)]), hover, anchors: vec![4] };
+        let boxes = vec![RunBox::Anchor(4), inline_box(hover.clone())];
+        let run = Run { text: "r".into(), style: b, click: Some(T), pointer: spans(&[(0, 1)]), hover, boxes };
         let select = Select { options: vec![("v".into(), "l".into())], selected: 0, choose: Some(T) };
         let nodes = [
             Node::Div { style: a, hover_style: Some(b), ancestor_hover_style: Some(a), hover_anchor: true, click: Some(T) },

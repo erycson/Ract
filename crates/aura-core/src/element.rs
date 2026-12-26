@@ -200,16 +200,34 @@ pub struct InlineRun {
     pub pointer: Box<[PointerSpan]>,
     /// Set when a `:hover` rule restyles this run.
     pub hover: Option<Box<RunHover>>,
-    /// The inline elements around this run that the app measures or scrolls to, outermost first.
+    /// The inline elements around this run that the app measures or scrolls to, or that have a box, outermost first.
     pub boxes: Box<[RunBox]>,
 }
 
-/// An inline element the app measures or scrolls to. It has no box of its own: it is where its runs are.
+/// An inline element the app measures or scrolls to, which is where its runs are, or one with a box around them.
 #[derive(Clone)]
 pub enum RunBox {
     Measure(LayoutHandler),
     /// The key of `Element::Anchor`.
     Anchor(u64),
+    Box(Rc<InlineBox>),
+}
+
+/// The box of an inline element with padding, a border or a rounded background. Its left edge is before its first text and
+/// its right one after its last, in the line; the top and bottom ones take no room, as in a browser.
+#[derive(Clone)]
+pub struct InlineBox {
+    /// Names the element in its paragraph: the runs with a box of this key are in the same one.
+    pub key: u64,
+    /// Its padding, border, background and shadows, with the font that says how tall it is. A length other than px is 0.
+    pub style: Style,
+    /// Set when the element or one around it has a `:hover` state. The last key is the innermost of them.
+    pub hover: Option<Box<RunHover>>,
+    pub on_click: Option<ClickHandler>,
+    /// The element and those around it that hear the pointer, outermost first.
+    pub pointer: Vec<PointerSpec>,
+    /// How many of the `RunBox`es right before this one are of the same element: their rect is this box.
+    pub own: usize,
 }
 
 impl RunBox {
@@ -218,8 +236,19 @@ impl RunBox {
         match (self, other) {
             (Self::Measure(a), Self::Measure(b)) => a.ptr_eq(b),
             (Self::Anchor(a), Self::Anchor(b)) => a == b,
+            (Self::Box(a), Self::Box(b)) => a.key == b.key,
             _ => false,
         }
+    }
+}
+
+impl InlineRun {
+    /// The boxes around the run, outermost first, each with its place in `boxes`.
+    pub fn inline_boxes(&self) -> impl DoubleEndedIterator<Item = (usize, &Rc<InlineBox>)> {
+        self.boxes.iter().enumerate().filter_map(|(at, run_box)| match run_box {
+            RunBox::Box(inline) => Some((at, inline)),
+            _ => None,
+        })
     }
 }
 
