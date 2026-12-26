@@ -48,7 +48,8 @@ Bruno      baseline 0.00%    0.00%    0.00  12      MOVED
 Options: `-Apps ElementWeb,Cinny` runs some apps only, `-Exe <runner.exe>` tests another build (a worktree's),
 `-Out <dir>` moves the outputs. Each app is run and captured once.
 
-Windows run off-screen (`RACT_OFFSCREEN=1` opens them far off the desktop, unactivated and out of the taskbar). They are
+Windows run off-screen (`RACT_OFFSCREEN=1` opens them far off the desktop, unactivated, out of the taskbar and cloaked,
+so that a remote desktop does not show them). They are
 captured with `PrintWindow` on the client area only, so the desktop stays usable and nothing else on screen is captured.
 Each app gets 15 seconds to load before its capture (`-Seconds` of `shot.ps1`). Each run kills only the process it
 started.

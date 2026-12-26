@@ -3,6 +3,9 @@
 //! run, every port is the system's choice, and a test whose kind of address the machine has not is skipped with a word.
 //! Nothing here goes on the network: a machine that connects to its own address does not leave itself.
 //!
+//! Listening off the loopback makes Windows' firewall ask about each new test program, so the tests that do are ignored
+//! unless asked for: `cargo test -p ract-client --test lan -- --include-ignored`.
+//!
 //! To come from a chosen address a socket has to be bound before it connects, which `std` does not do, so it is made with
 //! the system's calls, and a client of the library reaches the server through a relay in the test that does so.
 #![cfg(windows)]
@@ -379,6 +382,7 @@ fn interface_alias(index: u32) -> Option<String> {
 }
 
 #[test]
+#[ignore = "listens on the local network: run with --ignored"]
 fn a_zone_given_by_either_name_of_the_interface_connects_and_an_unknown_one_is_refused() {
     let Some(bind @ SocketAddr::V6(v6)) = machine().link_local.first().copied() else {
         return skip("link-local IPv6 address");
@@ -413,20 +417,36 @@ fn is_closed(stream: &TcpStream, time: Duration) -> bool {
 
 const EVERY_IPV4: &str = "0.0.0.0:0";
 
-/// Four places to come from: three of the loopback network and the machine's address in its network, if it has one.
-fn origins() -> Vec<SocketAddr> {
+/// The places to come from: three of the loopback network and, with `lan`, the machine's address in its network, if it
+/// has one.
+fn origins(lan: bool) -> Vec<SocketAddr> {
     let mut origins = vec![loopback(1), loopback(2), loopback(3)];
-    match machine().v4.first() {
-        Some(lan) => origins.push(*lan),
-        None => skip("IPv4 address besides loopback: the origins are of the loopback alone"),
+    if lan {
+        match machine().v4.first() {
+            Some(address) => origins.push(*address),
+            None => skip("IPv4 address besides loopback: the origins are of the loopback alone"),
+        }
     }
     origins
 }
 
+/// Where a server that is reached from `origins(lan)` listens.
+fn listen_for(lan: bool) -> SocketAddr {
+    if lan { EVERY_IPV4.parse().unwrap() } else { loopback(1) }
+}
+
 fn pending_connections_are_counted_by_each_address_of_its_own() {
-    let origins = origins();
+    count_pending_connections(false);
+}
+
+fn the_lan_address_has_pending_connections_counted_of_its_own() {
+    count_pending_connections(true);
+}
+
+fn count_pending_connections(lan: bool) {
+    let origins = origins(lan);
     let options = Options { max_connections: 16, pending_per_ip: 2, ..common::options() };
-    let port = start(EVERY_IPV4.parse().unwrap(), options).port();
+    let port = start(listen_for(lan), options).port();
     let come = |from| connect_from(from, to_server(from, port)).expect("a connection");
 
     let mut silent = Vec::new();
@@ -449,7 +469,15 @@ fn pending_connections_are_counted_by_each_address_of_its_own() {
 }
 
 fn refused_credentials_shut_out_their_address_and_no_other() {
-    let origins = origins();
+    shut_out_each_address(false);
+}
+
+fn refused_credentials_shut_out_the_lan_address_and_no_other() {
+    shut_out_each_address(true);
+}
+
+fn shut_out_each_address(lan: bool) {
+    let origins = origins(lan);
     let (auth, secret) = tokens("origins");
     let (_, identity, tls) = certificate("origins", Ipv4Addr::LOCALHOST.into());
     let options = Options {
@@ -460,7 +488,7 @@ fn refused_credentials_shut_out_their_address_and_no_other() {
         max_connections: 16,
         ..common::options()
     };
-    let port = start(EVERY_IPV4.parse().unwrap(), options).port();
+    let port = start(listen_for(lan), options).port();
     let relays: Vec<Relay> = origins.iter().map(|from| Relay::start(*from, port)).collect();
     let through = |n: usize, credential_text: &str| {
         target(relays[n].addr, Some(pin(&identity))).with_credential(credential(credential_text), false).unwrap()
@@ -481,7 +509,15 @@ fn refused_credentials_shut_out_their_address_and_no_other() {
 }
 
 fn a_session_is_resumed_from_another_address_unless_that_one_is_shut_out() {
-    let origins = origins();
+    resume_from_other_addresses(false);
+}
+
+fn a_session_is_resumed_from_the_lan_address() {
+    resume_from_other_addresses(true);
+}
+
+fn resume_from_other_addresses(lan: bool) {
+    let origins = origins(lan);
     let (auth, secret) = tokens("moving");
     let (_, identity, tls) = certificate("moving", Ipv4Addr::LOCALHOST.into());
     let options = Options {
@@ -492,7 +528,7 @@ fn a_session_is_resumed_from_another_address_unless_that_one_is_shut_out() {
         max_connections: 16,
         ..common::options()
     };
-    let port = start(EVERY_IPV4.parse().unwrap(), options).port();
+    let port = start(listen_for(lan), options).port();
     let relay = Relay::start(origins[1], port);
     let way = |text: &str| target(relay.addr, Some(pin(&identity))).with_credential(credential(text), false).unwrap();
     let mut client = a_session(way(secret));
@@ -574,17 +610,28 @@ fn two_ipv6_addresses_of_one_network_are_counted_as_one() {
 }
 
 in_both_isolations!(
+    #[ignore = "listens on the local network: run with --ignored"]
     the_lan_ipv4_address_serves_ws_and_wss_and_credentials_need_tls,
+    #[ignore = "listens on the local network: run with --ignored"]
     a_global_ipv6_address_serves_ws_and_wss_and_credentials_need_tls,
+    #[ignore = "listens on the local network: run with --ignored"]
     a_link_local_ipv6_address_with_its_zone_serves_ws_and_wss_and_credentials_need_tls,
+    #[ignore = "listens on the local network: run with --ignored"]
+    the_lan_address_has_pending_connections_counted_of_its_own,
+    #[ignore = "listens on the local network: run with --ignored"]
+    refused_credentials_shut_out_the_lan_address_and_no_other,
+    #[ignore = "listens on the local network: run with --ignored"]
+    a_session_is_resumed_from_the_lan_address,
     a_session_is_resumed_from_another_address_unless_that_one_is_shut_out,
     pending_connections_are_counted_by_each_address_of_its_own,
     refused_credentials_shut_out_their_address_and_no_other,
+    #[ignore = "listens on the local network: run with --ignored"]
     two_ipv6_addresses_of_one_network_are_counted_as_one,
 );
 
 /// What the other tests found to test, with no address written.
 #[test]
+#[ignore = "listens on the local network: run with --ignored"]
 fn the_families_of_address_that_are_tested_here() {
     let found = machine();
     eprintln!(
