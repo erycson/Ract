@@ -137,6 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `<video>` sources are not played; only the poster is shown.
 - `<link rel=stylesheet>` added at runtime is not loaded.
 
+### Changed
+- The windows of `RACT_OFFSCREEN=1` (tests and the visual check, Windows) are cloaked, so a remote desktop does not show them.
+
 ## [0.2.3] - 2026-12-25
 
 ### Added

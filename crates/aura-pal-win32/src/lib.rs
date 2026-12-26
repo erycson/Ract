@@ -21,7 +21,7 @@ use raw_window_handle::{
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,7 +30,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DisableProcessWindowsGhosting, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_OWNDC,
     CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -156,7 +156,8 @@ where
         };
 
         // RACT_OFFSCREEN=1 (tests, the visual check) opens the window far off the desktop, never activated and out of the
-        // taskbar, so a run does not get in the way of the person at the screen. PrintWindow still captures it.
+        // taskbar, so a run does not get in the way of the person at the screen. It is cloaked too, so that a remote desktop
+        // does not show it either. PrintWindow still captures it.
         let offscreen = std::env::var_os("RACT_OFFSCREEN").is_some_and(|v| v == "1");
         let ex_style = if offscreen { ex_style | WS_EX_NOACTIVATE } else { ex_style };
         let (x, y) = if offscreen { (-20000, -20000) } else { (CW_USEDEFAULT, CW_USEDEFAULT) };
@@ -175,6 +176,20 @@ where
             None,
         )
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+        if offscreen {
+            // A cloaked window is not composed on any screen, wherever it is put. Not SetWindowDisplayAffinity: it blanks
+            // what PrintWindow reads.
+            let cloak: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &cloak as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            // A window that stops answering would otherwise get a stand-in from the system, which is not cloaked.
+            DisableProcessWindowsGhosting();
+        }
 
         // Apply Windows 11 Dark Mode & Mica/Acrylic backdrop
         let dark: i32 = if config.dark_titlebar { 1 } else { 0 };
