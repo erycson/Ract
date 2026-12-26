@@ -154,6 +154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clears an `uppercase` rule of the same element.
 - A `:hover` rule applies to an inline element beside an image or an input. One with padding, a border or an image inside
   keeps its hover style as any box does.
+- Linux and macOS build and pass the tests in CI again, and a screen deeper than the stack of its thread ends the app there
+  too, as on Windows, instead of the process.
 
 ### Known limitations
 - An inline element of a paragraph takes no padding or border, with the pointer on it or not.
