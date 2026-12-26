@@ -51,6 +51,9 @@ jobs:
         run: |
           cargo test --workspace --exclude ract-dom
           cargo test -p ract-dom --lib
+          # Those that listen on the local network are ignored elsewhere, for the sake of Windows' firewall.
+          cargo test -p ract-client --test lan -- --include-ignored
+          cargo test -p ract-client --test access -- --ignored
 
       - name: Run workspace unit tests
         if: runner.os != 'Windows'

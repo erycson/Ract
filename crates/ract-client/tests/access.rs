@@ -569,12 +569,20 @@ in_both_isolations!(
 
 #[test]
 fn credentials_over_the_network_need_tls_or_a_word_that_it_is_elsewhere() {
+    let options = Options { auth: Auth::Tokens("no such file".into()), ..Options::default() };
+    let addr = SocketAddr::from(([0, 0, 0, 0], 1));
+    assert!(Options { auth_over_plain: true, ..options.clone() }.check_address(addr).is_ok());
+    assert!(options.check_address(([127, 0, 0, 1], 1).into()).is_ok());
+    let error = options.check_address(addr).unwrap_err();
+    assert!(error.contains("--tls-cert") && error.contains("--auth-over-plain"), "{error}");
+}
+
+#[test]
+#[ignore = "listens on the local network: run with --ignored"]
+fn a_server_on_the_network_does_not_start_with_credentials_in_the_clear() {
     let listener = TcpListener::bind("0.0.0.0:0").unwrap();
     let app = AppSpec { css: String::new(), source: APP.to_string(), filename: "App.tsx".to_string() };
     let options = Options { auth: Auth::Tokens("no such file".into()), ..Options::default() };
-    let addr = listener.local_addr().unwrap();
-    assert!(Options { auth_over_plain: true, ..options.clone() }.check_address(addr).is_ok());
-    assert!(options.check_address(([127, 0, 0, 1], 1).into()).is_ok());
     let error = serve(listener, app, options).unwrap_err().to_string();
     assert!(error.contains("--tls-cert") && error.contains("--auth-over-plain"), "{error}");
 }
