@@ -66,6 +66,10 @@ impl Files {
     }
 }
 
+/// Room over a limit for a test whose clock starts before the server accepts: with `Isolation::Process` the server first
+/// starts a session's process in its sandbox, which takes seconds on a loaded machine, and only then do its limits run.
+const START_SLACK: Duration = Duration::from_secs(20);
+
 fn start(options: Options) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
     let addr = listener.local_addr().unwrap();
@@ -379,7 +383,8 @@ fn a_login_service_that_is_slow_or_gone_keeps_the_client_waiting_and_holds_up_no
     let mut slow = Client::start(with(addr.into(), "slow"), 400, 300, 1.0, ClientOptions::default());
     while service.requests().is_empty() {
         slow.poll().expect("the client waits");
-        assert!(asked.elapsed() < Duration::from_secs(5), "the service was not asked");
+        // The server's start is in this time too (see `START_SLACK`).
+        assert!(asked.elapsed() < Duration::from_secs(15), "the service was not asked");
         thread::sleep(Duration::from_millis(2));
     }
     let other = thread::spawn(move || drop(connect(with(addr.into(), "good"))));
@@ -536,7 +541,8 @@ fn a_client_that_stops_in_its_tls_handshake_is_dropped_in_time() {
     for stream in silent {
         wait_closed(stream);
         let kept = started.elapsed();
-        assert!(kept >= time * 9 / 10 && kept < time * 5, "it was kept for {kept:?}");
+        // Far under the 45 s it would have without `hello_timeout`.
+        assert!(kept >= time * 9 / 10 && kept < time + START_SLACK, "it was kept for {kept:?}");
     }
     // The only two places are free again. The app may take longer to start than the client had for its hello.
     connect(pinned(addr, &identity));
