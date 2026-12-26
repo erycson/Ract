@@ -6,6 +6,7 @@ use rquickjs::{Ctx, Object, Value};
 use ract_css::ElementState;
 
 use crate::bridge::{propagate_text_style, RenderState};
+use crate::bridge_elements::is_boxed;
 use crate::qjs::{arr_get, arr_len, get_bool, get_str, val_to_bool};
 
 impl RenderState {
@@ -221,7 +222,8 @@ impl RenderState {
                 // Plain text inherits the weight of its box, so a run in a bold box is plain too; a <strong> run is not.
                 Element::Span { style: cs, .. } => {
                     !shown(cs)
-                        || (cs.font_weight == style.font_weight
+                        || (!is_boxed(cs)
+                            && cs.font_weight == style.font_weight
                             && (!(cs.visibility_hidden || cs.visibility_visible)
                                 || (cs.visibility_hidden, cs.visibility_visible)
                                     == (style.visibility_hidden, style.visibility_visible)))

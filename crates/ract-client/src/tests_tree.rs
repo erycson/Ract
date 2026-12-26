@@ -22,6 +22,7 @@ const CSS: &str = r#"
     .hot:hover { color: #ff0000; }
     .big:hover { font-size: 32px; }
     .up:hover { text-transform: uppercase; }
+    .room:hover { padding: 0 5px; }
     .pill { padding: 4px; }
     .pill:hover { background-color: #00ff00; }
 "#;
@@ -360,6 +361,43 @@ fn inline_elements_in_a_paragraph_and_beside_an_input_hover_here() {
     over(&mut rig, pill);
     assert!(green(&rig.draw()));
     assert!(rig.up.is_empty(), "a hover is no message");
+}
+
+#[test]
+fn an_inline_box_of_a_paragraph_hovers_and_is_clicked_here_from_its_padding() {
+    let mut rig = Rig::new(
+        r#"function App() {
+            const [n, setN] = React.useState(0);
+            return <div><p>aa <a className="pill" style={{ padding: "2px 9px" }} onClick={() => setN(n + 1)}>tag</a> cc <b className="room">grow</b> dd</p>
+                <div>{`clicks ${n}`}</div></div>;
+        }"#,
+    );
+    let green = |rig: &mut Rig| {
+        let found = rig.draw().into_iter().find_map(|cmd| match cmd {
+            DisplayCommand::Quad { style, rect } if style.background_color.g > 0.9 && style.background_color.r < 0.1 => Some(rect),
+            _ => None,
+        });
+        found
+    };
+    let left = |rig: &mut Rig, label: &str| {
+        let commands = rig.draw();
+        let found = commands.iter().find_map(|cmd| match cmd {
+            DisplayCommand::Text { text, rect, .. } if text.trim() == label => Some((rect.x, rect.y + rect.height / 2.0)),
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("no {label:?} in {:?}", texts(&commands)))
+    };
+    let tag = left(&mut rig, "tag");
+    assert!(green(&mut rig).is_none());
+    rig.event(WindowEvent::CursorMoved { x: tag.0 - 5.0, y: tag.1 });
+    assert_eq!(green(&mut rig).expect("the box under the pointer").x, tag.0 - 9.0);
+    let (grow, after) = (left(&mut rig, "grow"), left(&mut rig, "dd"));
+    rig.event(WindowEvent::CursorMoved { x: grow.0 + 2.0, y: grow.1 });
+    assert_eq!(left(&mut rig, "dd").0, after.0 + 10.0, "the client measured the paragraph again");
+    assert!(rig.up.is_empty(), "a hover is no message");
+    rig.press(tag.0 - 5.0, tag.1);
+    rig.settle();
+    assert!(rig.shows("clicks 1"), "{:?}", texts(&rig.draw()));
 }
 
 #[test]

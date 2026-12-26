@@ -89,6 +89,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `#id` selectors match.
 - Real `Location` and `History`: a session stack, `pushState` / `replaceState` / `back` / `forward`
   / `go`, `location.assign` / `replace` and setters, `popstate` and `hashchange` events.
+- `padding`, `border`, `border-radius` and `background` of an inline element in a text (`<span>`, `<code>`, `<kbd>`, `<a>`),
+  as in CSS: they take room at the start and the end of the element and leave the line as tall, an element that wraps
+  is cut at the line break, and its box takes the click and the pointer. A `:hover` rule may add or change them. In a
+  `<p>` or a heading they were not drawn, and elsewhere the element did not wrap with the text around it. It works in a
+  window and in every remote mode. The remote protocol is now version 9: update the server and the clients together.
 
 ### Fixed
 - `border-bottom-color` and the other side colours, and the colour in `border-bottom` and its siblings, paint their own

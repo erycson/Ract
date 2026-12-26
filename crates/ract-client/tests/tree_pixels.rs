@@ -547,6 +547,30 @@ fn a_small_app_draws_the_same_pixels_on_both_sides() {
     });
 }
 
+/// Inline elements with a box: on one line, over two, one in another, and one whose room the pointer changes.
+#[test]
+fn inline_boxes_draw_the_same_pixels_on_both_sides() {
+    const CSS: &str = "
+        p { width: 260px; }
+        .tag, code, kbd { padding: 2px 6px; border: 1px solid #888; border-radius: 4px; background-color: #eee; }
+        .wrap { padding: 1px 8px; border: 2px solid #c00; border-radius: 7px; background-color: #ffd; }
+        .grow:hover { padding: 2px 14px; background-color: #cfc; border-color: #060; }";
+    const APP: &str = r##"
+        function App() {
+            const [n, setN] = React.useState(0);
+            return <div>
+                <p>Some text <span className="tag grow" onClick={() => setN(n + 1)}>label</span> and more text after it {n}</p>
+                <p>Press <kbd>Ctrl</kbd> and <kbd>K</kbd>, or run <code>cargo <b>build</b></code> there.</p>
+                <p>A long <span className="wrap">box that goes on in the next line with a <span className="tag">tag</span> in it</span> and text.</p>
+            </div>;
+        }
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);"##;
+    on_a_deep_stack(|| {
+        let mut session = Session::new(CSS, APP, "App.tsx", 1280, 800, 1.0).unwrap();
+        assert_eq!(compare_screens("Inline", &mut session, "label", Duration::from_millis(300)), 0);
+    });
+}
+
 /// Draws `source` in a session of frames, where the engine's own draw makes the app's scrolls, and in one of trees, where the
 /// client makes them. The two share nothing but the source, and each button is pressed in both.
 #[test]

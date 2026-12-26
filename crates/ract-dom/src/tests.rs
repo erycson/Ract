@@ -4450,7 +4450,6 @@ fn a_boxed_inline_element_hovers_as_any_box() {
 }
 
 #[test]
-#[ignore = "a paragraph run has no padding or border, with the pointer on it or not: a span with them is a box of its own"]
 fn a_hover_that_adds_padding_to_a_run_of_a_paragraph_moves_the_text_after_it() {
     let mut page = Page::new(".h:hover { padding: 0 8px; border: 1px solid #00ff00; }", r#"function App() {
             return <p>a <span className="h">bb</span> cc</p>;
@@ -4458,6 +4457,108 @@ fn a_hover_that_adds_padding_to_a_run_of_a_paragraph_moves_the_text_after_it() {
         ReactDOM.createRoot(document.getElementById("root")).render(<App />);"#);
     let (x, y) = middle(&mut page, "bb");
     let after = |runs: Vec<(String, aura_core::ComputedRect, &str)>| runs.iter().find(|run| run.0 == "cc").expect("cc").1.x;
+    let over = after(hovering(&mut page, x, y));
+    // The page was laid out with `FixedText`: `SizedText` measures the paragraph from the first hover on.
     let rest = after(hovering(&mut page, 399.0, 299.0));
-    assert_eq!(after(hovering(&mut page, x, y)), rest + 18.0);
+    assert_eq!(over, rest + 18.0);
+}
+
+const TAG_CSS: &str = ".tag { padding: 2px 6px; border: 1px solid #888888; border-radius: 4px; background-color: #eeeeee; }\
+    .tint:hover { background-color: #00ff00; color: #ff0000; } .grow:hover { padding: 2px 9px; }";
+
+#[test]
+fn the_box_of_an_inline_element_has_its_padding_and_border_and_leaves_the_line_as_tall() {
+    for tag in ["span", "code", "kbd", "a"] {
+        let mut page = kept_page(TAG_CSS, &format!(r#"x <{tag} className="tag" style={{{{ fontSize: 16 }}}} ref={{keep("t")}}>ab</{tag}> <b ref={{keep("z")}}>z</b>"#));
+        rect_is(&mut page, "t", "20 -3 34 26");
+        rect_is(&mut page, "z", "64 0 10 20");
+        rect_is(&mut page, "below", "0 20 400 20");
+    }
+    let mut page = kept_page(TAG_CSS, r#"<div style={{ width: 100 }}>aa <span className="tag" ref={keep("t")}>bbb ccc</span> d</div>"#);
+    rect_is(&mut page, "t", "0 -3 67 46");
+    rect_is(&mut page, "below", "0 40 400 20");
+}
+
+#[test]
+fn an_inline_box_in_a_p_is_measured_with_what_is_in_it() {
+    let mut page = kept_page(
+        TAG_CSS,
+        r#"<p style={{ margin: 0 }}>x <span className="tag" ref={keep("t")}>a<b ref={keep("i")}>b</b></span> z</p>"#,
+    );
+    rect_is(&mut page, "t", "20 -3 34 26");
+    rect_is(&mut page, "i", "37 0 10 20");
+    page.run("if (t.clientWidth !== 32) throw Error('client width ' + t.clientWidth);");
+}
+
+#[test]
+fn the_padding_of_an_inline_element_takes_the_click_and_the_pointer() {
+    use aura_core::{ElementState, MouseButton, WindowEvent};
+    let mut page = text_page(
+        r#"a <a style={{ padding: "0 10px" }} onClick={say("click")} onMouseEnter={say("in")} onMouseLeave={say("out")}>link</a> z"#,
+    );
+    moves(&mut page, &[(5.0, 10.0)], "");
+    moves(&mut page, &[(22.0, 10.0)], "in");
+    for state in [ElementState::Pressed, ElementState::Released] {
+        page.event(WindowEvent::MouseInput { x: 22.0, y: 10.0, button: MouseButton::Left, state });
+    }
+    moves(&mut page, &[(78.0, 10.0)], "click");
+    moves(&mut page, &[(85.0, 10.0)], "out");
+}
+
+/// The boxes with a border that the frame paints: each with its place, as x, y, width and height, and whether it is green.
+fn quads(page: &mut Page, x: f32, y: f32) -> Vec<([f32; 4], bool)> {
+    page.frame.input(&aura_core::WindowEvent::CursorMoved { x, y });
+    let (commands, _) = page.frame.draw(&mut page.root, &mut SizedText, (400, 300), 1.0);
+    let quad = |command| match command {
+        aura_render::DisplayCommand::Quad { rect, style } if style.border_width.max(style.border_widths[0]) > 0.0 => {
+            Some(([rect.x, rect.y, rect.width, rect.height], style.background_color.g > 0.99))
+        }
+        _ => None,
+    };
+    commands.into_iter().filter_map(quad).collect()
+}
+
+#[test]
+fn the_box_of_an_inline_element_hovers_from_its_padding() {
+    let mut page = Page::new(TAG_CSS, r#"ReactDOM.createRoot(document.getElementById("root"))
+        .render(<p style={{ margin: 0 }}>a <span className="tag tint">bb</span> c</p>);"#);
+    let rest = quads(&mut page, 399.0, 299.0);
+    let [(rect, false)] = rest[..] else { panic!("one box behind the text: {rest:?}") };
+    let (x, y) = (rect[0] + 2.0, rect[1] + rect[3] / 2.0);
+    assert_eq!(quads(&mut page, x, y), [(rect, true)]);
+    let red: Vec<String> = hovering(&mut page, x, y).into_iter().filter(|run| run.2 == "red").map(|run| run.0).collect();
+    assert_eq!(red, ["bb"]);
+}
+
+#[test]
+fn a_client_of_frames_hovers_an_inline_box_without_the_server_unless_its_room_changes() {
+    use ract_remote::{FrameSender, Mirror, ServerMsg};
+    let client = |class: &str| {
+        let mut page = Page::new(TAG_CSS, &format!(
+            r#"ReactDOM.createRoot(document.getElementById("root"))
+                .render(<p style={{{{ margin: 0 }}}}>a <span className="tag {class}">bb</span> c</p>);"#
+        ));
+        page.frame.interaction.hover_slots = true;
+        let (commands, _) = page.frame.draw(&mut page.root, &mut SizedText, (400, 300), 1.0);
+        let mut mirror = Mirror::default();
+        mirror.apply(ServerMsg::Frame(FrameSender::default().update(&commands))).unwrap();
+        mirror
+    };
+    let boxes = |mirror: &Mirror| {
+        let quad = |command: &aura_render::DisplayCommand| match command {
+            aura_render::DisplayCommand::Quad { rect, style } if style.border_radius == 4.0 => {
+                Some(([rect.x, rect.y, rect.width, rect.height], style.background_color.r < 0.1))
+            }
+            _ => None,
+        };
+        mirror.display().iter().filter_map(quad).collect::<Vec<_>>()
+    };
+    let mut mirror = client("tint");
+    assert!(!mirror.needs_pointer());
+    let [(rect, false)] = boxes(&mirror)[..] else { panic!("one box: {:?}", boxes(&mirror)) };
+    assert!(mirror.pointer(rect[0] + 2.0, rect[1] + 5.0));
+    assert_eq!(boxes(&mirror), [(rect, true)]);
+    assert!(mirror.pointer(399.0, 299.0));
+    assert_eq!(boxes(&mirror), [(rect, false)]);
+    assert!(client("grow").needs_pointer(), "only the server can measure the text again");
 }
