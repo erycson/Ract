@@ -54,7 +54,14 @@ pub(crate) struct State {
     started: u64,
     /// Whether the last write failed, which the log says once.
     failing: bool,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // Closing the file is not enough on Unix: a process being started holds a copy of it until it runs its program.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl State {
@@ -73,7 +80,7 @@ impl State {
             Vec::new()
         });
         kept.retain(|kept| kept.expires > now);
-        let mut state = Self { dir: dir.to_path_buf(), started: seconds(now), failing: false, _lock: lock };
+        let mut state = Self { dir: dir.to_path_buf(), started: seconds(now), failing: false, lock };
         state.write(&kept);
         Ok((state, kept))
     }
