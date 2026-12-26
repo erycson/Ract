@@ -489,7 +489,7 @@ fn a_client_that_is_refused_starts_no_session_and_no_secret_is_in_the_log() {
     peer.wait_for_text("Seen none");
     server.sessions(1);
     let log = server.log.lock().unwrap().join("\n");
-    assert_eq!(log.matches("401").count(), 1, "the log is told once a minute of an address: {log}");
+    assert_eq!(log.matches("(HTTP 401)").count(), 1, "the log is told once a minute of an address: {log}");
     assert!(!log.contains("--auth-failures-per-ip"), "{log}");
 
     // The refusal that reaches the limit shuts the address out, whatever its next connections have, and the log says so once.
@@ -501,7 +501,7 @@ fn a_client_that_is_refused_starts_no_session_and_no_secret_is_in_the_log() {
     server.wait_log(1, "ract-server: 127.0.0.1: 11 credentials were refused");
     peer.read_for(Duration::from_millis(200));
     let log = server.log.lock().unwrap().join("\n");
-    assert_eq!(log.matches("401").count(), 1, "{log}");
+    assert_eq!(log.matches("(HTTP 401)").count(), 1, "{log}");
     assert_eq!(log.matches("127.0.0.1").count(), 3, "the address it serves on, a refusal and the shutting out: {log}");
     assert!(SECRETS.iter().all(|secret| !log.contains(secret)), "a secret is in the log");
 }
