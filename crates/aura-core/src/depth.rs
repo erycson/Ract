@@ -53,7 +53,39 @@ fn stack_left() -> Option<usize> {
     Some((std::ptr::addr_of!(high) as usize).saturating_sub(low))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn stack_left() -> Option<usize> {
+    // SAFETY: the attributes are read only after the call that fills them has succeeded, and are destroyed once.
+    let low = unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+            return None;
+        }
+        let (mut low, mut size) = (std::ptr::null_mut(), 0);
+        let read = libc::pthread_attr_getstack(&attr, &mut low, &mut size);
+        libc::pthread_attr_destroy(&mut attr);
+        if read != 0 {
+            return None;
+        }
+        low as usize
+    };
+    let here = 0u8;
+    Some((std::ptr::addr_of!(here) as usize).saturating_sub(low))
+}
+
+#[cfg(target_os = "macos")]
+fn stack_left() -> Option<usize> {
+    // SAFETY: both only read what the system keeps of this thread.
+    let low = unsafe {
+        let this = libc::pthread_self();
+        // The address it gives is the top of the stack, which grows down from there.
+        (libc::pthread_get_stackaddr_np(this) as usize).saturating_sub(libc::pthread_get_stacksize_np(this))
+    };
+    let here = 0u8;
+    Some((std::ptr::addr_of!(here) as usize).saturating_sub(low))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn stack_left() -> Option<usize> {
     None
 }
